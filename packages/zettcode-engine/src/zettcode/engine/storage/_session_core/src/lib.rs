@@ -2241,8 +2241,11 @@ struct CacheKey {
 /// The identity of the file a cached snapshot was read from.
 ///
 /// Length, modification time and a content sample catch a file rewritten in place; the Unix device, inode
-/// and change time catch a replacement or any write whose timestamps were restored; creation time does the
-/// same where the platform exposes it. A snapshot is only served when all of them still match.
+/// and change time catch a replacement or any write whose timestamps were restored. Where the platform
+/// exposes a creation time a replacement is usually seen by it too, but Windows' stable standard library
+/// has no file index or change time, so a same-size change with restored timestamps and an unchanged
+/// creation time outside the sampled head and tail can go unnoticed. A snapshot is only served when all
+/// of these still match.
 #[derive(Clone, PartialEq, Eq)]
 struct FileIdentity {
     length: u64,
@@ -2386,7 +2389,12 @@ fn compute_snapshot(
     let capacity = usize::try_from(identity.length).ok()?;
     let mut data = Vec::new();
     data.try_reserve_exact(capacity).ok()?;
-    file.read_to_end(&mut data).ok()?;
+    // Read at most the recorded length: a file growing while it is read cannot grow the buffer past the
+    // fallible reservation, and the identity check below rejects it in favour of Python.
+    (&mut file)
+        .take(identity.length)
+        .read_to_end(&mut data)
+        .ok()?;
     let read_ms = elapsed_ms(read_start);
     // Reading is bounded by the opened file, never a shared mapping: a concurrent truncation or replacement
     // invalidates the bytes and is handed to Python, whose reader copies the file the same safe way.

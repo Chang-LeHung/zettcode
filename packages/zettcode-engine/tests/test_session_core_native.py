@@ -977,6 +977,42 @@ def test_cache_detects_same_size_same_mtime_rewrite_and_replacement(tmp_path: Pa
     assert b"CCCC" in third["window"]
 
 
+def test_cache_identity_catches_rewrite_outside_the_sample_and_same_bytes_replacement(tmp_path: Path):
+    """On Unix the change time and inode catch a file whose sampled bytes and timestamps were kept."""
+    if os.name != "posix":
+        pytest.skip("stable std exposes no Unix change time or file index on Windows")
+    content = "A" * 20_000
+    path = support.write_session(
+        support.session_file(tmp_path),
+        [
+            support.header(),
+            support.message("m1", None, [UserMessage(content="q1")]),
+            support.message("m2", "m1", [AssistantMessage(content=content)]),
+        ],
+    )
+    first = assert_window_matches(path, 2, 0)
+    original = path.stat()
+    data = path.read_bytes()
+    offset = data.index(b"A" * 20_000) + 10_000
+    assert 4096 < offset < len(data) - 4096
+    changed = data[:offset] + b"B" + data[offset + 1 :]
+    assert len(changed) == len(data)
+    path.write_bytes(changed)
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    second = assert_window_matches(path, 2, 0)
+    assert second["window"] != first["window"]
+    assert b"B" in second["window"]
+
+    # A replacement with the same bytes, size and timestamps is still a different file on Unix.
+    current = path.stat()
+    copy = tmp_path / "replacement.jsonl"
+    copy.write_bytes(changed)
+    os.utime(copy, ns=(current.st_atime_ns, current.st_mtime_ns))
+    os.replace(copy, path)
+    cached = EXTENSION.load_session_window_profile(str(path), 2, 0)
+    assert cached is not None and cached["timings"]["cache_hit"] is False
+
+
 def test_native_follows_symlinks_and_rejects_non_file_paths(tmp_path: Path):
     path = support.write_session(
         support.session_file(tmp_path),
@@ -987,6 +1023,8 @@ def test_native_follows_symlinks_and_rejects_non_file_paths(tmp_path: Path):
         ],
     )
     link = tmp_path / "linked.jsonl"
+    scan = session_core.scan_ledger(path, 0)
+    assert scan is not None
     try:
         link.symlink_to(path)
     except (OSError, NotImplementedError):
@@ -994,22 +1032,28 @@ def test_native_follows_symlinks_and_rejects_non_file_paths(tmp_path: Path):
     else:
         assert_window_matches(link, 2, 0)
         assert_context_matches(link)
+        assert session_core.scan_ledger(link, 0) == scan
         broken = tmp_path / "broken.jsonl"
         broken.symlink_to(tmp_path / "missing.jsonl")
         assert direct_window(broken, 2, 0) is None
         assert direct_context(broken) is None
+        assert session_core.scan_ledger(broken, 0) is None
 
-    assert direct_window(tmp_path / "missing.jsonl", 2, 0) is None
-    assert direct_context(tmp_path / "missing.jsonl") is None
+    missing = tmp_path / "missing.jsonl"
+    assert direct_window(missing, 2, 0) is None
+    assert direct_context(missing) is None
+    assert session_core.scan_ledger(missing, 0) is None
     directory = tmp_path / "directory"
     directory.mkdir()
     assert direct_window(directory, 2, 0) is None
     assert direct_context(directory) is None
+    assert session_core.scan_ledger(directory, 0) is None
     if hasattr(os, "mkfifo"):
         fifo = tmp_path / "fifo.jsonl"
         os.mkfifo(fifo)
         assert direct_window(fifo, 2, 0) is None
         assert direct_context(fifo) is None
+        assert session_core.scan_ledger(fifo, 0) is None
 
 
 def test_final_line_without_newline_and_blank_trailing_bytes(tmp_path: Path):
