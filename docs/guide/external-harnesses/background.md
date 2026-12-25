@@ -51,6 +51,7 @@ All external daemons register with the same local broker as native sessions:
 
 ### Antigravity CLI (`--harness agy`)
 
+- **Platform**: Supported on macOS and Linux only (AGY's ACP transport needs POSIX process and stdio isolation).
 - **Permissions**: `--permission auto` is required when spawning a new AGY daemon.
 - **Model, effort & role**: Pass `--model` from `zettcode daemon model --harness agy`, optional `--effort`, and `--system` (fixed at creation; start a new daemon to change the role).
 - **Resume**: `zettcode daemon spawn --resume <id>` reopens the exact saved AGY conversation and fails instead of silently starting fresh if missing.

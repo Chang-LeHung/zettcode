@@ -51,6 +51,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 
 ### Antigravity CLI（`--harness agy`）
 
+- **平台支持**：仅支持 macOS 与 Linux（AGY 的 ACP 传输需要 POSIX 进程与 stdio 隔离）。
 - **权限模式**：新建 AGY daemon 必须显式指定 `--permission auto`。
 - **模型、推理强度与角色**：支持来自 `zettcode daemon model --harness agy` 的 `--model`、可选 `--effort` 及 `--system`（角色在创建时固定，更换需新建 daemon）。
 - **精确恢复**：`zettcode daemon spawn --resume <id>` 严格恢复原 AGY 会话，若远端记录缺失会报错而不会静默另起新会话。
@@ -67,7 +68,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 
 ## 网页网关 Bot
 
-在网页网关的 **新建机器人 → 后端** 中选择 **Codex**、**Claude Code** 或 **AGY**。三者均已内置，无需插件或额外安装；表单列出已安装的引擎，并将当前平台无法托管的引擎标为不可用（Codex daemon 需 macOS 或 Linux）。
+在网页网关的 **新建机器人 → 后端** 中选择 **Codex**、**Claude Code** 或 **AGY**。三者均已内置，无需插件或额外安装；表单列出已安装的引擎，并将当前平台无法托管的引擎标为不可用（Codex 与 AGY daemon 需 macOS 或 Linux）。
 
 - **权限：** 各引擎使用自己的模式而非 ZettCode 的 shell 级别——Claude Code **Deny / Auto**（默认 Auto）、Codex **Read-only / Workspace write**（macOS / Linux 默认 Workspace write）、AGY **Auto**。网关无法放宽这些模式；`--no-full` 会同时禁止创建与重启外部 Bot。
 - **模型：** 选择器按所选工作区加载引擎的模型目录，也可保留 **默认** 沿用引擎自身的模型配置。目录探测失败时回退到适配器的静态模型列表。
