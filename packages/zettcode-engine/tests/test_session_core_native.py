@@ -573,17 +573,25 @@ def test_lines_python_json_reader_refuses_fall_back(tmp_path: Path):
         assert line.count(marker) == 1
         return line.replace(marker, marker + extra + b", ")
 
+    def replacing(fragment: bytes, replacement: bytes) -> bytes:
+        assert line.count(fragment) == 1
+        return line.replace(fragment, replacement)
+
     # Each splice writes the malformed bytes after serialization, so no encoder repairs the escape.
+    # Fields are replaced in place rather than appended as a second key: a repeated key is refused by serde's
+    # derive on its own, which would hide whether the skipped value itself was validated.
     raw_cases: dict[str, bytes] = {
         "surrogate unknown top": line[:-1] + b', "unknown_top": "\\ud800"}',
-        "surrogate tags value": line[:-1] + b', "tags": {"other": "\\ud800"}}',
-        "surrogate tags nested": line[:-1] + b', "tags": {"side": [1, "\\ud800"]}}',
+        "surrogate tags value": replacing(b'"tags": {}', b'"tags": {"other": "\\ud800"}'),
+        "surrogate tags side array": replacing(b'"tags": {}', b'"tags": {"side": [1, "\\ud800"]}'),
+        "surrogate tags side object": replacing(b'"tags": {}', b'"tags": {"side": {"x": "\\ud800"}}'),
         "surrogate timing extra": timing_with(b'"extra": "\\ud800"'),
-        "surrogate usage extra": line[:-1] + b', "usage": {"input_tokens": 1, "extra": "\\ud800"}}',
-        "surrogate cache flag": line[:-1] + b', "usage": {"input_tokens": 1, "cache_reported": {"x": "\\ud800"}}}',
+        "surrogate usage extra": replacing(b'"usage": {', b'"usage": {"extra": "\\ud800", '),
+        "surrogate cache flag": replacing(b'"cache_reported": true', b'"cache_reported": {"x": "\\ud800"}'),
+        "surrogate cache list": replacing(b'"cache_reported": true', b'"cache_reported": ["\\ud800"]'),
         "invalid utf8 unknown top": line[:-1] + b', "unknown_top": "\xff"}',
-        "invalid utf8 tags value": line[:-1] + b', "tags": {"other": "\xff"}}',
-        "tags nested 200 deep": line[:-1] + b', "tags": {"other": ' + b"[" * 200 + b"1" + b"]" * 200 + b"}}",
+        "invalid utf8 tags value": replacing(b'"tags": {}', b'"tags": {"other": "\xff"}'),
+        "tags nested 200 deep": replacing(b'"tags": {}', b'"tags": {"other": ' + b"[" * 200 + b"1" + b"]" * 200 + b"}"),
     }
     for label, raw in raw_cases.items():
         with pytest.raises(ValueError):
@@ -598,7 +606,7 @@ def test_lines_python_json_reader_refuses_fall_back(tmp_path: Path):
     # the value; whether pydantic's reader refuses it too, the native parser hands the line back.
     limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
     if limit:
-        huge = line[:-1] + b', "tags": {"other": ' + b"9" * (limit + 1) + b"}}"
+        huge = replacing(b'"tags": {}', b'"tags": {"other": ' + b"9" * (limit + 1) + b"}")
         path = support.write_session_bytes(
             support.session_file(tmp_path, "huge-integer"), header + b"\n" + huge + b"\n"
         )
@@ -640,9 +648,9 @@ def test_lines_python_json_reader_refuses_fall_back(tmp_path: Path):
     accepted_fallbacks = [
         line[:-1] + b', "unknown_top": 1}',
         timing_with(b'"extra": 1'),
-        line[:-1] + b', "usage": {"input_tokens": 1, "extra": 1}}',
-        line[:-1] + b', "tags": {"other": ' + b"9" * 400 + b"}}",
-        line[:-1] + b', "unknown_top": ' + b"[" * 100 + b"1" + b"]" * 100 + b"}",
+        replacing(b'"usage": {', b'"usage": {"extra": 1, '),
+        replacing(b'"tags": {}', b'"tags": {"other": ' + b"9" * 400 + b"}"),
+        replacing(b'"metadata": {}', b'"metadata": {"deep": ' + b"[" * 150 + b"1" + b"]" * 150 + b"}"),
     ]
     for index, raw in enumerate(accepted_fallbacks):
         support.LINES.validate_json(raw)
