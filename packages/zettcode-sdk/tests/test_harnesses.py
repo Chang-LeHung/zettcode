@@ -226,10 +226,14 @@ async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(t
     class Broker:
         title = "Codex"
         connected = True
+        watched = False
 
         def __init__(self, _id, _title, *, on_message, model, **_kwargs):
             self.host = on_message.__self__
             self.model = model
+
+        def stream(self, kind, **fields):
+            pass
 
         async def __aenter__(self):
             online.put_nowait(self.host)

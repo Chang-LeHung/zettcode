@@ -12,6 +12,8 @@ import pytest
 from broker_helpers import Host, Inbox, client_for, eventually, session
 from zettcode.broker.client import BrokerClient
 from zettcode.broker.external import (
+    STREAM_BATCH,
+    STREAM_CHUNK,
     ExternalConflict,
     ExternalNotConnected,
     ExternalPublisher,
@@ -308,3 +310,138 @@ async def test_an_ordinary_external_session_is_not_sent_raw_text(host):
         delivered = await page.send(plain.handle, "hi", raw=True)
 
         assert delivered.direct is False
+
+
+# -- streaming a turn to its watchers -------------------------------------------------------------
+
+
+async def test_a_watched_external_session_streams_its_turn_events_in_order(host):
+    async with (
+        ExternalSession(A, "Worker", directory=host.directory) as worker,
+        ExternalSession(B, "Watcher", directory=host.directory) as watcher,
+    ):
+        heard: list[tuple[str, dict[str, object]]] = []
+        watcher.on_stream(lambda session_id, event: heard.append((session_id, event)))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+
+        worker.stream("begin")
+        worker.stream("text", text="Hel")
+        worker.stream("text", text="lo")
+        worker.stream("thinking", text="secret thoughts")
+        worker.stream("tool", id="c1", name="bash", brief="ls -la")
+        worker.stream("tool_end", id="c1", ok=True)
+        worker.stream("text", text="done")
+        worker.stream("end")
+
+        await eventually(lambda: len(heard) == 7)
+        assert heard == [
+            (A, {"t": "begin"}),
+            (A, {"t": "text", "text": "Hello"}),
+            (A, {"t": "thinking"}),
+            (A, {"t": "tool", "id": "c1", "name": "bash", "brief": "ls -la"}),
+            (A, {"t": "tool_end", "id": "c1", "ok": True}),
+            (A, {"t": "text", "text": "done"}),
+            (A, {"t": "end"}),
+        ]
+
+
+async def test_long_streamed_text_is_cut_into_chunks_the_broker_passes(host):
+    async with (
+        ExternalSession(A, "Worker", directory=host.directory) as worker,
+        ExternalSession(B, "Watcher", directory=host.directory) as watcher,
+    ):
+        heard: list[dict[str, object]] = []
+        watcher.on_stream(lambda _session_id, event: heard.append(event))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+
+        burst = "x" * (STREAM_CHUNK * 2 + 10)
+        worker.stream("text", text=burst)
+        await eventually(lambda: len(heard) == 3)
+
+        assert [event["t"] for event in heard] == ["text", "text", "text"]
+        pieces = [event["text"] for event in heard]
+        assert all(isinstance(piece, str) for piece in pieces)
+        assert [len(piece) for piece in pieces] == [STREAM_CHUNK, STREAM_CHUNK, 10]
+        assert all(len(piece) <= STREAM_CHUNK for piece in pieces)
+        assert "".join(piece for piece in pieces if isinstance(piece, str)) == burst
+
+
+async def test_a_pending_text_piece_is_flushed_before_a_following_tool_event(host):
+    async with (
+        ExternalSession(A, "Worker", directory=host.directory) as worker,
+        ExternalSession(B, "Watcher", directory=host.directory) as watcher,
+    ):
+        heard: list[dict[str, object]] = []
+        watcher.on_stream(lambda _session_id, event: heard.append(event))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+
+        worker.stream("text", text="before the tool")
+        assert worker._piece is not None, "the text is waiting for its batch timer"
+        worker.stream("tool", id="c1", name="read", brief="notes.md")
+
+        await eventually(lambda: len(heard) == 2)
+        assert heard == [
+            {"t": "text", "text": "before the tool"},
+            {"t": "tool", "id": "c1", "name": "read", "brief": "notes.md"},
+        ]
+
+
+async def test_streaming_does_nothing_when_nobody_watches(host):
+    async with (
+        ExternalSession(A, "Worker", directory=host.directory) as worker,
+        ExternalSession(B, "Watcher", directory=host.directory) as watcher,
+    ):
+        heard: list[tuple[str, dict[str, object]]] = []
+        watcher.on_stream(lambda session_id, event: heard.append((session_id, event)))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+        watcher.unwatch(worker.session_id)
+        await eventually(lambda: not worker.watched)
+
+        worker.stream("begin")
+        worker.stream("text", text="not sent")
+        worker.stream("thinking")
+        worker.stream("tool", id="c1", name="bash", brief="ls")
+        worker.stream("tool_end", id="c1", ok=True)
+        worker.stream("end")
+        await asyncio.sleep(STREAM_BATCH * 3)
+
+        assert heard == [] and worker._piece is None and worker._flush is None
+
+
+async def test_close_drops_a_pending_piece_and_leaves_no_timer_behind(host):
+    worker = ExternalSession(A, "Worker", directory=host.directory)
+    watcher = ExternalSession(B, "Watcher", directory=host.directory)
+    heard: list[dict[str, object]] = []
+    try:
+        await worker.connect()
+        await watcher.connect()
+        watcher.on_stream(lambda _session_id, event: heard.append(event))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+
+        worker.stream("text", text="pending when closed")
+        assert worker._piece is not None and worker._flush is not None
+        await worker.close()
+        assert worker._piece is None and worker._flush is None and not worker.watched
+
+        worker.stream("text", text="after close")
+        await asyncio.sleep(STREAM_BATCH * 3)
+        assert heard == [] and worker._piece is None and worker._flush is None
+    finally:
+        await worker.close()
+        await watcher.close()
+
+
+async def test_stream_before_connecting_is_a_no_op(tmp_path):
+    session = ExternalSession(A, "Unconnected", directory=tmp_path)
+
+    session.stream("begin")
+    session.stream("text", text="nowhere")
+    session.stream("end")
+
+    assert session._piece is None and session._flush is None
+    await session.close()

@@ -7,6 +7,12 @@ answer. :class:`ExternalSession` is the second one, written for a program that i
 
 :class:`ExternalPublisher` is for the first kind: a one-way script that only needs ``send``.
 
+A registered session (an :class:`ExternalSession` of either kind) can also show what its running turn is doing to
+sessions that watch it: :attr:`ExternalSession.watched` says whether anybody is, and :meth:`ExternalSession.stream`
+publishes one piece of the turn (:data:`~.protocol.STREAM_TYPES`) through the client's existing ``op="stream"``
+line. Text is batched and chunked here, just as the native session does, and nothing is stored: the stream is a view,
+and a piece nobody watches is dropped.
+
 The broker's token is the owner credential, not a per-session password: any local program holding it may claim any
 ``session_id``. A handle is a claimed name in the roster, not an authentication.
 """
@@ -30,6 +36,13 @@ from .models import Delivered, GroupDelivered, GroupInfo, Incoming, Receipt, Sen
 from .protocol import KIND_EXTERNAL, KIND_ZETTCODE, PROTOCOL_VERSION, VIA_AGENT, VIA_EXTERNAL, PeerInfo
 
 logger = logging.getLogger("zettcode.broker")
+
+#: How long pieces of text are gathered before they are sent as one, so a stream is a few lines a second and not one
+#: per token; the same cadence the native session streams at.
+STREAM_BATCH = 0.06
+
+#: The most characters of text sent in one stream line, well inside what the broker passes (see ``MAX_STREAM``).
+STREAM_CHUNK = 4000
 
 #: What an external session does with a delivered message. ``None`` accepts it without a reply; a string is sent
 #: back to the sender; a :class:`Receipt` is the exact answer. An awaitable is acked ``queued`` before it runs, so
@@ -130,6 +143,9 @@ class ExternalSession:
         self._connect_timeout = connect_timeout
         self._tasks: set[asyncio.Future[None]] = set()
         self._closed = False
+        # The pending batched piece of the turn's stream view: its kind and the pieces gathered so far, and its timer.
+        self._piece: tuple[str, list[str]] | None = None
+        self._flush: asyncio.TimerHandle | None = None
         self._client = BrokerClient(
             on_message=self._dispatch,
             on_roster=self._changed,
@@ -189,6 +205,7 @@ class ExternalSession:
     async def close(self) -> None:
         """Disconnect, stop reconnecting, and cancel handler tasks. Safe to call more than once."""
         self._closed = True
+        self._drop_piece()
         await self._client.close()
         tasks = list(self._tasks)
         for task in tasks:
@@ -201,6 +218,11 @@ class ExternalSession:
     def connected(self) -> bool:
         """Whether the WebSocket is up right now."""
         return self._client.connected
+
+    @property
+    def watched(self) -> bool:
+        """Whether anybody is watching this session's turns right now; until they do, :meth:`stream` sends nothing."""
+        return self._client.watched
 
     @property
     def roster(self) -> tuple[PeerInfo, ...]:
@@ -223,6 +245,56 @@ class ExternalSession:
     def on_stream(self, callback: Callable[[str, dict[str, Any]], None] | None) -> None:
         """Receive the stream lines of watched sessions."""
         self._client.on_stream = callback
+
+    def stream(self, kind: str, **fields: object) -> None:
+        """Say one thing about the running turn to whoever watches it; a view of the turn, nothing is stored.
+
+        A no-op when this session is closed, not connected or not watched. Text and thinking pieces are gathered for
+        :data:`STREAM_BATCH` seconds and go as one; anything else sends what was gathered first, so the order is the
+        order they happened in. Long text is cut into lines of at most :data:`STREAM_CHUNK` characters, well inside
+        what the broker passes (see ``MAX_STREAM``). Never raises into the caller.
+        """
+        try:
+            if self._closed or not self._client.watched:
+                self._drop_piece()
+                return
+            if kind in ("text", "thinking"):
+                text = fields.get("text", "")
+                if self._piece is not None and self._piece[0] != kind:
+                    self._send_piece()
+                if self._piece is None:
+                    self._flush = asyncio.get_running_loop().call_later(STREAM_BATCH, self._send_piece)
+                    self._piece = (kind, [])
+                self._piece[1].append(text if isinstance(text, str) else "")
+                return
+            self._send_piece()
+            self._client.publish({"t": kind, **fields})
+        except Exception:  # noqa: BLE001 - a view of the turn must never fail the turn
+            logger.exception("external.stream")
+
+    def _send_piece(self) -> None:
+        if self._flush is not None:
+            self._flush.cancel()
+            self._flush = None
+        piece, self._piece = self._piece, None
+        if piece is None:
+            return
+        try:
+            kind, parts = piece
+            if kind != "text":
+                self._client.publish({"t": kind})
+                return
+            text = "".join(parts)
+            for start in range(0, len(text), STREAM_CHUNK):
+                self._client.publish({"t": "text", "text": text[start : start + STREAM_CHUNK]})
+        except Exception:  # noqa: BLE001 - a timer callback's bug must not reach the loop's handler
+            logger.exception("external.stream")
+
+    def _drop_piece(self) -> None:
+        if self._flush is not None:
+            self._flush.cancel()
+            self._flush = None
+        self._piece = None
 
     def observe(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         """Receive every message that passes through the broker."""
@@ -521,6 +593,8 @@ class ExternalPublisher:
 
 
 __all__ = [
+    "STREAM_BATCH",
+    "STREAM_CHUNK",
     "ExternalConflict",
     "ExternalError",
     "ExternalNotConnected",
