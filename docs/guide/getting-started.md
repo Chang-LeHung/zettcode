@@ -23,7 +23,7 @@ pip install "zettcode[all]"
 
 Keep the quotes around `"zettcode[all]"` so `zsh` and `fish` do not expand `[all]` as a glob.
 
-- `zettcode[all]` installs the core CLI, TUI, Web Gateway, HTTP server, SDK, and five built-in [plugins](/guide/extend/plugins) (`/monitor`, `/recap`, vendor models, `/ssh`, and `code-agents`).
+- `zettcode[all]` installs the core CLI, TUI, Web Gateway, HTTP server, SDK, and six built-in [plugins](/guide/extend/plugins) (`/monitor`, `/recap`, vendor models, `/ssh`, `code-agents`, and git status).
 - Plain `zettcode` installs the core runtime without the optional plugins.
 
 ## 2. Connect a model {#connect-a-model}

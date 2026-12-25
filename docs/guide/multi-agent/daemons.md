@@ -32,7 +32,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | --- | --- |
 | `-w DIR` | Working directory (default: current directory). |
 | `--model NAME` | Model from `zettcode daemon model` (default: first configured model). With `--harness <id>`, an ID from `zettcode daemon model --harness <id>` (omitting it uses that harness's default). |
-| `--effort LEVEL` | Reasoning effort (default: middle of the model's supported range). |
+| `--effort LEVEL` | Reasoning effort: for native daemons, the middle of the model's supported range; an external harness uses the saved level or the vendor's default. |
 | `--harness ID` | Run an external harness (`codex`, `claude-code`, `agy`) as a daemon instead of a native ZettCode session. See [Background external harnesses](/guide/external-harnesses/background). |
 | `--collaboration-mode MODE` | `default` or `plan` for a harness that supports it (Codex); independent of the sandbox. |
 | `--compact PERCENT` | Auto-compact threshold as a percentage of context window (`> 0` and `<= 100`, e.g., `60` or `60%`). Overrides `compact_percent` for this run only; pass again on `--resume` to keep it. |

@@ -23,7 +23,7 @@ pip install "zettcode[all]"
 
 请保留 `"zettcode[all]"` 的引号，避免 `zsh` 或 `fish` 将 `[all]` 解析为通配符。
 
-- `zettcode[all]` 包含终端 TUI、网页网关、HTTP 服务器、SDK 与 5 个内置[插件](/zh/guide/extend/plugins)（`/monitor`、`/recap`、模型预设、`/ssh` 与 `code-agents`）。
+- `zettcode[all]` 包含终端 TUI、网页网关、HTTP 服务器、SDK 与 6 个内置[插件](/zh/guide/extend/plugins)（`/monitor`、`/recap`、模型预设、`/ssh`、`code-agents` 与 git 状态）。
 - 仅安装 `zettcode` 则不包含上述可选插件。
 
 ## 2. 连接模型 {#connect-a-model}

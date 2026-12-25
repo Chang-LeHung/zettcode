@@ -35,8 +35,8 @@ zettcode
 ```
 
 Keep the quotes around `zettcode[all]` so your shell does not treat `[all]` as a pattern. Plain `zettcode` includes the
-terminal, gateway, server, and SDK. `[all]` also installs `/monitor`, `/recap`, vendor model presets, Gateway bots for Codex,
-Claude Code, and Gemini, and `/ssh`.
+terminal, gateway, server, and SDK. `[all]` also installs `/monitor`, `/recap`, vendor model presets, the Gemini Gateway
+bot, and `/ssh`.
 
 ### 2. Connect a model
 
