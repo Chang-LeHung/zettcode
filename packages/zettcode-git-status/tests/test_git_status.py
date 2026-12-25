@@ -552,6 +552,81 @@ def test_a_finished_turn_or_focus_refreshes_the_reading(repo: Path):
     assert builder(context).text == f"{BRANCH_MARK} main  +2 -0"
 
 
+@needs_git
+def test_untracked_cache_reuses_an_unchanged_file_without_reopening_it(repo: Path, monkeypatch):
+    target = repo / "a.txt"
+    target.write_text("1\n2\n", encoding="utf-8")
+    cache: dict[tuple[Path, int, int], tuple[int, int]] = {}
+
+    assert read_git_status(repo, untracked_cache=cache).added == 2
+    info = target.stat()
+    assert cache[(target, info.st_mtime_ns, info.st_size)] == (2, 4)
+
+    opens: list[Path] = []
+    real_open = Path.open
+
+    def counting_open(self: Path, *args: object, **kwargs: object):
+        if self == target:
+            opens.append(self)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    assert read_git_status(repo, untracked_cache=cache).added == 2
+    assert opens == [], "an unchanged untracked file is served from the cache"
+
+    target.write_text("1\n2\n3\n", encoding="utf-8")
+    opens.clear()
+    assert read_git_status(repo, untracked_cache=cache).added == 3
+    assert len(opens) == 1, "a changed file is read again"
+
+
+@needs_git
+def test_cached_untracked_readings_still_consume_the_byte_cap(repo: Path, monkeypatch):
+    (repo / "a.bin").write_bytes(b"x\x00y\n")
+    (repo / "b.txt").write_bytes(b"1\n2\n")
+    monkeypatch.setattr(status_module, "MAX_UNTRACKED_BYTES", 4)
+    cache: dict[tuple[Path, int, int], tuple[int, int]] = {}
+
+    for _ in range(2):
+        assert read_git_status(repo, untracked_cache=cache).added == 0
+    assert any(reading == (0, 4) for reading in cache.values()), "the binary's reading is what cached"
+
+
+@needs_git
+def test_the_untracked_cache_clears_when_it_reaches_its_bound(repo: Path):
+    (repo / "a.txt").write_text("x\n", encoding="utf-8")
+    cache: dict[tuple[Path, int, int], tuple[int, int]] = {
+        (repo / f"dummy-{index}", index, index): (0, 0) for index in range(status_module._UNTRACKED_CACHE_LIMIT)
+    }
+
+    assert read_git_status(repo, untracked_cache=cache).added == 1
+    assert len(cache) == 1, "the full cache was cleared before storing the new reading"
+
+
+@needs_git
+def test_git_status_cache_keeps_its_untracked_cache_across_refreshes(repo: Path, monkeypatch):
+    target = repo / "u.txt"
+    target.write_text("a\nb\n", encoding="utf-8")
+    now = [0.0]
+    cache = GitStatusCache(refresh_seconds=1.0, clock=lambda: now[0])
+
+    opens: list[Path] = []
+    real_open = Path.open
+
+    def counting_open(self: Path, *args: object, **kwargs: object):
+        if self == target:
+            opens.append(self)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    assert cache.get(repo) == GitStatus("main", 2, 0)
+    assert len(opens) == 1, "the first reading opens the untracked file"
+    now[0] = 2.0
+    assert cache.get(repo) == GitStatus("main", 2, 0)
+    assert len(opens) == 1, "refreshing the git reading reuses the unchanged untracked file"
+    assert cache._untracked_cache, "the instance owns the cache it passes to read_git_status"
+
+
 # -- packaging ------------------------------------------------------------------------------------------------------
 
 

@@ -212,7 +212,22 @@ def count_wrapped_rows(text: str, width: int) -> int:
     width = max(1, width)
     if text.isascii() and text.isprintable():
         return max(1, -(-len(text) // width))
-    return len(wrap_columns(text, width))
+    # Count the rows ``wrap_columns`` would build without building them. ``has_chars``
+    # distinguishes a row holding only zero-width combining marks from an empty one,
+    # which is exactly what ``current`` truthiness does in the wrapping loop.
+    rows = 1
+    used = 0
+    has_chars = False
+    measure = character_width
+    for character in text:
+        char_width = measure(character)
+        if has_chars and used + char_width > width:
+            rows += 1
+            used = 0
+            has_chars = False
+        used += char_width
+        has_chars = True
+    return rows
 
 
 def expand_tabs(text: str, *, tab_size: int = 4, start_column: int = 0) -> str:

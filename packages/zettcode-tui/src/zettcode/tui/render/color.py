@@ -61,6 +61,7 @@ def parse_hex(value: str) -> tuple[int, int, int] | None:
         return None
 
 
+@lru_cache(maxsize=4096)
 def blend(first: str, second: str, amount: float) -> str:
     """Return a colour ``amount`` of the way from ``first`` to ``second``.
 

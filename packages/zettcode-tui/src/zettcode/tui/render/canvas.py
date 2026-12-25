@@ -368,6 +368,76 @@ class Canvas:
             used += self.draw_text(x + used, y, span.text, span.style, max_width=limit - used)
         return used
 
+    def blit_row(
+        self,
+        source: Canvas,
+        x: int,
+        y: int,
+        source_x: int = 0,
+        source_y: int = 0,
+        width: int | None = None,
+    ) -> None:
+        """Copy one horizontal span of ``source`` into row ``y`` starting at column ``x``.
+
+        This is a raw cell copy, continuation cells included, so a cached off-screen
+        row can be blitted back without re-drawing its glyphs.
+
+        Args:
+            source: Canvas to copy from.
+            x: Destination column; a negative value crops the left of the span.
+            y: Destination row; outside the canvas nothing is copied.
+            source_x: First source column.
+            source_y: Source row; outside the source canvas nothing is copied.
+            width: Columns to copy; ``None`` copies to the end of the source row.
+        """
+        if self._rust is not None and source is not self and source._rust is not None:
+            self._cells = None
+            self._rust.blit_row(source._rust, x, y, source_x, source_y, width)
+            return
+        if y < 0 or y >= self.height:
+            return
+        if source_y < 0 or source_y >= source.height:
+            return
+        count = source.width - source_x if width is None else width
+        if count <= 0:
+            return
+        src_x = source_x
+        dst_x = x
+        length = count
+        if src_x < 0:
+            cut = min(-src_x, length)
+            dst_x += cut
+            src_x += cut
+            length -= cut
+        if dst_x < 0:
+            cut = min(-dst_x, length)
+            src_x += cut
+            dst_x += cut
+            length -= cut
+        if length <= 0 or dst_x >= self.width or src_x >= source.width:
+            return
+        length = min(length, self.width - dst_x, source.width - src_x)
+        if length <= 0:
+            return
+        if source._rust is not None:
+            source_row = source.row_cells(source_y)[src_x : src_x + length]
+        else:
+            assert source._cells is not None
+            source_row = source._cells[source_y][src_x : src_x + length]
+        if self._rust is not None:
+            self._cells = None
+            for offset, cell in enumerate(source_row):
+                self._rust.set_cell_raw(
+                    dst_x + offset,
+                    y,
+                    cell.character,
+                    _style_id(cell.style),
+                    cell.continuation,
+                )
+            return
+        assert self._cells is not None
+        self._cells[y][dst_x : dst_x + length] = source_row
+
     def fill(self, x: int, y: int, width: int, height: int, style: Style, character: str = " ") -> None:
         """Fill one clipped rectangle.
 

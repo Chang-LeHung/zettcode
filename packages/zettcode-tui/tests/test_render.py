@@ -3,6 +3,8 @@
 from dataclasses import replace
 from io import StringIO
 
+import pytest
+
 from zettcode.tui import Canvas, ColorDepth, DifferentialRenderer, Span, Style, TextLine
 from zettcode.tui.capabilities import (
     detect_capabilities,
@@ -15,6 +17,7 @@ from zettcode.tui.render import (
     blend,
     cell_glyph,
     character_width,
+    count_wrapped_rows,
     display_width,
     encode_style,
     expand_span_tabs,
@@ -27,6 +30,7 @@ from zettcode.tui.render import (
     slice_columns,
     sweep_spans,
     truncate,
+    truncate_spans,
     wrap_columns,
     wrap_spans,
 )
@@ -335,3 +339,82 @@ def test_truncation_never_spends_a_column_the_budget_does_not_have():
         assert display_width(cut) <= width, (width, cut)
     assert truncate(title, 11) == "档位切换滑\u2026"
     assert truncate("abcdef", 4) == "abc\u2026"
+
+
+def test_style_instances_are_interned_replaceable_copyable_and_bounded(monkeypatch):
+    from copy import copy
+
+    from zettcode.tui.render import style as style_module
+
+    first = Style(foreground="#123456", bold=True)
+    assert Style(foreground="#123456", bold=True) is first
+    assert replace(first, bold=False) is Style(foreground="#123456", bold=False)
+    assert copy(first) is first
+    assert hash(first) == hash(Style(foreground="#123456", bold=True))
+
+    monkeypatch.setattr(style_module, "_STYLE_CACHE_LIMIT", 2)
+    style_module._STYLE_CACHE.clear()
+    try:
+        style_module.Style(foreground="#000001")
+        style_module.Style(foreground="#000002")
+        third = style_module.Style(foreground="#000003")
+        assert len(style_module._STYLE_CACHE) <= 2
+        assert style_module.Style(foreground="#000003") is third
+    finally:
+        style_module._STYLE_CACHE.clear()
+
+
+def test_span_and_text_line_widths_are_cached_on_the_immutable_value():
+    span = Span("汉a", Style(bold=True))
+    line = TextLine((span, Span("bc")))
+
+    assert span.width == 3
+    assert span._width == 3
+    assert line.width == 5
+    assert line._width == 5
+    assert line == TextLine((Span("汉a", Style(bold=True)), Span("bc")))
+
+
+def test_left_aligned_non_wrapping_layout_takes_the_fast_path_without_changing_rows():
+    lines = (
+        TextLine((Span("abcdef", Style(bold=True)),), metadata=4),
+        TextLine((Span("汉字", Style(foreground="#ff0000")),)),
+        TextLine(),
+    )
+    for width in (1, 2, 3, 5, 10):
+        rows = layout_rich_lines(lines, width, wrap=False)
+        assert rows == tuple(TextLine(truncate_spans(line.spans, width)) for line in lines)
+        assert all(display_width(row.text) <= width for row in rows)
+    assert layout_rich_lines((TextLine((Span("ab", Style()),)),), 6, wrap=False, align="right")[0].text == "    ab"
+    with pytest.raises(ValueError, match="Unknown alignment"):
+        layout_rich_lines(lines, 6, wrap=False, align="middle")  # type: ignore[arg-type]
+
+
+def test_counting_wrapped_rows_for_non_ascii_matches_wrapping_all_rows():
+    samples = (
+        "",
+        "a",
+        "中",
+        "中文",
+        "a中文b",
+        "e\u0301" * 5,
+        "\U0001f680\U0001f680a",
+        "a\x01b\nc",
+        "a\x00b",
+        "   ",
+        "中" * 7,
+        "\u0301\u0301中",
+    )
+    for text in samples:
+        for width in (1, 2, 3, 4, 5, 8):
+            assert count_wrapped_rows(text, width) == len(wrap_columns(text, width)), (width, repr(text))
+
+
+def test_blended_colours_are_cached_and_keep_their_missing_colour_behaviour():
+    blend.cache_clear()
+    assert blend("#000000", "#ffffff", 0.5) == "#808080"
+    misses = blend.cache_info().misses
+    assert blend("#000000", "#ffffff", 0.5) == "#808080"
+    assert blend.cache_info().misses == misses and blend.cache_info().hits >= 1
+    assert blend(None, "#ffffff", 0.5) is None  # type: ignore[arg-type]
+    assert blend("bad", "#ffffff", 0.5) == "bad"

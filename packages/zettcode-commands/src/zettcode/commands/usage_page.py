@@ -148,6 +148,7 @@ class UsagePage(Widget):
         self._inspected_ledger: WorkspaceUsage | None = None
         self._ws_slice_cache: tuple[tuple[int, str, date], WorkspaceUsage] | None = None
         self._global_slice_cache: tuple[tuple[int, str, date], GlobalUsage] | None = None
+        self._style_cache: tuple[Theme, dict[str, Style]] | None = None
         self.on_cancel = on_cancel
         self.today = today or date.today()
         self.tab = self._tabs.index(tab) if tab in self._tabs else 0
@@ -608,8 +609,23 @@ class UsagePage(Widget):
 
     # -- painting -----------------------------------------------------------
     def style_of(self, role: str) -> Style:
-        """Return how a role is painted in the active theme."""
+        """Return how a role is painted in the active theme, cached per theme and role."""
         theme = self.theme
+        cached = self._style_cache
+        if cached is None or cached[0] is not theme:
+            styles: dict[str, Style] = {}
+            self._style_cache = (theme, styles)
+        else:
+            styles = cached[1]
+        style = styles.get(role)
+        if style is not None:
+            return style
+        style = self._compute_style(role, theme)
+        styles[role] = style
+        return style
+
+    def _compute_style(self, role: str, theme: Theme) -> Style:
+        """Build one role's style for ``theme``, blending its colours once."""
         page = theme.surface_alt
         lum = relative_luminance(page)
         dark = lum is None or lum < 0.5

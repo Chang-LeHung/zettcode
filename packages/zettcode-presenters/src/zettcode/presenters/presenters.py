@@ -15,6 +15,7 @@ transcript view then stacks the cached rows into one virtualized line source.
 
 from __future__ import annotations
 
+from dataclasses import fields as dataclass_fields
 from typing import Any, ClassVar, TypeVar
 
 from zettcode.plugin_api.entries import (
@@ -471,6 +472,29 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
         return lines
 
 
+#: Most running tool bodies kept between paints. A transcript rarely has more live
+#: tool calls than this, and an unbounded cache would pin old rows and their text.
+_RUNNING_BODY_CACHE_LIMIT = 128
+
+#: Running tool bodies, keyed by everything that changes their rows except clocks.
+_RUNNING_BODY_CACHE: dict[tuple[object, ...], list[TextLine]] = {}
+
+#: Entry fields that do not change a running tool's body: identity, the block cache
+#: slots, and the timing fields that update on every animation frame while running.
+_BODY_KEY_EXCLUDED = frozenset({"id", "block", "block_key", "started_at", "duration"})
+
+_BODY_KEY_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def _body_key_fields(entry_type: type) -> tuple[str, ...]:
+    """Return the entry fields whose values can change a tool's body rows."""
+    names = _BODY_KEY_FIELDS.get(entry_type)
+    if names is None:
+        names = tuple(field.name for field in dataclass_fields(entry_type) if field.name not in _BODY_KEY_EXCLUDED)
+        _BODY_KEY_FIELDS[entry_type] = names
+    return names
+
+
 class ToolPresenter(Presenter[T]):
     """Draw a tool heading and a bounded preview of its result.
 
@@ -536,33 +560,82 @@ class ToolPresenter(Presenter[T]):
         if disclosure:
             heading.append(Span(disclosure, muted))
         lines = [TextLine(), TextLine(tuple(heading))]
+        lines.extend(self._body_lines(entry, width, theme, muted, compact, running))
+        return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
+
+    def _body_lines(
+        self,
+        entry: T,
+        width: int,
+        theme: Theme,
+        muted: Style,
+        compact: bool,
+        running: bool,
+    ) -> list[TextLine]:
+        """Return the rows under the heading, reusing a running tool's body while only its timer changes.
+
+        A running row's look includes its duration, so the transcript asks for its
+        rows again on every tick; the output and syntax highlighting under the
+        heading have not changed, so they are cached by the entry state without the
+        clock fields.
+        """
+        if not running:
+            return self._compute_body_lines(entry, width, theme, muted, compact, running)
+        key = (
+            type(self),
+            entry.id,
+            width,
+            theme,
+            muted,
+            compact,
+            tuple(getattr(entry, name) for name in _body_key_fields(type(entry))),
+        )
+        cached = _RUNNING_BODY_CACHE.get(key)
+        if cached is not None:
+            return cached
+        body = self._compute_body_lines(entry, width, theme, muted, compact, running)
+        if len(_RUNNING_BODY_CACHE) >= _RUNNING_BODY_CACHE_LIMIT:
+            _RUNNING_BODY_CACHE.clear()
+        _RUNNING_BODY_CACHE[key] = body
+        return body
+
+    def _compute_body_lines(
+        self,
+        entry: T,
+        width: int,
+        theme: Theme,
+        muted: Style,
+        compact: bool,
+        running: bool,
+    ) -> list[TextLine]:
+        """Build the rows under the heading: live activity, compact summary, or the bounded body."""
         live = self.live_lines(entry, width, muted) if running else []
         if live:
-            lines.extend(live)
-        elif compact and not entry.expanded:
+            return live
+        if compact and not entry.expanded:
             if entry.status is EntryStatus.FAILED:
-                lines.extend(self.error_summary_lines(entry, width, theme, muted))
-        else:
-            lines.extend(self.body_lines(entry, width, theme, muted))
-            if entry.expanded and entry.external_arguments is not None:
-                # A diff replaces the ordinary result preview. Recover the recorded result before adding the input.
-                if isinstance(entry, FileChangeEntry) and entry.shows_diff and entry.text:
-                    lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Result:", muted),)))
-                    lines.extend(self.output_lines(entry, width, theme, muted, language=None))
-                arg_text = entry.external_arguments
-                arg_lang = "json" if arg_text.lstrip().startswith(("{", "[")) else None
-                lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Arguments:", muted),)))
-                lines.extend(
-                    self.detail_lines(
-                        arg_text,
-                        width,
-                        theme,
-                        muted,
-                        limit=TOOL_EXPANDED_ROWS,
-                        language=arg_lang,
-                    )
+                return self.error_summary_lines(entry, width, theme, muted)
+            return []
+        lines = list(self.body_lines(entry, width, theme, muted))
+        if entry.expanded and entry.external_arguments is not None:
+            # A diff replaces the ordinary result preview. Recover the recorded result before adding the input.
+            if isinstance(entry, FileChangeEntry) and entry.shows_diff and entry.text:
+                lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Result:", muted),)))
+                lines.extend(self.output_lines(entry, width, theme, muted, language=None))
+            arg_text = entry.external_arguments
+            arg_lang = "json" if arg_text.lstrip().startswith(("{", "[")) else None
+            lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Arguments:", muted),)))
+            lines.extend(
+                self.detail_lines(
+                    arg_text,
+                    width,
+                    theme,
+                    muted,
+                    limit=TOOL_EXPANDED_ROWS,
+                    language=arg_lang,
                 )
-        return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
+            )
+        return lines
 
     @staticmethod
     def error_summary_lines(entry: ToolEntry, width: int, theme: Theme, muted: Style) -> list[TextLine]:

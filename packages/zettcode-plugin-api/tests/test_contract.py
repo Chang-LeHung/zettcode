@@ -236,3 +236,35 @@ def test_modes_are_normalized_when_a_command_or_subcommand_is_made_and_a_bare_st
         Subcommand("x", modes="bot")
     with pytest.raises(ValueError):
         Subcommand("x", modes=("not a mode",))
+
+
+def test_presenters_cache_tool_aliases_including_none_per_registry():
+    from zettcode.plugin_api.presenters import ToolRenderingAlias
+
+    class Aliases(Presenter):
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def tool_rendering_alias(self, name: str) -> ToolRenderingAlias | None:
+            self.calls.append(name)
+            return ToolRenderingAlias("read", "ssh/") if name == "ssh__read" else None
+
+        def handle(self, entry, next):
+            return next(entry)
+
+        def lines(self, entry, width, theme, frame):
+            raise AssertionError("alias provider does not draw")
+
+    provider = Aliases()
+    registry = Presenters([provider])
+
+    alias = registry.tool_rendering_alias("ssh__read")
+    assert alias == ToolRenderingAlias("read", "ssh/")
+    assert registry.tool_rendering_alias("ssh__read") == alias
+    assert registry.tool_rendering_alias("unknown") is None
+    assert registry.tool_rendering_alias("unknown") is None
+    assert provider.calls == ["ssh__read", "unknown"], "both hits and misses are cached"
+
+    rebuilt = registry.replacing()
+    assert rebuilt.tool_rendering_alias("ssh__read") == alias
+    assert provider.calls == ["ssh__read", "unknown", "ssh__read"], "a new registry has its own cache"

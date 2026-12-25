@@ -22,6 +22,17 @@ from zettcode.presenters.text import (
 )
 from zettcode.tui import ARROW_DOWN, ARROW_UP, OPTION, STATUS
 
+#: Last header-left row and the session state it was built from. The header is
+#: painted every frame; unchanged state reuses the same immutable Row instead of
+#: rebuilding labels and compacting the workspace path again.
+_header_left_cache: tuple[tuple[object, ...], Row] | None = None
+
+#: Last header-right row keyed by the model name and effort it shows.
+_header_right_cache: tuple[tuple[object, ...], Row] | None = None
+
+#: The status-right row is constant (the initial shortcut slot), so build it once.
+_status_right_cache: Row | None = None
+
 
 class ShellRows(TuiPlugin):
     """The header and status rows a reader expects out of the box."""
@@ -46,16 +57,32 @@ class ShellRows(TuiPlugin):
 
     def render_header_left(self, context: ShellContext) -> Row:
         """Label the app, the session (its title and the name others reach it by), and the workspace."""
-        return labels.header_left(
-            context.session.workspace,
-            context.session.name,
-            context.session.handle,
-            harness=context.session.harness,
+        global _header_left_cache
+        session = context.session
+        key = (session.workspace, session.name, session.handle, session.harness)
+        cached = _header_left_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        row = labels.header_left(
+            session.workspace,
+            session.name,
+            session.handle,
+            harness=session.harness,
         )
+        _header_left_cache = (key, row)
+        return row
 
     def render_header_right(self, context: ShellContext) -> Row:
         """Show the model and the reasoning effort the next request will use."""
-        return labels.header_right(context.model.name, context.model.effort)
+        global _header_right_cache
+        model = context.model
+        key = (model.name, model.effort)
+        cached = _header_right_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        row = labels.header_right(model.name, model.effort)
+        _header_right_cache = (key, row)
+        return row
 
     def render_status_left(self, context: ShellContext) -> Row:
         """Show the activity glyph, status word, mode, and token use; the session is in the header."""
@@ -98,7 +125,12 @@ class ShellRows(TuiPlugin):
 
     def render_status_right(self, context: ShellContext) -> Row:
         """Provide the keys slot and its initial shortcut."""
-        return labels.status_right()
+        global _status_right_cache
+        row = _status_right_cache
+        if row is None:
+            row = labels.status_right()
+            _status_right_cache = row
+        return row
 
 
 class TurnLine(TuiPlugin):
