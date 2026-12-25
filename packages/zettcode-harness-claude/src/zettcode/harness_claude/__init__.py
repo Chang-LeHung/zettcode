@@ -85,8 +85,8 @@ def _options(
     system: SystemPromptPreset = {"type": "preset", "preset": "claude_code"}
     if options.instructions:
         system["append"] = options.instructions
-    if options.operator_approval and (not options.vendor_managed_tools or approvals is None):
-        raise HarnessUnavailable("configuration", "Claude Auto requires vendor-managed tools and an approval handler")
+    if options.operator_approval and not options.vendor_managed_tools:
+        raise HarnessUnavailable("configuration", "Claude Auto requires vendor-managed tools")
 
     async def permission(name: str, arguments: dict[str, Any], context: ToolPermissionContext) -> PermissionResult:
         if name == QUESTION_TOOL:
@@ -584,7 +584,11 @@ class ClaudeHarness(Harness):
             raise RuntimeError("Claude Code's transcript is missing; the ZettCode copy of the history is intact")
         approvals = (
             ClaudeApprovals(
-                options.session_id, options.workspace, options.request_approval, operator=options.operator_approval
+                options.session_id,
+                options.workspace,
+                options.request_approval,
+                operator=options.hosted_approval,
+                auto=options.operator_approval,
             )
             if options.request_approval is not None
             else None

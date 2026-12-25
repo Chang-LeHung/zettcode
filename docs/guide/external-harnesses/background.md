@@ -44,7 +44,7 @@ All external daemons register with the same local broker as native sessions:
 ### Codex (`--harness codex`)
 
 - **Platform**: Supported on macOS and Linux (Windows Codex is interactive-only for now).
-- **Permissions & Plan mode**: Defaults to `workspace-write`; pass `--permission read-only` to disallow writes and escalations. Pass `--collaboration-mode plan` (independent of sandbox) to route blocking questions to `/inbox`. Stop and resume to change either setting.
+- **Permissions & Plan mode**: Defaults to `workspace-write` with Codex's **Approve for me** reviewer (`approvalPolicy="on-request"`, `approvalsReviewer="auto_review"`); residual command escalations and Plan questions route to `/inbox`. Pass `--permission read-only` to disallow writes and escalations (`approvalPolicy="never"`). Pass `--collaboration-mode plan` (independent of sandbox) to route blocking questions to `/inbox`. Stop and resume to change either setting.
 - **Model & effort**: Pass `--model <id>` from `zettcode daemon model --harness codex` and optionally `--effort <level>` from Codex's catalog.
 - **Messaging**: New Codex daemons can call `list_sessions`, `list_groups`, and `send_message` to reach `@session` or groups they belong to.
 - **Rules safety**: Refuses `workspace-write` if an active Codex config layer contains `.rules` files.
@@ -52,7 +52,7 @@ All external daemons register with the same local broker as native sessions:
 ### Antigravity CLI (`--harness agy`)
 
 - **Platform**: Supported on macOS and Linux only (AGY's ACP transport needs POSIX process and stdio isolation).
-- **Permissions**: `--permission auto` is required when spawning a new AGY daemon.
+- **Permissions**: `auto` is the only mode and the default for a new AGY daemon; passing `--permission auto` is optional and other modes are refused.
 - **Model, effort & role**: Pass `--model` from `zettcode daemon model --harness agy`, optional `--effort`, and `--system` (fixed at creation; start a new daemon to change the role).
 - **Resume**: `zettcode daemon spawn --resume <id>` reopens the exact saved AGY conversation and fails instead of silently starting fresh if missing.
 
@@ -61,7 +61,7 @@ All external daemons register with the same local broker as native sessions:
 When an external daemon needs a tool escalation or asks a blocking question (Claude Code Auto approvals/questions, Codex `workspace-write` escalations or Plan questions, AGY approvals/questions), open `/inbox` in any ZettCode terminal connected to the same broker:
 
 - Press <kbd>Enter</kbd> on an item to review the full command, working directory, or question.
-- Choose **Deny** or **Allow once** (one-time approval never changes the daemon's mode or saves a rule).
+- Choose **Deny**, **Allow once**, or **Full access** when offered (harness approvals advertise it; native shell approvals stay **Deny / Allow once**). **Allow once** never changes the daemon's mode or saves a rule. **Full access** requires a separate confirmation, applies only to that daemon's active vendor connection until it stops or is resumed, is never saved to vendor settings, and is never carried across a daemon restart.
 - If no terminal is connected to the broker, or the daemon accepts a new message while waiting, the request is withdrawn/denied.
 
 See [Approvals & sandbox](/guide/terminal/approvals) for full `/inbox` keyboard controls.
@@ -70,7 +70,7 @@ See [Approvals & sandbox](/guide/terminal/approvals) for full `/inbox` keyboard 
 
 Open **New bot → Backend** in the Web Gateway and pick **Codex**, **Claude Code**, or **AGY**. All three are built in; the form lists the installed harnesses and marks one this platform cannot host unavailable (Codex and AGY daemons need macOS or Linux).
 
-- **Permission:** each harness keeps its own modes instead of ZettCode shell levels — Claude Code **Deny / Auto** (default Auto), Codex **Read-only / Workspace write** (default Workspace write on macOS / Linux), AGY **Auto**. The gateway cannot widen them, and `--no-full` refuses creating and restarting external bots.
+- **Permission:** each harness keeps its own modes instead of ZettCode shell levels — Claude Code **Deny / Auto** (default Auto), Codex **Read-only / Workspace write** (default Workspace write on macOS / Linux, with **Approve for me** escalations), AGY **Auto**. The gateway cannot widen them, and `--no-full` refuses creating and restarting external bots.
 - **Model:** the picker loads the harness's model catalog for the chosen workspace, or leave **Default** to use the harness's own model configuration. Discovery falls back to the adapter's static model list when the vendor catalog cannot be read.
 - **Restart:** a stopped harness bot restarts on the same conversation and keeps its harness, permission, model, effort, and Plan mode. A bot stopped before its first turn has nothing to resume.
 - **Groups:** a listed harness bot can be added at group creation (the picker lists online ones) or with **Invite**; it receives group messages while connected and answers through the broker messaging tools its harness exposes (Codex exposes them; Claude Code and AGY as their adapters support).

@@ -10,12 +10,13 @@ from uuid import uuid4
 
 import pytest
 
-from zettcode.broker.choices import APPROVAL_OPTIONS, Choice
+from zettcode.broker.choices import HARNESS_APPROVAL_OPTIONS, Choice
 from zettcode.broker.models import Delivered, Incoming, SendError
 from zettcode.broker.protocol import KIND_EXTERNAL, VIA_AGENT, VIA_EXTERNAL, VIA_USER, PeerInfo
 from zettcode.daemon import external, process, run
 from zettcode.daemon.state import Registry, State
 from zettcode.harness import (
+    ApprovalCapability,
     ApprovalDecision,
     ApprovalRequest,
     Capabilities,
@@ -40,7 +41,12 @@ class Agy(Harness):
     id = "agy"
     title = "Antigravity CLI (Auto)"
     capabilities = Capabilities(
-        resume=True, operator_approval=True, user_questions=True, interrupt_timeout=1, open_effort=True
+        resume=True,
+        operator_approval=True,
+        foreground_approval=ApprovalCapability.FULL,
+        user_questions=True,
+        interrupt_timeout=1,
+        open_effort=True,
     )
 
     @asynccontextmanager
@@ -62,14 +68,29 @@ def options(tmp_path, monkeypatch):
     return run.Options(workspace, "token", harness="agy", permission="auto", effort="high")
 
 
-@pytest.mark.parametrize("permission", [None, "deny", "ask", "safe", "full", "read-only"])
+@pytest.mark.parametrize("permission", ["deny", "ask", "safe", "full", "read-only"])
 async def test_sdk_spawn_and_child_refuse_any_non_auto_agy_launch(options, monkeypatch, capsys, permission):
     monkeypatch.setattr(process, "_Child", lambda *_a, **_kw: pytest.fail("launched a child without opt-in"))
-    with pytest.raises(DaemonStartError, match="require explicit --permission auto"):
+    with pytest.raises(DaemonStartError, match="only support --permission auto"):
         await spawn_daemon(options.workspace, harness="agy", permission=permission)
-    if permission is not None:
-        assert await run.serve(replace(options, permission=permission)) == run.EXIT_UNUSABLE
-        assert "require explicit --permission auto" in capsys.readouterr().err
+    assert await run.serve(replace(options, permission=permission)) == run.EXIT_UNUSABLE
+    assert "only support --permission auto" in capsys.readouterr().err
+
+
+async def test_sdk_spawn_defaults_a_new_agy_daemon_to_auto(options, monkeypatch):
+    launched = []
+
+    def child(argv, *_args, **_kwargs):
+        launched.append(argv)
+        return object()
+
+    monkeypatch.setattr(process, "_Child", child)
+    daemons = process.Daemons()
+    daemon = external.ExternalDaemon(options, str(uuid4()), Agy())
+    monkeypatch.setattr(daemons, "_await", lambda *_: daemon.record)
+    monkeypatch.setattr(process, "Daemons", lambda: daemons)
+    await spawn_daemon(options.workspace, harness="agy")
+    assert launched[-1][launched[-1].index("--permission") + 1] == "auto"
 
 
 def test_resume_carries_saved_auto_and_defers_effort_to_the_journal(options, monkeypatch):
@@ -95,7 +116,7 @@ def test_resume_carries_saved_auto_and_defers_effort_to_the_journal(options, mon
         assert argv[argv.index("--permission") + 1] == "auto"
         assert "--effort" not in argv if effort is None else argv[argv.index("--effort") + 1] == effort
         assert argv[argv.index("--harness") + 1] == "agy"
-    with pytest.raises(process.SpawnFailed, match="require explicit --permission auto"):
+    with pytest.raises(process.SpawnFailed, match="only support --permission auto"):
         daemons.start(options.workspace, resume=session_id, permission="deny")
     assert len(launched) == 3
 
@@ -207,8 +228,41 @@ async def test_live_callbacks_use_complete_scope_and_all_tools_fail_closed_outsi
     for choice in (first, second):
         assert Choice.parse(session_id, choice.line()) == choice
         assert choice.title == f"{Agy.title}: Review"
-        assert choice.body == details and choice.approval and choice.options == APPROVAL_OPTIONS
+        assert choice.body == details and choice.approval and choice.options == HARNESS_APPROVAL_OPTIONS
     assert not third.approval and third.options == ("One",)
+
+
+async def test_daemon_approval_offers_full_access_only_for_full_capable_harnesses(options):
+    session_id = str(uuid4())
+    daemon = external.ExternalDaemon(options, session_id, Agy())
+    daemon._tool_turn = object()
+    shown = []
+
+    async def choose(choice, _active):
+        shown.append(choice)
+        return 2
+
+    daemon._request_choice = choose
+    request = ApprovalRequest(session_id, "full-request", "Review", "details")
+    assert await daemon.approve_tool(request) is ApprovalDecision.FULL
+    assert shown[0].options == HARNESS_APPROVAL_OPTIONS
+
+    class OnceOnly(Harness):
+        id = "once-only"
+        title = "Once Only"
+        capabilities = Capabilities(operator_approval=True, interrupt_timeout=1)
+
+        @asynccontextmanager
+        async def open(self, opening):
+            pytest.fail("unexpected adapter opening")
+            yield
+
+    limited = external.ExternalDaemon(options, session_id, OnceOnly())
+    limited.active = object()
+    shown.clear()
+    limited._request_choice = choose
+    assert await limited.approve_tool(request) is ApprovalDecision.DENY
+    assert shown[0].options == ("Deny", "Allow once")
 
 
 async def test_reply_guidance_projects_one_private_followup_and_no_automatic_relay(options, monkeypatch):

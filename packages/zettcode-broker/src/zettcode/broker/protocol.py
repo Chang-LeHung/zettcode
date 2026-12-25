@@ -58,7 +58,8 @@ and the session says::
 A token holder may send ``choice_subscribe`` on that same WebSocket without registering a session. A registered
 session may send ``choice_open`` with a fresh UUID ``id``, ``title``, ``body``, an array of ``options`` and optional
 booleans ``allow_text`` and ``multiple`` (default false). Options may be empty only for a text-only question.
-An explicit boolean ``approval: true`` marks an authorization request, requires exactly ["Deny", "Allow once"],
+An explicit boolean ``approval: true`` marks an authorization request, requires exactly ["Deny", "Allow once"]
+(or, for a harness approval that can grant Full access for this connection, ["Deny", "Allow once", "Full access"]),
 and forbids text and multiple selections. Ordinary choices with the same labels remain questions. The session may
 withdraw with ``choice_cancel`` and the same id. Subscribers receive ``choice_open`` and ``choice_close`` with the
 broker-assigned ``session_id`` and request ``id``. A subscriber sends ``choice_answer`` with both ids and exactly
@@ -124,7 +125,8 @@ from zettcode.wire import (
 
 from .text import clean_text, clean_title
 
-#: Bumped whenever this protocol changes meaning. 15: preserve scoped vendor cache and native branch cache
+#: Bumped whenever this protocol changes meaning. 16: harness approvals may offer a third Full access choice;
+#: 15: preserve scoped vendor cache and native branch cache
 #: in the roster and graph; older brokers strip or reject these measurements.
 #: 13: owner group removal can require exact IDs;
 #: 12: live questions can take multiple indices;
@@ -135,7 +137,7 @@ from .text import clean_text, clean_title
 #: the persistent ``/history``, and observers (``observe``, the ``traffic`` line); 7: a message says whether a busy recipient should steer its running
 #: request with it or wait behind that request (``mode``, default steer); 6 was the HTTP server and its WebSocket per
 #: session, 5 lines of JSON on a TCP socket.
-PROTOCOL_VERSION = 15
+PROTOCOL_VERSION = 16
 
 #: The longest message, in characters. Longer than anyone types, shorter than a paste of a file.
 MAX_TEXT = 32_000

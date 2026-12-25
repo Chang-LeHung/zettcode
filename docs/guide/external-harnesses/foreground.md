@@ -32,20 +32,24 @@ New terminal Codex sessions default to `workspace-write` on supported POSIX host
 
 | Command | Effect |
 | --- | --- |
-| `/codex workspace-write` | Allow normal edits inside the workspace (POSIX only); command escalations open a local **Deny / Allow once** panel. |
-| `/codex read-only` | Read-only sandbox with no writes or escalations. |
+| `/codex workspace-write` | Allow normal edits inside the workspace (POSIX only); Codex's **Approve for me** reviewer auto-approves routine escalations, and a residual escalation opens a local **Deny / Allow once / Full access** panel. |
+| `/codex read-only` | Read-only sandbox with no writes or escalations (`approvalPolicy="never"`). |
 | `/codex plan` | Enable Plan mode with local structured question panels (independent of sandbox). |
 | `/codex default` | Leave Plan mode. |
 | `/codex` | Print the active sandbox and collaboration modes. |
 
-- Sandbox network access stays off, and Codex extensions without once-only approval callbacks (MCP servers, hooks, plugins, apps, browser/computer use, multi-agent) are disabled for the session without modifying your Codex config.
+- Sandbox network access stays off, and Codex extensions without a per-action approval callback (MCP servers, hooks, plugins, apps, browser/computer use, multi-agent) are disabled for the session without modifying your Codex config.
 - If `workspace-write` cannot open safely (for example, inherited `.rules` files), ZettCode stops before sending your message. Run `/codex read-only` in the same draft to restore your message in the composer and resubmit.
 - Both selections persist on `/resume`; start `/new` to change them.
 
 ## Claude Code & Antigravity CLI behavior
 
-- **Claude Code**: Uses Claude Code's native tools and permissions. ZettCode renders `AskUserQuestion` prompts and supported tool, shell, or workspace file approvals (including `Subagent: <tool>` attribution) in local panels.
-- **Antigravity CLI (Auto)**: Runs in AGY's **Auto** permission mode (not ZettCode's `safe` sandbox). AGY may run tools without asking; when it does ask or send a structured question, ZettCode opens a local **Deny / Allow once** or question panel. With the broker connected, AGY can also exchange text messages with other sessions via ZettCode messaging tools.
+- **Claude Code**: Defaults to Claude Code's **Auto** permission mode (`permission_mode="auto"`); actions Claude already permits run without prompting in ZettCode. ZettCode renders `AskUserQuestion` prompts and vendor escalations — supported tool, shell, or workspace file approvals (including `Subagent: <tool>` attribution) — in local panels.
+- **Antigravity CLI (Auto)**: Runs in AGY's **Auto** permission mode (not ZettCode's `safe` sandbox). AGY may run tools without asking; when it does ask or send a structured question, ZettCode opens a local **Deny / Allow once / Full access** or question panel. With the broker connected, AGY can also exchange text messages with other sessions via ZettCode messaging tools.
+
+::: warning Full access is connection-scoped
+**Full access** in an approval panel requires a separate confirmation and applies only to the active harness connection: the rest of that foreground turn, or the daemon's connection until it stops. It is never written to vendor settings and never carried across `/resume`, a new session, or a daemon restart.
+:::
 
 ## Usage, speed, and model calls
 

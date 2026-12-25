@@ -43,3 +43,13 @@ the chosen native model. Restart forwards the daemon record's `effort` unchanged
 of effort: the gateway accepts `default` or `plan`, forwards only `plan` (so an omitted or `default` value leaves the
 daemon's own default), and refuses `plan` for a harness whose catalog does not advertise it; restart preserves
 `plan`.
+
+## Permission defaults
+
+Permission defaults are independent of effort and never change a saved level on resume. New external daemons and
+foreground sessions start in Claude Code Auto (`operator_approval` → vendor `permission_mode="auto"`), Codex
+`workspace-write` with `approvalsReviewer="auto_review"` ("Approve for me") on POSIX (read-only uses
+`approvalPolicy="never"`, Plan questions stay unchanged), and AGY Auto (its only daemon mode). A separately
+confirmed Full access changes only the active connection's approvals/sandbox — Claude Code's session-scoped
+`bypassPermissions` update, Codex's later no-approval danger-full-access turns, or AGY's connection-local auto-allow —
+and is never carried across resume or restart, so the saved effort is unaffected.

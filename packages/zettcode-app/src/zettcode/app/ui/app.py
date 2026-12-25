@@ -1267,9 +1267,13 @@ class ZettCodeApp(
             self._refresh_tasks()
             self.app.invalidate()
 
+    def _model_draft_active(self) -> bool:
+        """Return whether the visible or shell draft can still choose a harness model."""
+        return self._harness_draft or self._active_workbench_draft() is not None
+
     def _start_model_discovery(self, *, retry: bool = False) -> None:
         """Probe on demand; only explicitly opening the picker retries a failed probe."""
-        if not self._harness_draft:
+        if not self._model_draft_active():
             return
         task = self._foreground_catalog_task
         if task is not None:
@@ -1286,29 +1290,45 @@ class ZettCodeApp(
         self._foreground_catalog_task = loop.create_task(self._discover_model_catalog())
 
     async def _discover_model_catalog(self) -> None:
-        catalog, self._foreground_catalog_fallback = await discover_foreground_choices(self.client.workspace)
+        draft = self._active_workbench_draft()
+        workspace = draft.workspace if draft is not None else self.client.workspace
+        catalog, self._foreground_catalog_fallback = await discover_foreground_choices(workspace)
         prefix = COMMAND_PREFIX.fullmatch(self.composer.text[: self.composer.token_start()])
         # Refresh an open inline model menu, or one whose prefix matched no rows yet. Do not undo Escape.
         refresh_inline = bool(
-            self._harness_draft
+            self._model_draft_active()
             and prefix
             and prefix.group(1) == "/model"
             and (self.completions.visible or not self.composer.completion_candidates())
         )
         self._foreground_catalog = catalog
-        if not self._harness_draft:
+        if not self._model_draft_active():
             return  # The first submitted turn (or a resume) already fixed the binding.
-        current = self._foreground_choice
-        if current is not None:
-            updated = next((item for item in self._foreground_catalog if item.argument == current.argument), None)
-            if updated is not None:
-                self._foreground_choice = updated
-            else:
-                # Do not silently send the next draft to a different model or to the native provider.
-                self.flash(f"{current.argument} is no longer offered. Use /model to choose again.", level="error")
-        for screen in self.app.screens:
-            for widget in walk(screen.widget):
-                if isinstance(widget, ModelPage):
+        if self._harness_draft:
+            current = self._foreground_choice
+            if current is not None:
+                updated = next((item for item in self._foreground_catalog if item.argument == current.argument), None)
+                if updated is not None:
+                    self._foreground_choice = updated
+                else:
+                    # Do not silently send the next draft to a different model or to the native provider.
+                    self.flash(f"{current.argument} is no longer offered. Use /model to choose again.", level="error")
+        pages = [
+            widget for screen in self.app.screens for widget in walk(screen.widget) if isinstance(widget, ModelPage)
+        ]
+        # Refresh only the picker of the surface being looked at: a hidden draft or a bound secondary
+        # session keeps its own choices even if a probe started before the view changed.
+        draft = self._active_workbench_draft()
+        if pages:
+            if draft is not None:
+                from .secondary_host import SecondaryCommandHost
+
+                client = SecondaryCommandHost(self, draft).client
+                workbench_current = self._workbench_draft_choice(draft)
+                for widget in pages:
+                    widget.update_choices(client, self._foreground_catalog, current=workbench_current, bound=False)
+            elif self._visible_is_primary() and self._harness_draft:
+                for widget in pages:
                     widget.update_choices(
                         self.client, self._foreground_catalog, current=self._foreground_choice, bound=False
                     )
@@ -1326,6 +1346,36 @@ class ZettCodeApp(
     def _subcommand_items(self, command: Command, items: tuple[CompletionItem, ...]) -> tuple[CompletionItem, ...]:
         """Keep native command words unless the conversation is already bound to an external harness."""
         if command.name != "/model":
+            return items
+        if not self._visible_is_primary():
+            draft = self._active_workbench_draft()
+            if draft is not None:
+                self._start_model_discovery()
+                current = self._workbench_draft_choice(draft)
+                external = tuple(
+                    CompletionItem(
+                        choice.argument,
+                        label=choice.label,
+                        description=f"using {choice.title} harness · draft model",
+                        final=True,
+                        current=choice == current,
+                    )
+                    for choice in self._draft_model_choices()
+                )
+                return (*items, *external)
+            active = self._workbench.active_session() if self._workbench is not None else None
+            if active is not None and active.runtime_kind == "external" and active.harness_id and active.model:
+                choice = self._workbench_draft_choice(active)
+                if choice is not None:
+                    return (
+                        CompletionItem(
+                            choice.argument,
+                            label=choice.label,
+                            description=f"using {choice.title} harness · session model · fixed for this session",
+                            final=True,
+                            current=True,
+                        ),
+                    )
             return items
         self._start_model_discovery()
         current = self._foreground_choice
@@ -2682,8 +2732,7 @@ class ZettCodeApp(
                     if name == "/clear" or self.client.session.id != previous_session:
                         await self._stop_primary_side_answer()
                     if name == "/new" and self.client.session.id != previous_session:
-                        self._leave_foreground()
-                        self._harness_draft = True
+                        self._reset_foreground_draft()
                         target_transcript.clear()
                         target_transcript.welcome(WELCOME)
                         if self._visible_is_primary():

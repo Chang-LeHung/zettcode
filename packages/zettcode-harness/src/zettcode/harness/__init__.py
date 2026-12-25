@@ -114,13 +114,19 @@ class OpenOptions:
     has_turns: bool = False
     # None means no interactive escalation; adapters must deny requests that need approval. When supplied, start
     # in the vendor's normal restricted mode: ordinary actions proceed; only escalations go through this callback
-    # during turn().
+    # during turn(). Returning FULL grants Full access for this and all future actions on this connection:
+    # no sandbox or further approvals. An adapter may only accept FULL when it can switch its vendor session
+    # out of its restrictions for the rest of the connection. Never persist FULL in vendor resume state or
+    # carry it to another connection, including one that resumes this session.
     # Cancellation, callback failure or no valid answer is a denial, never permission to retry more broadly.
     request_approval: ApprovalHandler | None = None
-    # Explicit daemon opt-in to the adapter's vendor automatic mode with operator review of escalations.
-    # Requires vendor-managed tools and an approval handler. The host owns revocation; the adapter does
-    # not impose its foreground approval deadline. Never substitute Full or another mode.
+    # Explicit host opt-in to the adapter's vendor automatic mode with operator review of residual
+    # escalations (Claude Code Auto, Codex "Approve for me", AGY Auto). Requires vendor-managed tools.
+    # The host owns revocation and deadlines; Never substitute Full or another mode. Never carried on resume.
     operator_approval: bool = False
+    # Approvals are routed by a background daemon through the broker rather than a local foreground panel:
+    # the adapter keeps the full literal scope, a compact action label and no local decision deadline.
+    hosted_approval: bool = False
     # Only offered during a turn, independently of any approval policy. Cancel on vendor withdrawal or turn end.
     request_question: QuestionHandler | None = None
     # Restricted hosts (including daemons) do not delegate built-in tool permissions to the vendor. A host
@@ -129,7 +135,8 @@ class OpenOptions:
     # An exact provider effort ID. A supporting adapter must validate it against fresh model/profile metadata
     # and confirm it before yielding the open conversation. None leaves the provider's default in charge.
     effort: str | None = None
-    # Explicit vendor workspace-write sandbox with manual, once-only review, not automatic approval mode.
+    # Explicit vendor workspace-write sandbox with the adapter's automatic escalation reviewer where it
+    # supports one; escalations that reach the host go through request_approval.
     workspace_write: bool = False
     # Independent of sandbox and review policy; do not infer it from the presence of a question handler.
     collaboration_mode: Literal["default", "plan"] = "default"
@@ -321,8 +328,10 @@ class Capabilities:
     # FULL may only be advertised if the adapter can enable full access for the current and all later actions
     # on this connection. An automatic yes while restrictions remain in place is not FULL. Never save FULL
     # in vendor resume state or carry it to another connection, including one that resumes this session.
+    # FULL also includes the ONCE behavior.
     foreground_approval: ApprovalCapability | None = None
-    # The adapter supports the operator_approval contract in OpenOptions, without Full or a decision deadline.
+    # The adapter supports the operator_approval contract in OpenOptions (vendor automatic mode), including
+    # FULL when foreground_approval is FULL, without imposing a foreground decision deadline.
     operator_approval: bool = False
     user_questions: bool = False  # Supports the independent question callback in OpenOptions.
     # A daemon may explicitly delegate vendor-managed, read-only tools without escalation.
@@ -346,7 +355,7 @@ class Capabilities:
     resume_after_first_turn: bool = False
     # Foreground host must interrupt and drain instead of only cancelling the stream.
     foreground_interrupt: bool = False
-    # Foreground opt-ins, independent of daemon permissions. Workspace-write requires ONCE review.
+    # Foreground opt-ins, independent of daemon permissions. Workspace-write requires a live approval capability.
     foreground_workspace_write: bool = False
     foreground_plan: bool = False
     # A foreground turn can host scoped broker tools and receive ordinary relayed text.

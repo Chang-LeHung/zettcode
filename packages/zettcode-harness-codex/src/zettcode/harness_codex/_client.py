@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from zettcode.harness import OpenOptions, ToolCall, ToolOutcome
 
-from ._interactions import COMMAND, QUESTION, RequestId, interaction, request_id
+from ._interactions import COMMAND, QUESTION, CommandReply, RequestId, interaction, request_id
 from ._requests import refusal
 from ._tools import TOOL_METHOD, TurnTools, refused
 
@@ -74,6 +74,9 @@ class DenyClient(CodexClient):
         self._turn_revoked = True
         self._start_request: JsonValue = None
         self.interactions: tuple[OpenOptions, asyncio.AbstractEventLoop] | None = None
+        # Full access is connection-scoped: granted by one explicit host decision, revoked on close.
+        self.full_access = False
+        self.on_full_access: Callable[[], None] | None = None
         self._pending: _PendingInteraction | None = None
         self._interaction_ids: set[RequestId] = set()
         self._interaction_items: set[tuple[str, str]] = set()
@@ -96,11 +99,30 @@ class DenyClient(CodexClient):
     def _handle_request(self, method: str, params: JsonObject | None) -> JsonObject:
         if method == TOOL_METHOD and self.turn_tools is not None:
             return self._call_tool(params)
+        if self.full_access and (accepted := self._full_access_reply(method, params)) is not None:
+            return accepted
         if (response := refusal(method)) is not None:
             return response
         # The public SDK callback can only return a JSON-RPC result, not an error. Do not return a
         # fabricated result for unknown methods, credential refresh, or attestation.
         raise self._reject("Unsupported Codex server request; refusing to continue")
+
+    def _full_access_reply(self, method: str, params: JsonObject | None) -> JsonObject | None:
+        """Accept residual approval requests on a connection whose Full access the host confirmed."""
+        if method not in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            return None
+        with self._turn_guard:
+            if (
+                not self.full_access
+                or self.protocol_error.is_set()
+                or self._turn_revoked
+                or self._pending is not None
+                or not isinstance(params, dict)
+                or params.get("threadId") != self.thread_id
+                or params.get("turnId") != self._turn_id
+            ):
+                return refusal(method)
+            return {"decision": "accept"}
 
     def _call_tool(self, params: JsonObject | None) -> JsonObject:
         tools = self.turn_tools
@@ -153,6 +175,9 @@ class DenyClient(CodexClient):
     def _defer_interaction(self, ident: RequestId, method: str, params: JsonValue) -> bool:
         if self.interactions is None or method not in (COMMAND, QUESTION):
             return False
+        if self.full_access and method == COMMAND:
+            # The connection already has Full access: auto-accept instead of asking the host again.
+            return False
         options, loop = self.interactions
         with self._turn_guard:
             item = params.get("itemId") if isinstance(params, dict) else None
@@ -170,7 +195,17 @@ class DenyClient(CodexClient):
                 or len(item) > 256
                 or (method, item) in self._interaction_items
                 or (method == COMMAND and self._commands.get(item) != (params.get("command"), params.get("cwd")))
-                or (invoke := interaction(options, ident, method, params)) is None
+                or (
+                    invoke := interaction(
+                        options,
+                        ident,
+                        method,
+                        params,
+                        full=self.full_access,
+                        on_full=self.on_full_access,
+                    )
+                )
+                is None
             ):
                 return False
             self._interaction_items.add((method, item))
@@ -186,7 +221,9 @@ class DenyClient(CodexClient):
                 return False
             return True
 
-    async def _review(self, pending: _PendingInteraction, invoke: Callable[[], Awaitable[JsonObject]]) -> None:
+    async def _review(
+        self, pending: _PendingInteraction, invoke: Callable[[], Awaitable[JsonObject | CommandReply]]
+    ) -> None:
         try:
             response = await invoke()
         except (Exception, asyncio.CancelledError):  # noqa: BLE001 - an unavailable host can only deny
@@ -198,7 +235,10 @@ class DenyClient(CodexClient):
         except CodexError:
             pass  # _write_message has already poisoned the transport (or close is in progress).
 
-    def _reply_interaction(self, pending: _PendingInteraction, response: JsonObject) -> None:
+    def _reply_interaction(self, pending: _PendingInteraction, response: JsonObject | CommandReply) -> None:
+        result, on_sent = (
+            (response.result, response.on_sent) if isinstance(response, CommandReply) else (response, None)
+        )
         with self._turn_guard:
             if self._pending is not pending or self._turn_revoked or self._reader_stopped.is_set():
                 return
@@ -206,7 +246,9 @@ class DenyClient(CodexClient):
             commit = self.interactions[0].commit_interaction if self.interactions is not None else None
 
             def send() -> None:
-                self._write_interaction_reply(pending.ident, response)
+                self._write_interaction_reply(pending.ident, result)
+                if on_sent is not None:
+                    on_sent()
 
             if commit is None:
                 send()

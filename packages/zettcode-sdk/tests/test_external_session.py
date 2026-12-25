@@ -420,14 +420,14 @@ async def test_old_external_metadata_and_an_adapter_without_effort_keep_default(
 
 
 def _with_foreground_modes(adapter, monkeypatch, **overrides):
-    adapter.capabilities = replace(
-        adapter.capabilities,
+    values = dict(
         foreground_approval=ApprovalCapability.ONCE,
         foreground_workspace_write=True,
         foreground_plan=True,
         user_questions=True,
-        **overrides,
     )
+    values.update(overrides)
+    adapter.capabilities = replace(adapter.capabilities, **values)
     descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
     monkeypatch.setattr(
         external_session, "external_backends", lambda: {adapter.id: ExternalBackend(descriptor, lambda: adapter)}
@@ -465,7 +465,7 @@ async def test_explicit_foreground_modes_are_independent_and_resumed(
         return ((1,),)
 
     if workspace_write:
-        with pytest.raises(ConfigurationError, match="once-only approval presenter"):
+        with pytest.raises(ConfigurationError, match="live approval presenter"):
             await session.prompt(Prompt("headless"))
     if workspace_write or collaboration_mode == "plan":
         with pytest.raises(ConfigurationError, match="requires ForegroundStop"):
@@ -491,6 +491,68 @@ async def test_explicit_foreground_modes_are_independent_and_resumed(
         assert (opening.request_approval is not None) is workspace_write
         assert (opening.request_question is not None) is (collaboration_mode == "plan")
         assert (opening.commit_interaction is not None) is (workspace_write or collaboration_mode == "plan")
+
+
+async def test_foreground_auto_and_full_follow_the_adapter_capabilities(setup, monkeypatch):
+    workspace, adapter = setup
+    _with_foreground_modes(
+        adapter,
+        monkeypatch,
+        foreground_workspace_write=False,
+        operator_approval=True,
+        foreground_approval=ApprovalCapability.FULL,
+    )
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+    adapter.release.set()
+    decisions = []
+
+    async def approve(_request, capability):
+        assert capability is ApprovalCapability.FULL
+        return ApprovalDecision.FULL
+
+    async def turn(self, prompt):
+        opening = adapter.opened[-1]
+        assert opening.operator_approval
+        assert opening.request_approval is not None
+        decisions.append(await opening.request_approval(ApprovalRequest(session.id, f"r-{prompt.text}", "Bash", "ls")))
+        yield TurnEnd()
+
+    monkeypatch.setattr(ScriptedConversation, "turn", turn)
+    await session.prompt(Prompt("one"), on_approval=approve)
+    await session.prompt(Prompt("two"), on_approval=approve)
+    # Full is for that connection only: the next foreground turn uses a fresh connection and presenter.
+    assert decisions == [ApprovalDecision.FULL, ApprovalDecision.FULL]
+    assert all(opening.operator_approval for opening in adapter.opened)
+
+
+async def test_foreground_full_is_denied_when_the_adapter_only_offers_once(setup, monkeypatch):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch, foreground_workspace_write=False)
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+    adapter.release.set()
+    decisions = []
+
+    async def approve(_request, capability):
+        assert capability is ApprovalCapability.ONCE
+        return ApprovalDecision.FULL
+
+    async def turn(self, prompt):
+        approve_handler = adapter.opened[-1].request_approval
+        assert approve_handler is not None
+        decisions.append(await approve_handler(ApprovalRequest(session.id, "r-once", "Bash", "ls")))
+        yield TurnEnd()
+
+    monkeypatch.setattr(ScriptedConversation, "turn", turn)
+    await session.prompt(Prompt("one"), on_approval=approve)
+    assert decisions == [ApprovalDecision.DENY]
+
+
+async def test_foreground_workspace_write_accepts_a_full_capability(setup, monkeypatch):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch, foreground_approval=ApprovalCapability.FULL)
+    monkeypatch.setattr(external_session, "os_name", "posix")
+    session = ForegroundSession.create(workspace, adapter.id, "model-a", workspace_write=True)
+    assert session.workspace_write
 
 
 async def test_foreground_stop_revokes_before_interrupt_and_drains(setup, monkeypatch):

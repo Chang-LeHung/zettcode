@@ -564,6 +564,49 @@ async def test_once_only_and_cross_requests(fake, monkeypatch):
         assert shown.empty()
 
 
+@run_async
+async def test_full_access_allows_following_requests_on_the_connection_and_resets_on_resume(fake):
+    shown = []
+    decisions = iter((ApprovalDecision.FULL, ApprovalDecision.ALLOW_ONCE))
+
+    async def approve(request):
+        shown.append(request)
+        return next(decisions, ApprovalDecision.DENY)
+
+    context, agents = fake(request_approval=approve)
+    async with context as conversation:
+        running = asyncio.create_task(consume(conversation))
+        while not agents:
+            await asyncio.sleep(0)
+        agent = agents[-1]
+        prompt = await agent.next()
+        agent.feed(update(**tool("a")), permission("first", tool("a")))
+        assert (await agent.next())["result"] == ALLOW
+        agent.feed(update(**tool("b")), permission("second", tool("b")))
+        assert (await agent.next())["result"] == ALLOW
+        # Full access never skips the scope checks: a mismatched request still fails closed.
+        agent.feed(
+            update(**tool("c")),
+            permission("bad", tool("c", args={"sample": False}, rawInput={"sample": False})),
+        )
+        assert (await agent.next())["result"] == DENY
+        agent.feed(reply(prompt, {"stopReason": "end_turn"}))
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"))
+        assert len(shown) == 1
+
+        # A new turn opens a fresh ACP connection at vendor Auto; host-side Full is not carried over.
+        running = asyncio.create_task(consume(conversation))
+        while len(agents) < 2:
+            await asyncio.sleep(0)
+        agent = agents[-1]
+        prompt = await agent.next()
+        agent.feed(update(**tool("d")), permission("third", tool("d")))
+        assert (await agent.next())["result"] == ALLOW
+        agent.feed(reply(prompt, {"stopReason": "end_turn"}))
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"))
+    assert len(shown) == 2
+
+
 @pytest.mark.parametrize(
     "variant",
     [

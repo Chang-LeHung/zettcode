@@ -352,8 +352,9 @@ async def spawn_daemon(
         name: A label saying what the daemon is for, recorded beside it.
         title: What to call the session. ``None`` lets it name itself from its first answer.
         permission: ZettCode shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode
-            (``auto`` or ``deny``), Codex mode (``read-only`` or ``workspace-write``), or Antigravity CLI mode
-            (explicit ``auto`` required for a new daemon). Resumes retain the saved level unless explicit.
+            (``auto`` or ``deny``; new daemons default to ``auto``), Codex mode (``read-only``, or
+            ``workspace-write`` on POSIX with approve-for-me escalations before live inbox review), or Antigravity
+            CLI mode (``auto``, the default for a new daemon). Resumes retain the saved level unless explicit.
         collaboration_mode: ``default`` or ``plan`` for harnesses that support collaboration modes. Independent of
             permission; when omitted, resumes keep the saved mode and new daemons use ``default``.
         system_prompt: A role, added to the system prompt of every request the daemon makes: how one background

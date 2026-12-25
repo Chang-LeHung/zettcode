@@ -44,7 +44,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 ### Codex（`--harness codex`）
 
 - **平台支持**：支持 macOS 与 Linux（Windows 目前仅支持前台终端 Codex）。
-- **权限与 Plan 模式**：默认 `workspace-write`；传 `--permission read-only` 可禁止写入与提权。`--collaboration-mode plan` 与沙箱独立，会将阻塞式提问发往 `/inbox`。停止后恢复可更改两项设置。
+- **权限与 Plan 模式**：默认 `workspace-write`，并使用 Codex 的 **Approve for me** 审阅器（`approvalPolicy="on-request"`、`approvalsReviewer="auto_review"`）；剩余命令提权与 Plan 提问会发往 `/inbox`。传 `--permission read-only` 可禁止写入与提权（`approvalPolicy="never"`）。`--collaboration-mode plan` 与沙箱独立，会将阻塞式提问发往 `/inbox`。停止后恢复可更改两项设置。
 - **模型与推理强度**：传入 `zettcode daemon model --harness codex` 列出的 `--model <id>` 及可选 `--effort <档位>`。
 - **消息工具**：新建 Codex daemon 可调用 `list_sessions`、`list_groups` 与 `send_message` 与 `@会话` 或所属群组通信。
 - **规则安全检查**：若生效的 Codex 配置层包含 `.rules` 文件，将拒绝以 `workspace-write` 启动。
@@ -52,7 +52,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 ### Antigravity CLI（`--harness agy`）
 
 - **平台支持**：仅支持 macOS 与 Linux（AGY 的 ACP 传输需要 POSIX 进程与 stdio 隔离）。
-- **权限模式**：新建 AGY daemon 必须显式指定 `--permission auto`。
+- **权限模式**：`auto` 是新建 AGY daemon 的默认且唯一模式；`--permission auto` 可省略，其他模式会被拒绝。
 - **模型、推理强度与角色**：支持来自 `zettcode daemon model --harness agy` 的 `--model`、可选 `--effort` 及 `--system`（角色在创建时固定，更换需新建 daemon）。
 - **精确恢复**：`zettcode daemon spawn --resume <id>` 严格恢复原 AGY 会话，若远端记录缺失会报错而不会静默另起新会话。
 
@@ -61,7 +61,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 当外部 daemon 需要提权审批或发起阻塞式提问（Claude Code Auto 审批/提问、Codex `workspace-write` 提权或 Plan 提问、AGY 审批/提问）时，在任意连入同一 broker 的终端打开 `/inbox`：
 
 - 按 <kbd>Enter</kbd> 查看完整命令、工作目录或问题内容。
-- 选择 **Deny** 或 **Allow once**（单次放行不会更改 daemon 模式，也不会保存永久规则）。
+- 选择 **Deny**、**Allow once**，或在提供时选择 **Full access**（外部引擎审批会提供；原生 shell 审批仍只有 **Deny / Allow once**）。**Allow once** 不会更改 daemon 模式，也不会保存规则。**Full access** 需要二次确认，仅作用于该 daemon 当前引擎连接，直到停止或恢复；不会写入厂商设置，也不会随 daemon 重启沿用。
 - 若无终端监听 broker，或等待期间 daemon 收到新消息，当前请求会自动撤回或拒绝。
 
 完整 `/inbox` 按键操作见 [审批与安全沙箱](/zh/guide/terminal/approvals)。
@@ -70,7 +70,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 
 在网页网关的 **新建机器人 → 后端** 中选择 **Codex**、**Claude Code** 或 **AGY**。三者均已内置，无需插件或额外安装；表单列出已安装的引擎，并将当前平台无法托管的引擎标为不可用（Codex 与 AGY daemon 需 macOS 或 Linux）。
 
-- **权限：** 各引擎使用自己的模式而非 ZettCode 的 shell 级别——Claude Code **Deny / Auto**（默认 Auto）、Codex **Read-only / Workspace write**（macOS / Linux 默认 Workspace write）、AGY **Auto**。网关无法放宽这些模式；`--no-full` 会同时禁止创建与重启外部 Bot。
+- **权限：** 各引擎使用自己的模式而非 ZettCode 的 shell 级别——Claude Code **Deny / Auto**（默认 Auto）、Codex **Read-only / Workspace write**（macOS / Linux 默认 Workspace write，提权采用 **Approve for me**）、AGY **Auto**。网关无法放宽这些模式；`--no-full` 会同时禁止创建与重启外部 Bot。
 - **模型：** 选择器按所选工作区加载引擎的模型目录，也可保留 **默认** 沿用引擎自身的模型配置。目录探测失败时回退到适配器的静态模型列表。
 - **重启：** 已停止的引擎 Bot 会在同一对话上重启，并保留引擎、权限、模型、推理强度和 Plan 模式。尚未产生首轮对话就停止的 Bot 没有可恢复内容。
 - **群聊：** 已列出的引擎 Bot 可在建群时添加（选择器只列出在线 Bot）或通过 **邀请** 加入；在线时接收群消息，并通过该引擎暴露的消息总线工具回复（Codex 提供这些工具；Claude Code 与 AGY 视适配器支持而定）。

@@ -238,9 +238,10 @@ def _check_modes(capabilities: Capabilities, workspace_write: bool, collaboratio
     if type(workspace_write) is not bool or collaboration_mode not in ("default", "plan"):
         raise ConfigurationError("Invalid foreground sandbox or collaboration mode")
     if workspace_write and (
-        not capabilities.foreground_workspace_write or capabilities.foreground_approval is not ApprovalCapability.ONCE
+        not capabilities.foreground_workspace_write
+        or capabilities.foreground_approval not in (ApprovalCapability.ONCE, ApprovalCapability.FULL)
     ):
-        raise ConfigurationError("This harness does not support foreground workspace-write with once-only review")
+        raise ConfigurationError("This harness does not support foreground workspace-write with an approval presenter")
     if workspace_write and os_name != "posix":
         raise ConfigurationError("Foreground workspace-write requires a supported POSIX sandbox")
     if collaboration_mode == "plan" and not (capabilities.foreground_plan and capabilities.user_questions):
@@ -757,7 +758,7 @@ class ForegroundSession:
                 if stop is not None:
                     raise ConfigurationError("Stopping an interactive foreground turn requires ForegroundStop")
             if self.workspace_write and on_approval is None:
-                raise ConfigurationError("Foreground workspace-write requires a live once-only approval presenter")
+                raise ConfigurationError("Foreground workspace-write requires a live approval presenter")
             try:
                 adapter = backend.load()
             except HarnessUnavailable as error:
@@ -861,6 +862,7 @@ class ForegroundSession:
                 request_approval=approve_current if approvals is not None else None,
                 request_question=question_current if questions is not None else None,
                 vendor_managed_tools=True,
+                operator_approval=capabilities.operator_approval,
                 effort=effort,
                 workspace_write=self.workspace_write,
                 collaboration_mode=self.collaboration_mode,

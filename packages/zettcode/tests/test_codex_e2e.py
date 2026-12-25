@@ -105,7 +105,7 @@ async def local_interactions(app, driver, mode, session_id, submit):
             assert f'"command": "{REVIEW_COMMAND}",' in text, text
             assert directory in lines, text
             assert "Approve escalation?" in text and "Deny" in text and "Allow once" in text
-            assert "Full access" not in text
+            assert "Full access" in text
             for key in keys:
                 driver.press(key)
 
@@ -368,7 +368,7 @@ async def test_cli_foreground_codex_first_turn_defaults_to_workspace_write(codex
     assert not opened["params"].get("ephemeral") and opened["pid"] == turn["pid"]
     assert turn["params"]["sandboxPolicy"]["type"] == "workspaceWrite"
     assert turn["params"]["approvalPolicy"] == "on-request"
-    assert turn["params"]["approvalsReviewer"] == "user"
+    assert turn["params"]["approvalsReviewer"] == "auto_review"
     assert "collaborationMode" not in turn["params"]
     assert not any("interaction" in row for row in trace)
 
@@ -449,7 +449,7 @@ async def test_cli_foreground_codex_local_interactions_and_resume(codex_environm
             assert (params["cwd"], params["approvalPolicy"], params["approvalsReviewer"]) == (
                 cwd,
                 "on-request" if write else "never",
-                "user",
+                "auto_review" if write else "user",
             )
         if write:
             assert opening["config"] == {"model_reasoning_effort": "high"}

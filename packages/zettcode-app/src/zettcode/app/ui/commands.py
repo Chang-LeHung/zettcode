@@ -169,7 +169,7 @@ class ShellCommands(CommandProvider):
         write_supported = codex_workspace_write_supported()
         words = [Subcommand("read-only", "use the read-only sandbox" if write_supported else "use read-only (default)")]
         if write_supported:
-            words.append(Subcommand("workspace-write", "allow workspace writes; review escalations once (default)"))
+            words.append(Subcommand("workspace-write", "allow workspace writes; approve escalations for me (default)"))
         words.append(Subcommand("default", "use Default collaboration (no native questions)"))
         words.append(Subcommand("plan", "use Plan collaboration with local questions"))
         return tuple(words)

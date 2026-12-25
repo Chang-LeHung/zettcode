@@ -32,20 +32,24 @@
 
 | 命令 | 作用 |
 | --- | --- |
-| `/codex workspace-write` | 允许工作区内正常写入（仅 POSIX）；需要提权的命令会弹出本地 **Deny / Allow once** 审批面板。 |
-| `/codex read-only` | 只读沙箱，不允许写入或提权。 |
+| `/codex workspace-write` | 允许工作区内正常写入（仅 POSIX）；Codex 的 **Approve for me** 审阅器会自动批准常规提权，剩余提权会弹出本地 **Deny / Allow once / Full access** 审批面板。 |
+| `/codex read-only` | 只读沙箱，不允许写入或提权（`approvalPolicy="never"`）。 |
 | `/codex plan` | 开启 Plan 协作模式并启用本地结构化提问面板（与沙箱独立）。 |
 | `/codex default` | 退出 Plan 模式。 |
 | `/codex` | 查看当前沙箱与协作模式。 |
 
-- 沙箱网络访问保持关闭；缺乏单次审批回调的 Codex 扩展（MCP、hooks、plugins、apps、browser/computer use、multi-agent）会在会话期间自动禁用，不会修改你的 Codex 配置文件。
+- 沙箱网络访问保持关闭；缺乏逐次审批回调的 Codex 扩展（MCP、hooks、plugins、apps、browser/computer use、multi-agent）会在会话期间自动禁用，不会修改你的 Codex 配置文件。
 - 若 `workspace-write` 因继承的 `.rules` 等原因无法安全开启，ZettCode 会在发送消息前中止；可在同一草稿中运行 `/codex read-only` 恢复刚才的消息后重新发送。
 - 模式选择会随 `/resume` 保留；如需变更请开 `/new`。
 
 ## Claude Code 与 Antigravity CLI 行为说明
 
-- **Claude Code**：使用其原生工具集与权限机制。ZettCode 会在本地面板展示 `AskUserQuestion` 提问，以及受支持的工具、shell 与工作区文件审批（含 `Subagent: <tool>` 子代理来源标识）。
-- **Antigravity CLI（Auto）**：运行在 AGY 自身的 **Auto** 权限模式（而非 ZettCode `safe` 沙箱）。AGY 可自主执行工具；当其发起审批或结构化提问时，ZettCode 会弹出本地 **Deny / Allow once** 或问答面板。连接 broker 后，AGY 也可通过 ZettCode 消息工具与其他会话收发文本消息。
+- **Claude Code**：默认使用 Claude Code 自身的 **Auto** 权限模式（`permission_mode="auto"`）；Claude 已放行的操作不会再在 ZettCode 弹出审批。ZettCode 会在本地面板展示 `AskUserQuestion` 提问，以及厂商发起的工具、shell 与工作区文件审批（含 `Subagent: <tool>` 子代理来源标识）。
+- **Antigravity CLI（Auto）**：运行在 AGY 自身的 **Auto** 权限模式（而非 ZettCode `safe` 沙箱）。AGY 可自主执行工具；当其发起审批或结构化提问时，ZettCode 会弹出本地 **Deny / Allow once / Full access** 或问答面板。连接 broker 后，AGY 也可通过 ZettCode 消息工具与其他会话收发文本消息。
+
+::: warning Full access 仅作用于当前连接
+审批面板中的 **Full access** 需要二次确认，且只对当前引擎连接生效：前台会话的本次回合，或 daemon 在停止前的这条连接。它不会写入厂商设置，也不会随 `/resume`、新会话或 daemon 重启沿用。
+:::
 
 ## 用量、速度与模型调用次数
 

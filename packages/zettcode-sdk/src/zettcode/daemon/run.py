@@ -176,7 +176,7 @@ class Options:
         name: A label the reader gave this daemon, so ``daemon list`` says what it is for.
         title: What to call the session, when the reader named it at the start; ``None`` lets it name itself.
         permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode (``auto`` or
-            ``deny``), Codex mode (``read-only`` or ``workspace-write``), or Antigravity CLI mode (explicit ``auto``).
+            ``deny``), Codex mode (``read-only`` or ``workspace-write``), or Antigravity CLI mode (``auto``).
         collaboration_mode: Independent mode passed to an external adapter.
         system_prompt: A role for this daemon, appended to the system prompt of every request it makes; ``None`` adds
             none. It is the process's, not the session's: `zettcode resume` opens the conversation without it.

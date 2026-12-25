@@ -804,7 +804,7 @@ async def test_auto_approval_round_trip_waits_withdraws_and_reopens(options, mon
             pending = asyncio.create_task(invoke(f"call-{n}"))
             await eventually(lambda n=n: len(viewer.pushes("choice_open")) == n)
             shown = viewer.pushes("choice_open")[-1]
-            assert shown["approval"] is True and shown["options"] == ["Deny", "Allow once"]
+            assert shown["approval"] is True and shown["options"] == ["Deny", "Allow once", "Full access"]
             assert not shown["allow_text"] and not pending.done()
             shown_input = json.loads(shown["body"].split("\n\n", 1)[1])
             assert shown_input == {"input": args, "blocked_path": "/example/outside"}

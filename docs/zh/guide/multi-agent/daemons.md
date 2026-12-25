@@ -39,7 +39,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `-n`、`--name LABEL` | 在 `daemon list` 中显示的标签。 |
 | `--title TEXT` | 会话标题（默认在首次回复后自动生成）。 |
 | `--system TEXT` | 追加到每轮 system prompt 的角色说明。 |
-| `--permission LEVEL` | 原生 daemon 取 `deny`、`ask`、`safe` 或 `full`（新建默认）；外部引擎使用各自模式（`read-only`、`workspace-write`、`deny`、`auto`，见各引擎小节）。恢复已有 daemon 时不传则沿用原级别。 |
+| `--permission LEVEL` | 原生 daemon 取 `deny`、`ask`、`safe` 或 `full`（新建默认）；外部引擎使用各自模式（`read-only`、`workspace-write`、`deny`、`auto`，见各引擎小节）；新建外部 daemon 默认使用 Claude Code Auto、Codex 在 POSIX 上 `workspace-write`（提权采用 **Approve for me**）或其他平台 `read-only`、AGY Auto。恢复已有 daemon 时不传则沿用原级别。 |
 | `--resume SESSION` | 恢复已有会话，而不是新建空会话。 |
 | `--parent-session-id SESSION` | 按精确 ID 记录在线父会话。在 ZettCode 终端 shell 内，`self` 解析为 `ZETTCODE_SESSION_ID`。 |
 | `--json` | 输出结构化 JSON。 |
@@ -168,9 +168,9 @@ broker 收到第一份有效答复即关闭该题；在聊天区打字不会作�
 
 1. 按 `Enter` 查看完整命令、工作目录及厂商上报范围。
 2. 用 `PgUp` / `PgDn` 读完整个请求（完整显示后才允许批准）。
-3. 选择 **Deny**（拒绝）或 **Allow once**（仅允许本次）。
+3. 选择 **Deny**、**Allow once**，或在提供时选择 **Full access**（外部引擎审批提供 Full access；原生 shell 审批仍只有 **Deny / Allow once**）。
 
-**Allow once** 仅无沙箱执行这一次命令，不改变 daemon 的权限级别，也不批准后续调用。原生 daemon 即使并行请求多条命令也逐条审批。等待期间收到新消息（含 `followup`）会撤回待答请求并拒绝该回合后续审批。
+**Allow once** 仅无沙箱执行这一次命令，不改变 daemon 的权限级别，也不批准后续调用。**Full access** 需要二次确认，仅作用于该 daemon 当前引擎连接，不会写入厂商设置，也不会随 daemon 停止/恢复或重启沿用。原生 daemon 即使并行请求多条命令也逐条审批。等待期间收到新消息（含 `followup`）会撤回待答请求并拒绝该回合后续审批。
 
 > 持有 broker token 的直连协议客户端也能查看并回答收件箱请求；已提交的选项不代表必然由人工输入。
 

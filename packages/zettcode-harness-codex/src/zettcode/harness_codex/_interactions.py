@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TypeAlias
@@ -22,6 +23,20 @@ from zettcode.harness import (
 COMMAND = "item/commandExecution/requestApproval"
 QUESTION = "item/tool/requestUserInput"
 RequestId: TypeAlias = str | int
+
+
+@dataclass(frozen=True, slots=True)
+class _CommandReview:
+    request: ApprovalRequest
+    session_decision: bool  # The vendor offered acceptForSession alongside the literal accept.
+
+
+@dataclass(frozen=True, slots=True)
+class CommandReply:
+    """A review reply plus a widening that may run only after the reply reaches the vendor."""
+
+    result: JsonObject
+    on_sent: Callable[[], None] | None = None
 
 
 def request_id(value: JsonValue) -> RequestId | None:
@@ -44,13 +59,24 @@ def _text(value: JsonValue, limit: int, *, multiline: bool = False) -> str | Non
 
 
 def interaction(
-    options: OpenOptions, ident: RequestId, method: str, params: JsonObject
-) -> Callable[[], Awaitable[JsonObject]] | None:
+    options: OpenOptions,
+    ident: RequestId,
+    method: str,
+    params: JsonObject,
+    *,
+    full: bool = False,
+    on_full: Callable[[], None] | None = None,
+) -> Callable[[], Awaitable[JsonObject | CommandReply]] | None:
     # Type-tag the wire request ID so that e.g. 1 and "1" cannot denote the same host request.
     host_id = json.dumps(ident, ensure_ascii=True)
-    if method == COMMAND and options.workspace_write and options.request_approval is not None:
-        if (request := _command(options.session_id, host_id, params)) is not None:
-            return partial(_approve, options, request)
+    if (
+        method == COMMAND
+        and (options.workspace_write or options.operator_approval)
+        and options.request_approval is not None
+        and not full
+    ):
+        if (review := _command(options.session_id, host_id, params)) is not None:
+            return partial(_approve, options, review, on_full)
     if method == QUESTION and options.collaboration_mode == "plan" and options.request_question is not None:
         if (parsed := _questions(params)) is not None:
             ids, questions = parsed
@@ -58,7 +84,7 @@ def interaction(
     return None
 
 
-def _command(session_id: str, ident: str, params: JsonObject) -> ApprovalRequest | None:
+def _command(session_id: str, ident: str, params: JsonObject) -> _CommandReview | None:
     # This endpoint also handles stdin, subcommands, network grants and persistent rules. Only
     # the vendor's plain command callback with an exact command and directory can be reviewed.
     if (
@@ -108,13 +134,23 @@ def _command(session_id: str, ident: str, params: JsonObject) -> ApprovalRequest
     details = json.dumps({"command": command, "reason": reason}, ensure_ascii=True, indent=2)
     if len(details) > 4096:
         return None
-    return ApprovalRequest(session_id, ident, "Run one Codex command outside its normal sandbox", details, cwd)
+    request = ApprovalRequest(session_id, ident, "Run one Codex command outside its normal sandbox", details, cwd)
+    return _CommandReview(request, "acceptForSession" in decisions)
 
 
-async def _approve(options: OpenOptions, request: ApprovalRequest) -> JsonObject:
+async def _approve(
+    options: OpenOptions, review: _CommandReview, on_full: Callable[[], None] | None
+) -> JsonObject | CommandReply:
     handler = options.request_approval
     assert handler is not None
-    answer = await handler(request)
+    answer = await handler(review.request)
+    if answer is ApprovalDecision.FULL:
+        # The host confirmed Full access for this connection: accept this call and widen only after
+        # the reply is committed and sent, never when the host revoked it before that write.
+        return CommandReply(
+            {"decision": "acceptForSession" if review.session_decision else "accept"},
+            on_sent=on_full,
+        )
     return {"decision": "accept" if answer is ApprovalDecision.ALLOW_ONCE else "decline"}
 
 

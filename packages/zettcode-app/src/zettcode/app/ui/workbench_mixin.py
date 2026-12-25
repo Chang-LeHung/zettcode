@@ -54,6 +54,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from ..agent.workbench import DiscoveredSession, TuiSessionState, WorkbenchState
     from ..agent.worker_pool import WorkspaceWorkerPool
     from .followups import FollowUp
+    from .foreground import ForegroundChoice
     from .widgets.right_sidebar import RightSidebarContainer
     from .widgets.workspace_sidebar import WorkspaceSidebar
 
@@ -425,6 +426,135 @@ class WorkbenchMixin(ShellState):
         if self._workbench is None or self._primary_session_key is None:
             return True
         return self._workbench.active_session_key in (None, self._primary_session_key)
+
+    def _active_workbench_draft(self) -> TuiSessionState | None:
+        """Return the visible secondary workbench draft (no bound native or vendor session), if any."""
+        workbench = self._workbench
+        active = workbench.active_session() if workbench is not None else None
+        if active is None or active.is_primary_local or active.session_id is not None:
+            return None
+        return active
+
+    def _draft_model_choices(self) -> tuple[ForegroundChoice, ...]:
+        """Return the cached native-plus-harness catalog shared by foreground and workbench drafts."""
+        catalog = getattr(self, "_foreground_catalog", None)
+        if catalog:
+            return catalog
+        from .foreground import foreground_choices
+
+        return foreground_choices()
+
+    def _workbench_draft_choice(self, session: TuiSessionState) -> ForegroundChoice | None:
+        """Return the harness choice shown as current for an external draft, if any."""
+        if session.runtime_kind != "external" or not session.harness_id or not session.model:
+            return None
+        argument = f"{session.harness_id}:{session.model}"
+        choice = next((item for item in self._draft_model_choices() if item.argument == argument), None)
+        if choice is not None:
+            return choice
+        from zettcode.sdk.harnesses import external_backends
+
+        from .foreground import ForegroundChoice
+
+        backend = external_backends().get(session.harness_id)
+        title = backend.title if backend is not None else session.harness_id
+        return ForegroundChoice(session.harness_id, title, session.model, session.model)
+
+    def _workbench_apply_external_choice(self, session: TuiSessionState, choice: ForegroundChoice) -> None:
+        """Bind an unbound workbench draft to one harness model; nothing is written until its first prompt."""
+        from .foreground import codex_workspace_write_supported
+
+        previous = session.model if session.runtime_kind == "external" else None
+        session.runtime_kind = "external"
+        session.harness_id = choice.harness
+        session.model = choice.model
+        session.effort = None
+        session.driver = None
+        session.collaboration_mode = "default"
+        session.workspace_write = choice.harness == "codex" and codex_workspace_write_supported()
+        if previous != choice.model:
+            session.transcript.model_changed(previous or "", choice.model)
+        self.flash(f"Draft switched to {choice.title} · {choice.model}", level="success")
+        self.app.invalidate()
+        self._invalidate_workbench()
+
+    def _workbench_apply_native_choice(self, session: TuiSessionState, model_name: str) -> bool:
+        """Bind an unbound workbench draft back to a configured native ZettCode model."""
+        if self.client.models and not any(
+            item.name == model_name or item.model == model_name for item in self.client.models
+        ):
+            names = ", ".join(item.name for item in self.client.models)
+            self.flash(f"Unknown model {model_name!r}; choose from {names}", level="error")
+            return False
+        if session.runtime_kind == "external":
+            session.runtime_kind = "native"
+            session.harness_id = None
+            session.effort = None
+            session.workspace_write = False
+            session.collaboration_mode = "default"
+            session.driver = None
+        return self._workbench_set_model(session, model_name)
+
+    def _workbench_apply_draft_model_argument(self, session: TuiSessionState, argument: str) -> bool:
+        from zettcode.sdk.harnesses import external_backends
+
+        from .foreground import ForegroundChoice
+
+        argument = argument.strip()
+        if not argument:
+            return False
+        if ":" in argument:
+            harness, _, model = argument.partition(":")
+            backend = external_backends().get(harness)
+            if backend is not None:
+                model = model.strip()
+                if not model or any(char.isspace() for char in model):
+                    self.flash(f"Choose a {backend.title} model as {harness}:<model>", level="error")
+                    return False
+                choice = next((item for item in self._draft_model_choices() if item.argument == argument), None)
+                if choice is None:
+                    choice = ForegroundChoice(harness, backend.title, model, model)
+                self._workbench_apply_external_choice(session, choice)
+                return True
+        if any(item.name == argument or item.model == argument for item in self.client.models):
+            return self._workbench_apply_native_choice(session, argument)
+        if session.runtime_kind == "external" and session.harness_id and not any(char.isspace() for char in argument):
+            return self._workbench_set_model(session, argument)
+        self.flash(f"Unknown model {argument!r}", level="error")
+        return False
+
+    def _workbench_draft_model_command(self, session: TuiSessionState, argument: str) -> bool:
+        """Offer native models and every installed harness model for an unbound workbench draft."""
+        if argument:
+            return self._workbench_apply_draft_model_argument(session, argument)
+        from .secondary_host import SecondaryCommandHost
+        from .widgets import ModelPage
+
+        start = getattr(self, "_start_model_discovery", None)
+        if callable(start):
+            start(retry=True)
+        choices = self._draft_model_choices()
+        current = self._workbench_draft_choice(session)
+
+        def choose_native(name: Any) -> None:
+            self.close_page()
+            self._workbench_apply_native_choice(session, name.name)
+
+        def choose_external(choice: ForegroundChoice) -> None:
+            self.close_page()
+            self._workbench_apply_external_choice(session, choice)
+
+        page = ModelPage(
+            SecondaryCommandHost(self, session).client,
+            on_select=choose_native,
+            on_cancel=self.close_page,
+            external=choices,
+            on_external=choose_external,
+            current=current,
+            bound=False,
+        )
+        self.app.push_screen(Screen(bottom_panel(page, rows=12), name=PAGE_SCREEN, modal=True))
+        return True
 
     def _active_session_mode(self) -> str:
         """Return the active conversation's session mode (``"general"`` or ``"bot"``)."""
@@ -1572,7 +1702,15 @@ class WorkbenchMixin(ShellState):
 
         When the primary session is currently hidden behind an active secondary session, never mutate visible shell
         globals (``_session_title``, ``_usage``, ``_follow_ups``, ``_steering``, composer) that belong to the secondary.
+        Any foreground conversation is left first: a fresh native session is never bound to its vendor conversation.
         """
+        if (
+            getattr(self, "_foreground_choice", None) is not None
+            or getattr(self, "_foreground_session", None) is not None
+        ):
+            self._reset_foreground_draft()
+        elif start_new_session:
+            self._harness_draft = True
         stop_side = getattr(self, "_stop_primary_side_answer", None)
         if callable(stop_side):
             await stop_side()
@@ -2396,6 +2534,34 @@ class WorkbenchMixin(ShellState):
         active = workbench.active_session()
         target_ws = workspace or (active.workspace if active is not None else self.client.workspace)
         norm_ws = target_ws.expanduser().resolve()
+        foreground_bound = (
+            getattr(self, "_foreground_choice", None) is not None
+            or getattr(self, "_foreground_session", None) is not None
+        )
+        if foreground_bound:
+            # A foreground conversation is bound to its one vendor conversation. Creating a new
+            # session leaves it (its journal stays resumable) and opens an unbound primary draft.
+            if self.client.busy or self._busy:
+                self.flash("Wait for the current turn to finish before starting a new session", level="info")
+                return
+            was_primary_visible = self._visible_is_primary()
+            self._reset_foreground_draft()
+            self.client.sessions.new()
+            self._primary_transcript.clear()
+            self._primary_transcript.welcome(WELCOME)
+            if was_primary_visible:
+                self._session_title = self.client.session.title
+                self._usage = self.client.usage
+                if hasattr(self.composer, "clear"):
+                    self.composer.clear()
+                self.view.scroll_end()
+                self.view.clear_selection()
+            self._sync_primary_workbench(title=self.client.session.title or UNTITLED_SESSION, usage=self.client.usage)
+            self._refresh_tasks()
+            active = workbench.active_session()
+            if active is not None:
+                target_ws = workspace or active.workspace
+                norm_ws = target_ws.expanduser().resolve()
         entry = workbench.ensure_workspace(norm_ws, added_at=time())
         entry.collapsed = False
 
@@ -2454,6 +2620,19 @@ class WorkbenchMixin(ShellState):
         self._workbench_activate_seq += 1
         workbench = self._ensure_workbench()
         self._save_current_view_state()
+        if (
+            not target.is_primary_local
+            and target.session_id is None
+            and (
+                getattr(self, "_foreground_choice", None) is not None
+                or getattr(self, "_foreground_session", None) is not None
+            )
+        ):
+            # A draft view must never inherit a hidden foreground conversation's binding.
+            self._reset_foreground_draft()
+            self._primary_transcript.clear()
+            self._primary_transcript.welcome(WELCOME)
+            self._sync_primary_workbench(title=self.client.session.title or UNTITLED_SESSION, usage=self.client.usage)
         workbench.activate_session(target.key)
         self._transcript = target.transcript
         self.view.set_transcript(target.transcript)
@@ -3292,6 +3471,8 @@ class WorkbenchMixin(ShellState):
                 return False
             asyncio.ensure_future(self._workbench_export_remote(session, arg))
             return True
+        if name == "/model" and session.session_id is None:
+            return self._workbench_draft_model_command(session, arg)
         if name == "/model" and session.runtime_kind == "external":
             if session.session_id is not None:
                 self.flash(

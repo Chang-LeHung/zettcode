@@ -166,6 +166,21 @@ def test_daemon_permission_modes_come_from_adapter_capabilities_and_the_platform
     )
 
 
+def test_new_external_daemons_default_to_auto_approve_or_workspace_write():
+    from zettcode.daemon.process import _default_permission
+
+    claude = Capabilities(resume=True, operator_approval=True, interrupt_timeout=1.0)
+    assert _default_permission("claude-code", resuming=False, saved=None, capabilities=claude) == "auto"
+    agy = Capabilities(resume=True, operator_approval=True, interrupt_timeout=1.0)
+    assert _default_permission("agy", resuming=False, saved=None, capabilities=agy) == "auto"
+    assert _default_permission("agy", resuming=True, saved=None, capabilities=agy) == "deny"
+    codex = Capabilities(resume=True, daemon_read_only=True, daemon_workspace_write=True)
+    assert _default_permission("codex", resuming=False, saved=None, capabilities=codex) == (
+        "workspace-write" if os.name == "posix" else "read-only"
+    )
+    assert _default_permission("claude-code", resuming=True, saved=None, capabilities=claude) == "deny"
+
+
 def test_the_platform_default_is_read_when_called_and_the_daemon_layer_keeps_its_check_order(monkeypatch):
     from types import SimpleNamespace
 
