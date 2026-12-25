@@ -330,6 +330,24 @@ def test_shell_rows_rebuilds_the_header_when_home_changes(tmp_path, monkeypatch)
     assert "home-b:project" in second.text()
 
 
+def test_shell_rows_rebuilds_the_header_for_workspaces_that_differ_only_in_case():
+    from pathlib import PureWindowsPath
+
+    from zettcode.presenters.rows import ShellRows
+
+    rows = ShellRows()
+    base = _shell_context()
+    # PureWindowsPath equality is case-insensitive on every platform, as Path is on
+    # Windows, while the header shows the path's own string: the cache must key the text.
+    upper = replace(base, session=replace(base.session, workspace=PureWindowsPath("Q:/ZettCase/Alpha")))
+    lower = replace(base, session=replace(base.session, workspace=PureWindowsPath("q:/zettcase/alpha")))
+    first = rows.render_header_left(upper)
+    second = rows.render_header_left(lower)
+    assert first.text().endswith("Q:\\ZettCase\\Alpha")
+    assert second is not first
+    assert second.text().endswith("q:\\zettcase\\alpha")
+
+
 def test_shell_rows_rebuilds_the_status_shortcut_when_the_modifier_changes(monkeypatch):
     from zettcode.presenters import labels
     from zettcode.presenters.rows import ShellRows
