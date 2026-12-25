@@ -43,7 +43,9 @@ ZettCode never signs you in to a vendor or forwards your ZettCode API key to ext
 
 - **Claude Code**: Install Claude Code and authenticate with your local Claude setup.
 - **Codex**: Configure your local Codex provider (ChatGPT sign-in or a Responses API provider in Codex config). ZettCode does not run `codex login`.
-- **Antigravity CLI (AGY)**: Install Antigravity CLI 1.5.30 on macOS or Linux, sign in with `agy`, and place `agy` on `PATH` (or at `~/.local/bin/agy`).
+- **Antigravity CLI (AGY)**: Install Antigravity CLI (ACP v1; 1.6.4 or newer recommended) on macOS or Linux, sign in with `agy`, and place `agy` on `PATH` (or at `~/.local/bin/agy`).
+
+Compatibility is negotiated by protocol and capability, not by pinning an exact vendor release. The AGY adapter accepts any ACP v1 harness with a reported agent version (verified with 1.5.30 and 1.6.4), the Claude Code adapter uses the `claude-agent-sdk` 0.2.x series, and the Codex adapter accepts `openai-codex` 0.174 through 0.199. Newer vendor releases within those protocols and ranges work without a ZettCode release; an unsupported protocol version, an unknown approval shape, or a new incompatible schema fails closed rather than widening permissions.
 
 ## Next steps
 

@@ -232,6 +232,8 @@ def check_interaction():
             "kind": "command", "environmentId": "local", "proposedExecpolicyAmendment": amendment,
             "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": amendment}},
                                    "cancel"]})
+        if mode == "review-extra-field":
+            params["futureApprovalField"] = {"kind": "unknown"}
         if mode != "review-missing-item":
             emit({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "startedAtMs": 1,
                 "item": {"id": "interaction-item", "type": "commandExecution", "source": "agent", "cwd": cwd,
@@ -253,6 +255,8 @@ def check_interaction():
         params.update({"isBlocking": True, "questions": [{"id": "fixture", "header": "Pick",
             "question": "Which option?", "isSecret": mode == "plan-secret", "isOther": False,
             "options": [{"label": "Alpha", "description": "First option"}]}]})
+        if mode == "plan-extra-field":
+            params["futureQuestionField"] = {"kind": "unknown"}
     if mode == "plan-request-budget":
         # Even requests refused without opening a presenter count toward the connection budget.
         for ident in range(4096):
@@ -293,7 +297,7 @@ def check_interaction():
 
 
 def check_refusals():
-    # Response shapes from `codex app-server generate-json-schema --experimental` (0.174.0).
+    # Response shapes from `codex app-server generate-json-schema --experimental` (0.174+).
     cases = {
         "item/commandExecution/requestApproval": {"decision": "decline"},
         "item/fileChange/requestApproval": {"decision": "decline"},
@@ -317,7 +321,13 @@ for line in sys.stdin:
     method = request["method"]
     if method == "initialize":
         assert params["capabilities"] == {"experimentalApi": True}
-        reply({"userAgent": "codex/0.174.0"})
+        if mode == "future-additive":
+            reply({"userAgent": "codex/0.999.0",
+                   "serverInfo": {"name": "codex-app-server", "version": "0.999.0", "futureServerField": True},
+                   "platformFamily": "future", "platformOs": "future-os",
+                   "futureInitializeField": {"nested": [1, 2]}})
+        else:
+            reply({"userAgent": "codex/0.174.0"})
     elif method == "initialized":
         pass
     elif method == "config/read":
@@ -395,14 +405,20 @@ for line in sys.stdin:
         effective = {**sandbox, "networkAccess": mode == "network"}
         if mode == "review-extra-root":
             effective["writableRoots"] = [cwd]
-        reply({"approvalPolicy": "on-request" if mode == "approval-policy" else policy,
-               "approvalsReviewer": "user", "cwd": cwd, "model": "opening-model", "modelProvider": provider,
-               "sandbox": effective,
-               "reasoningEffort": "low" if mode == "effort-coerced" else expected.get("config", {}).get("model_reasoning_effort"),
-               "thread": {"id": "other" if mode == "wrong-id" else thread_id, "sessionId": "vendor-session",
-                          "createdAt": 0, "updatedAt": 0, "cliVersion": "0.174.0", "cwd": cwd,
-                          "ephemeral": mode == "effort-probe", "modelProvider": provider, "preview": "", "source": "appServer",
-                          "status": {"type": "idle"}, "turns": []}})
+        future = mode == "future-additive"
+        thread = {"id": "other" if mode == "wrong-id" else thread_id, "sessionId": "vendor-session",
+                  "createdAt": 0, "updatedAt": 0, "cliVersion": "0.999.0" if future else "0.174.0", "cwd": cwd,
+                  "ephemeral": mode == "effort-probe", "modelProvider": provider, "preview": "", "source": "appServer",
+                  "status": {"type": "idle"}, "turns": []}
+        response = {"approvalPolicy": "on-request" if mode == "approval-policy" else policy,
+                    "approvalsReviewer": "user", "cwd": cwd, "model": "opening-model", "modelProvider": provider,
+                    "sandbox": effective,
+                    "reasoningEffort": "low" if mode == "effort-coerced" else expected.get("config", {}).get("model_reasoning_effort"),
+                    "thread": thread}
+        if future:
+            thread["futureThreadField"] = {"nested": True}
+            response["futureThreadResponseField"] = True
+        reply(response)
         if mode == "idle-unsupported":
             for _ in range(500):
                 if Path(cwd, "send-request").exists():
@@ -434,11 +450,19 @@ for line in sys.stdin:
             assert not sys.stdin.readline(), "the client must disconnect, not make a second request"
             continue
         # Buffer a delta before the reply.
-        emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
-              "itemId": "message", "delta": "mock " if mode in ("telemetry-timed", "telemetry-rerouted")
-              else "mock answer"}})
+        delta = {"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
+                 "itemId": "message", "delta": "mock " if mode in ("telemetry-timed", "telemetry-rerouted")
+                 else "mock answer"}}
+        if mode == "future-additive":
+            delta["params"]["futureDeltaField"] = {"nested": [1, 2]}
+        emit(delta)
         status = "completed" if mode == "tools-terminal" else "inProgress"
-        reply({"turn": {"id": turn_id, "items": [], "status": status}})
+        turn_payload = {"id": turn_id, "items": [], "status": status}
+        start_response = {"turn": turn_payload}
+        if mode == "future-additive":
+            turn_payload["futureTurnField"] = {"nested": True}
+            start_response["futureTurnStartResponseField"] = True
+        reply(start_response)
         if mode.startswith("tools-"):
             check_host_tools()
             if mode == "tools-malformed":
@@ -557,6 +581,27 @@ for line in sys.stdin:
                   "tokenUsage": {"last": tokens(75, 0, 25), "total": tokens(600, 0, 100),
                                  "modelContextWindow": 1000}}})
             completed("completed", duration_ms=60000)
+        elif mode == "future-additive":
+            # Future vendor versions may add notifications, item types and fields; none of these
+            # require host action or approval.
+            emit({"method": "future/telemetry", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "futureField": [1, 2, 3]}})
+            emit({"method": "future/otherThread", "params": {"threadId": "other-thread", "turnId": turn_id,
+                  "futureField": True}})
+            emit({"method": "future/global", "params": {"value": 1}})
+            emit({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "startedAtMs": 0, "item": {"id": "future-item", "type": "futureItemType",
+                  "payload": {"x": 1}}}})
+            emit({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "completedAtMs": 0, "futurePhaseField": True,
+                  "item": {"id": "message", "type": "agentMessage", "text": "mock answer",
+                           "futureItemField": {"nested": [1]}}}})
+            emit({"method": "turn/completed", "params": {"threadId": thread_id, "futureCompletedField": True,
+                  "turn": {"id": turn_id, "items": [{"id": "message", "type": "agentMessage",
+                                                      "text": "mock answer",
+                                                      "futureItemField": {"nested": True}}],
+                           "status": "completed", "durationMs": 505,
+                           "futureTurnField": {"nested": True}}}})
         elif mode == "item-text":
             for item_id, text in (("message", "mock answer"), ("extra", "second message")):
                 emit({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,

@@ -1,4 +1,4 @@
-"""Strict projections of Codex 0.174.0 server requests into host interactions."""
+"""Strict projections of Codex 0.174+ App Server requests into host interactions."""
 
 from __future__ import annotations
 

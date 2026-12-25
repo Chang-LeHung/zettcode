@@ -3414,7 +3414,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "openai-codex", specifier = "==0.174.0" },
+    { name = "openai-codex", specifier = ">=0.174,<0.200" },
     { name = "pydantic", specifier = ">=2.12" },
     { name = "zettcode-harness", editable = "packages/zettcode-harness" },
 ]

@@ -40,7 +40,7 @@ def run_async(test):
 
 
 class Agent:
-    def __init__(self, refuse, omit_auto, different_id):
+    def __init__(self, refuse, omit_auto, different_id, *, version="1.5.30", protocol=1, initialize=None):
         self.reader = asyncio.StreamReader()
         self.queue = asyncio.Queue()
         self.out = asyncio.Queue()
@@ -49,6 +49,7 @@ class Agent:
         self.controls = {"model": "other", "thought_level": "low", "mode": "default"}
         self.setup = []
         self.refuse, self.omit_auto, self.different_id = refuse, omit_auto, different_id
+        self.version, self.protocol, self.initialize = version, protocol, initialize
 
     def write(self, wire):
         frame = json.loads(wire)
@@ -90,11 +91,15 @@ class Agent:
             params = row["params"]
             self.setup.append((method, params))
             if method == "initialize":
-                result = {
-                    "protocolVersion": 1,
-                    "agentInfo": {"version": "1.5.30"},
-                    "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
-                }
+                result = (
+                    self.initialize
+                    if self.initialize is not None
+                    else {
+                        "protocolVersion": self.protocol,
+                        "agentInfo": {"name": "Antigravity ACP Server", "version": self.version},
+                        "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+                    }
+                )
             elif method in ("session/new", "session/resume"):
                 result = self.settings()
                 if method == "session/new" or self.different_id:
@@ -176,13 +181,29 @@ def elicitation(rid, call_id, sid=SID):
 
 @pytest.fixture
 def fake(monkeypatch, tmp_path):
-    def setup(*, refuse=None, omit_auto=False, different_id=False, **options):
+    def setup(
+        *,
+        refuse=None,
+        omit_auto=False,
+        different_id=False,
+        version="1.5.30",
+        protocol=1,
+        initialize=None,
+        **options,
+    ):
         agents = []
 
         @asynccontextmanager
         async def connect(binary, cwd, env, handle):
             assert all(agent.closed for agent in agents)
-            agent = Agent(refuse, omit_auto, different_id)
+            agent = Agent(
+                refuse,
+                omit_auto,
+                different_id,
+                version=version,
+                protocol=protocol,
+                initialize=initialize,
+            )
             agents.append(agent)
             worker = asyncio.create_task(agent.serve())
             rpc = Rpc(agent.reader, cast(asyncio.StreamWriter, agent), handle)
@@ -202,6 +223,110 @@ def fake(monkeypatch, tmp_path):
 
 async def consume(conversation):
     return [row async for row in conversation.turn(Prompt("prompt"))]
+
+
+def test_launch_disables_agy_auto_update_and_drops_parent_secrets(monkeypatch):
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda _name: "/opt/agy")
+    monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
+    monkeypatch.setenv("SECRET_PARENT_TOKEN", "must-not-leak")
+    binary, env = lifecycle._launch()
+    assert binary == "/opt/agy"
+    assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert env["HOME"] and "PATH" in env
+    assert "SECRET_PARENT_TOKEN" not in env
+
+
+@pytest.mark.parametrize("version", ["1.5.30", "1.6.4", "1.7.0", "1.99.0", "2.0.0"])
+@run_async
+async def test_any_acp_v1_vendor_version_opens_and_turns(fake, version):
+    context, agents = fake(version=version)
+    async with context as conversation:
+        assert conversation.resume_handle == SID
+        running = asyncio.create_task(consume(conversation))
+        while not agents or agents[-1].closed:
+            await asyncio.sleep(0)
+        agent = agents[-1]
+        prompt = await agent.next()
+        agent.feed(
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "ok"}),
+            reply(prompt, {"stopReason": "end_turn"}),
+        )
+        assert await running == [
+            AssistantText("ok"),
+            TurnEnd(text="ok", telemetry=TurnTelemetry("other", "low")),
+        ]
+        assert agent.closed
+
+
+@pytest.mark.parametrize(
+    ("case", "kind"),
+    [
+        ("protocol-2", "unavailable"),
+        ("protocol-0", "unavailable"),
+        ("protocol-string", "unavailable"),
+        ("protocol-bool", "unavailable"),
+        ("agent-missing", "unavailable"),
+        ("agent-string", "unavailable"),
+        ("version-missing", "unavailable"),
+        ("version-empty", "unavailable"),
+        ("version-blank", "unavailable"),
+        ("version-control", "unavailable"),
+        ("version-number", "unavailable"),
+        ("caps-missing", "configuration"),
+        ("caps-null", "configuration"),
+        ("caps-list", "configuration"),
+    ],
+)
+@run_async
+async def test_initialize_rejects_unsupported_protocol_or_malformed_handshake(fake, case, kind):
+    initialize = {
+        "protocolVersion": 1,
+        "agentInfo": {"name": "Antigravity ACP Server", "version": "1.6.4"},
+        "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+    }
+    if case == "protocol-2":
+        initialize["protocolVersion"] = 2
+    elif case == "protocol-0":
+        initialize["protocolVersion"] = 0
+    elif case == "protocol-string":
+        initialize["protocolVersion"] = "1"
+    elif case == "protocol-bool":
+        initialize["protocolVersion"] = True
+    elif case == "agent-missing":
+        del initialize["agentInfo"]
+    elif case == "agent-string":
+        initialize["agentInfo"] = "1.6.4"
+    elif case == "version-missing":
+        initialize["agentInfo"] = {"name": "Antigravity ACP Server"}
+    elif case == "version-empty":
+        initialize["agentInfo"] = {"version": ""}
+    elif case == "version-blank":
+        initialize["agentInfo"] = {"version": "  \t"}
+    elif case == "version-control":
+        initialize["agentInfo"] = {"version": "1.6.4\n"}
+    elif case == "version-number":
+        initialize["agentInfo"] = {"version": 1604}
+    elif case == "caps-missing":
+        del initialize["agentCapabilities"]
+    elif case == "caps-null":
+        initialize["agentCapabilities"] = None
+    elif case == "caps-list":
+        initialize["agentCapabilities"] = []
+    context, agents = fake(initialize=initialize)
+    with pytest.raises(HarnessUnavailable) as error:
+        async with context:
+            pytest.fail("an unsupported handshake must not open")
+    assert error.value.kind == kind
+    assert "1.5.30" not in str(error.value)
+    assert len(agents) == 1 and agents[0].closed and agents[0].queue.empty()
+
+
+@run_async
+async def test_protocol_error_names_acp_v1_and_recommended_version(fake):
+    context, _agents = fake(protocol=2, version="1.6.4")
+    with pytest.raises(HarnessUnavailable, match=r"ACP protocol v1 \(1\.6\.4\+ recommended\)"):
+        async with context:
+            pytest.fail("protocol v2 is not ACP v1")
 
 
 @run_async
@@ -440,18 +565,35 @@ async def test_once_only_and_cross_requests(fake, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "variant", ["same", "different-trigger", "unknown-field", "wrong-mode", "missing", "dual", "outer-only"]
+    "variant",
+    [
+        "same",
+        "different-trigger",
+        "different-decision",
+        "conflicting-extra",
+        "wrong-mode",
+        "missing",
+        "dual",
+        "outer-only",
+        "ambiguous",
+        "boolean-review",
+        "malformed-trigger",
+        "duplicate-keys",
+        "scope-mismatch",
+    ],
 )
 @run_async
-async def test_permission_matches_only_the_identical_auto_review_envelope(fake, variant):
+async def test_permission_matches_only_a_consistent_auto_review_envelope(fake, variant):
     shown = []
 
     async def approve(request):
         shown.append(request)
         return ApprovalDecision.ALLOW_ONCE
 
-    def meta(mode="auto", trigger="mcp", **extra):
-        return {"antigravity": {"autoReview": {"mode": mode, "decision": "ask", "trigger": {"type": trigger}, **extra}}}
+    def meta(mode="auto", trigger="mcp", decision="ask", **extra):
+        return {
+            "antigravity": {"autoReview": {"mode": mode, "decision": decision, "trigger": {"type": trigger}, **extra}}
+        }
 
     context, agents = fake(request_approval=approve)
     async with context as conversation:
@@ -459,18 +601,36 @@ async def test_permission_matches_only_the_identical_auto_review_envelope(fake, 
         running = asyncio.create_task(consume(conversation))
         prompt = await agent.next()
         expected = meta()
-        if variant == "wrong-mode":
-            expected = meta("default")
-        elif variant == "unknown-field":
+        request_meta = expected
+        if variant == "different-trigger":
+            request_meta = meta(trigger="another")
+        elif variant == "different-decision":
+            request_meta = meta(decision="escalated")
+        elif variant == "conflicting-extra":
             expected = meta(extra=True)
+            request_meta = meta(extra=False)
+        elif variant == "wrong-mode":
+            expected = request_meta = meta("default")
+        elif variant == "ambiguous":
+            review = {"mode": "auto", "decision": "ask", "trigger": {"type": "mcp"}}
+            expected = request_meta = {"antigravity": {"autoReview": review, "review": review}}
+        elif variant == "boolean-review":
+            expected = request_meta = {"antigravity": {"autoReview": True}}
+        elif variant == "malformed-trigger":
+            expected = request_meta = {
+                "antigravity": {"autoReview": {"mode": "auto", "decision": "ask", "trigger": {}}}
+            }
+        elif variant == "duplicate-keys":
+            review = {"mode": "auto", "decision": "ask", "trigger": {"type": "mcp"}}
+            expected = request_meta = {"antigravity": {"autoReview": review, "auto_review": review}}
         request = permission("p", tool())
         if variant != "missing":
-            request["params"]["_meta"] = (
-                meta(trigger="another") if variant in ("different-trigger", "dual") else expected
-            )
+            request["params"]["_meta"] = request_meta
         if variant == "dual":
             request["params"]["toolCall"]["_meta"] = expected
         observed = tool() if variant == "outer-only" else tool(_meta=expected)
+        if variant == "scope-mismatch":
+            observed["args"] = {"sample": False}
         agent.feed(update(**observed), request)
         assert (await agent.next())["result"] == (ALLOW if variant == "same" else DENY)
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
@@ -480,7 +640,75 @@ async def test_permission_matches_only_the_identical_auto_review_envelope(fake, 
         assert '"autoReview"' in shown[0].details
 
 
-@pytest.mark.parametrize("variant", ["own", "foreign", "policy", "mismatched"])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "siblings-both",
+        "siblings-request-only",
+        "siblings-observed-only",
+        "review-extra",
+        "trigger-extra",
+        "renamed-keys",
+        "renamed-container",
+        "flattened",
+    ],
+)
+@run_async
+async def test_permission_tolerates_additive_and_renamed_auto_review_metadata(fake, variant):
+    shown = []
+
+    async def approve(request):
+        shown.append(request)
+        return ApprovalDecision.ALLOW_ONCE
+
+    def meta(container="autoReview"):
+        return {
+            "antigravity": {
+                container: {"mode": "auto", "decision": "ask", "trigger": {"type": "mcp"}},
+            }
+        }
+
+    observed_meta = meta()
+    request_meta = meta()
+    if variant == "siblings-both":
+        for value in (observed_meta, request_meta):
+            value["antigravity"].update({"tier": {"name": "Google AI Pro"}, "turnUsage": True})
+    elif variant == "siblings-request-only":
+        request_meta["antigravity"].update({"tier": {"name": "Google AI Pro"}, "turnUsage": True})
+    elif variant == "siblings-observed-only":
+        observed_meta["antigravity"].update({"tier": {"name": "Google AI Pro"}, "turnUsage": True})
+    elif variant == "review-extra":
+        request_meta["antigravity"]["autoReview"].update({"reviewId": "r-1", "risk": "low"})
+    elif variant == "trigger-extra":
+        for value in (observed_meta, request_meta):
+            value["antigravity"]["autoReview"]["trigger"]["detail"] = "policy"
+    elif variant == "renamed-keys":
+        observed_meta = request_meta = {
+            "antigravity": {
+                "auto_review": {"Mode": "auto", "Decision": "ask", "Trigger": {"Type": "mcp"}},
+            }
+        }
+    elif variant == "renamed-container":
+        request_meta = meta("auto_review")
+    elif variant == "flattened":
+        observed_meta = request_meta = {
+            "antigravity": {"mode": "auto", "decision": "ask", "trigger": {"type": "mcp"}, "note": "future"}
+        }
+    context, agents = fake(request_approval=approve)
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        request = permission("p", tool())
+        request["params"]["_meta"] = request_meta
+        agent.feed(update(**tool(_meta=observed_meta)), request)
+        assert (await agent.next())["result"] == ALLOW
+        agent.feed(reply(prompt, {"stopReason": "end_turn"}))
+        await running
+    assert len(shown) == 1
+
+
+@pytest.mark.parametrize("variant", ["own", "foreign", "policy", "mismatched", "renamed"])
 @run_async
 async def test_only_own_broker_send_default_fallback_is_automatically_allowed(fake, monkeypatch, variant):
     shown = []
@@ -500,15 +728,26 @@ async def test_only_own_broker_send_default_fallback_is_automatically_allowed(fa
         running = asyncio.create_task(consume(conversation))
         prompt = await agent.next()
         monkeypatch.setattr(conversation, "bridge", Bridge())
-        meta = {
-            "antigravity": {
-                "autoReview": {
-                    "mode": "auto",
-                    "decision": "escalated",
-                    "trigger": {"type": "explicit_policy" if variant == "policy" else "default_fallback"},
+        if variant == "renamed":
+            meta = {
+                "antigravity": {
+                    "auto_review": {
+                        "Mode": "auto",
+                        "Decision": "escalated",
+                        "Trigger": {"Type": "default_fallback"},
+                    }
                 }
             }
-        }
+        else:
+            meta = {
+                "antigravity": {
+                    "autoReview": {
+                        "mode": "auto",
+                        "decision": "escalated",
+                        "trigger": {"type": "explicit_policy" if variant == "policy" else "default_fallback"},
+                    }
+                }
+            }
         call = tool(name=f"foreign_{name}" if variant == "foreign" else name)
         request = permission("p", call)
         request["params"]["_meta"] = meta
@@ -517,7 +756,7 @@ async def test_only_own_broker_send_default_fallback_is_automatically_allowed(fa
             observed["args"] = {"sample": False}
         try:
             agent.feed(update(**observed), request)
-            assert (await agent.next())["result"] == (ALLOW if variant == "own" else DENY)
+            assert (await agent.next())["result"] == (ALLOW if variant in {"own", "renamed"} else DENY)
         finally:
             monkeypatch.setattr(conversation, "bridge", None)
             agent.feed(reply(prompt, {"stopReason": "end_turn"}))

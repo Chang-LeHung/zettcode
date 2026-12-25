@@ -213,36 +213,59 @@ def _command_name(value: object) -> str | None:
 def _parse_server_commands(info: object) -> tuple[HarnessCommand, ...]:
     if not isinstance(info, dict):
         return ()
-    rows = info.get("commands")
-    if not isinstance(rows, list):
-        return ()
     found: dict[str, HarnessCommand] = {}
-    for row in rows:
-        if isinstance(row, str):
-            name = _command_name(row)
-            if name is not None:
-                found.setdefault(name, HarnessCommand(name))
-        elif isinstance(row, dict):
-            name = _command_name(row.get("name"))
-            if name is None:
-                continue
-            description = _clean_text(row.get("description"))
-            hint = _clean_text(row.get("argumentHint"))
-            found.setdefault(name, HarnessCommand(name, description, hint))
+    for key in ("commands", "slash_commands"):
+        rows = info.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if isinstance(row, str):
+                name = _command_name(row)
+                if name is not None:
+                    found.setdefault(name, HarnessCommand(name))
+            elif isinstance(row, dict):
+                name = _command_name(row.get("name"))
+                if name is None:
+                    continue
+                description = _clean_text(row.get("description"))
+                hint = _clean_text(row.get("argumentHint"))
+                found.setdefault(name, HarnessCommand(name, description, hint))
     return tuple(found.values())
 
 
 def _parse_init_commands(data: Mapping[str, Any]) -> tuple[HarnessCommand, ...]:
     found: dict[str, HarnessCommand] = {}
-    for key in ("slash_commands", "skills"):
+    for key in ("slash_commands", "skills", "commands"):
         rows = data.get(key)
         if not isinstance(rows, list):
             continue
         for row in rows:
-            name = _command_name(row)
-            if name is not None:
-                found.setdefault(name, HarnessCommand(name))
+            if isinstance(row, str):
+                name = _command_name(row)
+                if name is not None:
+                    found.setdefault(name, HarnessCommand(name))
+            elif isinstance(row, dict):
+                name = _command_name(row.get("name"))
+                if name is not None:
+                    found.setdefault(
+                        name,
+                        HarnessCommand(
+                            name,
+                            _clean_text(row.get("description")),
+                            _clean_text(row.get("argumentHint")),
+                        ),
+                    )
     return tuple(found.values())
+
+
+def _server_permission_mode(info: object) -> object:
+    # Claude Code reports its live mode as current_permission_mode; accept the camelCase spelling
+    # if a newer CLI renames it, while the canonical field always wins when present.
+    if not isinstance(info, dict):
+        return None
+    if "current_permission_mode" in info:
+        return info["current_permission_mode"]
+    return info.get("currentPermissionMode")
 
 
 async def discover_input(workspace: Path) -> HarnessInputCatalog:
@@ -588,7 +611,7 @@ class ClaudeHarness(Harness):
                 info: object = None
                 if options.operator_approval:
                     info = await client.get_server_info()
-                    if not isinstance(info, dict) or info.get("current_permission_mode") != "auto":
+                    if _server_permission_mode(info) != "auto":
                         raise HarnessUnavailable(
                             "configuration",
                             "Claude Code did not confirm Auto mode; use --permission deny or check Claude Code's Auto availability",

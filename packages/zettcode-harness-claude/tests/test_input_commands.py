@@ -33,6 +33,26 @@ def test_parse_server_commands_normalizes_and_filters_control_chars() -> None:
     )
 
 
+def test_parse_server_commands_tolerates_new_fields_and_slash_commands():
+    parsed = _parse_server_commands(
+        {
+            "commands": [
+                {"name": "compact", "description": "Compact", "argumentHint": "[x]", "futureField": {"a": 1}},
+            ],
+            "slash_commands": [
+                "/plan",
+                {"name": "review", "description": "Review", "extra": True},
+            ],
+            "futureServerInfo": {"capabilities": ["x"]},
+        }
+    )
+    assert parsed == (
+        HarnessCommand("/compact", "Compact", "[x]"),
+        HarnessCommand("/plan", "", ""),
+        HarnessCommand("/review", "Review", ""),
+    )
+
+
 def test_parse_init_commands_reads_slash_commands_and_skills() -> None:
     parsed = _parse_init_commands(
         {
@@ -44,6 +64,22 @@ def test_parse_init_commands_reads_slash_commands_and_skills() -> None:
         HarnessCommand("/compact"),
         HarnessCommand("/plan"),
         HarnessCommand("/my-skill"),
+    )
+
+
+def test_parse_init_commands_tolerates_new_fields_and_object_rows() -> None:
+    parsed = _parse_init_commands(
+        {
+            "slash_commands": ["compact"],
+            "skills": [{"name": "my-skill", "description": "Skill", "argumentHint": "<x>", "future": True}],
+            "commands": [{"name": "/extra"}],
+            "futureInitField": {"nested": [1]},
+        }
+    )
+    assert parsed == (
+        HarnessCommand("/compact"),
+        HarnessCommand("/my-skill", "Skill", "<x>"),
+        HarnessCommand("/extra"),
     )
 
 

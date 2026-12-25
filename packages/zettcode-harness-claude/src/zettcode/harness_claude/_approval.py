@@ -108,6 +108,9 @@ def _literal_scope(arguments: dict[str, Any], context: ToolPermissionContext) ->
             if not _text(value, _DETAILS_LIMIT):
                 return None
             scope[key] = value
+    # SDK 0.2.205+ marks calls whose Auto safety check did not run; keep that visible to the human.
+    if getattr(context, "auto_mode_unchecked", False) is True:
+        scope["auto_mode_unchecked"] = True
     # Keep every field visible as data, including newlines and terminal control characters.
     details = json.dumps(scope, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     return details if len(details) <= _DETAILS_LIMIT else None
@@ -141,6 +144,9 @@ class ClaudeApprovals:
         denial = PermissionResultDeny(message="ZettCode did not approve this Claude Code tool request.")
         turn = self.turn
         if turn is None or not isinstance(context, ToolPermissionContext):
+            return denial
+        unchecked = getattr(context, "auto_mode_unchecked", False)
+        if type(unchecked) is not bool or (unchecked and not self.operator):
             return denial
         name_limit = 100 if self.operator else 256  # Foreground uses the host's action label limit.
         if (
@@ -261,6 +267,7 @@ class ClaudeApprovals:
                     # Detect retargeting while the panel was open. The vendor still owns execution;
                     # this does not make the later filesystem operation atomic with review.
                     and all(_workspace_file(path, self.workspace) == resolved for path, resolved in file_scope)
+                    and getattr(context, "auto_mode_unchecked", False) is unchecked
                 ):
                     return PermissionResultAllow(updated_input=reviewed)
             finally:

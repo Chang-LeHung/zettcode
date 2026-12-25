@@ -373,6 +373,17 @@ async def test_invalid_requests_or_stream_poison_connection_without_success(open
     await asyncio.wait_for(exercise(), 10)
 
 
+async def test_future_vendor_versions_unknown_notifications_and_additive_fields(opening):
+    async def exercise():
+        async with _FakeServerHarness("future-additive").open(opening) as conversation:
+            assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
+                AssistantText("mock answer"),
+                TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+            ]
+
+    await asyncio.wait_for(exercise(), 10)
+
+
 @pytest.mark.parametrize("mode", ["failed", "turn-error"])
 async def test_failed_turn_is_terminal_and_does_not_reuse_connection(opening, mode):
     async def exercise():
@@ -830,6 +841,7 @@ async def test_windows_workspace_write_is_refused_before_vendor_launch(opening, 
         ("missing-item", ApprovalDecision.ALLOW_ONCE, False),
         ("file", ApprovalDecision.ALLOW_ONCE, False),
         ("permissions", ApprovalDecision.ALLOW_ONCE, False),
+        ("extra-field", ApprovalDecision.ALLOW_ONCE, False),
     ],
 )
 async def test_workspace_write_reviews_only_one_literal_command(opening, case, decision, dispatch):
@@ -916,14 +928,17 @@ async def test_host_can_deny_an_answer_at_transport_commit_time(opening):
     commit.assert_called_once()
 
 
-@pytest.mark.parametrize(("case", "answer"), [("answer", ((0,),)), ("secret", ((0,),)), ("invalid", ("typed",))])
+@pytest.mark.parametrize(
+    ("case", "answer"),
+    [("answer", ((0,),)), ("secret", ((0,),)), ("invalid", ("typed",)), ("extra-field", ((0,),))],
+)
 async def test_plan_routes_only_nonsecret_blocking_questions(opening, case, answer):
     callback = AsyncMock(return_value=answer)
     options = replace(opening, collaboration_mode="plan", request_question=callback)
     async with _FakeServerHarness(f"plan-{case}").open(options) as conversation:
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
         assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
-    if case == "secret":
+    if case in {"secret", "extra-field"}:
         callback.assert_not_awaited()
     else:
         callback.assert_awaited_once()

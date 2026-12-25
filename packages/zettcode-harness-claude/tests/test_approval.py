@@ -196,6 +196,87 @@ async def test_daemon_auto_uses_vendor_defaults_and_requires_vendor_confirmation
     client.disconnect.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("info", "confirm"),
+    [
+        (
+            {
+                "current_permission_mode": "auto",
+                "output_style": "default",
+                "available_output_styles": ["default", "future"],
+                "models": [{"value": "opus", "resolvedModel": "m", "futureField": {"x": 1}}],
+                "futureServerInfo": {"capabilities": ["x"]},
+            },
+            True,
+        ),
+        ({"currentPermissionMode": "auto", "futureServerInfo": True}, True),
+        ({"current_permission_mode": "default", "currentPermissionMode": "auto"}, False),
+        ({"current_permission_mode": "auto", "currentPermissionMode": "default"}, True),
+        ({"current_permission_mode": None, "futureServerInfo": True}, False),
+    ],
+)
+async def test_auto_mode_confirmation_tolerates_extra_or_renamed_server_fields(tmp_path, capture_client, info, confirm):
+    client, configs = capture_client
+    client.get_server_info.return_value = info
+    opening = OpenOptions(
+        HOST_ID,
+        tmp_path,
+        request_approval=AsyncMock(),
+        operator_approval=True,
+        vendor_managed_tools=True,
+    )
+    if confirm:
+        async with harness_claude.ClaudeHarness().open(opening):
+            pass
+        (config,) = configs
+        assert config.permission_mode == "auto"
+    else:
+        with pytest.raises(HarnessUnavailable, match="did not confirm Auto mode"):
+            async with harness_claude.ClaudeHarness().open(opening):
+                pytest.fail("Auto silently fell back to another mode")
+    client.disconnect.assert_awaited_once()
+
+
+async def test_auto_safety_check_flag_is_visible_and_rechecked(tmp_path):
+    arguments = {"command": "echo ok"}
+    context = ToolPermissionContext(tool_use_id="toolu_unchecked", decision_reason="Auto check unavailable")
+    context.auto_mode_unchecked = True
+    context.future_context_field = {"nested": [1]}
+
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, operator=True)
+    approvals.turn = object()
+    assert isinstance(await approvals.can_use_tool("Bash", arguments, context), PermissionResultAllow)
+    (request,) = present.call_args.args
+    details = json.loads(request.details)
+    assert details["input"] == arguments
+    assert details["auto_mode_unchecked"] is True
+    assert "future_context_field" not in details
+
+    foreground = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    foreground.turn = object()
+    foreground_context = ToolPermissionContext(tool_use_id="toolu_foreground_unchecked")
+    foreground_context.auto_mode_unchecked = True
+    assert isinstance(
+        await foreground.can_use_tool("Bash", arguments, foreground_context),
+        PermissionResultDeny,
+    )
+
+    changed = ToolPermissionContext(tool_use_id="toolu_auto_changed")
+    changed_present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+
+    async def approve_then_flag(request):
+        details = json.loads(request.details)
+        assert "auto_mode_unchecked" not in details
+        changed.auto_mode_unchecked = True
+        return ApprovalDecision.ALLOW_ONCE
+
+    changed_present.side_effect = approve_then_flag
+    operator = _approval.ClaudeApprovals(HOST_ID, tmp_path, changed_present, operator=True)
+    operator.turn = object()
+    assert isinstance(await operator.can_use_tool("Bash", arguments, changed), PermissionResultDeny)
+
+
 async def test_auto_denies_internal_confirmations_and_unrenderable_inputs(tmp_path):
     present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
     gate = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, operator=True)

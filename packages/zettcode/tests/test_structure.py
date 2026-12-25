@@ -493,6 +493,15 @@ def test_the_sdk_installs_the_harness_and_vendor_adapters_by_default():
     assert requirements.keys() == {"zettcode-harness", "claude-agent-sdk"}
     assert requirements["zettcode-harness"].marker is None
     assert requirements["claude-agent-sdk"] == Requirement("claude-agent-sdk>=0.2.190,<0.3")
+    codex_adapter = tomllib.loads((packages / "zettcode-harness-codex/pyproject.toml").read_text(encoding="utf-8"))
+    codex_requirements = {req.name: req for req in map(Requirement, codex_adapter["project"]["dependencies"])}
+    assert codex_requirements.keys() == {"zettcode-harness", "openai-codex", "pydantic"}
+    assert codex_requirements["zettcode-harness"].marker is None
+    codex_sdk = codex_requirements["openai-codex"]
+    assert codex_sdk == Requirement("openai-codex>=0.174,<0.200")
+    # The range admits newer vendor minors without a ZettCode release; 0.200 reopens verification.
+    assert all(codex_sdk.specifier.contains(version) for version in ("0.174.0", "0.175.0", "0.180.0", "0.199.0"))
+    assert not codex_sdk.specifier.contains("0.200.0")
 
 
 def test_a_facade_maps_every_name_to_the_module_it_statically_imports():

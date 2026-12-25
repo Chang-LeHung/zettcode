@@ -1,4 +1,4 @@
-"""The pinned App Server's narrow stdio-only host tool surface."""
+"""The compatible App Server's narrow stdio-only host tool surface."""
 
 from __future__ import annotations
 
