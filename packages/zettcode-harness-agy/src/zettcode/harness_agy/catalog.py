@@ -26,6 +26,7 @@ AGY = HarnessDescriptor(
         user_questions=True,
         foreground_interrupt=True,
         foreground_broker=True,
+        daemon_posix_only=True,
     ),
     startup_timeout=45.0,
 )

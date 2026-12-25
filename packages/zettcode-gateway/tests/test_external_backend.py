@@ -337,8 +337,32 @@ def test_the_harness_catalog_is_metadata_only_and_lists_known_harnesses_first(tm
             ]
             assert by_id["claude-code"]["collaboration_modes"] == ["default"]
         if "agy" in by_id:
-            assert by_id["agy"]["permissions"] == ["auto"] and by_id["agy"]["default_permission"] == "auto"
-            assert by_id["agy"]["collaboration_modes"] == ["default"]
+            supported = os.name == "posix"
+            assert by_id["agy"]["permissions"] == (["auto"] if supported else [])
+            assert by_id["agy"]["default_permission"] == ("auto" if supported else None)
+            assert by_id["agy"]["collaboration_modes"] == (["default"] if supported else [])
+
+
+def test_the_harness_catalog_reports_agy_daemons_unavailable_on_windows(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from zettcode.gateway.backend import SdkBackend
+    from zettcode.sdk import harnesses as sdk_harnesses
+
+    if "agy" not in sdk_harnesses.external_backends():
+        pytest.skip("the AGY harness is not installed")
+    monkeypatch.setattr(sdk_harnesses, "os", SimpleNamespace(name="nt"))
+
+    catalog = {entry["id"]: entry for entry in SdkBackend(tmp_path, tmp_path / "gw").harnesses()}
+
+    assert catalog["agy"] == {
+        "id": "agy",
+        "title": "AGY",
+        "permissions": [],
+        "default_permission": None,
+        "models": [],
+        "collaboration_modes": [],
+    }
 
 
 async def test_harness_models_uses_the_installed_discovery_and_reports_unknown_harnesses(tmp_path, monkeypatch):
