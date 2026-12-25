@@ -17,6 +17,7 @@ from zett_agent.messages import SystemMessage, UserMessage
 from zettcode.bots import (
     BUILTIN_BOT_ROLES,
     ORCHESTRATOR_ROLE,
+    REVIEWER_ROLE,
     BotOrchestratorExtension,
     BotTaskDetailWidget,
     BotTasksPanel,
@@ -246,8 +247,11 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
     assert ORCHESTRATOR_ROLE.title in injected
     assert "Keep at most 2 worker daemons running at once" in injected
     assert "advisory" in injected
+    assert "user-assigned task" in injected
+    assert "plain daemon" in injected
     assert "depends_on" not in injected
     assert "bot_review_task" not in injected
+    assert "review gate" not in injected.lower()
     assert "Pending" not in injected
     assert set(bot_ctx.tools) == {
         BOT_DISPATCH_TASK_TOOL,
@@ -1836,3 +1840,17 @@ def test_role_prompts_teach_task_lifecycle_without_review_depends_on_or_wakeups(
         assert "depends_on" not in prompt, role.name
         assert "needs_changes" not in prompt, role.name
         assert "wakeup" not in prompt.lower(), role.name
+        assert "review gate" not in prompt.lower(), role.name
+        # Task records are for user-assigned deliverables only; internal quality steps use plain daemons.
+        assert "user-assigned task" in prompt, role.name
+        assert "Bot task ledger" in prompt and "Bot Tasks panel" in prompt, role.name
+        assert "one task per deliverable or workstream" in prompt, role.name
+        assert "not user tasks" in prompt, role.name
+        assert "do not create a task record" in prompt, role.name
+        assert "plain daemon" in prompt, role.name
+        assert "daemon spawn" in prompt and "--workspace <worktree> --parent-session-id self" in prompt, role.name
+        assert "send_message" in prompt and "/code-review" in prompt, role.name
+        assert "read-only" in prompt and "recorded task" in prompt, role.name
+    # The reviewer keeps its user-assigned review deliverables recorded, but its own follow-up rounds are plain daemons.
+    assert "review deliverable" in REVIEWER_ROLE.system_prompt
+    assert "plain daemons, not new task records" in REVIEWER_ROLE.system_prompt

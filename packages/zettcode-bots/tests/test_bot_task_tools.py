@@ -370,3 +370,27 @@ def test_tool_constants_cover_the_full_task_lifecycle_without_review():
         "bot_cancel_task",
         "bot_delete_task",
     }
+
+
+def test_dispatch_guidelines_record_user_assigned_tasks_only_and_use_plain_daemons_for_review():
+    ext = BotOrchestratorExtension()
+    dispatch = ext._dispatch_tool("planner")
+    assert dispatch.name == BOT_DISPATCH_TASK_TOOL
+    guidelines = "\n".join(dispatch.guidelines)
+    assert "user-assigned task" in guidelines
+    assert "Bot task ledger" in guidelines and "Bot Tasks panel" in guidelines
+    assert "not user tasks" in guidelines
+    assert "do not call this tool" in guidelines and "do not create a task record" in guidelines
+    assert "plain daemon" in guidelines
+    assert "daemon spawn" in guidelines and "--parent-session-id self" in guidelines
+    assert "send_message" in guidelines and "/code-review" in guidelines
+    assert "handle any fixes within the recorded task" in guidelines
+    for banned in ("bot_review_task", "depends_on", "needs_changes", "review gate"):
+        assert banned not in guidelines.lower()
+    assert "wakeup" not in guidelines.lower()
+
+    # The ledger tools describe their records as user-assigned tasks too.
+    list_guidelines = "\n".join(ext._list_tool("planner").guidelines)
+    get_guidelines = "\n".join(ext._get_tool("planner").guidelines)
+    assert "user-assigned task records" in list_guidelines
+    assert "user-assigned task's" in get_guidelines

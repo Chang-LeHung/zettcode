@@ -37,9 +37,11 @@ decides and records what happens to a task; the program only dispatches it.
 ## Task record store (`zettcode.sdk.bot_tasks`)
 
 Each Bot owns one JSON ledger of the worktree tasks it has dispatched: `~/.zettcode/bot-tasks/<bot_id>.json` (or a
-`tasks_dir` passed to `BotTaskStore`). Writes are atomic (temp file + replace, mode `0600`) and serialized per ledger by
-a file lock beside it (reads take no file lock and see a whole file); an unreadable ledger is preserved as
-`<bot_id>.json.corrupt.<stamp>` before being replaced.
+`tasks_dir` passed to `BotTaskStore`). A record stands for a **user-assigned task** — a deliverable the user asked
+the Bot for — not for the Bot's own internal review or verification passes; the prompts and tool guidelines teach
+that distinction (see *Plugin surface* below), and the store itself accepts whatever is dispatched. Writes are atomic
+(temp file + replace, mode `0600`) and serialized per ledger by a file lock beside it (reads take no file lock and see
+a whole file); an unreadable ledger is preserved as `<bot_id>.json.corrupt.<stamp>` before being replaced.
 
 The on-disk schema is versioned (`"version": 2`, tasks keyed by task id). A ledger whose `version` is not 2 (no
 version marker, an older version, or a newer release's format) is **discarded on read**, not migrated: the store
@@ -141,13 +143,25 @@ when it is omitted; `note=""` clears the note.
 
 - **Roles.** Built-in `BotRole` presets (`orchestrator`, `implementer`, `reviewer`, `debugger`, `maintainer`) whose
   prompts teach the task-record lifecycle: dispatch, review the worker's diff/tests yourself, record the outcome with
-  `bot_update_task`, follow up with `send_message`, and treat `max_concurrency` as advisory. No role mentions the
-  removed review tool, dependency graph, or wakeups.
+  `bot_update_task`, follow up with `send_message`, and treat `max_concurrency` as advisory. Every role also teaches
+  that task records are for **user-assigned work only**: `bot_dispatch_task` records a user-assigned task in the Bot
+  task ledger and Bot Tasks panel, so it is used for the user's deliverables (one task per deliverable or workstream
+  requested by the user). Internal quality steps the Bot starts for itself — independent code review, re-review
+  rounds, verification or fix passes on an existing deliverable — are **not** user tasks: the Bot does not call
+  `bot_dispatch_task` for them and creates no task record. Instead it starts a plain daemon directly (`daemon spawn
+  --name <label> --workspace <worktree> --parent-session-id self`, then `send_message` and wait for its reply, just
+  like `/code-review` does), keeps it read-only where appropriate, and handles any fixes within the recorded task
+  they belong to. The reviewer role states the same rule for its domain: a review deliverable the user assigned is
+  recorded as a task, while its own follow-up re-review and verification daemons are plain daemons, not new task
+  records. No role mentions the removed review tool, dependency graph, or wakeups.
 - **Tools.** In `mode="bot"` (and never for a subagent run) the plugin registers `bot_dispatch_task(title, prompt,
   branch=..., base_ref=..., permission=..., model=..., effort=...)`, `bot_list_tasks(status=None)`,
   `bot_get_task(task_id)` (record + live daemon info + bounded last reply), `bot_update_task(task_id, status=None,
   note=None)`, `bot_cancel_task(task_id, cleanup_worktree=False)`, and `bot_delete_task(task_id,
-  remove_worktree=False)`.
+  remove_worktree=False)`. The `bot_dispatch_task` guidelines say the same as the role prompts: the tool is only for
+  a user-assigned task, and internal review or verification daemons are spawned directly as plain daemons and never
+  recorded. `bot_list_tasks` and `bot_get_task` describe their records as user-assigned tasks; the distinction is
+  prompt guidance only, not a runtime check.
 - **Panel.** `BotTasksPanel` groups rows by stored status (`Running`, `Completed`, `Failed`, `Cancelled`), newest
   first within a group, with collapsible sections and a details overlay carrying the task record, overview and log
   tabs, live daemon state, and the last worker reply. List keys: `Enter`/`i`/space open details, `o`/`L` open details
@@ -177,9 +191,10 @@ with `POST /messages/{id}`).
 - SDK: `test_bots_and_worktrees.py` (registry, worktree manager, task store + v2 discard, coordinator CRUD,
   dispatch lifecycle, host binding, update/cancel/delete, transcripts, worker prompt), `test_daemon_result_file.py`
   (the daemon's optional result file, which Bot dispatch does not pass).
-- Bots plugin: `test_bot_task_tools.py` (tools and detail formatting), `test_bot_open_worker.py` (panel worker
-  switch), `test_bots_plugin.py` (roles, tools registration, panel grouping, `/bot`), `test_bot_host_binding.py`
-  (plugin host binding, no relay interceptor).
+- Bots plugin: `test_bot_task_tools.py` (tools, detail formatting, `bot_dispatch_task` guideline wording),
+  `test_bot_open_worker.py` (panel worker switch), `test_bots_plugin.py` (roles and their user-assigned-task vs.
+  plain-daemon prompt guidance, tools registration, panel grouping, `/bot`), `test_bot_host_binding.py` (plugin host
+  binding, no relay interceptor).
 - Server: `test_bots_api.py` (bots/tasks endpoints, dispatch, PATCH, DELETE, cancel, counts, offline/unhosted and
   worktree errors, worker reply as an ordinary message), `test_bot_host.py` (hosted slot, host binding, no wakeup or
   resume plumbing), `test_bot_task_serialize.py` (task payload and counts).
