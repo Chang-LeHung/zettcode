@@ -68,7 +68,7 @@ See [Approvals & sandbox](/guide/terminal/approvals) for full `/inbox` keyboard 
 
 ## Gateway bots
 
-Open **New bot → Backend** in the Web Gateway and pick **Codex**, **Claude Code**, or **AGY**. All three are built in; the form lists the installed harnesses and marks one this platform cannot host unavailable (Codex daemons need macOS or Linux).
+Open **New bot → Backend** in the Web Gateway and pick **Codex**, **Claude Code**, or **AGY**. All three are built in; the form lists the installed harnesses and marks one this platform cannot host unavailable (Codex and AGY daemons need macOS or Linux).
 
 - **Permission:** each harness keeps its own modes instead of ZettCode shell levels — Claude Code **Deny / Auto** (default Auto), Codex **Read-only / Workspace write** (default Workspace write on macOS / Linux), AGY **Auto**. The gateway cannot widen them, and `--no-full` refuses creating and restarting external bots.
 - **Model:** the picker loads the harness's model catalog for the chosen workspace, or leave **Default** to use the harness's own model configuration. Discovery falls back to the adapter's static model list when the vendor catalog cannot be read.
