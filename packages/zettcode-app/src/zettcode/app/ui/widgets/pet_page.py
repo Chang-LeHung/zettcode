@@ -285,6 +285,25 @@ class PetPage(Widget):
         theme = self.theme
         surface = theme.surface_alt
         row_width = max(0, right - x)
+        scrolling = self.top > 0 or self.top + self._view() < len(self.names)
+        content_right = max(x, right - (2 if scrolling else 0))
+        label_x = x + 2 + CHIP + 1
+        avail_after_chip = max(0, content_right - label_x)
+        # Size the name column from actual pet names (accounting for the active ● dot) while
+        # keeping the bundled-pet alignment (NAME_WIDTH) and leaving room for notes when narrow.
+        longest_name = max((display_width(name) for name in self.names), default=0)
+        longest_with_dot = max(
+            (display_width(name) + (2 if name == self.current else 0) for name in self.names),
+            default=0,
+        )
+        desired_name = max(NAME_WIDTH - 2, longest_name)
+        name_cap = (
+            min(desired_name, max(NAME_WIDTH - 2, avail_after_chip // 2 - 3))
+            if avail_after_chip >= 24
+            else max(0, avail_after_chip - 3)
+        )
+        used_cap = min(longest_with_dot, name_cap + 2)
+        note_start = label_x + max(NAME_WIDTH, used_cap + 2)
         for offset in range(self._view()):
             index = self.top + offset
             if index >= len(self.names):
@@ -304,29 +323,28 @@ class PetPage(Widget):
             for slot in range(CHIP):
                 # An unmarked row's chip is toned down towards the panel, so the marked one is the one in colour.
                 col = x + 2 + slot
-                if col >= right:
+                if col >= content_right:
                     break
                 colour = colours[slot] if slot < len(colours) else theme.muted
                 shown = colour if marked else blend(colour, surface, 0.35)
                 canvas.draw_text(col, y, "\u25a0", Style(foreground=shown, background=row_bg))
-            label = x + 2 + CHIP + 1
-            name_room = max(0, min(NAME_WIDTH - 2, right - label))
+            name_room = max(0, min(name_cap, content_right - label_x))
             if name_room > 0:
-                canvas.draw_text(label, y, truncate(name, name_room), style, max_width=name_room)
-            if name == self.current:
-                dot_x = label + min(display_width(name), name_room) + 1
-                if dot_x < right:
-                    canvas.draw_text(
-                        dot_x,
-                        y,
-                        "\u25cf",
-                        Style(foreground=theme.accent_bright, background=row_bg, bold=True),
-                    )
-            start = label + NAME_WIDTH
-            room = right - start
-            if room >= 12:
+                shown_name = truncate(name, name_room)
+                canvas.draw_text(label_x, y, shown_name, style, max_width=name_room)
+                if name == self.current:
+                    dot_x = label_x + display_width(shown_name) + 1
+                    if dot_x < content_right:
+                        canvas.draw_text(
+                            dot_x,
+                            y,
+                            "\u25cf",
+                            Style(foreground=theme.accent_bright, background=row_bg, bold=True),
+                        )
+            room = content_right - note_start
+            if room >= 6:
                 canvas.draw_text(
-                    start,
+                    note_start,
                     y,
                     truncate(self.notes.get(name, ""), room),
                     Style(
@@ -370,10 +388,11 @@ class PetPage(Widget):
         if pet is None:
             message = "could not be built"
             canvas.draw_text(
-                x + (BOX_WIDTH - len(message)) // 2,
+                x + max(1, (BOX_WIDTH - display_width(message)) // 2),
                 y + BOX_HEIGHT // 2,
-                message,
+                truncate(message, inner_w),
                 Style(foreground=theme.muted, background=stage, italic=True),
+                max_width=inner_w,
             )
             return
         pose, frame, word = SEQUENCE[step]

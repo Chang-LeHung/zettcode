@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from zettcode.tui import Canvas, Theme
 from zettcode.tui.render import Style, display_width, truncate
+from zettcode.tui.widgets.chrome import tail_text
 
 #: The corners and rules of the search box, the rounded shape a form's fields are drawn in.
 BOX_TOP_LEFT, BOX_TOP_RIGHT = "\u256d", "\u256e"
@@ -72,7 +73,7 @@ def draw_search(
     muted = Style(foreground=theme.muted, background=theme.surface_alt)
     caret = Style(foreground=theme.text, background=theme.surface_alt)
     if query:
-        shown = truncate(query, max(0, field_room - (1 if active else 0)))
+        shown = tail_text(query, max(0, field_room - (1 if active else 0)))
         canvas.draw_text(
             field_x,
             y + 1,

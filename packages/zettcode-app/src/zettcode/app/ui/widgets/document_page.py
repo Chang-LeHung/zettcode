@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from zettcode.tui import SEPARATOR, KeyEvent, Markdown, MouseAction, MouseEvent, Span, Style, TextLine, Widget
-from zettcode.tui.render import layout_rich_lines
+from zettcode.tui.render import display_width, layout_rich_lines, truncate
+from zettcode.tui.widgets.chrome import draw_rule
 
 #: Rows a wheel notch moves the document.
 WHEEL_ROWS = 3
@@ -148,28 +149,67 @@ class DocumentPage(Widget):
             return
         theme = self.theme
         rect = self.rect
-        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=theme.surface_alt))
+        bg = theme.surface_alt
+        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=bg))
         room = self._width()
+        x = rect.x + 2
         top = rect.y + 1
         if self.title:
-            canvas.draw_text(
-                rect.x + 2, rect.y + 1, self.title, Style(foreground=theme.text, bold=True), max_width=room
-            )
             top = rect.y + 3
         self._body_rows = max(0, rect.bottom - 2 - top)
         lines = self._lines(room)
-        self.offset = min(self.offset, max(0, len(lines) - self._body_rows))
+        total = len(lines)
+        self.offset = min(self.offset, max(0, total - self._body_rows))
+        scrollable = total > self._body_rows > 0
+        pos_tag = f"{self.offset + 1}\u2013{min(total, self.offset + self._body_rows)}/{total}" if scrollable else ""
+        pos_w = display_width(pos_tag)
+
+        if self.title:
+            title_room = room
+            if pos_tag and room >= pos_w + 10:
+                title_room = room - pos_w - 2
+                canvas.draw_text(
+                    x + room - pos_w,
+                    rect.y + 1,
+                    pos_tag,
+                    Style(foreground=theme.muted, background=bg),
+                    max_width=pos_w,
+                )
+            canvas.draw_text(
+                x,
+                rect.y + 1,
+                truncate(self.title, title_room),
+                Style(foreground=theme.text, background=bg, bold=True),
+                max_width=title_room,
+            )
+            if rect.height >= 7 and rect.y + 2 < rect.bottom - 2:
+                draw_rule(canvas, theme, x, rect.y + 2, room, background=bg)
+
         for row, line in enumerate(lines[self.offset : self.offset + self._body_rows]):
-            canvas.draw_spans(rect.x + 2, top + row, line.spans, max_width=room)
-        hint = self.scroll_hint if len(lines) > self._body_rows else SHORT_HINT
+            canvas.draw_spans(x, top + row, line.spans, max_width=room)
+
+        if rect.height >= 7 and rect.bottom - 2 >= top:
+            draw_rule(canvas, theme, x, rect.bottom - 2, room, background=bg)
+
+        hint = self.scroll_hint if total > self._body_rows else SHORT_HINT
         if self.action_hint:
             hint = f"{self.action_hint} {SEPARATOR} {hint}"
+        hint_room = room
+        if not self.title and pos_tag and room >= pos_w + 12:
+            hint_room = room - pos_w - 2
+            canvas.draw_text(
+                x + room - pos_w,
+                rect.bottom - 1,
+                pos_tag,
+                Style(foreground=theme.muted, background=bg),
+                max_width=pos_w,
+            )
         canvas.draw_text(
-            rect.x + 2,
+            x,
             rect.bottom - 1,
-            hint,
-            Style(foreground=theme.muted, background=theme.surface_alt),
-            max_width=room,
+            truncate(hint, hint_room),
+            Style(foreground=theme.muted, background=bg),
+            max_width=hint_room,
         )
 
 

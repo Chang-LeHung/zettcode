@@ -108,23 +108,26 @@ class SideAnswerPanel(Widget):
         if answer is None or rect.empty:
             return
         canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=theme.surface), " ")
+        # Paint the scrollable body first so its follow-tail offset is resolved for the header badge.
+        self.body.render(canvas)
         width = max(0, rect.width - 2)
-        hint_width = display_width(CLOSE_HINT)
+        hint_text = CLOSE_HINT if width >= display_width(CLOSE_HINT) + 14 else ("Esc" if width >= 12 else "")
+        hint_width = display_width(hint_text)
         title_width = width
-        if width >= hint_width + 8:
+        if hint_text and width >= hint_width + 6:
             title_width -= hint_width + 2
             canvas.draw_text(
                 rect.x + 1 + width - hint_width,
                 rect.y,
-                CLOSE_HINT,
-                Style(foreground=theme.muted),
+                hint_text,
+                Style(foreground=theme.muted, background=theme.surface),
                 max_width=hint_width,
             )
         canvas.draw_text(
             rect.x + 1,
             rect.y,
             truncate(f"btw › {one_line(answer.question)}", title_width),
-            Style(foreground=theme.accent, bold=True),
+            Style(foreground=theme.accent, background=theme.surface, bold=True),
             max_width=title_width,
         )
         if rect.height >= HEADER_ROWS:
@@ -132,11 +135,30 @@ class SideAnswerPanel(Widget):
             state = f"{answer.state} · {elapsed_text(elapsed)}"
             activity = ", ".join(answer.tools.values()) if answer.tools and answer.ended is None else answer.activity
             label = f"{state} · {one_line(activity)}" if activity else state
+            body_w = max(1, self.body.rect.width or width)
+            body_h = self.body.rect.height
+            total_lines = self.body.markdown.line_count(body_w) if answer.body else 0
+            sub_width = width
+            if total_lines > body_h > 0:
+                top_line = min(max(0, self.body.top), max(0, total_lines - body_h)) + 1
+                end_line = min(total_lines, top_line + body_h - 1)
+                badge = f"{top_line}\u2013{end_line}/{total_lines} · scroll"
+                if display_width(badge) + 12 > width:
+                    badge = f"{top_line}\u2013{end_line}/{total_lines}"
+                badge_w = display_width(badge)
+                if width >= badge_w + 10:
+                    sub_width = width - badge_w - 2
+                    canvas.draw_text(
+                        rect.x + 1 + width - badge_w,
+                        rect.y + 1,
+                        badge,
+                        Style(foreground=theme.muted, background=theme.surface),
+                        max_width=badge_w,
+                    )
             canvas.draw_text(
                 rect.x + 1,
                 rect.y + 1,
-                truncate(label, width),
-                Style(foreground=theme.error if answer.state == "failed" else theme.muted),
-                max_width=width,
+                truncate(label, sub_width),
+                Style(foreground=theme.error if answer.state == "failed" else theme.muted, background=theme.surface),
+                max_width=sub_width,
             )
-        self.body.render(canvas)

@@ -31,6 +31,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.core.geometry import Constraints, Rect, Size
 from zettcode.tui.layout import Slot, resolve_tracks
+from zettcode.tui.render import display_width, wrap_styled_words
 
 #: Options drawn at once; a longer list scrolls around the highlight, because
 #: the model may offer twenty and the panel cannot grow to fit them all.
@@ -89,6 +90,111 @@ SEND = "\u27a4 send"
 def _rows(widget: Widget) -> Callable[[int], int]:
     """Return the height one child asks for at the width it is given."""
     return lambda width: widget.measure(Constraints(max_width=width)).height
+
+
+class _ChoicesView(Widget):
+    """Wrapped, full-width banded option rows windowed cleanly around the highlighted option."""
+
+    def __init__(self, page: AskUserPage) -> None:
+        super().__init__()
+        self.page = page
+
+    def _option_visual_rows(self, index: int, width: int) -> list[tuple[tuple[Span, ...], str | None]]:
+        """Wrap one option label with hanging indent under its text, returning ``(spans, band_bg)`` rows."""
+        theme = self.theme
+        highlighted = index == self.page.selected and not self.page._typing
+        checked = self.page._checked(index)
+        marker = f"{MARKER} " if highlighted else "  "
+        if highlighted:
+            bg: str | None = theme.selection
+            style = Style(foreground=theme.text, background=bg, bold=True)
+        elif checked:
+            bg = theme.surface
+            style = Style(foreground=theme.text, background=bg)
+        else:
+            bg = None
+            style = Style(foreground=theme.text)
+        prefix_lead = f" {marker}"
+        box_text = f"{DONE}  " if checked else "   "
+        number_text = f"{index + 1}. "
+        prefix_w = display_width(prefix_lead) + display_width(box_text) + display_width(number_text)
+        body_room = max(1, width - prefix_w)
+        label_text = self.page._one_line(self.page.question.options[index])
+        wrapped = wrap_styled_words((Span(label_text, style),), body_room)
+        box_span = Span(box_text, Style(foreground=theme.accent, background=bg))
+        rows: list[tuple[tuple[Span, ...], str | None]] = []
+        for pos, chunk in enumerate(wrapped):
+            if pos == 0:
+                spans = (Span(prefix_lead, style), box_span, Span(number_text, style), *chunk)
+            else:
+                spans = (Span(" " * prefix_w, style), *chunk)
+            rows.append((spans, bg))
+        return rows
+
+    def _window_rows(self, width: int, view: int) -> list[tuple[tuple[Span, ...], str | None]]:
+        """Return the wrapped visual rows for the visible option slice inside ``view`` rows."""
+        total = len(self.page.question.options)
+        if total == 0 or width <= 0 or view <= 0:
+            return []
+        theme = self.theme
+        # Start from the option slice, then trim if wrapped rows exceed the available visual budget.
+        start, stop = self.page._window(view)
+        selected = min(max(self.page.selected, 0), total - 1)
+        rendered_by_opt = {idx: self._option_visual_rows(idx, width) for idx in range(start, stop)}
+        # Ensure the selected option's rows always fit; shrink farthest options if wrapped rows overflow ``view``.
+        while True:
+            announces = (1 if start > 0 else 0) + (1 if stop < total else 0)
+            body_rows = sum(len(rendered_by_opt[idx]) for idx in range(start, stop))
+            if body_rows + announces <= view:
+                break
+            if stop - start <= 1:
+                break
+            if selected - start >= stop - 1 - selected and start < selected:
+                start += 1
+            elif stop - 1 > selected:
+                stop -= 1
+            elif start < selected:
+                start += 1
+            else:
+                break
+        announces = (1 if start > 0 else 0) + (1 if stop < total else 0)
+        body_rows = sum(len(rendered_by_opt[idx]) for idx in range(start, stop))
+        show_announcements = body_rows + announces <= view
+        rows: list[tuple[tuple[Span, ...], str | None]] = []
+        if start > 0 and show_announcements:
+            rows.append(((Span(f"  {ELLIPSIS} {start} above", Style(foreground=theme.muted)),), None))
+        for idx in range(start, stop):
+            rows.extend(rendered_by_opt[idx])
+        if stop < total and show_announcements:
+            rows.append(((Span(f"  {ELLIPSIS} {total - stop} below", Style(foreground=theme.muted)),), None))
+        return rows[:view]
+
+    def measure(self, constraints: Constraints) -> Size:
+        """Ask for the wrapped height of the visible option window at the offered width."""
+        width = constraints.max_width if constraints.max_width is not None else 80
+        total = len(self.page.question.options)
+        if total == 0:
+            return constraints.constrain(Size(0, 0))
+        if self.page._option_view is not None:
+            view = self.page._option_view
+            rows = self._window_rows(max(1, width), view)
+            return constraints.constrain(Size(width, len(rows)))
+        # Natural measurement: show up to VISIBLE_OPTIONS options fully wrapped (capped so huge options stay bounded).
+        start, stop = self.page._window(OPTION_ROWS)
+        announces = (1 if start > 0 else 0) + (1 if stop < total else 0)
+        height = announces + sum(len(self._option_visual_rows(idx, max(1, width))) for idx in range(start, stop))
+        return constraints.constrain(Size(width, height))
+
+    def render(self, canvas: Canvas) -> None:
+        """Paint each visible wrapped row with a full-width band for highlighted/checked options."""
+        if self.rect.empty:
+            return
+        rows = self._window_rows(self.rect.width, self.rect.height)
+        for offset, (spans, bg) in enumerate(rows[: self.rect.height]):
+            y = self.rect.y + offset
+            if bg is not None:
+                canvas.fill(self.rect.x, y, self.rect.width, 1, Style(background=bg))
+            canvas.draw_spans(self.rect.x, y, spans, max_width=self.rect.width)
 
 
 class AskUserPage(VBox):
@@ -172,18 +278,16 @@ class AskUserPage(VBox):
             max_height=3,
             on_change=self._edited,
         )
-        self._heading = RichText(self._question_lines)
+        self._heading = RichText(self._question_lines, word_wrap=True)
         slots = [Slot(self._heading, size=_rows(self._heading))]
         if question.options:
-            # One row per option, cut rather than wrapped: the window below counts
-            # rows, and a wrapped label would spend rows it did not budget for.
-            self._choices = RichText(self._option_lines, wrap=False)
+            self._choices: Widget = _ChoicesView(self)
             slots.append(Slot(self._choices, size=_rows(self._choices)))
         self._send: Text | None = Text(self._send_line, muted=True) if self._needs_send_row else None
         if self._send is not None:
             slots.append(Slot(self._send, size=1))
         slots.append(Slot(self.answer, size=self.answer.preferred_height))
-        self._keys = Text(self._keys_line, muted=True)
+        self._keys = RichText(self._keys_rich, word_wrap=True)
         slots.append(Slot(self._keys, size=_rows(self._keys)))
         super().__init__(slots)
 
@@ -342,6 +446,10 @@ class AskUserPage(VBox):
         marker = f"{MARKER} " if (not self._typing and self._on_send_row) else "  "
         return f" {marker}{SEND} ({picked} chosen)" if picked else f" {marker}{SEND}"
 
+    def _keys_rich(self) -> TextLine:
+        """Return the styled keys line for word-wrapped rendering."""
+        return TextLine((Span(self._keys_line(), Style(foreground=self.theme.muted)),))
+
     def _keys_line(self) -> str:
         """Return the keys this question answers to, in the state it is in."""
         if not self.question.options:
@@ -385,6 +493,14 @@ class AskUserPage(VBox):
                 self.answer.rect.y,
                 self.answer.rect.width,
                 self.answer.rect.height,
+                Style(background=self.theme.selection),
+            )
+        elif not self._typing and self._on_send_row and self._send is not None and not self._send.rect.empty:
+            canvas.fill(
+                self._send.rect.x,
+                self._send.rect.y,
+                self._send.rect.width,
+                self._send.rect.height,
                 Style(background=self.theme.selection),
             )
         super().render(canvas)

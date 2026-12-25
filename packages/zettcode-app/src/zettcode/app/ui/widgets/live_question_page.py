@@ -29,7 +29,7 @@ from zettcode.tui import (
     event_key,
 )
 from zettcode.tui.core.geometry import Constraints, Size
-from zettcode.tui.render import layout_rich_lines
+from zettcode.tui.render import display_width, layout_rich_lines, truncate, wrap_words
 
 PROMPT_ROWS = 8
 OPTION_ROWS = 5
@@ -49,9 +49,15 @@ class _QuestionText(Widget):
         self._offset = 0
 
     def line_count(self, width: int) -> int:
+        if width <= 0:
+            return 0
         if width != self._wrap_width:
             self._wrap_width = width
-            self._lines = layout_rich_lines([TextLine((Span(line),)) for line in self._text], width)
+            wrapped: list[TextLine] = []
+            for raw in self._text:
+                for row in wrap_words(raw, width):
+                    wrapped.append(TextLine((Span(row),)))
+            self._lines = tuple(wrapped)
         return len(self._lines)
 
     def scroll(self, rows: int) -> None:
@@ -68,14 +74,32 @@ class _QuestionText(Widget):
         if self.rect.empty:
             return
         self.scroll(0)
-        for y, line in enumerate(self._lines[self._offset : self._offset + self.rect.height], self.rect.y):
-            heading = self._offset == 0 and y == self.rect.y
+        total = len(self._lines)
+        visible = self.rect.height
+        scroll_tag = (
+            f"{self._offset + 1}\u2013{min(total, self._offset + visible)}/{total}" if total > visible > 0 else ""
+        )
+        tag_w = display_width(scroll_tag)
+        for idx, line in enumerate(self._lines[self._offset : self._offset + visible]):
+            y = self.rect.y + idx
+            heading = self._offset == 0 and idx == 0
             style = Style(
                 foreground=self.theme.accent_bright if heading else self.theme.text,
                 background=self.theme.surface_alt,
                 bold=heading,
             )
-            canvas.draw_text(self.rect.x, y, line.text, style, max_width=self.rect.width)
+            row_room = self.rect.width
+            if idx == 0 and scroll_tag and self.rect.width >= tag_w + 10:
+                row_room = self.rect.width - tag_w - 2
+                canvas.draw_text(
+                    self.rect.x + self.rect.width - tag_w,
+                    y,
+                    scroll_tag,
+                    Style(foreground=self.theme.muted, background=self.theme.surface_alt),
+                    max_width=tag_w,
+                )
+            text = truncate(line.text, row_room) if row_room < self.rect.width else line.text
+            canvas.draw_text(self.rect.x, y, text, style, max_width=row_room)
 
 
 class LiveQuestionPage(Widget):
@@ -179,19 +203,28 @@ class LiveQuestionPage(Widget):
             hint = f"{read}{keys} · {cancel}"
         return layout_rich_lines((TextLine((Span(hint, style),)),), width)[:HINT_ROWS]
 
-    def _preferred_rows(self, width: int) -> tuple[int, int, int, int]:
-        prompt = min(PROMPT_ROWS, self.prompt.line_count(width))
+    def _caps(self, available: int | None) -> tuple[int, int]:
+        """Scale prompt and option caps on tall terminals while keeping compact budgets on short screens."""
+        if available is None or available <= 24:
+            return PROMPT_ROWS, OPTION_ROWS
+        return max(PROMPT_ROWS, (available * 2) // 5), max(OPTION_ROWS, available // 3)
+
+    def _preferred_rows(self, width: int, *, available: int | None = None) -> tuple[int, int, int, int]:
+        prompt_cap, option_cap = self._caps(available)
+        prompt = min(prompt_cap, self.prompt.line_count(width))
         option_count = len(self.labels) + (1 if self.on_multiple is not None and self.labels else 0)
-        options = min(OPTION_ROWS, option_count) if not self.expired else 0
+        options = min(option_cap, option_count) if not self.expired else 0
         answer = self.answer.preferred_height(width) if not self.expired and self.on_answer is not None else 0
         return prompt, options, answer, len(self._hint_lines(width, prompt))
 
     def measure(self, constraints: Constraints) -> Size:
         width = constraints.max_width or 80
-        height = sum(self._preferred_rows(width))
-        if (available := constraints.max_height) is not None:
+        available = constraints.max_height
+        height = sum(self._preferred_rows(width, available=available))
+        if available is not None:
             # On a short terminal shrink the panel, not the view behind it.
-            height = min(height, available - min(4, available // 6))
+            keep = min(4, available // 6) if available <= 24 else max(4, min(10, available // 5))
+            height = min(height, max(1, available - keep))
         return constraints.constrain(Size(width, height))
 
     def layout(self, rect: Rect) -> None:
@@ -200,7 +233,8 @@ class LiveQuestionPage(Widget):
             self._painted = False
             self._viewport = viewport
         super().layout(rect)
-        prompt, options, answer, hint = self._preferred_rows(rect.width)
+        available_h = self.parent.rect.height if self.parent is not None and not self.parent.rect.empty else rect.height
+        prompt, options, answer, hint = self._preferred_rows(rect.width, available=available_h)
         # Reserve a row for each control and the prompt before allocating extra
         # rows. A long title, list, or draft must not push another control out.
         room = rect.height
