@@ -784,6 +784,18 @@ async def test_a_harness_collaboration_mode_is_default_or_plan(tmp_path):
     assert backend.spawned[-1]["collaboration_mode"] is None
 
 
+async def test_an_explicit_default_collaboration_mode_is_left_to_the_daemons_own_default(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    for harness in ("codex", "claude-code", "agy"):
+        await gateway.spawn({"workspace": work, "harness": harness, "collaboration_mode": "default"})
+        assert backend.spawned[-1]["harness"] == harness
+        assert backend.spawned[-1]["collaboration_mode"] is None, (
+            "a daemon refuses --collaboration-mode default unless its adapter declares collaboration modes"
+        )
+
+
 async def test_a_harness_effort_only_starts_where_the_harness_supports_one(tmp_path):
     gateway, backend = await make(tmp_path, allow_full=True)
     work = str(tmp_path / "work")
