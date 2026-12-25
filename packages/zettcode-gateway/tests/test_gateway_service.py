@@ -809,9 +809,29 @@ async def test_a_harness_model_and_effort_are_text(tmp_path):
     with pytest.raises(GatewayError) as spaced:
         await gateway.spawn({"workspace": work, "harness": "codex", "effort": "high effort"})
     assert (spaced.value.status, spaced.value.code) == (400, "invalid")
+    for bad_model in ("gpt 5", "gpt\x005"):
+        with pytest.raises(GatewayError) as malformed:
+            await gateway.spawn({"workspace": work, "harness": "codex", "model": bad_model})
+        assert (malformed.value.status, malformed.value.code) == (400, "invalid"), bad_model
+        assert "model is a single token" in str(malformed.value)
     assert backend.spawned == []
     await gateway.spawn({"workspace": work, "harness": "codex", "model": " ", "effort": " "})
     assert backend.spawned[-1]["model"] is None and backend.spawned[-1]["effort"] is None
+
+
+async def test_no_spawn_argument_carries_a_null_character(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    for form in (
+        {"workspace": work, "harness": "codex", "system_prompt": "Review\x00changes"},
+        {"workspace": work, "system_prompt": "Review\x00changes"},
+    ):
+        with pytest.raises(GatewayError) as refused:
+            await gateway.spawn(form)
+        assert (refused.value.status, refused.value.code) == (400, "invalid"), form
+        assert "null character" in str(refused.value)
+    assert backend.spawned == []
 
 
 async def test_no_full_refuses_an_external_harness_bot(tmp_path):

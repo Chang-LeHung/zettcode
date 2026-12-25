@@ -1180,10 +1180,7 @@ class Gateway:
         resume = form.get("resume") or None
         if resume is not None and not (isinstance(resume, str) and SESSION_ID.match(resume)):
             raise GatewayError(400, "invalid", "A session to resume is named by its id")
-        raw_role = form.get("system_prompt")
-        if raw_role is not None and not isinstance(raw_role, str):
-            raise GatewayError(400, "invalid", "A system prompt is text")
-        role = (raw_role or "").strip() or None
+        role = _role_text(form.get("system_prompt"))
         name = _label(form.get("name"))
         if on_started is not None and name is None:
             raise GatewayError(400, "invalid", "A bot needs a name")
@@ -1244,13 +1241,7 @@ class Gateway:
             permission = str(raw_permission).strip()
         if permission not in allowed:
             raise GatewayError(400, "invalid", f"{title} permission must be {' or '.join(allowed)}")
-        raw_model = form.get("model")
-        if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
-            model = None
-        elif isinstance(raw_model, str):
-            model = raw_model.strip()
-        else:
-            raise GatewayError(400, "invalid", "model must be text")
+        model = _harness_model(form.get("model"))
         raw_effort = form.get("effort")
         if raw_effort is None or (isinstance(raw_effort, str) and not raw_effort.strip()):
             effort = None
@@ -1277,10 +1268,7 @@ class Gateway:
         resume = form.get("resume") or None
         if resume is not None and not (isinstance(resume, str) and SESSION_ID.match(resume)):
             raise GatewayError(400, "invalid", "A session to resume is named by its id")
-        raw_role = form.get("system_prompt")
-        if raw_role is not None and not isinstance(raw_role, str):
-            raise GatewayError(400, "invalid", "A system prompt is text")
-        role = (raw_role or "").strip() or None
+        role = _role_text(form.get("system_prompt"))
         name = _label(form.get("name"))
         if on_started is not None and name is None:
             raise GatewayError(400, "invalid", "A bot needs a name")
@@ -2090,3 +2078,31 @@ def _label(value: object) -> str | None:
     kept = "".join(char for char in value if unicodedata.category(char)[0] != "C" or char == " ")
     line = " ".join(kept.split())[:NAME_LIMIT]
     return line or None
+
+
+def _role_text(value: object) -> str | None:
+    """Return a daemon's role prompt from a form field, or ``None`` when it is blank.
+
+    A null character is refused before it reaches a daemon's command line, where it cannot be passed.
+    """
+    if value is not None and not isinstance(value, str):
+        raise GatewayError(400, "invalid", "A system prompt is text")
+    if value is not None and "\x00" in value:
+        raise GatewayError(400, "invalid", "A system prompt cannot contain a null character")
+    return (value or "").strip() or None
+
+
+def _harness_model(value: object) -> str | None:
+    """Return the harness model id a form chose, or ``None`` when it chose none.
+
+    An adapter may accept model ids its catalog does not list, so the gateway does not require one it knows; a
+    model id is still one token, so text with spaces or control characters is refused before the daemon starts.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str):
+        raise GatewayError(400, "invalid", "model must be text")
+    model = value.strip()
+    if any(char.isspace() or unicodedata.category(char).startswith("C") for char in model):
+        raise GatewayError(400, "invalid", "model is a single token without spaces or control characters")
+    return model
