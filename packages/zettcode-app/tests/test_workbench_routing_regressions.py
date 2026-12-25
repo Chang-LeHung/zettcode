@@ -65,11 +65,10 @@ def _open_secondary_draft(app: ZettCodeApp) -> TuiSessionState:
 def test_submit_blocks_bot_only_command_with_hidden_foreground_primary(
     app: ZettCodeApp, bot_command: Command, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app._foreground_choice = ForegroundChoice("claude-code", "Claude Code", "sonnet", "Sonnet")
     workbench = app._ensure_workbench()
-    primary = workbench.active_session()
-    assert primary is not None and primary.is_primary_local and primary.runtime_kind == "external"
     secondary = _open_secondary_draft(app)
+    # A foreground choice on the hidden primary must not change how the visible draft routes commands.
+    app._foreground_choice = ForegroundChoice("claude-code", "Claude Code", "sonnet", "Sonnet")
     # If submit skips the native route, the mode-filtered slash token can be mistaken for a prompt.
     monkeypatch.setattr(app, "_build_native_driver", Mock(side_effect=AssertionError("started a secondary prompt")))
     monkeypatch.setattr(app, "_submit_foreground", Mock(side_effect=AssertionError("sent to the hidden harness")))
@@ -83,6 +82,46 @@ def test_submit_blocks_bot_only_command_with_hidden_foreground_primary(
     assert app._flash[2] == "error"
     assert app.composer.text == raw
     assert workbench.active_session() is secondary
+    assert app._foreground_choice is not None
+
+
+def test_switching_views_keeps_a_hidden_foreground_conversation(app: ZettCodeApp) -> None:
+    workbench = app._ensure_workbench()
+    draft = _open_secondary_draft(app)
+    primary = next(item for item in workbench.sessions.values() if item.is_primary_local)
+    app._switch_active_view(primary)
+    app._foreground_choice = ForegroundChoice("claude-code", "Claude Code", "sonnet", "Sonnet")
+    app._primary_transcript.notice("foreground transcript")
+    rows = list(app._primary_transcript.entries)
+
+    # Viewing an existing draft is not a new-session action: the primary binding and transcript stay.
+    app._turn_running = True
+    try:
+        app._switch_active_view(draft)
+        app._switch_active_view(primary)
+    finally:
+        app._turn_running = False
+    assert app._foreground_choice is not None
+    assert list(app._primary_transcript.entries) == rows
+
+
+def test_new_session_waits_for_a_running_hidden_foreground_turn(app: ZettCodeApp) -> None:
+    workbench = app._ensure_workbench()
+    draft = _open_secondary_draft(app)
+    app._foreground_choice = ForegroundChoice("claude-code", "Claude Code", "sonnet", "Sonnet")
+    app._primary_transcript.notice("foreground transcript")
+    rows = list(app._primary_transcript.entries)
+
+    app._turn_running = True
+    try:
+        app._workbench_new_session()
+    finally:
+        app._turn_running = False
+
+    assert app._foreground_choice is not None
+    assert list(app._primary_transcript.entries) == rows
+    assert workbench.active_session() is draft
+    assert app._flash is not None and "Wait for the current turn to finish" in app._flash[0]
 
 
 def test_workbench_run_command_rejects_known_wrong_mode_with_transcript_error(
