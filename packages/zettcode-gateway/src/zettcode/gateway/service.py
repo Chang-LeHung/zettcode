@@ -1851,6 +1851,9 @@ class Gateway:
         """Return the directory a daemon may work in, or refuse: it exists, and lies within a configured root."""
         if not text.strip():
             raise GatewayError(400, "invalid", "A daemon needs a workspace")
+        # A NUL is not a path on any platform, but newer CPython on Windows lets it through resolve().
+        if "\x00" in text:
+            raise GatewayError(400, "invalid", "That directory cannot be resolved")
         if not self.roots:
             raise GatewayError(403, "forbidden", "The gateway was started with no directories agents may work in")
         try:
