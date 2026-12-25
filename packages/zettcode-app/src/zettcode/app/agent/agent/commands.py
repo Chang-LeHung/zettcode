@@ -182,7 +182,8 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
         return (
             f"Self-compaction is **{state}** ({source}).\n\n"
             "When on, the model gets a `compact_context` tool and can summarize its own earlier conversation "
-            "when it judges the detail is no longer needed. The current turn is always kept. "
+            "when it judges the detail is no longer needed. The current turn is kept when an earlier turn can be "
+            "summarized; one oversized turn with tool calls keeps its newest messages. "
             "`/compact` and the automatic threshold work either way.\n\n"
             "`/self-compact on|off` sets this session; `default` hands it back to the config; "
             "`global on|off` changes the default for every session that has not chosen."

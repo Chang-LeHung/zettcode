@@ -255,6 +255,7 @@ async def test_the_report_says_what_it_is_and_where_the_value_comes_from(tmp_pat
         assert "this session chose it" in chosen and "**on**" in chosen
         for message in (following, chosen):
             assert "summarize its own earlier conversation" in message, "the concept is explained"
+            assert "newest messages" in message, "a single oversized turn is split instead of promised whole"
             assert "`global on|off`" in message
     finally:
         await agent.runtime.aclose()
@@ -292,7 +293,8 @@ async def test_the_tool_says_what_self_compaction_is():
 
     description = ctx.tools["compact_context"].description
     assert "self-compaction" in description.lower() and "your own context" in description
-    assert "current user turn" in description, "the one thing it never touches is part of what the model reads"
+    assert "current user turn" in description, "the turn it keeps when an earlier one can be summarized"
+    assert "newest messages" in description, "a single oversized turn with tools is split, not promised whole"
 
 
 def test_the_status_line_says_when_it_is_on():
