@@ -1035,7 +1035,15 @@ impl RustCanvas {
                 self.clear_glyph_at(row_start, x);
             }
             let attached = self.wide_lead_covers(py, row_start, x);
-            self.cells[idx] = pack_cell(new_gid, style_id, attached);
+            let gid = if !attached && text_display_width(py, glyph) > 1 {
+                // With no wide leader to attach to the cell stays an ordinary one,
+                // which cannot hold a wide glyph: without its continuation cells the
+                // row would keep a torn half of it.
+                GLYPH_EMPTY
+            } else {
+                new_gid
+            };
+            self.cells[idx] = pack_cell(gid, style_id, attached);
             return;
         }
         let old = self.cells[idx];
