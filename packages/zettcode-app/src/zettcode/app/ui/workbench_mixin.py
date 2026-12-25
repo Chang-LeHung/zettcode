@@ -893,12 +893,17 @@ class WorkbenchMixin(ShellState):
         self._resize_save_pending = False
 
     def _flush_resize_save(self) -> None:
-        """Write the widths of the last resize step now, cancelling the pending write."""
+        """Write the widths of the last resize step now, cancelling the pending write.
+
+        A pending save always names the widths the workbench already holds, and a later dual-split step
+        leaves those stored preferences untouched, so entering a dual split must not drop it: the last
+        valid width is still written.
+        """
         pending, self._resize_save_pending = self._resize_save_pending, False
         timer, self._resize_save_timer = self._resize_save_timer, None
         if timer is not None:
             timer.cancel()
-        if not pending or self._dual_split_widths is not None or self._workbench is None:
+        if not pending or self._workbench is None:
             return
         self._save_workbench()
 
