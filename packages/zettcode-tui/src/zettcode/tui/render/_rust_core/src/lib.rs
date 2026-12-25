@@ -709,6 +709,7 @@ impl RustCanvas {
         self.set_char_with_width(x, y, c, replaced, width, style_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_internal(
         &mut self,
         py: Python<'_>,
@@ -893,7 +894,14 @@ impl RustCanvas {
     }
 
     #[pyo3(signature = (x, y, source_x=0, source_y=0, width=None))]
-    fn blit_row_self(&mut self, x: isize, y: isize, source_x: isize, source_y: isize, width: Option<isize>) {
+    fn blit_row_self(
+        &mut self,
+        x: isize,
+        y: isize,
+        source_x: isize,
+        source_y: isize,
+        width: Option<isize>,
+    ) {
         let dst_width = self.width;
         let dst_height = self.height;
         if y < 0 || (y as usize) >= dst_height {
@@ -908,6 +916,7 @@ impl RustCanvas {
         self.blit_span(&src_row, x, y as usize, source_x, width);
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (x, y, width, height, style_id, character=" "))]
     fn fill(
         &mut self,
@@ -1062,7 +1071,15 @@ impl RustCanvas {
                 let tab = tab_size.max(1) as isize;
                 let rem = col.rem_euclid(tab);
                 let spaces = ((tab - rem) as usize).min(limit_u.saturating_sub(used));
-                self.fill_internal(py, x + (used as isize), y, spaces as isize, 1, style_id, " ");
+                self.fill_internal(
+                    py,
+                    x + (used as isize),
+                    y,
+                    spaces as isize,
+                    1,
+                    style_id,
+                    " ",
+                );
                 used += spaces;
                 continue;
             }
