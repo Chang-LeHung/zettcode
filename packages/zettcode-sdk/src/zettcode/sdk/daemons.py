@@ -37,6 +37,7 @@ __all__ = [
     "PERMISSIONS",
     "UsageReaders",
     "daemon_history_page",
+    "daemon_history_stamp",
     "daemon_log",
     "default_effort",
     "delete_daemon",
@@ -542,6 +543,23 @@ async def daemon_history_page(
             raise SessionNotFoundError(f"Cannot read local external history: {error}") from error
 
     return await asyncio.to_thread(read)
+
+
+def daemon_history_stamp(workspace: str | Path, session_id: str, harness: str) -> tuple[int, int] | None:
+    """Return the size and modification time of a daemon's local external journal, or ``None`` when it has none.
+
+    The journal is resolved the same way :func:`daemon_history_page` reads it, without opening it, creating a
+    folder or needing the daemon record to exist. ``harness`` names the conversation that owns the journal.
+    """
+    del harness  # The journal path is the daemon's session, whichever harness wrote it.
+    try:
+        from zettcode.daemon.external import history_for
+        from zettcode.daemon.state import Registry
+
+        seen = history_for(Registry(), str(workspace), session_id).path.stat()
+    except (ValueError, OSError, RuntimeError):
+        return None
+    return (seen.st_mtime_ns, seen.st_size)
 
 
 def daemon_log(session_id: str, *, lines: int = 200) -> str:

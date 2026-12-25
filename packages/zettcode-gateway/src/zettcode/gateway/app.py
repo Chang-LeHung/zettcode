@@ -479,6 +479,10 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
     async def config(_: Request) -> Any:
         return (await gateway.config()) | {"vendor_providers": vendor_bots.providers()}
 
+    async def harness_models(request: Request) -> Any:
+        workspace = gateway.workspace(request.query_params.get("workspace", ""))
+        return await gateway.harness_models(request.path_params["id"], workspace)
+
     async def add_model(request: Request) -> Any:
         return await gateway.add_model(await body(request))
 
@@ -744,6 +748,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         Route("/api/groups/{name}/leave", api(leave_group), methods=["POST"]),
         Route("/api/bots/vendor", api(list_vendor_bots)),
         Route("/api/bots/vendor/models/{provider}", api(list_vendor_models, write_only=True)),
+        Route("/api/harnesses/{id}/models", api(harness_models, write_only=True)),
         Route("/api/bots/vendor", api(create_vendor_bot), methods=["POST"]),
         Route("/api/bots/vendor/{id}/restart", api(restart_vendor_bot), methods=["POST"]),
         Route("/api/bots/vendor/{id}/stop", api(stop_vendor_bot), methods=["POST"]),

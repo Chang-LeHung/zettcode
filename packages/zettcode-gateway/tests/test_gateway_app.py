@@ -436,6 +436,76 @@ def test_the_folder_picker_and_the_configuration_answer(parts):
     assert config["allow_full"] is False and config["models"][0]["default"] is True
 
 
+def test_the_configuration_answer_lists_the_external_harnesses(parts):
+    client, _, _ = parts
+    signed_in(client)
+
+    config = client.get("/api/config").json()
+
+    assert [entry["id"] for entry in config["harnesses"]] == ["codex", "claude-code", "agy"]
+    assert config["harnesses"][0]["permissions"] == ["read-only", "workspace-write"]
+    assert config["harnesses"][0]["default_permission"] == "workspace-write"
+    assert config["harnesses"][1]["collaboration_modes"] == ["default"]
+    assert config["permissions"] == ["deny", "ask", "safe", "full"]
+
+
+def test_a_harness_model_list_is_write_only_and_needs_a_workspace(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    backend = FakeBackend()
+    backend.harness_model_answers["codex"] = ([("gpt-5", "GPT-5")], True)
+    settings = Settings(token=TOKEN, read_token="l00k-only", roots=(work,), directory=tmp_path / "gw", allow_full=True)
+    with TestClient(create_app(settings, backend, static=page(tmp_path)), base_url="http://testserver") as client:
+        url = "/api/harnesses/codex/models"
+        params = {"workspace": str(work)}
+        reader = client.get(url, params=params, headers={"authorization": "Bearer l00k-only"})
+        allowed = client.get(url, params=params, headers={"authorization": f"Bearer {TOKEN}"})
+        unknown = client.get("/api/harnesses/nope/models", params=params, headers={"authorization": f"Bearer {TOKEN}"})
+        outside = client.get(url, params={"workspace": "/"}, headers={"authorization": f"Bearer {TOKEN}"})
+        missing = client.get(url, headers={"authorization": f"Bearer {TOKEN}"})
+        absent = client.get(
+            url, params={"workspace": str(work / "missing")}, headers={"authorization": f"Bearer {TOKEN}"}
+        )
+
+    assert reader.status_code == 403 and reader.json()["error"]["code"] == "read_only"
+    assert allowed.status_code == 200
+    assert allowed.json() == {"models": [{"id": "gpt-5", "label": "GPT-5"}], "fallback": True}
+    assert backend.harness_models_asked == [("codex", work.resolve())]
+    assert unknown.status_code == 404
+    assert outside.status_code == 403
+    assert missing.status_code == 400
+    assert absent.status_code == 400
+
+
+def test_a_harness_bot_is_started_as_an_owned_daemon_bot_through_the_daemons_route(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    backend = FakeBackend()
+    settings = Settings(token=TOKEN, roots=(work,), directory=tmp_path / "gw", allow_full=True)
+    with TestClient(create_app(settings, backend, static=page(tmp_path)), base_url="http://testserver") as client:
+        signed_in(client)
+        made = client.post(
+            "/api/daemons",
+            json={
+                "workspace": str(work),
+                "name": "codex",
+                "harness": "codex",
+                "model": "gpt-5",
+                "collaboration_mode": "plan",
+            },
+        )
+        refused = client.post("/api/daemons", json={"workspace": str(work), "name": "x", "harness": "nonesuch"})
+
+    assert made.status_code == 200, made.text
+    thread = made.json()["thread"]
+    session_id = thread["id"]
+    assert thread["kind"] == "daemon" and thread["harness"] == "codex" and thread["name"] == "codex"
+    assert "provider" not in thread
+    assert backend.spawned[-1]["harness"] == "codex" and backend.spawned[-1]["collaboration_mode"] == "plan"
+    assert Roles(settings.directory).is_native(session_id), "a harness bot is owned as a native role id"
+    assert refused.status_code == 400
+
+
 def test_a_thread_profile_sets_a_name_and_picture(parts):
     client, _, _ = parts
     signed_in(client)

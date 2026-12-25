@@ -25,7 +25,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 from zettcode.broker.protocol import spell_group
 from zettcode.sdk.errors import (
@@ -51,6 +51,7 @@ from zettcode.sdk.types import (
     is_direct_notice,
 )
 from zettcode.version import __version__
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .agents import BOT_ID, AgentError, AgentManager
 from .backend import Backend
@@ -97,6 +98,21 @@ ITEM_LIMIT = 400
 #: Shell levels for native gateway bots. Vendor bots use their own launch policies.
 NATIVE_SHELL_LEVELS = ("deny", "ask", "safe", "full")
 
+#: The native harness id; every other non-empty harness names an installed external adapter.
+NATIVE_HARNESS = HARNESS_ZETTCODE
+
+#: The collaboration modes an external harness daemon may be started in.
+COLLABORATION_MODES = ("default", "plan")
+
+#: Seconds a harness's model list may take before the page is told it took too long.
+MODEL_CATALOG_TIMEOUT = 15.0
+
+#: What a restart says when a daemon was stopped before its conversation had anything to continue.
+NOTHING_TO_RESUME = (
+    "It was stopped before it had a conversation, so there is nothing to continue. Delete it and start a new one "
+    "from New bot"
+)
+
 #: The longest a daemon's label may be.
 NAME_LIMIT = 40
 
@@ -132,6 +148,13 @@ def _group_name(raw: object) -> str:
     broker's own function, so the two cannot drift apart.
     """
     return spell_group(raw)
+
+
+def _external_harness(value: object) -> str | None:
+    """Return the external harness id a daemon or peer names, or ``None`` for the native ZettCode harness."""
+    if isinstance(value, str) and value and value != NATIVE_HARNESS:
+        return value
+    return None
 
 
 def _totals_of(stats: SessionStatsInfo) -> dict[str, Any]:
@@ -591,6 +614,10 @@ class Gateway:
             kind = "external" if peer.kind == "external" else "session"
         else:
             kind = "external" if session_id.startswith("external:") else "session"
+        owner = (
+            daemon.harness if daemon is not None and daemon.harness else (peer.harness if peer is not None else None)
+        )
+        harness = None if vendor is not None else _external_harness(owner)
         profiled = self._profiles.read(session_id)
         title = (
             profiled.get("name")
@@ -633,6 +660,7 @@ class Gateway:
             "model": daemon.model if daemon is not None else None,
             "effort": daemon.effort if daemon is not None else None,
             "permission": daemon.permission if daemon is not None else None,
+            "harness": harness,
             "pid": daemon.pid if daemon is not None else 0,
             "started_at": daemon.started_at if daemon is not None else 0.0,
             "updated_at": updated,
@@ -759,8 +787,25 @@ class Gateway:
             "roots": [str(root) for root in self.roots],
             "allow_full": self.settings.allow_full,
             "permissions": list(NATIVE_SHELL_LEVELS),
+            "harnesses": self.backend.harnesses(),
             "models": [model_view(model, index) for index, model in enumerate(models)],
         }
+
+    async def harness_models(self, harness: str, workspace: Path) -> dict[str, object]:
+        """Return the models an installed external harness offers for a workspace, and whether they fell back."""
+        if not any(entry.get("id") == harness for entry in self.backend.harnesses()):
+            raise GatewayError(404, "not_found", f"No external harness is called {harness!r}")
+        try:
+            rows, fallback = await asyncio.wait_for(
+                self.backend.harness_models(harness, workspace), timeout=MODEL_CATALOG_TIMEOUT
+            )
+        except ValueError as error:
+            raise GatewayError(404, "not_found", str(error)) from None
+        except asyncio.TimeoutError:
+            raise GatewayError(504, "model_catalog", "The harness's model list took too long.") from None
+        except Exception:  # noqa: BLE001 - SDK errors can contain credentials or local configuration
+            raise GatewayError(502, "model_catalog", "Could not load the harness's model list.") from None
+        return {"models": [{"id": model_id, "label": label} for model_id, label in rows], "fallback": fallback}
 
     async def add_model(self, data: Mapping[str, Any]) -> dict[str, Any]:
         """Write a new model into the configuration file and return the list."""
@@ -1119,6 +1164,9 @@ class Gateway:
         """Start a daemon, checking role storage after validation and saving ownership before publishing the role."""
         if on_started is not None and form.get("resume") is not None:
             raise GatewayError(400, "invalid", "New bots start a new session; use Restart for an existing bot")
+        harness = self._requested_harness(form)
+        if harness is not None:
+            return await self._spawn_harness(form, harness, before_start=before_start, on_started=on_started)
         workspace = self.workspace(str(form.get("workspace") or ""))
         permission = str(form.get("permission") or "safe")
         if permission not in NATIVE_SHELL_LEVELS:
@@ -1140,15 +1188,134 @@ class Gateway:
             raise GatewayError(400, "invalid", "A bot needs a name")
         if before_start is not None:
             before_start()
+        info = await self._start_daemon(
+            workspace,
+            model=model,
+            effort=effort,
+            resume=resume,
+            name=name,
+            permission=permission,
+            system_prompt=role,
+            harness=None,
+            collaboration_mode=None,
+        )
+        return await self._spawned(form, info, on_started)
+
+    @staticmethod
+    def _requested_harness(form: Mapping[str, Any]) -> str | None:
+        """Return the external harness the form asks for, or ``None`` when it asks for the native one."""
+        raw = form.get("harness")
+        if raw is None or raw == "":
+            return None
+        if not isinstance(raw, str) or "\x00" in raw:
+            raise GatewayError(400, "invalid", "harness must be text")
+        return _external_harness(raw)
+
+    async def _spawn_harness(
+        self,
+        form: Mapping[str, Any],
+        harness: str,
+        *,
+        before_start: Callable[[], None] | None,
+        on_started: Callable[[str], None] | None,
+    ) -> dict[str, Any]:
+        """Start a daemon backed by an installed external harness, with that harness's own permission vocabulary."""
+        entry = next((item for item in self.backend.harnesses() if item.get("id") == harness), None)
+        if entry is None:
+            raise GatewayError(400, "invalid", f"No external harness is called {harness!r}")
+        if not self.settings.allow_full:
+            raise GatewayError(
+                403,
+                "forbidden",
+                "This gateway disables external harness bots with --no-full: their permission modes do not "
+                "provide the same sandbox guarantees as a ZettCode daemon. Use a ZettCode bot instead.",
+            )
+        workspace = self.workspace(str(form.get("workspace") or ""))
+        title = str(entry.get("title") or harness)
+        raw_allowed = entry.get("permissions")
+        allowed = [str(item) for item in raw_allowed] if isinstance(raw_allowed, (list, tuple)) else []
+        if not allowed:
+            raise GatewayError(400, "invalid", f"{title} daemons are not supported on this machine")
+        raw_permission = form.get("permission")
+        if raw_permission is None or (isinstance(raw_permission, str) and not raw_permission.strip()):
+            permission = str(entry.get("default_permission") or "")
+        else:
+            permission = str(raw_permission).strip()
+        if permission not in allowed:
+            raise GatewayError(400, "invalid", f"{title} permission must be {' or '.join(allowed)}")
+        raw_model = form.get("model")
+        if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
+            model = None
+        elif isinstance(raw_model, str):
+            model = raw_model.strip()
+        else:
+            raise GatewayError(400, "invalid", "model must be text")
+        raw_effort = form.get("effort")
+        if raw_effort is None or (isinstance(raw_effort, str) and not raw_effort.strip()):
+            effort = None
+        elif isinstance(raw_effort, str):
+            effort = raw_effort.strip()
+        else:
+            raise GatewayError(400, "invalid", "effort must be text")
+        raw_mode = form.get("collaboration_mode")
+        collaboration_mode: Literal["default", "plan"] | None
+        if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+            collaboration_mode = None
+        elif raw_mode == "default":
+            collaboration_mode = "default"
+        elif raw_mode == "plan":
+            collaboration_mode = "plan"
+        else:
+            raise GatewayError(400, "invalid", "collaboration_mode must be default or plan")
+        resume = form.get("resume") or None
+        if resume is not None and not (isinstance(resume, str) and SESSION_ID.match(resume)):
+            raise GatewayError(400, "invalid", "A session to resume is named by its id")
+        raw_role = form.get("system_prompt")
+        if raw_role is not None and not isinstance(raw_role, str):
+            raise GatewayError(400, "invalid", "A system prompt is text")
+        role = (raw_role or "").strip() or None
+        name = _label(form.get("name"))
+        if on_started is not None and name is None:
+            raise GatewayError(400, "invalid", "A bot needs a name")
+        if before_start is not None:
+            before_start()
+        info = await self._start_daemon(
+            workspace,
+            model=model,
+            effort=effort,
+            resume=resume,
+            name=name,
+            permission=permission,
+            system_prompt=role,
+            harness=harness,
+            collaboration_mode=collaboration_mode,
+        )
+        return await self._spawned(form, info, on_started)
+
+    async def _start_daemon(
+        self,
+        workspace: Path,
+        *,
+        model: str | None,
+        effort: str | None,
+        resume: str | None,
+        name: str | None,
+        permission: str,
+        system_prompt: str | None,
+        harness: str | None,
+        collaboration_mode: Literal["default", "plan"] | None,
+    ) -> DaemonInfo:
         try:
-            info = await self.backend.spawn(
+            return await self.backend.spawn(
                 workspace,
                 model=model,
                 effort=effort,
                 resume=resume,
                 name=name,
                 permission=permission,
-                system_prompt=role,
+                system_prompt=system_prompt,
+                harness=harness,
+                collaboration_mode=collaboration_mode,
             )
         except DaemonStartError as error:
             raise GatewayError(502, "start_failed", str(error)) from error
@@ -1156,6 +1323,11 @@ class Gateway:
             raise GatewayError(409, "locked", str(error)) from error
         except ConfigurationError as error:
             raise GatewayError(400, "invalid", str(error)) from error
+
+    async def _spawned(
+        self, form: Mapping[str, Any], info: DaemonInfo, on_started: Callable[[str], None] | None
+    ) -> dict[str, Any]:
+        """Record ownership, publish a daemon that started, and send its first message when the form carries one."""
         if on_started is not None:
             try:
                 on_started(info.session_id)
@@ -1249,17 +1421,15 @@ class Gateway:
             raise GatewayError(
                 409, "no_workspace", "This daemon never recorded its folder; start it again from New bot"
             )
+        harness = _external_harness(daemon.harness)
+        if harness is not None:
+            return await self._restart_harness(session_id, daemon, harness)
         try:
             await self.backend.history(session_id, daemon.workspace)
         except SessionNotFoundError:
             # A session is stored when its first message is, so a daemon that was stopped before anyone wrote to it has
             # nothing to continue. Starting one fresh would be a different session under the same name; say so instead.
-            raise GatewayError(
-                409,
-                "nothing_to_resume",
-                "It was stopped before it had a conversation, so there is nothing to continue. Delete it and start a "
-                "new one from New bot",
-            ) from None
+            raise GatewayError(409, "nothing_to_resume", NOTHING_TO_RESUME) from None
         except (ZettCodeError, OSError):
             pass  # an unreadable store is reported by the start itself, with what the daemon said
         form: dict[str, Any] = {
@@ -1288,6 +1458,34 @@ class Gateway:
         if note:
             answer["note"] = note
         return answer
+
+    async def _restart_harness(self, session_id: str, daemon: DaemonInfo, harness: str) -> dict[str, Any]:
+        """Restart a stopped external-harness daemon on the conversation its local journal holds."""
+        try:
+            page = await self.backend.external_history(session_id, daemon.workspace, harness, limit=1)
+        except SessionNotFoundError:
+            raise GatewayError(409, "nothing_to_resume", NOTHING_TO_RESUME) from None
+        except (ZettCodeError, OSError):
+            pass  # an unreadable journal is reported by the start itself, with what the daemon said
+        else:
+            if not page.events:
+                raise GatewayError(409, "nothing_to_resume", NOTHING_TO_RESUME)
+        form: dict[str, Any] = {
+            "workspace": daemon.workspace,
+            "harness": harness,
+            "permission": daemon.permission,
+            "name": daemon.name,
+            "resume": session_id,
+            # The role is the process's, so a restart on the session is the only place it can come back from.
+            "system_prompt": daemon.system_prompt,
+        }
+        if daemon.model:
+            form["model"] = daemon.model
+        if daemon.effort:
+            form["effort"] = daemon.effort
+        if daemon.collaboration_mode == "plan":
+            form["collaboration_mode"] = "plan"
+        return await self.spawn(form)
 
     async def delete(
         self, session_id: str, *, on_deleted: Callable[[str], None] | None = None

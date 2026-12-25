@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from unicodedata import category
 
+from zettcode.daemon import HARNESS_AGY
 from zettcode.harness import (
     HARNESS_ID_MAX,
     ApprovalCapability,
@@ -285,3 +287,66 @@ def external_harness_title(value: object) -> str:
         return ""
     backend = external_backends().get(value)
     return backend.title if backend else value
+
+
+def daemon_supported(capabilities: Capabilities, *, platform: str = os.name) -> bool:
+    """Return whether this platform can host a daemon of a harness with these capabilities."""
+    return not (
+        (capabilities.daemon_posix_only and platform != "posix") or (capabilities.daemon_read_only and platform == "nt")
+    )
+
+
+def _permission_modes(harness: str, capabilities: Capabilities) -> tuple[str, ...]:
+    """Return the daemon permissions this adapter accepts, in a stable order."""
+    read_only = capabilities.daemon_read_only
+    supports_auto = capabilities.operator_approval and capabilities.interrupt_timeout is not None
+    if harness == HARNESS_AGY:
+        return ("auto",) if supports_auto and not read_only else ()
+    modes: list[str] = ["read-only"] if read_only else ["deny"]
+    if not read_only and supports_auto:
+        modes.append("auto")
+    if capabilities.daemon_workspace_write:
+        modes.append("workspace-write")
+    return tuple(modes)
+
+
+def daemon_permissions(
+    harness: str, capabilities: Capabilities | None = None, *, platform: str = os.name
+) -> tuple[str, ...]:
+    """Return the daemon permissions an external harness accepts on this platform, in a stable order.
+
+    ``capabilities`` defaults to the installed descriptor of ``harness``. A harness that is not installed, or
+    that this platform cannot host a daemon for (a POSIX-only or read-only adapter on Windows), accepts none.
+    """
+    if capabilities is None:
+        installed = external_backends().get(harness)
+        if installed is None:
+            return ()
+        capabilities = installed.descriptor.capabilities
+    if not daemon_supported(capabilities, platform=platform):
+        return ()
+    return _permission_modes(harness, capabilities)
+
+
+def daemon_default_permission(
+    harness: str, capabilities: Capabilities | None = None, *, platform: str = os.name
+) -> str | None:
+    """Return the permission a new daemon of this harness starts with, or ``None`` when none can run here.
+
+    Mirrors the daemon layer's default for a new daemon: Codex starts in ``workspace-write`` where POSIX can
+    enforce it, an adapter with operator approval starts in ``auto``, and one with no ``auto`` mode starts in the
+    first mode it accepts.
+    """
+    if capabilities is None:
+        installed = external_backends().get(harness)
+        if installed is None:
+            return None
+        capabilities = installed.descriptor.capabilities
+    modes = daemon_permissions(harness, capabilities, platform=platform)
+    if not modes:
+        return None
+    if harness == "codex" and platform == "posix" and "workspace-write" in modes:
+        return "workspace-write"
+    if "auto" in modes:
+        return "auto"
+    return modes[0]

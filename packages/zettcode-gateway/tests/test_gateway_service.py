@@ -18,6 +18,7 @@ from zettcode.gateway.chat import REPLY_REQUEST, strip_reply_request
 from zettcode.gateway.service import Gateway, GatewayError
 from zettcode.gateway.settings import Settings
 from zettcode.sdk.errors import DaemonStartError, SendError, SessionLockedError
+from zettcode.sdk.external_history import HistoryEvent, HistoryPage
 from zettcode.sdk.types import IncomingMessage, Message, Relay, SendLimits, ToolCallInfo
 
 PEER = "01peerpeerpeer"
@@ -432,6 +433,8 @@ async def test_a_daemon_is_started_with_what_the_form_chose_and_listed_at_once(t
             "name": "Review er",
             "permission": "deny",
             "system_prompt": "You review changes.",
+            "harness": None,
+            "collaboration_mode": None,
         }
     ]
     assert answer["thread"]["kind"] == "daemon" and answer["thread"]["name"] == "Review er"
@@ -564,6 +567,8 @@ async def test_a_stopped_daemon_is_started_again_in_one_call_as_it_was_on_its_ow
             "name": "reviewer",
             "permission": "safe",
             "system_prompt": "You review changes. You do not edit files.",
+            "harness": None,
+            "collaboration_mode": None,
         }
     ]
     assert answer["thread"]["id"] == DAEMON and answer["thread"]["status"] != "dead" and "note" not in answer
@@ -665,6 +670,358 @@ async def test_a_restart_of_a_daemon_whose_model_was_removed_uses_the_default_an
 
     assert backend.spawned[0]["model"] is None and backend.spawned[0]["effort"] is None
     assert "retired" in answer["note"]
+
+
+# -- external harness bots ---------------------------------------------------------------------------------------
+async def test_a_harness_bot_is_started_with_its_harness_mode_and_vendor_model(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    answer = await gateway.spawn(
+        {
+            "workspace": work,
+            "harness": "codex",
+            "model": "gpt-5-codex",
+            "effort": "high",
+            "name": "  Code   x ",
+            "permission": "read-only",
+            "collaboration_mode": "plan",
+            "system_prompt": "  Review changes.\n",
+        }
+    )
+
+    assert backend.spawned == [
+        {
+            "workspace": work,
+            "model": "gpt-5-codex",
+            "effort": "high",
+            "resume": None,
+            "name": "Code x",
+            "permission": "read-only",
+            "system_prompt": "Review changes.",
+            "harness": "codex",
+            "collaboration_mode": "plan",
+        }
+    ]
+    assert answer["thread"]["kind"] == "daemon"
+    assert answer["thread"]["harness"] == "codex"
+    assert answer["thread"]["model"] == "gpt-5-codex"
+    assert "provider" not in answer["thread"]
+
+
+@pytest.mark.parametrize(
+    ("harness", "permission"), [("codex", "workspace-write"), ("claude-code", "auto"), ("agy", "auto")]
+)
+async def test_a_harness_bot_defaults_to_its_harnesses_permission(tmp_path, harness, permission):
+    gateway, backend = await make(tmp_path, allow_full=True)
+
+    await gateway.spawn({"workspace": str(tmp_path / "work"), "harness": harness, "permission": "  "})
+
+    assert backend.spawned[-1]["harness"] == harness
+    assert backend.spawned[-1]["permission"] == permission
+    assert backend.spawned[-1]["model"] is None and backend.spawned[-1]["effort"] is None
+    assert backend.spawned[-1]["collaboration_mode"] is None
+
+
+async def test_an_unknown_or_mistyped_harness_is_refused(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    with pytest.raises(GatewayError) as unknown:
+        await gateway.spawn({"workspace": work, "harness": "nonesuch"})
+    assert (unknown.value.status, unknown.value.code) == (400, "invalid")
+    assert "nonesuch" in str(unknown.value)
+    for raw in (" codex ", 5, False):
+        with pytest.raises(GatewayError) as refused:
+            await gateway.spawn({"workspace": work, "harness": raw})
+        assert (refused.value.status, refused.value.code) == (400, "invalid"), raw
+    assert backend.spawned == []
+
+
+async def test_a_harness_permission_outside_its_modes_is_refused(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    with pytest.raises(GatewayError) as claude:
+        await gateway.spawn({"workspace": work, "harness": "claude-code", "permission": "safe"})
+    assert (claude.value.status, claude.value.code) == (400, "invalid")
+    assert "Claude Code permission must be deny or auto" in str(claude.value)
+    with pytest.raises(GatewayError) as agy:
+        await gateway.spawn({"workspace": work, "harness": "agy", "permission": "deny"})
+    assert "AGY permission must be auto" in str(agy.value)
+    with pytest.raises(GatewayError) as codex:
+        await gateway.spawn({"workspace": work, "harness": "codex", "permission": "auto"})
+    assert "Codex permission must be read-only or workspace-write" in str(codex.value)
+    assert backend.spawned == []
+
+
+async def test_a_harness_collaboration_mode_is_default_or_plan(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    with pytest.raises(GatewayError) as refused:
+        await gateway.spawn({"workspace": work, "harness": "codex", "collaboration_mode": "chat"})
+    assert (refused.value.status, refused.value.code) == (400, "invalid")
+    await gateway.spawn({"workspace": work, "harness": "codex", "collaboration_mode": "  "})
+    assert backend.spawned[-1]["collaboration_mode"] is None
+
+
+async def test_no_full_refuses_an_external_harness_bot(tmp_path):
+    gateway, backend = await make(tmp_path)
+
+    with pytest.raises(GatewayError) as refused:
+        await gateway.spawn({"workspace": str(tmp_path / "work"), "harness": "codex"})
+
+    assert (refused.value.status, refused.value.code) == (403, "forbidden")
+    assert "--no-full" in str(refused.value)
+    assert backend.spawned == []
+
+
+async def test_the_native_harness_name_keeps_the_native_form(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+
+    await gateway.spawn({"workspace": work, "harness": "zettcode"})
+    assert backend.spawned[-1]["harness"] is None and backend.spawned[-1]["permission"] == "safe"
+    with pytest.raises(GatewayError) as refused:
+        await gateway.spawn({"workspace": work, "harness": "zettcode", "permission": "auto"})
+    assert (refused.value.status, refused.value.code) == (400, "invalid")
+    with pytest.raises(GatewayError) as full:
+        await gateway.spawn({"workspace": work, "harness": "zettcode", "permission": "full"})
+    assert (full.value.status, full.value.code) == (403, "forbidden")
+
+
+async def test_a_harness_thread_exposes_its_harness_and_a_native_one_does_not(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon("01harness00", work, name="codex", harness="codex")
+    backend.add_daemon(DAEMON, work, name="native")
+    backend.add_peer(PEER, "claude", harness="claude-code")
+    backend.add_peer("01plain", "plain", harness="zettcode")
+    await gateway.refresh()
+
+    by_id = {view["id"]: view for view in gateway.threads()}
+
+    assert by_id["01harness00"]["kind"] == "daemon" and by_id["01harness00"]["harness"] == "codex"
+    assert "provider" not in by_id["01harness00"] and not by_id["01harness00"]["agent"]
+    assert by_id[PEER]["harness"] == "claude-code"
+    assert by_id[DAEMON]["harness"] is None
+    assert by_id["01plain"]["harness"] is None
+
+
+async def test_a_stopped_harness_bot_restarts_with_its_harness_permission_and_vendor_model(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+    backend.add_daemon(
+        DAEMON,
+        work,
+        name="codex-bot",
+        status="dead",
+        online=False,
+        model_name="gpt-5-codex",
+        permission="read-only",
+        harness="codex",
+        system_prompt="You review changes.",
+        effort="high",
+        collaboration_mode="plan",
+    )
+    backend.external_pages[DAEMON] = HistoryPage((HistoryEvent(1, "user", {"text": "hi"}),), None)
+    await gateway.refresh()
+
+    answer = await gateway.restart(DAEMON)
+
+    assert backend.external_asked == [(DAEMON, work, "codex", None, 1)]
+    assert backend.spawned == [
+        {
+            "workspace": work,
+            "model": "gpt-5-codex",
+            "effort": "high",
+            "resume": DAEMON,
+            "name": "codex-bot",
+            "permission": "read-only",
+            "system_prompt": "You review changes.",
+            "harness": "codex",
+            "collaboration_mode": "plan",
+        }
+    ]
+    assert answer["thread"]["harness"] == "codex" and "note" not in answer
+
+
+async def test_a_restart_of_a_harness_bot_keeps_a_model_the_native_config_does_not_have(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+    backend.add_daemon(
+        DAEMON,
+        work,
+        name="claude-bot",
+        status="dead",
+        online=False,
+        model_name="claude-sonnet-4-5",
+        permission="auto",
+        harness="claude-code",
+        effort="high",
+    )
+    backend.external_pages[DAEMON] = HistoryPage((HistoryEvent(1, "assistant", {"text": "hi"}),), None)
+    await gateway.refresh()
+
+    answer = await gateway.restart(DAEMON)
+
+    assert backend.spawned[0]["harness"] == "claude-code"
+    assert backend.spawned[0]["model"] == "claude-sonnet-4-5"
+    assert backend.spawned[0]["effort"] == "high"
+    assert backend.spawned[0]["collaboration_mode"] is None, "a default mode is left to the daemon's own record"
+    assert "note" not in answer
+
+
+async def test_a_restart_of_a_harness_bot_without_a_saved_permission_uses_the_harnesses_default(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+    info = backend.add_daemon(DAEMON, work, name="codex", status="dead", online=False, harness="codex")
+    backend.daemon_list[DAEMON] = dataclasses.replace(info, permission=None)
+    backend.external_pages[DAEMON] = HistoryPage((HistoryEvent(1, "user", {"text": "hi"}),), None)
+    await gateway.refresh()
+
+    await gateway.restart(DAEMON)
+
+    assert backend.spawned[0]["permission"] == "workspace-write"
+
+
+async def test_a_restart_of_a_harness_bot_with_no_local_history_says_there_is_nothing_to_resume(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+    backend.add_daemon(
+        "01nojournal", work, name="codex", status="dead", online=False, harness="codex", permission="read-only"
+    )
+    backend.add_daemon(
+        "01emptyjp", work, name="empty", status="dead", online=False, harness="codex", permission="read-only"
+    )
+    backend.external_pages["01emptyjp"] = HistoryPage((), None)
+    await gateway.refresh()
+
+    for session_id in ("01nojournal", "01emptyjp"):
+        with pytest.raises(GatewayError) as refused:
+            await gateway.restart(session_id)
+        assert (refused.value.status, refused.value.code) == (409, "nothing_to_resume"), session_id
+    assert backend.spawned == []
+    assert backend.external_asked == [
+        ("01nojournal", work, "codex", None, 1),
+        ("01emptyjp", work, "codex", None, 1),
+    ]
+
+
+async def test_a_restart_whose_harness_journal_cannot_be_read_lets_the_start_report_it(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", status="dead", online=False, harness="codex", permission="read-only")
+    await gateway.refresh()
+
+    async def unreadable(*args: object, **kwargs: object) -> HistoryPage:
+        raise OSError("disk is gone")
+
+    backend.external_history = unreadable  # type: ignore[method-assign]
+    answer = await gateway.restart(DAEMON)
+
+    assert answer["thread"]["id"] == DAEMON and len(backend.spawned) == 1
+
+
+async def test_a_native_harness_record_restarts_through_the_native_path(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="native", status="dead", online=False, harness="zettcode")
+    backend.histories[DAEMON] = []
+    await gateway.refresh()
+
+    answer = await gateway.restart(DAEMON)
+
+    assert backend.external_asked == []
+    assert backend.spawned[0]["harness"] is None and backend.spawned[0]["permission"] == "safe"
+    assert answer["thread"]["harness"] is None
+
+
+async def test_the_form_is_told_the_installed_external_harnesses(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+
+    config = await gateway.config()
+    entries = {entry["id"]: entry for entry in config["harnesses"]}
+
+    assert list(entries) == ["codex", "claude-code", "agy"]
+    assert entries["codex"] == {
+        "id": "codex",
+        "title": "Codex",
+        "permissions": ["read-only", "workspace-write"],
+        "default_permission": "workspace-write",
+        "models": [],
+        "collaboration_modes": ["default", "plan"],
+    }
+    assert entries["claude-code"]["permissions"] == ["deny", "auto"]
+    assert entries["claude-code"]["default_permission"] == "auto"
+    assert entries["claude-code"]["models"] == [{"id": "sonnet", "label": "Claude Sonnet (fallback alias)"}]
+    assert entries["claude-code"]["collaboration_modes"] == ["default"]
+    assert entries["agy"]["permissions"] == ["auto"] and entries["agy"]["default_permission"] == "auto"
+    assert config["permissions"] == ["deny", "ask", "safe", "full"], "the native levels stay for the native form"
+
+
+async def test_harness_models_returns_its_choices_and_fallback_without_native_validation(tmp_path, monkeypatch):
+    gateway, backend = await make(tmp_path)
+    work = tmp_path / "work"
+    backend.harness_model_answers["codex"] = ([("gpt-5", "GPT-5"), ("gpt-5-mini", "GPT-5 mini")], False)
+
+    answer = await gateway.harness_models("codex", work)
+
+    assert answer == {
+        "models": [{"id": "gpt-5", "label": "GPT-5"}, {"id": "gpt-5-mini", "label": "GPT-5 mini"}],
+        "fallback": False,
+    }
+    assert backend.harness_models_asked == [("codex", work)]
+    with pytest.raises(GatewayError) as unknown:
+        await gateway.harness_models("nonesuch", work)
+    assert (unknown.value.status, unknown.value.code) == (404, "not_found")
+
+    monkeypatch.setattr(service_module, "MODEL_CATALOG_TIMEOUT", 0.01)
+
+    async def slow(harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
+        await asyncio.sleep(1)
+        return [], False
+
+    backend.harness_models = slow  # type: ignore[method-assign]
+    with pytest.raises(GatewayError) as late:
+        await gateway.harness_models("codex", work)
+    assert (late.value.status, late.value.code) == (504, "model_catalog")
+
+    async def broken(harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
+        raise RuntimeError("vendor secret")
+
+    backend.harness_models = broken  # type: ignore[method-assign]
+    with pytest.raises(GatewayError) as failed:
+        await gateway.harness_models("codex", work)
+    assert (failed.value.status, failed.value.code) == (502, "model_catalog")
+    assert "secret" not in str(failed.value)
+
+
+async def test_a_direct_harness_daemon_gets_the_text_as_typed_and_no_reply_request(tmp_path):
+    gateway, backend = await make(tmp_path)
+    backend.add_daemon(DAEMON, str(tmp_path / "work"), name="codex", harness="codex", direct=True)
+    await gateway.refresh()
+
+    await gateway.send(DAEMON, "check the tests")
+
+    assert backend.sent == [(DAEMON, "check the tests")]
+    assert backend.direct_sent == [True]
+
+
+async def test_an_online_harness_daemon_can_join_and_be_invited_to_a_group(tmp_path):
+    gateway, backend = await make(tmp_path)
+    backend.add_daemon(DAEMON, str(tmp_path / "work"), name="codex", harness="codex")
+    backend.graph_data["groups"] = [{"name": "review", "created": 1.0, "members": [], "last": None}]
+    await gateway.refresh()
+
+    invited = await gateway.invite_group("review", DAEMON)
+    created = await gateway.create_group("team", [DAEMON])
+
+    assert invited == {"group": "review", "member": DAEMON}
+    assert created == {"group": "team", "members": [GATEWAY_ID, DAEMON]}
+    assert backend.invited == [("review", DAEMON)]
+    assert backend.created_groups == [("team", [GATEWAY_ID, DAEMON])]
 
 
 async def test_a_daemon_is_stopped_by_its_id_and_stays_listed_until_it_is_deleted(tmp_path):

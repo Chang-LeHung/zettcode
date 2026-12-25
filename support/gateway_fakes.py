@@ -8,16 +8,18 @@ it work for a moment, run a tool or two and answer -- which is what makes the pa
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import itertools
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from zettcode.gateway.backend import Backend
 from zettcode.gateway.chat import strip_reply_request
 from zettcode.sdk.errors import ConfigurationError, SendError, SessionNotFoundError
+from zettcode.sdk.external_history import HistoryPage
 from zettcode.sdk.types import (
     DaemonInfo,
     Delivered,
@@ -34,6 +36,34 @@ from zettcode.sdk.types import (
 )
 
 GATEWAY_ID = "01gateway-0000-0000-0000-000000000000"
+
+#: What an installed harness catalog looks like without installing adapters: the three known harnesses.
+HARNESS_CATALOG: list[dict[str, object]] = [
+    {
+        "id": "codex",
+        "title": "Codex",
+        "permissions": ["read-only", "workspace-write"],
+        "default_permission": "workspace-write",
+        "models": [],
+        "collaboration_modes": ["default", "plan"],
+    },
+    {
+        "id": "claude-code",
+        "title": "Claude Code",
+        "permissions": ["deny", "auto"],
+        "default_permission": "auto",
+        "models": [{"id": "sonnet", "label": "Claude Sonnet (fallback alias)"}],
+        "collaboration_modes": ["default"],
+    },
+    {
+        "id": "agy",
+        "title": "AGY",
+        "permissions": ["auto"],
+        "default_permission": "auto",
+        "models": [],
+        "collaboration_modes": ["default"],
+    },
+]
 
 
 def model(name: str, *efforts: str, window: int = 200_000, multimodal: bool = False) -> ModelInfo:
@@ -55,6 +85,18 @@ class FakeBackend(Backend):
         self._limits = SendLimits()
         self.model_list = [model("fast", "low", "high"), model("deep", "low", "medium", "high", multimodal=True)]
         self.model_edits: list[tuple[Any, ...]] = []
+        #: The installed external harnesses the page is offered, and what each one's model discovery answers.
+        self.harness_list: list[dict[str, object]] = copy.deepcopy(HARNESS_CATALOG)
+        self.harness_model_answers: dict[str, tuple[list[tuple[str, str]], bool]] = {
+            "codex": ([], False),
+            "claude-code": ([("sonnet", "Claude Sonnet (fallback alias)")], True),
+            "agy": ([], True),
+        }
+        self.harness_models_asked: list[tuple[str, Path]] = []
+        #: The local journal pages and stamps of harness daemons, keyed by session id.
+        self.external_pages: dict[str, HistoryPage] = {}
+        self.external_stamps: dict[str, tuple[int, int]] = {}
+        self.external_asked: list[tuple[str, str, str, int | None, int]] = []
         self.daemon_list: dict[str, DaemonInfo] = {}
         #: What each session has spent, as the ledger would say, and the folders the last lookup was asked about.
         self.totals: dict[str, Any] = {}
@@ -239,17 +281,15 @@ class FakeBackend(Backend):
         kind: str = "zettcode",
         status: str = "idle",
         direct: bool = False,
+        harness: str | None = None,
     ) -> Peer:
-        peer = Peer(session_id, handle, title, workspace, status, kind, direct)
+        peer = Peer(session_id, handle, title, workspace, status, kind, direct, harness=harness or "zettcode")
         self.peer_list[session_id] = peer
         self.changed()
         return peer
 
     def set_status(self, session_id: str, status: str) -> None:
-        peer = self.peer_list[session_id]
-        self.peer_list[session_id] = Peer(
-            peer.session_id, peer.handle, peer.title, peer.workspace, status, peer.kind, peer.direct
-        )
+        self.peer_list[session_id] = dataclasses.replace(self.peer_list[session_id], status=status)
         self.changed()
 
     def add_daemon(
@@ -266,6 +306,9 @@ class FakeBackend(Backend):
         title: str | None = None,
         direct: bool = False,
         system_prompt: str | None = None,
+        harness: str | None = None,
+        effort: str | None = None,
+        collaboration_mode: Literal["default", "plan"] = "default",
     ) -> DaemonInfo:
         info = DaemonInfo(
             session_id=session_id,
@@ -274,16 +317,27 @@ class FakeBackend(Backend):
             name=name,
             title=title,
             model=model_name,
-            effort=None,
+            effort=effort,
             permission=permission,
             system_prompt=system_prompt,
             pid=4000 + next(self._numbers),
             started_at=started_at if started_at is not None else time.time(),
+            harness=harness,
+            collaboration_mode=collaboration_mode,
         )
         self.daemon_list[session_id] = info
         if online and status != "dead":
             handle = (name or title or session_id[:8]).lower().replace(" ", "-")
-            self.peer_list[session_id] = Peer(session_id, handle, title or "", workspace, "idle", "zettcode", direct)
+            self.peer_list[session_id] = Peer(
+                session_id,
+                handle,
+                title or "",
+                workspace,
+                "idle",
+                "zettcode",
+                direct,
+                harness=harness or "zettcode",
+            )
         self.changed()
         return info
 
@@ -386,6 +440,28 @@ class FakeBackend(Backend):
     def daemons(self) -> list[DaemonInfo]:
         return sorted(self.daemon_list.values(), key=lambda item: -item.started_at)
 
+    def harnesses(self) -> list[dict[str, object]]:
+        return [dict(entry) for entry in self.harness_list]
+
+    async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
+        self.harness_models_asked.append((harness, workspace))
+        if harness not in self.harness_model_answers:
+            raise ValueError(f"no external harness called {harness!r}")
+        models, fallback = self.harness_model_answers[harness]
+        return list(models), fallback
+
+    async def external_history(
+        self, session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
+    ) -> HistoryPage:
+        self.external_asked.append((session_id, workspace, harness, before, limit))
+        page = self.external_pages.get(session_id)
+        if page is None:
+            raise SessionNotFoundError(f"No local external history for {session_id}")
+        return page
+
+    def external_stamp(self, session_id: str, workspace: str, harness: str) -> tuple[int, int] | None:
+        return self.external_stamps.get(session_id)
+
     def session_totals(self, wanted: dict[str, list[str]], unplaced: Sequence[str] = ()) -> dict[str, Any]:
         self.totals_asked = wanted
         self.unplaced_asked = list(unplaced)
@@ -402,6 +478,8 @@ class FakeBackend(Backend):
         name: str | None,
         permission: str,
         system_prompt: str | None = None,
+        harness: str | None = None,
+        collaboration_mode: Literal["default", "plan"] | None = None,
     ) -> DaemonInfo:
         if self.fail_spawn is not None:
             raise self.fail_spawn
@@ -414,6 +492,8 @@ class FakeBackend(Backend):
                 "name": name,
                 "permission": permission,
                 "system_prompt": system_prompt,
+                "harness": harness,
+                "collaboration_mode": collaboration_mode,
             }
         )
         session_id = resume or f"01spawned-{next(self._numbers):04d}-0000-0000-000000000000"
@@ -424,6 +504,9 @@ class FakeBackend(Backend):
             model_name=model or self.model_list[0].name,
             permission=permission,
             system_prompt=system_prompt,
+            harness=harness,
+            effort=effort,
+            collaboration_mode=collaboration_mode or "default",
         )
         return info
 

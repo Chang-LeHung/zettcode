@@ -22,7 +22,13 @@ import time
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Literal, NoReturn
 
-from zettcode.sdk.harnesses import external_backends, external_harness_title, harness_ids
+from zettcode.sdk.harnesses import (
+    daemon_permissions,
+    daemon_supported,
+    external_backends,
+    external_harness_title,
+    harness_ids,
+)
 from zettcode.wire import HARNESS_ZETTCODE
 
 from . import CHILD_STATE_ENV, COLLABORATION_MODES, HARNESS_AGY, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
@@ -1265,16 +1271,7 @@ def _resume_harness(harness: str | None, resume: str | None, saved: State | None
 
 def _external_modes(harness: str, capabilities: Capabilities) -> tuple[str, ...]:
     """Return the daemon permissions this external adapter accepts, in a stable order."""
-    read_only = capabilities.daemon_read_only
-    supports_auto = capabilities.operator_approval and capabilities.interrupt_timeout is not None
-    if harness == HARNESS_AGY:
-        return ("auto",) if supports_auto and not read_only else ()
-    modes: list[str] = ["read-only"] if read_only else ["deny"]
-    if not read_only and supports_auto:
-        modes.append("auto")
-    if capabilities.daemon_workspace_write:
-        modes.append("workspace-write")
-    return tuple(modes)
+    return daemon_permissions(harness, capabilities)
 
 
 def _default_permission(
@@ -1332,7 +1329,10 @@ def _check_external_modes(
     permission: str,
     collaboration_mode: Literal["default", "plan"],
 ) -> None:
-    read_only = capabilities.daemon_read_only
+    if not daemon_supported(capabilities):
+        raise SpawnFailed(
+            f"{title} daemons are not supported on Windows: the daemon cannot guarantee App Server cleanup"
+        )
     if harness == HARNESS_AGY:
         if not _external_modes(harness, capabilities):
             raise SpawnFailed(f"{title} adapter does not support daemon Auto with operator approval")
@@ -1346,10 +1346,6 @@ def _check_external_modes(
         raise SpawnFailed("--collaboration-mode must be default or plan")
     if collaboration_mode == "plan" and not (capabilities.daemon_plan and capabilities.user_questions):
         raise SpawnFailed(f"{title} daemons do not support --collaboration-mode plan")
-    if (capabilities.daemon_posix_only and os.name != "posix") or (read_only and os.name == "nt"):
-        raise SpawnFailed(
-            f"{title} daemons are not supported on Windows: the daemon cannot guarantee App Server cleanup"
-        )
 
 
 def _resolve_parent_session_id(session_id: str | None) -> str | None:
