@@ -19,7 +19,7 @@ from typing import Any, Literal
 from zettcode.gateway.backend import Backend
 from zettcode.gateway.chat import strip_reply_request
 from zettcode.sdk.errors import ConfigurationError, SendError, SessionNotFoundError
-from zettcode.sdk.external_history import HistoryPage
+from zettcode.sdk.external_history import HistoryEvent, HistoryPage
 from zettcode.sdk.types import (
     DaemonInfo,
     Delivered,
@@ -99,6 +99,8 @@ class FakeBackend(Backend):
         self.external_pages: dict[str, HistoryPage] = {}
         self.external_stamps: dict[str, tuple[int, int]] = {}
         self.external_asked: list[tuple[str, str, str, int | None, int]] = []
+        #: The pages the ``older`` cursors of journals made by ``set_external_history`` reach.
+        self.external_cursors: dict[str, dict[int, HistoryPage]] = {}
         self.daemon_list: dict[str, DaemonInfo] = {}
         #: What each session has spent, as the ledger would say, and the folders the last lookup was asked about.
         self.totals: dict[str, Any] = {}
@@ -459,10 +461,44 @@ class FakeBackend(Backend):
         self, session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
     ) -> HistoryPage:
         self.external_asked.append((session_id, workspace, harness, before, limit))
+        if before is not None:
+            return self.external_cursors.get(session_id, {}).get(before, HistoryPage((), None))
         page = self.external_pages.get(session_id)
         if page is None:
             raise SessionNotFoundError(f"No local external history for {session_id}")
         return page
+
+    def set_external_history(
+        self,
+        session_id: str,
+        events: Sequence[HistoryEvent],
+        *,
+        page_size: int = 200,
+        stamp: tuple[int, int] | None = None,
+    ) -> None:
+        """Give a harness daemon a journal of these events, cut into pages the way the SDK reads one back.
+
+        Each event is counted as 100 bytes, so a page's ``older`` is the byte offset of its oldest event and asking
+        for ``before=older`` reaches the preceding page. The stamp moves with every call unless one is given, so a
+        refresh sees that the journal changed and an unchanged journal is not read again.
+        """
+        if page_size < 1:
+            raise ValueError("page_size must be at least 1")
+        unit = 100
+        pages: list[HistoryPage] = []
+        end = len(events)
+        while end > 0:
+            start = max(0, end - page_size)
+            pages.append(HistoryPage(tuple(events[start:end]), start * unit + 1 if start > 0 else None))
+            end = start
+        self.external_pages[session_id] = pages[0] if pages else HistoryPage((), None)
+        self.external_cursors[session_id] = {
+            page.older: pages[at + 1] for at, page in enumerate(pages[:-1]) if page.older is not None
+        }
+        if stamp is None:
+            version = next(self._numbers)
+            stamp = ((1_800_000_000 + version) * 1_000_000_000, version)
+        self.external_stamps[session_id] = stamp
 
     def external_stamp(self, session_id: str, workspace: str, harness: str) -> tuple[int, int] | None:
         return self.external_stamps.get(session_id)

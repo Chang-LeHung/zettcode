@@ -2,8 +2,9 @@
 
 The gateway shows a session the way a messenger shows a contact, so a conversation is not a transcript of model
 turns but a list of things said (by this gateway, by the session) and a few quiet marks for what the agent did in
-between. This module is that translation and nothing else: no I/O, and nothing about HTTP, so every rule here is a
-function of the messages it is given.
+between. A harness daemon's conversation is its local external history journal, read as the same kinds of items from
+its events (:func:`items_of_events`). This module is that translation and nothing else: no I/O, and nothing about
+HTTP, so every rule here is a function of the messages and events it is given.
 
 An item is a plain dict with a ``kind``:
 
@@ -20,8 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
+from zettcode.sdk.external_history import ASSISTANT, TOOL_CALL, TOOL_RESULT, USER, HistoryEvent
 from zettcode.sdk.types import Message, brief_of
 
 #: The line added after what the reader typed, asking the agent to answer with ``send_message``. A daemon answers a
@@ -82,6 +84,102 @@ def items_of(messages: Sequence[Message], gateway_id: str, *, handle: str = "") 
             for call in message.tool_calls:
                 items.append(_tool_item(call.id, call.name, call.arguments, results, ours))
     return items
+
+
+def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: str = "") -> list[dict[str, object]]:
+    """Return the chat items for a harness daemon's external history journal, oldest first.
+
+    A journal records what a turn visibly did: what was said, the tools it ran and how each ended. Its other events
+    are not things a chat draws -- thoughts, a plan, the old bare tool record and the end of a turn (a failure the
+    person is told about arrives as a note, and the turn's words are in its assistant events). A tool result belongs
+    with its call by id; a result whose call is not among ``events`` is dropped, and a repeated id pairs every call
+    with the last result recorded for it.
+
+    Args:
+        events: The journal's events, oldest first, as the SDK's external history reads them.
+        gateway_id: The id this gateway is registered under, which marks a message as its own.
+        handle: The name the others call this gateway by, which a daemon's journal records in place of the id.
+    """
+    results: dict[str, tuple[bool, str | None]] = {}
+    for event in events:
+        if event.kind != TOOL_RESULT:
+            continue
+        payload = _event_payload(event)
+        call_id = payload.get("call_id")
+        if isinstance(call_id, str) and call_id:
+            results[call_id] = _event_result(payload)
+    items: list[dict[str, object]] = []
+    for event in events:
+        payload = _event_payload(event)
+        if event.kind == USER:
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                items.append(_event_user_item(payload, text, gateway_id, handle))
+        elif event.kind == ASSISTANT:
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                items.append({"kind": "in", "text": text})
+        elif event.kind == TOOL_CALL:
+            item = _event_tool_item(payload, results)
+            if item is not None:
+                items.append(item)
+    return items
+
+
+def _event_payload(event: HistoryEvent) -> Mapping[str, object]:
+    """Return a journal event's payload, or an empty mapping when a damaged record carried something else."""
+    return event.payload if isinstance(event.payload, Mapping) else {}
+
+
+def _event_user_item(payload: Mapping[str, object], text: str, gateway_id: str, handle: str) -> dict[str, object]:
+    """Return what a journal's ``user`` event shows: ours when this gateway sent it, another sender otherwise."""
+    sender_id = payload.get("sender_id")
+    sender = payload.get("sender")
+    via = payload.get("via")
+    if isinstance(sender_id, str) and sender_id:
+        # An event that carries the stable id is believed over any handle: a sender may reuse another's handle.
+        ours = sender_id == gateway_id
+    else:
+        # A daemon's journal records only the sender's handle, so our name is the sole mark of what we sent.
+        ours = bool(handle) and isinstance(sender, str) and sender == handle
+    if ours:
+        return {"kind": "out", "text": text}
+    return {
+        "kind": "from",
+        "text": text,
+        "sender": sender if isinstance(sender, str) and sender else "?",
+        "via": via if isinstance(via, str) and via else "external",
+    }
+
+
+def _event_result(payload: Mapping[str, object]) -> tuple[bool, str | None]:
+    """Return how a journal's ``tool_result`` ended and its output, or ``None`` when it recorded no text."""
+    ok = not (bool(payload.get("error")) or bool(payload.get("cancelled")))
+    text = payload.get("text")
+    return ok, text if isinstance(text, str) else None
+
+
+def _event_tool_item(
+    payload: Mapping[str, object], results: dict[str, tuple[bool, str | None]]
+) -> dict[str, object] | None:
+    """Return a journal tool call as a tool row, with how it ended when its result is among the events read."""
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    arguments = payload.get("arguments")
+    item: dict[str, object] = {
+        "kind": "tool",
+        "name": name,
+        "brief": brief_of(arguments) if isinstance(arguments, Mapping) else "",
+    }
+    call_id = payload.get("call_id")
+    result = results.get(call_id) if isinstance(call_id, str) else None
+    if result is not None:
+        ok, output = result
+        item["ok"] = ok
+        if output is not None:
+            item["output"] = output if len(output) <= OUTPUT_LIMIT else output[:OUTPUT_LIMIT] + "\n..."
+    return item
 
 
 def picture_id(data: bytes) -> str:
