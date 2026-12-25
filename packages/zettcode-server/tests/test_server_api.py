@@ -24,6 +24,18 @@ async def serve(client: FakeClient, *, token: str | None = None) -> AsyncIterato
             yield http
 
 
+@asynccontextmanager
+async def serve_runner(
+    client: FakeClient, *, token: str | None = None
+) -> AsyncIterator[tuple[httpx.AsyncClient, object]]:
+    """Like :func:`serve`, also handing back the runner so slot state can be inspected."""
+    app = create_app(Settings(workspace=Path("/tmp/zettcode-server-test"), token=token), client_factory=lambda: client)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            yield http, app.state.runner
+
+
 async def test_health_says_which_session_and_workspace_it_serves_and_that_nothing_runs():
     async with serve(FakeClient()) as http:
         response = await http.get("/health")
@@ -263,6 +275,134 @@ async def test_before_anything_was_measured_the_context_report_is_null_and_not_a
         response = await http.get("/sessions/current/context")
 
     assert response.status_code == 200 and response.json() is None
+
+
+async def test_a_context_request_for_a_session_with_no_slot_uses_the_stored_fast_path_without_opening_it():
+    from zettcode.sdk.types import ContextReport, ContextShare
+
+    stored = ContextReport(
+        window=123_000,
+        used=456,
+        measured_by="tokenizer",
+        shares=(ContextShare("User messages", 456, 2),),
+        partial=True,
+        from_provider=False,
+    )
+    fast = FakeClient()
+    fast.session.report = ContextReport(window=9, used=1, measured_by="live", shares=())
+    calls: list[str] = []
+    opened: list[str] = []
+    original_open = fast.sessions.open
+
+    async def context_of(session_id: str):
+        calls.append(session_id)
+        return stored
+
+    async def open_session(session_id: str):
+        opened.append(session_id)
+        return await original_open(session_id)
+
+    fast.sessions.context_of = context_of  # type: ignore[attr-defined]
+    fast.sessions.open = open_session  # type: ignore[method-assign]
+    async with serve_runner(fast) as (http, runner):
+        response = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+        current = (await http.get("/sessions/current")).json()
+        slots = [slot.session_id for slot in runner.slots]
+
+    assert response.status_code == 200
+    assert calls == ["session-2"]
+    assert opened == [], "the stored fast path opens nothing"
+    assert current["id"] == "session-1", "the current conversation is untouched"
+    assert slots == ["session-1"], "no aside slot was created"
+
+    full = FakeClient()
+    full_original_open = full.sessions.open
+
+    async def full_open(session_id: str):
+        session = await full_original_open(session_id)
+        session.report = stored
+        return session
+
+    full.sessions.open = full_open  # type: ignore[method-assign]
+    async with serve(full) as http:
+        full_response = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+
+    assert full_response.status_code == 200
+    assert response.json() == full_response.json()
+
+
+async def test_a_context_request_for_a_session_with_a_slot_reports_its_live_request():
+    from zettcode.sdk.types import ContextReport, ContextShare
+
+    fake = FakeClient()
+    live = ContextReport(window=321, used=12, measured_by="live", shares=(ContextShare("Live", 12, 1),))
+
+    async def context_of(session_id: str):
+        raise AssertionError("a session with an open slot must report its live request, not the stored file")
+
+    fake.sessions.context_of = context_of  # type: ignore[attr-defined]
+    async with serve(fake) as http:
+        opened = await http.post("/sessions/session-2/open")
+        assert opened.status_code == 200
+        fake.session.report = live
+        response = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+
+    assert response.status_code == 200 and response.json()["window"] == 321
+    assert response.json()["used"] == 12 and response.json()["measured_by"] == "live"
+
+
+async def test_a_context_request_falls_back_to_the_full_open_when_the_stored_read_is_none_or_fails():
+    fake = FakeClient()
+    calls: list[str] = []
+
+    async def missing(session_id: str):
+        calls.append(session_id)
+        return None
+
+    fake.sessions.context_of = missing  # type: ignore[attr-defined]
+    async with serve(fake) as http:
+        absent = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+
+    assert calls == ["session-2"] and absent.status_code == 200
+    assert absent.json()["window"] == 200_000 and absent.json()["used"] == 1_000
+
+    broken_fake = FakeClient()
+
+    async def broken(session_id: str):
+        raise RuntimeError("the conversation could not be measured")
+
+    broken_fake.sessions.context_of = broken  # type: ignore[attr-defined]
+    async with serve(broken_fake) as http:
+        recovered = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+        unknown = await http.get("/sessions/current/context", params={"session_id": "nope"})
+
+    assert recovered.status_code == 200 and recovered.json()["used"] == 1_000
+    assert unknown.status_code == 404 and unknown.json()["error"] == "not_found"
+
+
+async def test_the_context_endpoint_requires_the_configured_token_before_using_the_fast_path():
+    from zettcode.sdk.types import ContextReport, ContextShare
+
+    fake = FakeClient()
+    calls: list[str] = []
+
+    async def context_of(session_id: str):
+        calls.append(session_id)
+        return ContextReport(window=99, used=7, measured_by="t", shares=(ContextShare("User", 7, 1),))
+
+    fake.sessions.context_of = context_of  # type: ignore[attr-defined]
+    async with serve(fake, token="s3cret") as http:
+        refused = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+        assert calls == [], "an unauthorized request must not reach the stored read"
+        accepted = await http.get(
+            "/sessions/current/context",
+            params={"session_id": "session-2"},
+            headers={"Authorization": "Bearer s3cret"},
+        )
+
+    assert refused.status_code == 401 and refused.json()["error"] == "unauthorized"
+    assert accepted.status_code == 200 and accepted.json()["window"] == 99
+    assert calls == ["session-2"]
 
 
 async def test_a_command_answers_with_a_document_beside_the_old_fields():

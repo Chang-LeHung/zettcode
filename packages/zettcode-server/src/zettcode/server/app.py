@@ -130,7 +130,6 @@ from .serialize import (
     bot_task_out,
     check_out,
     compaction_out,
-    context_out,
     current_session_out,
     global_ledger_out,
     harness_out,
@@ -649,9 +648,7 @@ def create_app(
     @protected.get("/sessions/current/context", response_model=ContextOut | None, tags=["sessions"])
     async def context_of_session(runner: RunnerDep, session_id: str | None = None) -> ContextOut | None:
         """Return how full the context window is, or ``null`` before a request has been measured."""
-        async with runner.session_slot(session_id) as slot:
-            report = await slot.client.session.context()
-            return None if report is None else context_out(report)
+        return await runner.context_of(session_id)
 
     @protected.get("/sessions/current/history", response_model=HistoryOut, tags=["sessions"])
     async def history_of_session(runner: RunnerDep, full: bool = False, session_id: str | None = None) -> HistoryOut:

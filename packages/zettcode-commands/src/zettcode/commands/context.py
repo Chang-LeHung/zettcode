@@ -46,10 +46,18 @@ class ContextPagePlugin(TuiPlugin):
                 return CommandResult(message=message)
             remote = getattr(host, "is_remote", False)
             service = None if remote else ctx.agent.context_report_service()
-            if service is None:
-                report = await host.client.session.context()
-            else:
+            report = None
+            if service is not None:
                 report = context_report_from(await service.report(host.agent.session_id))
+            if report is None and not remote:
+                context_of = getattr(getattr(host.client, "sessions", None), "context_of", None)
+                if callable(context_of):
+                    try:
+                        report = await context_of(host.agent.session_id)
+                    except Exception:  # noqa: BLE001 - an optional fast read falls back to the full report below
+                        report = None
+            if report is None:
+                report = await host.client.session.context()
             if report is None:
                 return CommandResult(
                     message="No request yet \u2014 send one (or resume a session), then `/context` shows the breakdown."

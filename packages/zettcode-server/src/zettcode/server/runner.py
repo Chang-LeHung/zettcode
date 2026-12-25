@@ -37,8 +37,8 @@ from zettcode.sdk.handlers import ApprovalHandler, approve_all, approve_commands
 from zettcode.sdk.types import Receipt
 from zettcode.session_mode import MODE_BOT, MODE_GENERAL, normalize_bot_id, normalize_session_mode
 
-from .schemas import ApprovalPolicy, CommandOut, PendingOut, PromptRequest, ResumeRequest, SteerIn
-from .serialize import event_payload, result_out
+from .schemas import ApprovalPolicy, CommandOut, ContextOut, PendingOut, PromptRequest, ResumeRequest, SteerIn
+from .serialize import context_out, event_payload, result_out
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
@@ -702,6 +702,33 @@ class Runner:
     def running_sessions(self) -> frozenset[str]:
         """Return the ids of the conversations something is running in, the current one included."""
         return frozenset(slot.session_id for slot in self.slots if slot.busy)
+
+    async def context_of(self, session_id: str | None = None) -> ContextOut | None:
+        """Return how full the context window is, or ``null`` before a request has been measured.
+
+        A conversation this process already holds a slot for reports its live request, so a running or current
+        session is never answered from a stored file that may lag behind it. One with no slot is measured through
+        the SDK's stored fast path, which opens nothing, takes no lock and leaves the current slot alone; when that
+        read is not certain, or the id names no stored conversation, the old slot path opens it and reports live.
+        """
+        if (
+            session_id is not None
+            and isinstance(session_id, str)
+            and session_id.strip()
+            and self._slot_for(session_id) is None
+            and (client := self.maybe_client) is not None
+        ):
+            context_of = getattr(getattr(client, "sessions", None), "context_of", None)
+            if callable(context_of):
+                try:
+                    stored = await context_of(session_id)
+                except Exception:  # noqa: BLE001 - any failure is answered by opening the slot below
+                    stored = None
+                if stored is not None:
+                    return context_out(stored)
+        async with self.session_slot(session_id) as slot:
+            report = await slot.client.session.context()
+            return None if report is None else context_out(report)
 
     # -- life -----------------------------------------------------------------
     async def start(self, *, model: str | None = None) -> None:

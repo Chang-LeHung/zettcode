@@ -317,12 +317,21 @@ class _ContextReportAdapter(ContextReportService):
         self._runtime = runtime
 
     async def report(self, session_id: str) -> ContextReport | None:
-        """Return the runtime's report for one session, or ``None`` before it is bound."""
+        """Return the live report, or a stored one when nothing has been assembled here.
+
+        What the runtime assembled for this session is the honest answer and is returned first, so a live
+        conversation never reports from a file that may lag behind it. When nothing is assembled — a session
+        this runtime has not restored — the stored fast path measures the file without opening or locking it;
+        anything uncertain returns ``None`` as before.
+        """
         if self._runtime is None:
             return None
-        from zettcode.engine.agent.context import report_of
+        from zettcode.engine.agent.context import report_of, stored_context_report_of
 
-        return await report_of(self._runtime, session_id)
+        report = await report_of(self._runtime, session_id)
+        if report is not None:
+            return report
+        return await stored_context_report_of(self._runtime, session_id)
 
 
 class _ContextPageAdapter(ContextPageService):

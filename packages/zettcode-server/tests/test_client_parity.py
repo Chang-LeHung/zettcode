@@ -103,6 +103,8 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "stream": "an alias of `prompt` in Python",
     },
     "Sessions": {
+        "context_of": "the server reads a stored session's context report in process without opening a slot; over HTTP "
+        "`GET /sessions/current/context` returns the same report, and no TypeScript method calls it yet",
         "history_of": "the web gateway reads sessions of other workspaces in process; the server has one workspace",
         "read_history": "the terminal Hub reads local history across workspaces and harnesses in process",
         "stamp": "the same: a stat of a stored session's file, for a front end that polls",

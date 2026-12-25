@@ -9,12 +9,11 @@ from typing import TYPE_CHECKING
 from zettcode.app.plugins.groups import require_tui
 from zettcode.engine.storage.layout import find_workspace
 from zettcode.engine.storage.ledger import GlobalLedgerReader, LedgerReader
-from zettcode.plugin_api import USAGE_LEDGER
 from zettcode.plugin_api.commands import CommandContext, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.presenters import labels
 from zettcode.sdk.translation import global_ledger_from, ledger_from
-from zettcode.sdk.types import GlobalUsage
+from zettcode.sdk.types import GlobalUsage, WorkspaceUsage
 
 from .usage_page import UsagePage
 
@@ -40,6 +39,19 @@ class UsageCommand(TuiPlugin):
         config = ctx.config
         tui = require_tui(ctx)
         fallback_global_reader: GlobalLedgerReader | None = None
+        #: One reader per workspace folder, kept across opens so its fold and index caches survive a second look.
+        local_readers: dict[Path, LedgerReader] = {}
+
+        def local_reader(folder: Path) -> LedgerReader:
+            """Return the reader kept for ``folder``, made on its first use."""
+            reader = local_readers.get(folder)
+            if reader is None:
+                reader = local_readers[folder] = LedgerReader.at(folder)
+            return reader
+
+        async def read_local(folder: Path) -> WorkspaceUsage:
+            """Read one workspace folder's ledger on the reader it already has, off the event loop."""
+            return ledger_from(await asyncio.to_thread(local_reader(folder).read))
 
         async def load_global() -> GlobalUsage:
             nonlocal fallback_global_reader
@@ -64,14 +76,15 @@ class UsageCommand(TuiPlugin):
                 active_workspace = host.client.workspace
                 local_folder = find_workspace(config.store, active_workspace)
                 if local_folder.is_dir():
-                    usage = ledger_from(await asyncio.to_thread(LedgerReader.at(local_folder).read))
+                    usage = await read_local(local_folder)
                 else:
                     usage = await host.client.usage_ledger()
             else:
                 service = ctx.agent.usage_ledger_service()
-                if service is None:
-                    raise LookupError(f"No plugin provides the {USAGE_LEDGER!r} service")
-                usage = ledger_from(await service.ledger())
+                if service is not None:
+                    usage = ledger_from(await service.ledger())
+                else:
+                    usage = await read_local(find_workspace(config.store, config.workspace))
                 active_workspace = config.workspace
 
             active_path = Path(active_workspace).expanduser().resolve()
