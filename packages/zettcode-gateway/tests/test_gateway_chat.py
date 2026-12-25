@@ -150,6 +150,7 @@ def test_journal_user_events_are_ours_by_id_or_handle_and_another_senders_are_fr
         journal(3, "user", text="by peer", sender="fix-parser", via="agent", group="review"),
         journal(4, "user", text="no sender", sender=None, via=None),
         journal(5, "user", text="same handle, other id", sender=HANDLE, via="user", sender_id="01someone"),
+        journal(6, "user", text=with_reply_request("asked for an answer", GATEWAY), sender=HANDLE, via="user"),
     ]
 
     assert items_of_events(events, GATEWAY, handle=HANDLE) == [
@@ -158,6 +159,7 @@ def test_journal_user_events_are_ours_by_id_or_handle_and_another_senders_are_fr
         {"kind": "from", "text": "by peer", "sender": "fix-parser", "via": "agent"},
         {"kind": "from", "text": "no sender", "sender": "?", "via": "external"},
         {"kind": "from", "text": "same handle, other id", "sender": HANDLE, "via": "user"},
+        {"kind": "out", "text": "asked for an answer"},
     ]
 
 
@@ -176,16 +178,64 @@ def test_a_journal_user_event_without_our_handle_is_never_taken_for_ours_and_emp
 def test_journal_assistant_text_is_what_the_agent_said_and_empty_or_damaged_payloads_are_skipped():
     events = [
         journal(1, "assistant", text="Reading it now."),
-        journal(1, "assistant", text="  \n "),
-        journal(1, "assistant"),
-        journal(1, "assistant", text=7),
-        journal(1, "assistant", text="Done."),
+        journal(2, "assistant", text="  \n "),
+        journal(2, "assistant"),
+        journal(2, "assistant", text=7),
+        journal(3, "assistant", text="Done."),
     ]
 
     assert items_of_events(events, GATEWAY) == [
         {"kind": "in", "text": "Reading it now."},
         {"kind": "in", "text": "Done."},
     ]
+
+
+def test_journal_assistant_deltas_of_one_turn_are_one_answer_and_a_later_turn_starts_another():
+    events = [
+        journal(1, "assistant", text="Hel"),
+        journal(1, "assistant", text="lo"),
+        journal(1, "assistant", text=" "),
+        journal(1, "assistant", text=""),
+        journal(1, "assistant", text="world."),
+        journal(1, "assistant", text=" Next."),
+        journal(1, "tool_call", call_id="c1", name="bash", arguments={"command": "ls"}),
+        journal(1, "tool_result", call_id="c1", text="a.py"),
+        journal(1, "assistant", text="Aft"),
+        journal(1, "assistant", text="er."),
+        journal(2, "assistant", text="Next turn."),
+    ]
+
+    assert items_of_events(events, GATEWAY) == [
+        {"kind": "in", "text": "Hello world. Next."},
+        {"kind": "tool", "name": "bash", "brief": "ls", "ok": True, "output": "a.py"},
+        {"kind": "in", "text": "After."},
+        {"kind": "in", "text": "Next turn."},
+    ]
+
+
+def test_a_journal_send_message_to_us_is_a_reply_and_another_target_is_a_tool():
+    events = [
+        journal(
+            1, "tool_call", call_id="c1", name="send_message", arguments={"to": GATEWAY, "message": "  all green  "}
+        ),
+        journal(1, "tool_result", call_id="c1", text="web-gateway: started"),
+        journal(1, "tool_call", call_id="c2", name="send_message", arguments={"to": HANDLE, "message": "by name"}),
+        journal(
+            1, "tool_call", call_id="c3", name="send_message", arguments={"to": "01other", "message": "not for us"}
+        ),
+        journal(1, "tool_result", call_id="c3", text="Delivered", error=True),
+        journal(1, "tool_call", call_id="c4", name="send_message", arguments={"to": GATEWAY, "message": 7}),
+    ]
+
+    items = items_of_events(events, GATEWAY, handle=HANDLE)
+
+    assert items == [
+        {"kind": "reply", "text": "all green"},
+        {"kind": "reply", "text": "by name"},
+        {"kind": "tool", "name": "send_message", "brief": "01other", "ok": False, "output": "Delivered"},
+        {"kind": "tool", "name": "send_message", "brief": GATEWAY},
+    ]
+    assert spoken(items) == 2, "a reply is something the agent said to us"
 
 
 def test_journal_tool_calls_are_paired_with_their_results_and_a_long_output_is_cut():

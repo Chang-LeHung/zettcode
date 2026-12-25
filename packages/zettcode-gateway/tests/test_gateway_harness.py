@@ -49,10 +49,24 @@ def a_harness_daemon(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     cache_reads: int | None = None,
+    cache_inputs: int | None = None,
+    cache_scope: str = "thread",
+    cache_from_start: bool = False,
+    cache_measured: int = 0,
+    cache_observed: int = 0,
 ) -> None:
     """Add a stopped harness daemon whose record carries the counters its adapter reported."""
     info = backend.add_daemon(session_id, work, name="codex", harness="codex", status="dead", online=False)
-    cache = None if cache_reads is None else SessionCache(read_tokens=cache_reads, input_tokens=input_tokens or 0)
+    cache = None
+    if cache_reads is not None:
+        cache = SessionCache(
+            read_tokens=cache_reads,
+            input_tokens=(input_tokens or 0) if cache_inputs is None else cache_inputs,
+            measured_calls=cache_measured,
+            observed_calls=cache_observed,
+            from_start=cache_from_start,
+            scope=cache_scope,
+        )
     backend.daemon_list[session_id] = dataclasses.replace(
         info, requests=requests, input_tokens=input_tokens, output_tokens=output_tokens, session_cache=cache
     )
@@ -68,8 +82,8 @@ async def test_a_harness_thread_reads_its_journal_for_preview_and_unread_over_ma
         said("first answer"),
         journal(1, "tool_call", call_id="c1", name="bash", arguments={"command": "pytest -q"}),
         journal(1, "tool_result", call_id="c1", text="3 passed"),
-        said("second answer"),
-        said("third answer"),
+        said("second answer", turn=2),
+        said("third answer", turn=3),
     ]
     backend.set_external_history(DAEMON, events, page_size=2, stamp=(1_700_000_123_456_789_000, 42))
     await gateway.refresh()
@@ -79,15 +93,15 @@ async def test_a_harness_thread_reads_its_journal_for_preview_and_unread_over_ma
     assert view["updated_at"] == pytest.approx(1_700_000_123.456789), "the journal's mtime, in seconds"
     assert backend.external_asked == [
         (DAEMON, work, "codex", None, 200),
-        (DAEMON, work, "codex", 401, 200),
-        (DAEMON, work, "codex", 201, 200),
+        (DAEMON, work, "codex", 400, 200),
+        (DAEMON, work, "codex", 200, 200),
     ], "learned from the newest page back to the journal's start"
 
     asked = list(backend.external_asked)
     await gateway.refresh()
     assert backend.external_asked == asked, "a journal that did not move is not read again"
 
-    backend.set_external_history(DAEMON, [*events, said("fourth answer")], page_size=2)
+    backend.set_external_history(DAEMON, [*events, said("fourth answer", turn=4)], page_size=2)
     await gateway.refresh()
     view = gateway.threads()[0]
     assert view["preview"] == "fourth answer" and view["unread"] == 1
@@ -113,7 +127,7 @@ async def test_a_long_harness_journal_returns_its_end_unless_all_of_it_is_asked_
     gateway, backend = await make(tmp_path)
     work = str(tmp_path / "work")
     backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
-    backend.set_external_history(DAEMON, [said(f"line {number}") for number in range(450)])
+    backend.set_external_history(DAEMON, [said(f"line {number}", turn=number + 1) for number in range(450)])
     await gateway.refresh()
 
     short = await gateway.thread(DAEMON)
@@ -127,30 +141,37 @@ async def test_a_long_harness_journal_returns_its_end_unless_all_of_it_is_asked_
     assert gateway.threads()[0]["preview"] == "line 449" and gateway.threads()[0]["unread"] == 0
 
 
-async def test_a_harness_journal_page_holding_more_than_the_item_limit_is_cut_and_says_so(tmp_path):
+async def test_a_harness_thread_reading_pages_past_the_item_limit_returns_the_newest_400_and_says_it_is_cut(tmp_path):
     gateway, backend = await make(tmp_path)
     work = str(tmp_path / "work")
     backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
-    backend.set_external_history(DAEMON, [said(f"line {number}") for number in range(450)], page_size=1000)
+    events = [journal(1, "tool_result", call_id="oldest", text="no call")]
+    for number in range(450):
+        events.append(said(f"line {number}", turn=number + 1))
+        if number % 3 == 2:
+            events.append(journal(number + 1, "tool_result", call_id=f"gone{number}", text="no call"))
+    backend.set_external_history(DAEMON, events, page_size=200)
     await gateway.refresh()
 
     short = await gateway.thread(DAEMON)
     everything = await gateway.thread(DAEMON, everything=True)
 
-    assert len(short["items"]) == 400 and short["total"] == 450 and short["truncated"]
+    assert len(short["items"]) == 400 and short["truncated"]
+    assert short["total"] == 450, "three pages held 450 items; the page returns its last 400"
     assert short["items"][0]["text"] == "line 50" and short["items"][-1]["text"] == "line 449"
     assert len(everything["items"]) == 450 and everything["total"] == 450 and not everything["truncated"]
+    assert everything["items"][0]["text"] == "line 0"
 
 
 async def test_unread_in_a_long_harness_journal_stays_counted_while_the_chat_shows_the_last_page(tmp_path):
     gateway, backend = await make(tmp_path)
     work = str(tmp_path / "work")
     backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
-    events = [said(f"line {number}") for number in range(450)]
+    events = [said(f"line {number}", turn=number + 1) for number in range(450)]
     backend.set_external_history(DAEMON, events)
     await gateway.refresh()
 
-    backend.set_external_history(DAEMON, [*events, said("new one"), said("new two")])
+    backend.set_external_history(DAEMON, [*events, said("new one", turn=451), said("new two", turn=452)])
     await gateway.refresh()
     assert gateway.threads()[0]["unread"] == 2
 
@@ -171,7 +192,7 @@ async def test_opening_a_working_harness_thread_whose_journal_was_never_learned_
     work = str(tmp_path / "work")
     backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
     backend.set_status(DAEMON, "working")
-    events = [said(f"line {number}") for number in range(450)]
+    events = [said(f"line {number}", turn=number + 1) for number in range(450)]
     backend.set_external_history(DAEMON, events)
     await gateway.refresh()
 
@@ -187,7 +208,7 @@ async def test_opening_a_working_harness_thread_whose_journal_was_never_learned_
     view = gateway.threads()[0]
     assert view["preview"] == "line 449" and view["unread"] == 0
 
-    backend.set_external_history(DAEMON, [*events, said("new one")])
+    backend.set_external_history(DAEMON, [*events, said("new one", turn=451)])
     await gateway.refresh()
     assert gateway.threads()[0]["unread"] == 1
     opened = await gateway.thread(DAEMON)
@@ -201,7 +222,7 @@ async def test_learning_a_huge_harness_journal_stops_at_the_bound_and_asking_for
     gateway, backend = await make(tmp_path)
     work = str(tmp_path / "work")
     backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
-    backend.set_external_history(DAEMON, [said(f"line {number}") for number in range(6)], page_size=2)
+    backend.set_external_history(DAEMON, [said(f"line {number}", turn=number + 1) for number in range(6)], page_size=2)
     await gateway.refresh()
 
     view = gateway.threads()[0]
@@ -212,6 +233,9 @@ async def test_learning_a_huge_harness_journal_stops_at_the_bound_and_asking_for
 
     assert [item["text"] for item in everything["items"]] == [f"line {number}" for number in range(6)]
     assert everything["total"] == 6 and not everything["truncated"]
+    assert everything["unread_from"] is None, "answers older than the learned window do not become unread"
+    await gateway.refresh()
+    assert gateway.threads()[0]["unread"] == 0
 
 
 async def test_a_harness_thread_with_an_empty_journal_shows_its_direct_turn_once_from_the_journal(tmp_path):
@@ -260,6 +284,121 @@ async def test_a_harness_journal_that_cannot_be_read_is_an_empty_conversation(tm
         view = gateway.threads()[0]
         assert (view["preview"], view["unread"]) == ("", 0), type(error).__name__
         assert (await gateway.thread(DAEMON))["items"] == []
+
+
+async def test_a_journal_that_could_not_be_read_does_not_make_its_answers_unread_once_it_can(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    readable = backend.external_history
+
+    async def broken(*args: object, **kwargs: object) -> HistoryPage:
+        raise OSError("the journal is busy")
+
+    backend.external_history = broken  # type: ignore[method-assign]
+    backend.set_external_history(DAEMON, [])
+    await gateway.refresh()
+
+    assert gateway.threads()[0]["unread"] == 0 and DAEMON not in gateway._seen, "no baseline from a journal nobody read"
+
+    backend.external_history = readable  # type: ignore[method-assign]
+    backend.set_external_history(DAEMON, [user("hi"), said("hello")])
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("hello", 0)
+
+
+@pytest.mark.parametrize("cursors", [(5, 5), (5, 9)])
+async def test_a_journal_cursor_that_does_not_move_back_stops_the_read(tmp_path, cursors):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    backend.set_external_history(DAEMON, [])
+    first, second = cursors
+    asked: list[int | None] = []
+
+    async def stuck(
+        session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
+    ) -> HistoryPage:
+        asked.append(before)
+        if len(asked) > 4:
+            raise AssertionError("the cursor did not stop the read")
+        if before is None:
+            return HistoryPage((HistoryEvent(2, "assistant", {"text": "newer"}),), first)
+        return HistoryPage((HistoryEvent(1, "assistant", {"text": "older"}),), second)
+
+    backend.external_history = stuck  # type: ignore[method-assign]
+    await gateway.refresh()
+    opened = await gateway.thread(DAEMON, everything=True)
+
+    assert asked == [None, first, None, first], "a refresh and an everything read each stop after one bad cursor"
+    assert opened["items"] == [{"kind": "in", "text": "older"}, {"kind": "in", "text": "newer"}]
+    assert opened["truncated"] is True
+
+
+async def test_a_long_harness_journal_keeps_its_preview_when_the_newest_events_say_nothing(tmp_path, monkeypatch):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    backend.set_external_history(DAEMON, [user("hi"), said("hello")])
+    await gateway.refresh()
+    assert gateway.threads()[0]["preview"] == "hello"
+
+    monkeypatch.setattr(service_module, "JOURNAL_LEARN_EVENTS", 2)
+    backend.set_external_history(
+        DAEMON,
+        [
+            user("hi"),
+            said("hello"),
+            journal(2, "tool_result", call_id="x", text="no call"),
+            journal(2, "tool_result", call_id="y", text="no call"),
+        ],
+        page_size=1,
+    )
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("hello", 0), "the newest events are tools; the last words stay shown"
+
+
+async def test_a_harness_thread_window_of_only_tools_keeps_the_last_words_as_preview(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    events = [user("hi"), said("hello")]
+    events += [
+        journal(2, "tool_call", call_id=f"c{number}", name="bash", arguments={"command": f"echo {number}"})
+        for number in range(401)
+    ]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    assert gateway.threads()[0]["preview"] == "hello"
+
+    opened = await gateway.thread(DAEMON)
+    everything = await gateway.thread(DAEMON, everything=True)
+
+    assert len(opened["items"]) == 400 and opened["items"][0]["kind"] == "tool" and opened["truncated"]
+    assert gateway.threads()[0]["preview"] == "hello", "a window of tools does not blank the last words"
+    assert everything["items"][1] == {"kind": "in", "text": "hello"} and not everything["truncated"]
+
+
+async def test_a_harness_answer_recorded_a_delta_at_a_time_is_one_chat_line_and_one_unread(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    events = [user("hi"), said("All "), said("green."), end(text="All green.")]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+
+    assert gateway.threads()[0]["preview"] == "All green."
+    await gateway.read(DAEMON)
+    backend.set_external_history(DAEMON, [*events, user("again", turn=2), said("Hel", turn=2), said("lo", turn=2)])
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("Hello", 1)
+    assert (await gateway.thread(DAEMON))["items"][-1] == {"kind": "in", "text": "Hello"}
 
 
 async def test_a_harness_thread_with_no_journal_falls_back_to_what_reached_the_gateway(tmp_path):
@@ -435,7 +574,7 @@ async def test_a_live_harness_turn_streams_and_the_journal_is_read_before_the_li
 
     backend.set_external_history(DAEMON, [user("run it"), said("Done."), end(text="Done.")])
     backend.stream(DAEMON, "end")
-    await asyncio.sleep(0.05)
+    await asyncio.gather(*tuple(gateway._finishing))
 
     shown = await gateway.thread(DAEMON)
     assert shown["live"] is None
@@ -515,6 +654,73 @@ async def test_a_harness_daemon_without_a_cache_snapshot_has_no_cache_rate_and_d
     assert (team["input_tokens"], team["cache_input_tokens"]) == (1800, 1000)
     assert team["cache_rate"] == pytest.approx(0.9), "the cached share is over the input that was measured"
     assert body["total"]["cache_rate"] == pytest.approx(0.9) and body["total"]["input_tokens"] == 1800
+
+
+async def test_a_harness_daemons_turn_cache_over_all_the_input_it_counts_is_measured_even_resumed(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    a_harness_daemon(
+        backend,
+        DAEMON,
+        work,
+        requests=None,
+        input_tokens=1000,
+        output_tokens=80,
+        cache_reads=400,
+        cache_scope="turn",
+        cache_from_start=False,
+        cache_measured=2,
+        cache_observed=2,
+    )
+    await gateway.refresh()
+
+    body = await gateway.usage()
+
+    codex = body["sessions"][0]
+    assert codex["requests"] == 0, "this adapter reports no call count yet"
+    assert (codex["cache_read_tokens"], codex["cache_rate"], codex["cache_input_tokens"]) == (400, 0.4, 1000)
+
+
+@pytest.mark.parametrize(("cache_reads", "cache_inputs"), [(300, 500), (900, 1100), (1200, 1000)])
+async def test_a_harness_cache_snapshot_that_does_not_cover_the_rows_input_claims_no_share(
+    tmp_path, cache_reads, cache_inputs
+):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    a_harness_daemon(
+        backend,
+        DAEMON,
+        work,
+        requests=2,
+        input_tokens=1000,
+        output_tokens=50,
+        cache_reads=cache_reads,
+        cache_inputs=cache_inputs,
+        cache_scope="turn",
+        cache_from_start=False,
+        cache_measured=1,
+        cache_observed=2,
+    )
+    native = "01native00"
+    backend.add_daemon(native, work, name="native")
+    backend.totals = {native: SessionStatsInfo(native, requests=1, input_tokens=1000, cache_read_tokens=250)}
+    backend.graph_data = {
+        "sessions": [],
+        "groups": [{"name": "team", "members": [DAEMON, native], "created": 1.0, "last": None}],
+        "edges": [],
+        "recent": [],
+    }
+    await gateway.refresh()
+
+    body = await gateway.usage()
+
+    codex = next(row for row in body["sessions"] if row["id"] == DAEMON)
+    assert (codex["input_tokens"], codex["cache_read_tokens"], codex["cache_rate"]) == (1000, 0, None)
+    assert codex["cache_input_tokens"] == 0, "a partial or mismatched snapshot is not divided by the row's input"
+    team = body["groups"][0]
+    assert (team["input_tokens"], team["cache_read_tokens"], team["cache_input_tokens"]) == (2000, 250, 1000)
+    assert team["cache_rate"] == pytest.approx(0.25)
+    assert body["total"]["cache_rate"] == pytest.approx(0.25)
 
 
 async def test_a_harness_daemon_that_reported_nothing_and_a_harness_peer_without_a_record_are_rows_of_zeros(tmp_path):

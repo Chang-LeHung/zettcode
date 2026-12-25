@@ -101,9 +101,9 @@ ITEM_LIMIT = 400
 JOURNAL_PAGE = 200
 
 #: The most journal events one refresh reads to learn a harness thread's preview and unread count. A harness journal
-#: is one file for its whole conversation, so a long one cannot be walked whole on every change: the count covers the
-#: newest events up to this bound (50 pages) and stops there. Opening the thread reads the events it shows, and
-#: ``everything=True`` reads all of them.
+#: is one file for its whole conversation, so a long one cannot be walked whole on every change: the count covers
+#: only the newest events up to this bound (50 pages) and never shrinks, so past the bound unread is a lower bound.
+#: Opening the thread reads the events it shows, and ``everything=True`` reads all of them.
 JOURNAL_LEARN_EVENTS = 10_000
 
 #: The most journal events a thread read walks back when it only needs the newest ``ITEM_LIMIT`` items.
@@ -208,21 +208,31 @@ def _external_stats(session_id: str, daemon: DaemonInfo | None) -> SessionStatsI
     """Return a harness daemon's usage from its own record, as the ledger reports a native session's.
 
     A harness daemon keeps no ZettCode ledger, so the counters its adapter reported into its record are what there
-    is to show. Nothing is invented: a counter the record never reported is zero, and the cache is stated as
-    measured (``cache_reported``) only when the record holds a cache snapshot, so no cache rate is claimed for a
-    session that never reported one.
+    is to show. Nothing is invented: a counter the record never reported is zero (a call count an adapter has not
+    reported yet included), and the cache is stated as measured (``cache_reported``) only when the record holds a
+    snapshot that covers the very input it counts -- the snapshot's input equals the record's input and its reads do
+    not exceed it. A partial snapshot, whose input is only the calls it measured, is left out instead: dividing its
+    reads by the row's larger input would claim a rate the snapshot never measured. A snapshot's ``from_start`` is
+    not tested by itself: a thread snapshot never sets it, and a turn snapshot whose input still equals the record's
+    counted every token the record counts.
     """
     if daemon is None:
         return SessionStatsInfo(session_id, cache_reported=False)
+    input_tokens = daemon.input_tokens if isinstance(daemon.input_tokens, int) else 0
     cache = daemon.session_cache
+    measured = False
+    cache_read = 0
+    if cache is not None and 0 <= cache.read_tokens <= cache.input_tokens and cache.input_tokens == input_tokens:
+        measured = True
+        cache_read = cache.read_tokens
     return SessionStatsInfo(
         session_id,
         requests=daemon.requests if isinstance(daemon.requests, int) else 0,
-        input_tokens=daemon.input_tokens if isinstance(daemon.input_tokens, int) else 0,
+        input_tokens=input_tokens,
         output_tokens=daemon.output_tokens if isinstance(daemon.output_tokens, int) else 0,
-        cache_read_tokens=cache.read_tokens if cache is not None else 0,
+        cache_read_tokens=cache_read,
         reasoning_tokens=0,
-        cache_reported=cache is not None,
+        cache_reported=measured,
     )
 
 
@@ -377,6 +387,9 @@ class Meta:
     spoken: int = 0
     updated: float = 0.0
     opened: bool = False
+    #: A harness thread: whether ``spoken`` counted the journal from its first event, not only the newest window
+    #: ``_learn`` reads of a journal longer than :data:`JOURNAL_LEARN_EVENTS`.
+    whole: bool = False
 
 
 EventFilter = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -641,9 +654,23 @@ class Gateway:
         if stamp is None or not wanted:
             return
         if harness is not None:
-            items = await self._learned_external(session_id, workspace, harness)
-            meta.preview = preview(items)
-            meta.spoken = spoken(items)
+            items, whole, found = await self._learned_external(session_id, workspace, harness)
+            meta.whole = whole
+            if not found:
+                # An unreadable journal reads as an empty conversation, and the baseline waits for a journal read
+                # so that one damaged record does not turn every older answer unread when the record is repaired.
+                meta.preview = ""
+                meta.spoken = 0
+                return
+            if whole:
+                meta.preview = preview(items)
+                meta.spoken = spoken(items)
+            else:
+                # The newest events are a window of a longer journal: its preview is the best there is and its
+                # count a lower bound, so a look at it never takes back what was already counted.
+                meta.preview = preview(items) or meta.preview
+                learned = spoken(items)
+                meta.spoken = max(meta.spoken, learned) if session_id in self._seen else learned
             self._baseline(session_id, meta.spoken)
             return
         try:
@@ -655,12 +682,16 @@ class Gateway:
         meta.spoken = spoken(items)
         self._baseline(session_id, meta.spoken)
 
-    async def _learned_external(self, session_id: str, workspace: str, harness: str) -> list[dict[str, object]]:
-        """Return the chat items of the newest journal events a refresh counts for a harness thread."""
-        events, _older, _found = await self._journal_events(
+    async def _learned_external(
+        self, session_id: str, workspace: str, harness: str
+    ) -> tuple[list[dict[str, object]], bool, bool]:
+        """Return the chat items of the newest journal events a refresh counts, whether they are the whole journal,
+        and whether the journal could be read."""
+        events, older, found = await self._journal_events(
             session_id, workspace, harness, limit_events=JOURNAL_LEARN_EVENTS
         )
-        return items_of_events(events, self.backend.gateway_id, handle=self.backend.handle)
+        items = items_of_events(events, self.backend.gateway_id, handle=self.backend.handle)
+        return items, found and not older, found
 
     async def _journal_events(
         self,
@@ -675,8 +706,8 @@ class Gateway:
 
         Returns the events, whether older pages remain unread, and whether the journal could be read at all (its
         newest page was read). A missing, damaged or unreadable journal is an empty conversation. Reading stops at
-        the journal's start, when ``enough`` says the caller has what it needs, or at ``limit_events`` events so that
-        one look cannot walk a journal without end.
+        the journal's start, when ``enough`` says the caller has what it needs, at ``limit_events`` events, or when
+        a page's cursor does not move back, so one look cannot walk a journal without end.
         """
         events: list[HistoryEvent] = []
         before: int | None = None
@@ -691,13 +722,16 @@ class Gateway:
                 older_remains = bool(events)
                 break
             found = True
+            older = page.older
             if not page.events:
+                # A page with no events holds nothing more to draw; a cursor beside it still says older events remain.
+                older_remains = bool(events) or older is not None
                 break
             events = [*page.events, *events]
-            older = page.older
             if older is None:
                 break
-            if older == before:
+            if type(older) is not int or older < 1 or (before is not None and older >= before):
+                # A cursor that does not move back would send a read around the journal without end.
                 older_remains = True
                 break
             if enough is not None and enough(events):
@@ -717,9 +751,10 @@ class Gateway:
         Without ``everything`` the newest pages are read until ``ITEM_LIMIT`` items have been found, and the answer is
         the last ``ITEM_LIMIT`` of them; ``everything`` reads every page. When no older page remains, the events read
         are the whole conversation, so its preview and its spoken count (what unread is measured against) come from
-        them. When older pages remain, only the preview is complete here: the spoken count is kept from the last full
-        count (``_learn`` reads up to ``JOURNAL_LEARN_EVENTS``), and a thread that has never been counted gets that
-        count now, so its baseline is not taken from a window of the journal.
+        them. When older pages remain, only the preview is complete here: the spoken count is kept from the last
+        learned count (``_learn`` reads up to ``JOURNAL_LEARN_EVENTS``), and a thread that has never been counted
+        gets that count now, so its baseline is not taken from a window of the journal. A whole read of a journal
+        whose learned count was only a window does not turn the answers older than that window unread.
         """
         gateway_id, handle = self.backend.gateway_id, self.backend.handle
 
@@ -740,20 +775,29 @@ class Gateway:
             # No readable journal: the gateway shows only what reached it, as for a sender with no conversation.
             return [], False, False
         items = items_of_events(events, gateway_id, handle=handle)
-        meta.preview = preview(items)
         if not older_remains:
-            meta.spoken = spoken(items)
-            self._baseline(session_id, meta.spoken)
+            meta.preview = preview(items)
+            full = spoken(items)
+            if session_id not in self._seen:
+                meta.spoken = full
+                meta.whole = True
+                self._baseline(session_id, full)
+            elif meta.whole:
+                # The count learned before was the whole journal too, so what it gained is what was said since.
+                meta.spoken = full
             return items, True, False
-        if session_id in self._seen:
-            # Older pages remain, so the page read is a window of the journal, never its whole count. It can hold
-            # more said things than the learned count only while that count is stale (the journal moved since the
-            # last refresh); keeping the larger one means opening a chat never shrinks the unread count, and the
-            # next refresh's ``_learn`` counts the journal again.
-            meta.spoken = max(meta.spoken, spoken(items))
-        else:
-            full = await self._learned_external(session_id, workspace, harness)
-            meta.preview, meta.spoken = preview(full), spoken(full)
+        meta.preview = preview(items) or meta.preview
+        if session_id not in self._seen:
+            # A thread that was never counted must not take its baseline from a window of the journal: count it the
+            # way a refresh does, and keep this page's window when that read cannot see the whole either.
+            learned, whole, readable = await self._learned_external(session_id, workspace, harness)
+            if readable:
+                meta.preview = preview(learned) or meta.preview
+                meta.spoken = spoken(learned)
+                meta.whole = whole
+            else:
+                meta.spoken = spoken(items)
+                meta.whole = False
             self._baseline(session_id, meta.spoken)
         return items, True, True
 
@@ -1877,7 +1921,7 @@ class Gateway:
         how many that is, because a member that is gone from the list cannot be looked up. The numbers are read back from
         the stored conversations, so they also cover what a session spent before it was last started. An external-harness
         daemon keeps no ZettCode ledger: the counters its record holds are its row, its part of a group and its part of
-        the total, once.
+        the total, once, and its cache share is stated only when its cache snapshot covers the input the record counts.
         """
         views = dict(self._views)
         wanted: dict[str, list[str]] = {}
@@ -1904,7 +1948,7 @@ class Gateway:
             }
         )
         found = await asyncio.to_thread(self.backend.session_totals, wanted, unplaced)
-        daemons = {item.session_id: item for item in await asyncio.to_thread(self.backend.daemons)}
+        daemons = {item.session_id: item for item in await asyncio.to_thread(self.backend.daemons)} if harnessed else {}
         # A harness daemon's record is its ledger. A session the ledger already measured is left as it is, so no
         # native daemon is counted twice; a harness thread with no record left on the machine has nothing to show.
         for session_id in harnessed:
