@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
+import math
 import os
 import re
 from collections import OrderedDict, deque
+from dataclasses import dataclass
+from pathlib import Path
 
 import google.genai as genai
 from google.genai import errors, types
@@ -14,8 +18,6 @@ from google.genai import errors, types
 from zettcode.broker.external import ExternalNotConnected, ExternalSession
 from zettcode.broker.models import Incoming, Receipt, SendError
 from zettcode.broker.protocol import MAX_TEXT
-from zettcode.code_agents import _logo, _timeout
-from zettcode.code_agents.sdk import Overrides
 from zettcode.gateway.agents import AgentError, BotProvider, BotSpec
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -35,8 +37,43 @@ _HISTORY_CHATS = 16
 _HISTORY_TURNS = 8
 _HISTORY_TEXT = 4096
 _MISSING_KEY = "Set GEMINI_API_KEY or GOOGLE_API_KEY in the gateway server's environment to use Gemini."
+_TIMEOUT = 900.0
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class Overrides:
+    """Bot-local Gemini settings; None leaves that option to the default."""
+
+    model: str | None = None
+    system_prompt: str | None = None
+
+    def __post_init__(self) -> None:
+        for key, value in (("model", self.model), ("system_prompt", self.system_prompt)):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{key} must be a non-empty string or None")
+
+
+def _timeout() -> float:
+    """Return how long one turn may run, read from the environment and checked before use."""
+    raw = os.environ.get("ZETTCODE_CODE_AGENTS_TIMEOUT", str(_TIMEOUT))
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"ZETTCODE_CODE_AGENTS_TIMEOUT must be a number of seconds, not {raw!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise RuntimeError("ZETTCODE_CODE_AGENTS_TIMEOUT must be a positive number of seconds")
+    return value
+
+
+def _logo(name: str) -> str:
+    """Return one of the package's brand marks as a data URL."""
+    path = Path(__file__).with_name("logos") / name
+    try:
+        return "data:image/svg+xml;base64," + base64.b64encode(path.read_bytes()).decode()
+    except OSError:
+        return ""
 
 
 def _api_key() -> str:
