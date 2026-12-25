@@ -66,16 +66,17 @@ ordinary external script that connects by itself stays `kind="external"` and kee
 
 ## Group membership
 
-The owner explicitly adds online, owned bots through group creation or invitation. Two kinds may be admitted:
+The owner explicitly adds owned bots through group creation or invitation. Two kinds may be admitted:
 
-- A plugin vendor provider must opt in with `BotProvider.gateway_groups` (Gemini does). It answers group messages from
-  its owning gateway only and does not start a turn from another bot's group message. A prompt it refuses is reported
-  to the sender as a rejected send, with nothing posted to the group; a turn that runs and fails answers with its
-  short error sentence in the chat that asked (the group for a group prompt).
-- An online external-harness daemon bot is a daemon thread, not a provider: it may join a group or be invited while it
-  is online and listed, and it receives group messages over the broker. It replies through its harness's own broker
-  tools (Codex exposes `list_sessions`, `list_groups` and `send_message`; Claude Code and AGY as their adapters allow),
-  never by the gateway rewriting a final answer. Group history and messages go through the broker as for any member.
+- A plugin vendor provider must opt in with `BotProvider.gateway_groups` (Gemini does), and the bot must be online to
+  be added. It answers group messages from its owning gateway only and does not start a turn from another bot's group
+  message. A prompt it refuses is reported to the sender as a rejected send, with nothing posted to the group; a turn
+  that runs and fails answers with its short error sentence in the chat that asked (the group for a group prompt).
+- An external-harness daemon bot is a daemon thread, not a provider: it may join a group or be invited while it is
+  listed, like any listed daemon, and it receives group messages over the broker. It replies through its harness's own
+  broker tools (Codex exposes `list_sessions`, `list_groups` and `send_message`; Claude Code and AGY as their adapters
+  allow), never by the gateway rewriting a final answer. Group history and messages go through the broker as for any
+  member.
 
 Legacy roster entries and other external agents still cannot be added through the gateway, even when they register
 as `zettcode` under a plugin. The legacy `create_agent` service refuses `group`. Broker memberships are by ID and
@@ -100,5 +101,6 @@ whether it fell back to static models. `--no-full` refuses both kinds of externa
 - A failed `connect` closes the partial session and reports the failure to the caller.
 - A `group` argument to `create_agent` is refused (see "Group membership").
 - A vendor bot's creation persists a fresh identity before connecting; a failed launch leaves a retryable offline
-  record (BOTP4). A harness daemon bot's own daemon record is the bot: a failed spawn rolls back ownership, and
-  deleting the bot removes the daemon record but leaves its local external journal on disk.
+  record (BOTP4). A harness daemon bot's own daemon record is the bot: a failed spawn leaves no ownership, and a
+  failed ownership save force-stops the new daemon; deleting the bot removes the daemon record but leaves its local
+  external journal on disk.

@@ -119,8 +119,8 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
   retries without taking a baseline, while a missing or foreign journal has no stamp at all and leaves the preview and
   count as they were. `chat.items_of_events`
   maps events to the same items as a stored conversation: `user` is `out` when the sender id is this gateway, or
-  the sender handle equals this gateway's own handle (a daemon journal records only the sender's handle), and
-  `from` otherwise (with `sender`/`via`, reply-request scaffolding stripped), consecutive
+  when the record carries no sender id (as a daemon journal does not) and the sender handle equals this gateway's own
+  handle, and `from` otherwise (with `sender`/`via`, reply-request scaffolding stripped), consecutive
   `assistant` events of one turn join into one `in`, a `send_message` whose `to` is this gateway is `reply`, a
   `tool_call` pairs with the last `tool_result` for its `call_id` (`ok` false on error/cancelled, bounded `output`),
   and other events, damaged payloads and results with no call are ignored. A `thread` read walks pages until 400 items
