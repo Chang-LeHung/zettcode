@@ -301,7 +301,7 @@ def test_the_harness_catalog_is_metadata_only_and_lists_known_harnesses_first(tm
         HarnessDescriptor(
             "aaa-custom",
             "Custom",
-            Capabilities(resume=True, daemon_read_only=True, daemon_plan=True, user_questions=True),
+            Capabilities(resume=True, daemon_workspace_write=True, daemon_plan=True, user_questions=True),
         ),
         lambda: pytest.fail("the catalog loaded an adapter"),
     )
@@ -317,15 +317,16 @@ def test_the_harness_catalog_is_metadata_only_and_lists_known_harnesses_first(tm
         assert by_id["aaa-custom"] == {
             "id": "aaa-custom",
             "title": "Custom",
-            "permissions": ["read-only"],
-            "default_permission": "read-only",
+            "permissions": ["deny", "workspace-write"],
+            "default_permission": "deny",
             "models": [],
             "collaboration_modes": ["default", "plan"],
         }
         if "codex" in by_id:
-            assert by_id["codex"]["permissions"] == (["read-only", "workspace-write"] if os.name == "posix" else [])
-            assert by_id["codex"]["default_permission"] == ("workspace-write" if os.name == "posix" else None)
-            assert by_id["codex"]["collaboration_modes"] == ["default", "plan"]
+            supported = os.name == "posix"
+            assert by_id["codex"]["permissions"] == (["read-only", "workspace-write"] if supported else [])
+            assert by_id["codex"]["default_permission"] == ("workspace-write" if supported else None)
+            assert by_id["codex"]["collaboration_modes"] == (["default", "plan"] if supported else [])
         if "claude-code" in by_id:
             assert by_id["claude-code"]["permissions"] == ["deny", "auto"]
             assert by_id["claude-code"]["default_permission"] == "auto"
@@ -337,6 +338,7 @@ def test_the_harness_catalog_is_metadata_only_and_lists_known_harnesses_first(tm
             assert by_id["claude-code"]["collaboration_modes"] == ["default"]
         if "agy" in by_id:
             assert by_id["agy"]["permissions"] == ["auto"] and by_id["agy"]["default_permission"] == "auto"
+            assert by_id["agy"]["collaboration_modes"] == ["default"]
 
 
 async def test_harness_models_uses_the_installed_discovery_and_reports_unknown_harnesses(tmp_path, monkeypatch):
@@ -382,6 +384,47 @@ async def test_harness_models_uses_the_installed_discovery_and_reports_unknown_h
     assert discovered == [work, work] and fallback == [work, work]
 
 
+def test_harnesses_report_whether_their_daemon_accepts_an_effort(tmp_path, monkeypatch):
+    from zettcode.gateway.backend import SdkBackend
+    from zettcode.harness import Capabilities, HarnessDescriptor
+    from zettcode.sdk import harnesses as sdk_harnesses
+
+    def descriptor(name: str, **capabilities: bool) -> HarnessDescriptor:
+        return HarnessDescriptor(name, name.title(), Capabilities(resume=True, **capabilities))
+
+    backends = {
+        "select": sdk_harnesses.ExternalBackend(
+            descriptor("select", select_effort=True), lambda: pytest.fail("loaded an adapter")
+        ),
+        "open": sdk_harnesses.ExternalBackend(
+            descriptor("open", open_effort=True), lambda: pytest.fail("loaded an adapter")
+        ),
+        "none": sdk_harnesses.ExternalBackend(descriptor("none"), lambda: pytest.fail("loaded an adapter")),
+    }
+    monkeypatch.setattr(sdk_harnesses, "external_backends", lambda: backends)
+
+    for backend in (SdkBackend(tmp_path, tmp_path / "gw"), ExternalBackend(tmp_path / "gw")):
+        assert backend.harness_supports_effort("select") is True
+        assert backend.harness_supports_effort("open") is True
+        assert backend.harness_supports_effort("none") is False
+        assert backend.harness_supports_effort("missing") is False
+
+
+async def test_external_history_reports_an_unreadable_journal_as_not_found(tmp_path, monkeypatch):
+    from zettcode.gateway.backend import SdkBackend
+    from zettcode.sdk import daemons as sdk_daemons
+
+    async def broken(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("symlink loop")
+
+    monkeypatch.setattr(sdk_daemons, "daemon_history_page", broken)
+    for backend in (SdkBackend(tmp_path, tmp_path / "gw"), ExternalBackend(tmp_path / "gw")):
+        with pytest.raises(SessionNotFoundError):
+            await backend.external_history("01d", "/w", "codex")
+        with pytest.raises(ValueError, match="invalid external history page bounds"):
+            await backend.external_history("01d", "/w", "codex", limit=0)
+
+
 async def test_external_history_and_stamp_read_the_local_journal_without_a_daemon_record(tmp_path, monkeypatch):
     from zettcode.daemon.external import history_for
     from zettcode.daemon.state import Registry
@@ -397,6 +440,8 @@ async def test_external_history_and_stamp_read_the_local_journal_without_a_daemo
     assert not (tmp_path / "daemon").exists(), "asking for a stamp must not create the daemon folder"
     with pytest.raises(SessionNotFoundError):
         await backend.external_history(session_id, str(workspace), "codex")
+    with pytest.raises(SessionNotFoundError):
+        await backend.external_history("not-a-uuid", str(workspace), "codex")
 
     root = Registry()
     journal = history_for(root, str(workspace), session_id)
@@ -406,12 +451,19 @@ async def test_external_history_and_stamp_read_the_local_journal_without_a_daemo
     seen = journal.path.stat()
     assert root.find(session_id) is None, "the journal is readable without a daemon record"
     assert backend.external_stamp(session_id, str(workspace), "codex") == (seen.st_mtime_ns, seen.st_size)
+    assert backend.external_stamp(session_id, str(workspace), "claude-code") is None
 
     page = await backend.external_history(session_id, str(workspace), "codex")
     assert [event.kind for event in page.events] == ["user", "assistant"]
     assert page.events[1].payload["text"] == "hi"
     with pytest.raises(SessionNotFoundError):
         await backend.external_history(session_id, str(workspace), "claude-code")
+
+    metadata = journal.path.with_name("events.jsonl.meta.json")
+    metadata.write_text("{not json", encoding="utf-8")
+    assert backend.external_stamp(session_id, str(workspace), "codex") is None
+    with pytest.raises(SessionNotFoundError):
+        await backend.external_history(session_id, str(workspace), "codex")
 
 
 def test_external_stamp_delegates_to_the_sdk(tmp_path, monkeypatch):

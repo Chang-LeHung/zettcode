@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from json import JSONDecodeError
 from pathlib import Path
+from stat import S_ISREG
 from typing import TYPE_CHECKING, Any, Literal
 
 from .errors import ConfigurationError, DaemonStartError, SessionNotFoundError
@@ -546,18 +547,25 @@ async def daemon_history_page(
 
 
 def daemon_history_stamp(workspace: str | Path, session_id: str, harness: str) -> tuple[int, int] | None:
-    """Return the size and modification time of a daemon's local external journal, or ``None`` when it has none.
+    """Return the modification time and size of a daemon's local external journal, or ``None`` when it has none.
 
-    The journal is resolved the same way :func:`daemon_history_page` reads it, without opening it, creating a
-    folder or needing the daemon record to exist. ``harness`` names the conversation that owns the journal.
+    The journal is resolved the same way :func:`daemon_history_page` reads it, from the journal's index and its
+    file metadata, without opening the journal, creating a folder or needing the daemon record to exist. A journal
+    that is missing, damaged, or belongs to another harness or session is not this daemon's history, so it has no
+    stamp.
     """
-    del harness  # The journal path is the daemon's session, whichever harness wrote it.
     try:
         from zettcode.daemon.external import history_for
         from zettcode.daemon.state import Registry
 
-        seen = history_for(Registry(), str(workspace), session_id).path.stat()
+        history = history_for(Registry(), str(workspace), session_id)
+        summary = history.summary(session_id)
+        if summary is None or summary.harness != harness:
+            return None
+        seen = history.path.stat()
     except (ValueError, OSError, RuntimeError):
+        return None
+    if not S_ISREG(seen.st_mode):
         return None
     return (seen.st_mtime_ns, seen.st_size)
 

@@ -470,6 +470,7 @@ async def test_a_daemon_cannot_be_started_outside_the_roots_or_where_there_is_no
 
     for text, status in (
         ("", 400),
+        ("\x00", 400),
         (str(outside), 403),
         (str(work / ".." / "elsewhere"), 403),
         (str(work / "link"), 403),
@@ -709,6 +710,17 @@ async def test_a_harness_bot_is_started_with_its_harness_mode_and_vendor_model(t
     assert "provider" not in answer["thread"]
 
 
+async def test_a_harness_bot_sends_its_first_message_as_typed_when_it_can_be_reached(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    answer = await gateway.spawn({"workspace": work, "harness": "codex", "name": "codex", "message": "check the tests"})
+
+    assert answer["first"]["ok"] is True
+    assert backend.sent[-1][1] == "check the tests" and backend.direct_sent == [True]
+    assert backend.spawned[-1]["harness"] == "codex"
+
+
 @pytest.mark.parametrize(
     ("harness", "permission"), [("codex", "workspace-write"), ("claude-code", "auto"), ("agy", "auto")]
 )
@@ -762,8 +774,44 @@ async def test_a_harness_collaboration_mode_is_default_or_plan(tmp_path):
     with pytest.raises(GatewayError) as refused:
         await gateway.spawn({"workspace": work, "harness": "codex", "collaboration_mode": "chat"})
     assert (refused.value.status, refused.value.code) == (400, "invalid")
+    for harness in ("claude-code", "agy"):
+        with pytest.raises(GatewayError) as unsupported:
+            await gateway.spawn({"workspace": work, "harness": harness, "collaboration_mode": "plan"})
+        assert (unsupported.value.status, unsupported.value.code) == (400, "invalid"), harness
+        assert "do not support --collaboration-mode plan" in str(unsupported.value)
+    assert backend.spawned == []
     await gateway.spawn({"workspace": work, "harness": "codex", "collaboration_mode": "  "})
     assert backend.spawned[-1]["collaboration_mode"] is None
+
+
+async def test_a_harness_effort_only_starts_where_the_harness_supports_one(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    with pytest.raises(GatewayError) as refused:
+        await gateway.spawn({"workspace": work, "harness": "claude-code", "effort": "high"})
+    assert (refused.value.status, refused.value.code) == (400, "invalid")
+    assert "Claude Code daemons do not support --effort" in str(refused.value)
+    assert backend.spawned == []
+    await gateway.spawn({"workspace": work, "harness": "codex", "effort": "high"})
+    assert backend.spawned[-1]["effort"] == "high"
+
+
+async def test_a_harness_model_and_effort_are_text(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    for key, said in (("model", "model must be text"), ("effort", "effort must be text")):
+        with pytest.raises(GatewayError) as refused:
+            await gateway.spawn({"workspace": work, "harness": "codex", key: 5})
+        assert (refused.value.status, refused.value.code) == (400, "invalid"), key
+        assert said in str(refused.value)
+    with pytest.raises(GatewayError) as spaced:
+        await gateway.spawn({"workspace": work, "harness": "codex", "effort": "high effort"})
+    assert (spaced.value.status, spaced.value.code) == (400, "invalid")
+    assert backend.spawned == []
+    await gateway.spawn({"workspace": work, "harness": "codex", "model": " ", "effort": " "})
+    assert backend.spawned[-1]["model"] is None and backend.spawned[-1]["effort"] is None
 
 
 async def test_no_full_refuses_an_external_harness_bot(tmp_path):
@@ -774,6 +822,20 @@ async def test_no_full_refuses_an_external_harness_bot(tmp_path):
 
     assert (refused.value.status, refused.value.code) == (403, "forbidden")
     assert "--no-full" in str(refused.value)
+    assert backend.spawned == []
+
+
+async def test_no_full_refuses_to_restart_a_harness_bot(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", status="dead", online=False, harness="codex", permission="read-only")
+    backend.external_pages[DAEMON] = HistoryPage((HistoryEvent(1, "user", {"text": "hi"}),), None)
+    await gateway.refresh()
+
+    with pytest.raises(GatewayError) as refused:
+        await gateway.restart(DAEMON)
+
+    assert (refused.value.status, refused.value.code) == (403, "forbidden")
     assert backend.spawned == []
 
 
@@ -859,7 +921,6 @@ async def test_a_restart_of_a_harness_bot_keeps_a_model_the_native_config_does_n
         model_name="claude-sonnet-4-5",
         permission="auto",
         harness="claude-code",
-        effort="high",
     )
     backend.external_pages[DAEMON] = HistoryPage((HistoryEvent(1, "assistant", {"text": "hi"}),), None)
     await gateway.refresh()
@@ -868,9 +929,22 @@ async def test_a_restart_of_a_harness_bot_keeps_a_model_the_native_config_does_n
 
     assert backend.spawned[0]["harness"] == "claude-code"
     assert backend.spawned[0]["model"] == "claude-sonnet-4-5"
-    assert backend.spawned[0]["effort"] == "high"
+    assert backend.spawned[0]["effort"] is None
     assert backend.spawned[0]["collaboration_mode"] is None, "a default mode is left to the daemon's own record"
     assert "note" not in answer
+
+
+async def test_a_restart_of_a_harness_bot_outside_the_roots_reads_nothing_and_says_forbidden(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    backend.add_daemon(DAEMON, "/", name="codex", status="dead", online=False, harness="codex", permission="read-only")
+    backend.external_pages[DAEMON] = HistoryPage((HistoryEvent(1, "user", {"text": "hi"}),), None)
+    await gateway.refresh()
+
+    with pytest.raises(GatewayError) as refused:
+        await gateway.restart(DAEMON)
+
+    assert (refused.value.status, refused.value.code) == (403, "forbidden")
+    assert backend.external_asked == [] and backend.spawned == []
 
 
 async def test_a_restart_of_a_harness_bot_without_a_saved_permission_uses_the_harnesses_default(tmp_path):
@@ -976,6 +1050,10 @@ async def test_harness_models_returns_its_choices_and_fallback_without_native_va
     with pytest.raises(GatewayError) as unknown:
         await gateway.harness_models("nonesuch", work)
     assert (unknown.value.status, unknown.value.code) == (404, "not_found")
+    backend.harness_model_answers.pop("codex")
+    with pytest.raises(GatewayError) as unreachable:
+        await gateway.harness_models("codex", work)
+    assert (unreachable.value.status, unreachable.value.code) == (404, "not_found")
 
     monkeypatch.setattr(service_module, "MODEL_CATALOG_TIMEOUT", 0.01)
 

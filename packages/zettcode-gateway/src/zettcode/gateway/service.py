@@ -36,6 +36,7 @@ from zettcode.sdk.errors import (
     SessionNotFoundError,
     ZettCodeError,
 )
+from zettcode.sdk.external_effort import valid_effort_id
 from zettcode.sdk.types import (
     IMAGE_TYPES,
     DaemonInfo,
@@ -799,8 +800,8 @@ class Gateway:
             rows, fallback = await asyncio.wait_for(
                 self.backend.harness_models(harness, workspace), timeout=MODEL_CATALOG_TIMEOUT
             )
-        except ValueError as error:
-            raise GatewayError(404, "not_found", str(error)) from None
+        except ValueError:
+            raise GatewayError(404, "not_found", f"No external harness is called {harness!r}") from None
         except asyncio.TimeoutError:
             raise GatewayError(504, "model_catalog", "The harness's model list took too long.") from None
         except Exception:  # noqa: BLE001 - SDK errors can contain credentials or local configuration
@@ -1257,16 +1258,22 @@ class Gateway:
             effort = raw_effort.strip()
         else:
             raise GatewayError(400, "invalid", "effort must be text")
+        if effort is not None and not valid_effort_id(effort):
+            raise GatewayError(400, "invalid", "effort is a single token of at most 64 characters")
+        if effort is not None and not self.backend.harness_supports_effort(harness):
+            raise GatewayError(400, "invalid", f"{title} daemons do not support --effort")
         raw_mode = form.get("collaboration_mode")
         collaboration_mode: Literal["default", "plan"] | None
         if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
             collaboration_mode = None
-        elif raw_mode == "default":
-            collaboration_mode = "default"
-        elif raw_mode == "plan":
-            collaboration_mode = "plan"
+        elif raw_mode in COLLABORATION_MODES:
+            collaboration_mode = "plan" if raw_mode == "plan" else "default"
         else:
             raise GatewayError(400, "invalid", "collaboration_mode must be default or plan")
+        raw_modes = entry.get("collaboration_modes")
+        harness_modes = [str(item) for item in raw_modes] if isinstance(raw_modes, (list, tuple)) else ["default"]
+        if collaboration_mode == "plan" and "plan" not in harness_modes:
+            raise GatewayError(400, "invalid", f"{title} daemons do not support --collaboration-mode plan")
         resume = form.get("resume") or None
         if resume is not None and not (isinstance(resume, str) and SESSION_ID.match(resume)):
             raise GatewayError(400, "invalid", "A session to resume is named by its id")
@@ -1461,6 +1468,7 @@ class Gateway:
 
     async def _restart_harness(self, session_id: str, daemon: DaemonInfo, harness: str) -> dict[str, Any]:
         """Restart a stopped external-harness daemon on the conversation its local journal holds."""
+        self.workspace(daemon.workspace)
         try:
             page = await self.backend.external_history(session_id, daemon.workspace, harness, limit=1)
         except SessionNotFoundError:
@@ -1590,7 +1598,10 @@ class Gateway:
             raise GatewayError(400, "invalid", "A daemon needs a workspace")
         if not self.roots:
             raise GatewayError(403, "forbidden", "The gateway was started with no directories agents may work in")
-        path = Path(text).expanduser().resolve()
+        try:
+            path = Path(text).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            raise GatewayError(400, "invalid", "That directory cannot be resolved") from None
         if not self._inside(path):
             raise GatewayError(403, "forbidden", "That directory is outside the ones this gateway may start agents in")
         if not path.is_dir():

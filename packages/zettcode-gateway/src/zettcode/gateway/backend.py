@@ -51,8 +51,9 @@ def harness_catalog() -> list[dict[str, object]]:
     """Return the installed external harnesses for the page, from their descriptors only.
 
     No adapter is loaded: this is read when the page opens the New bot form, not when a session starts. Each entry
-    carries the harness id and title, the daemon permissions it accepts here and its default (``None`` when this
-    platform cannot host that harness), its static models, and the collaboration modes its capabilities allow.
+    carries the harness id and title, the daemon permissions it accepts here and its default, its static models,
+    and the collaboration modes its capabilities allow. A harness this platform cannot host a daemon for advertises
+    no permissions, no default permission and no collaboration modes, so a form never offers a start that would fail.
     """
     backends = sdk_harnesses.external_backends()
     order = [name for name in KNOWN_HARNESSES if name in backends]
@@ -61,6 +62,12 @@ def harness_catalog() -> list[dict[str, object]]:
     for harness in order:
         backend = backends[harness]
         capabilities = backend.descriptor.capabilities
+        supported = sdk_harnesses.daemon_supported(capabilities)
+        collaboration_modes: list[str] = []
+        if supported:
+            collaboration_modes = (
+                ["default", "plan"] if capabilities.daemon_plan and capabilities.user_questions else ["default"]
+            )
         entries.append(
             {
                 "id": harness,
@@ -68,9 +75,7 @@ def harness_catalog() -> list[dict[str, object]]:
                 "permissions": list(sdk_harnesses.daemon_permissions(harness, capabilities)),
                 "default_permission": sdk_harnesses.daemon_default_permission(harness, capabilities),
                 "models": [{"id": model.id, "label": model.label} for model in backend.descriptor.models],
-                "collaboration_modes": (
-                    ["default", "plan"] if capabilities.daemon_plan and capabilities.user_questions else ["default"]
-                ),
+                "collaboration_modes": collaboration_modes,
             }
         )
     return entries
@@ -85,6 +90,15 @@ async def harness_model_choices(harness: str, workspace: Path) -> tuple[list[tup
     return [(model.id, model.label) for model in models], fallback
 
 
+def installed_harness_supports_effort(harness: str) -> bool:
+    """Return whether an installed harness's daemon accepts a reasoning effort at all."""
+    backend = sdk_harnesses.external_backends().get(harness)
+    if backend is None:
+        return False
+    capabilities = backend.descriptor.capabilities
+    return capabilities.select_effort or capabilities.open_effort
+
+
 async def harness_history_page(
     session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
 ) -> HistoryPage:
@@ -93,7 +107,7 @@ async def harness_history_page(
         raise ValueError("invalid external history page bounds")
     try:
         return await sdk_daemons.daemon_history_page(workspace, session_id, harness, before=before, limit=limit)
-    except ValueError as error:
+    except (ValueError, OSError, RuntimeError) as error:
         raise SessionNotFoundError(f"Cannot read the local external history for {session_id}: {error}") from error
 
 
@@ -243,6 +257,10 @@ class Backend(ABC):
     @abstractmethod
     def harnesses(self) -> list[dict[str, object]]:
         """Return the installed external harnesses and what a form and the page need to know about each."""
+
+    @abstractmethod
+    def harness_supports_effort(self, harness: str) -> bool:
+        """Return whether a harness's daemon accepts a reasoning effort at all."""
 
     @abstractmethod
     async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
@@ -464,6 +482,9 @@ class SdkBackend(Backend):
 
     def harnesses(self) -> list[dict[str, object]]:
         return harness_catalog()
+
+    def harness_supports_effort(self, harness: str) -> bool:
+        return installed_harness_supports_effort(harness)
 
     async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
         return await harness_model_choices(harness, workspace)

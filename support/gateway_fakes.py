@@ -92,6 +92,8 @@ class FakeBackend(Backend):
             "claude-code": ([("sonnet", "Claude Sonnet (fallback alias)")], True),
             "agy": ([], True),
         }
+        #: The harnesses whose daemon accepts a reasoning effort, as the installed descriptors declare.
+        self.harness_efforts: set[str] = {"codex", "agy"}
         self.harness_models_asked: list[tuple[str, Path]] = []
         #: The local journal pages and stamps of harness daemons, keyed by session id.
         self.external_pages: dict[str, HistoryPage] = {}
@@ -299,7 +301,7 @@ class FakeBackend(Backend):
         *,
         name: str | None = None,
         status: str = "idle",
-        model_name: str = "fast",
+        model_name: str | None = "fast",
         permission: str = "safe",
         online: bool = True,
         started_at: float | None = None,
@@ -322,7 +324,7 @@ class FakeBackend(Backend):
             system_prompt=system_prompt,
             pid=4000 + next(self._numbers),
             started_at=started_at if started_at is not None else time.time(),
-            harness=harness,
+            harness=harness or "zettcode",
             collaboration_mode=collaboration_mode,
         )
         self.daemon_list[session_id] = info
@@ -443,6 +445,9 @@ class FakeBackend(Backend):
     def harnesses(self) -> list[dict[str, object]]:
         return [dict(entry) for entry in self.harness_list]
 
+    def harness_supports_effort(self, harness: str) -> bool:
+        return harness in self.harness_efforts
+
     async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
         self.harness_models_asked.append((harness, workspace))
         if harness not in self.harness_model_answers:
@@ -501,12 +506,13 @@ class FakeBackend(Backend):
             session_id,
             str(workspace),
             name=name,
-            model_name=model or self.model_list[0].name,
+            model_name=model or (self.model_list[0].name if harness is None else None),
             permission=permission,
             system_prompt=system_prompt,
             harness=harness,
             effort=effort,
             collaboration_mode=collaboration_mode or "default",
+            direct=True,
         )
         return info
 
