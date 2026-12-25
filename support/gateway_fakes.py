@@ -37,6 +37,9 @@ from zettcode.sdk.types import (
 
 GATEWAY_ID = "01gateway-0000-0000-0000-000000000000"
 
+#: Bytes one event of a simulated local external journal takes, so byte-offset cursors follow ``HistoryPage``.
+EXTERNAL_EVENT_BYTES = 100
+
 #: What an installed harness catalog looks like without installing adapters: the three known harnesses.
 HARNESS_CATALOG: list[dict[str, object]] = [
     {
@@ -99,8 +102,9 @@ class FakeBackend(Backend):
         self.external_pages: dict[str, HistoryPage] = {}
         self.external_stamps: dict[str, tuple[int, int]] = {}
         self.external_asked: list[tuple[str, str, str, int | None, int]] = []
-        #: The pages the ``older`` cursors of journals made by ``set_external_history`` reach.
-        self.external_cursors: dict[str, dict[int, HistoryPage]] = {}
+        #: Journals made by :meth:`set_external_history`, and the most events one of their pages holds.
+        self._external_events: dict[str, tuple[HistoryEvent, ...]] = {}
+        self._external_page_sizes: dict[str, int] = {}
         self.daemon_list: dict[str, DaemonInfo] = {}
         #: What each session has spent, as the ledger would say, and the folders the last lookup was asked about.
         self.totals: dict[str, Any] = {}
@@ -457,12 +461,37 @@ class FakeBackend(Backend):
         models, fallback = self.harness_model_answers[harness]
         return list(models), fallback
 
+    def _external_source(self, session_id: str) -> tuple[str | None, str]:
+        """Return the harness and folder of the daemon or peer the fake holds for a session, when it has them."""
+        daemon = self.daemon_list.get(session_id)
+        peer = self.peer_list.get(session_id)
+        harness = daemon.harness if daemon is not None and daemon.harness else (peer.harness if peer else None)
+        workspace = daemon.workspace if daemon is not None and daemon.workspace else (peer.workspace if peer else "")
+        return (harness if harness else None), workspace
+
+    def _check_external_source(self, session_id: str, workspace: str, harness: str) -> None:
+        """Refuse a journal asked for under another harness or folder, as the SDK's metadata check does."""
+        owner, place = self._external_source(session_id)
+        if (owner is not None and owner != harness) or (place and workspace != place):
+            raise SessionNotFoundError(f"No local external history for {session_id}")
+
+    @staticmethod
+    def _external_page(events: tuple[HistoryEvent, ...], page_size: int, before: int | None, limit: int) -> HistoryPage:
+        """Return the newest events strictly before byte offset ``before``, at most one page at a time."""
+        end = len(events) if before is None else min(len(events), before // EXTERNAL_EVENT_BYTES)
+        start = max(0, end - min(page_size, limit))
+        return HistoryPage(events[start:end], start * EXTERNAL_EVENT_BYTES if start > 0 else None)
+
     async def external_history(
         self, session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
     ) -> HistoryPage:
         self.external_asked.append((session_id, workspace, harness, before, limit))
-        if before is not None:
-            return self.external_cursors.get(session_id, {}).get(before, HistoryPage((), None))
+        if not 1 <= limit <= 200 or (before is not None and before < 1):
+            raise ValueError("invalid external history page bounds")
+        self._check_external_source(session_id, workspace, harness)
+        events = self._external_events.get(session_id)
+        if events is not None:
+            return self._external_page(events, self._external_page_sizes[session_id], before, limit)
         page = self.external_pages.get(session_id)
         if page is None:
             raise SessionNotFoundError(f"No local external history for {session_id}")
@@ -476,31 +505,27 @@ class FakeBackend(Backend):
         page_size: int = 200,
         stamp: tuple[int, int] | None = None,
     ) -> None:
-        """Give a harness daemon a journal of these events, cut into pages the way the SDK reads one back.
+        """Give a harness daemon a journal of these events, read back the way the SDK's ``HistoryPage`` reads one.
 
-        Each event is counted as 100 bytes, so a page's ``older`` is the byte offset of its oldest event and asking
-        for ``before=older`` reaches the preceding page. The stamp moves with every call unless one is given, so a
-        refresh sees that the journal changed and an unchanged journal is not read again.
+        Each event is counted as :data:`EXTERNAL_EVENT_BYTES` bytes, so a page's ``older`` is the byte offset of its
+        oldest event and asking for ``before=older`` reaches the events before it. A page holds at most ``page_size``
+        events, never more than the SDK's own page limit of 200. The stamp moves with every call unless one is given,
+        so a refresh sees that the journal changed and an unchanged journal is not read again.
         """
-        if page_size < 1:
-            raise ValueError("page_size must be at least 1")
-        unit = 100
-        pages: list[HistoryPage] = []
-        end = len(events)
-        while end > 0:
-            start = max(0, end - page_size)
-            pages.append(HistoryPage(tuple(events[start:end]), start * unit + 1 if start > 0 else None))
-            end = start
-        self.external_pages[session_id] = pages[0] if pages else HistoryPage((), None)
-        self.external_cursors[session_id] = {
-            page.older: pages[at + 1] for at, page in enumerate(pages[:-1]) if page.older is not None
-        }
+        if not 1 <= page_size <= 200:
+            raise ValueError("page_size must be between 1 and 200")
+        self.external_pages.pop(session_id, None)
+        self._external_events[session_id] = tuple(events)
+        self._external_page_sizes[session_id] = page_size
         if stamp is None:
             version = next(self._numbers)
             stamp = ((1_800_000_000 + version) * 1_000_000_000, version)
         self.external_stamps[session_id] = stamp
 
     def external_stamp(self, session_id: str, workspace: str, harness: str) -> tuple[int, int] | None:
+        owner, place = self._external_source(session_id)
+        if (owner is not None and owner != harness) or (place and workspace != place):
+            return None
         return self.external_stamps.get(session_id)
 
     def session_totals(self, wanted: dict[str, list[str]], unplaced: Sequence[str] = ()) -> dict[str, Any]:

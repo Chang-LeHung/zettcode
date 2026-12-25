@@ -91,9 +91,11 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
 
     A journal records what a turn visibly did: what was said, the tools it ran and how each ended. Its other events
     are not things a chat draws -- thoughts, a plan, the old bare tool record and the end of a turn (a failure the
-    person is told about arrives as a note, and the turn's words are in its assistant events). A tool result belongs
-    with its call by id; a result whose call is not among ``events`` is dropped, and a repeated id pairs every call
-    with the last result recorded for it.
+    person is told about arrives as a note, and the turn's words are in its assistant events). An adapter may record
+    an answer a delta at a time, so the ``assistant`` events of one turn that run together are joined into the one
+    ``in`` item they spell out. A ``send_message`` to this gateway is the ``reply`` it is, as in a native
+    conversation. A tool result belongs with its call by id; a result whose call is not among ``events`` is dropped,
+    and a repeated id pairs every call with the last result recorded for it.
 
     Args:
         events: The journal's events, oldest first, as the SDK's external history reads them.
@@ -108,22 +110,43 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
         call_id = payload.get("call_id")
         if isinstance(call_id, str) and call_id:
             results[call_id] = _event_result(payload)
+    ours = {value for value in (gateway_id, handle) if value}
     items: list[dict[str, object]] = []
+    said: list[str] = []
+    said_turn: int | None = None
     for event in events:
         payload = _event_payload(event)
+        if event.kind == ASSISTANT:
+            text = payload.get("text")
+            if isinstance(text, str) and text:
+                if said and event.turn != said_turn:
+                    _add_said(items, said)
+                    said.clear()
+                said.append(text)
+                said_turn = event.turn
+            continue
+        if said:
+            _add_said(items, said)
+            said.clear()
+        said_turn = None
         if event.kind == USER:
             text = payload.get("text")
             if isinstance(text, str) and text.strip():
                 items.append(_event_user_item(payload, text, gateway_id, handle))
-        elif event.kind == ASSISTANT:
-            text = payload.get("text")
-            if isinstance(text, str) and text.strip():
-                items.append({"kind": "in", "text": text})
         elif event.kind == TOOL_CALL:
-            item = _event_tool_item(payload, results)
+            item = _event_tool_item(payload, results, ours)
             if item is not None:
                 items.append(item)
+    if said:
+        _add_said(items, said)
     return items
+
+
+def _add_said(items: list[dict[str, object]], said: list[str]) -> None:
+    """Join the assistant events of one turn into the one ``in`` item they spell out, unless they are blank."""
+    text = "".join(said).strip()
+    if text:
+        items.append({"kind": "in", "text": text})
 
 
 def _event_payload(event: HistoryEvent) -> Mapping[str, object]:
@@ -133,6 +156,7 @@ def _event_payload(event: HistoryEvent) -> Mapping[str, object]:
 
 def _event_user_item(payload: Mapping[str, object], text: str, gateway_id: str, handle: str) -> dict[str, object]:
     """Return what a journal's ``user`` event shows: ours when this gateway sent it, another sender otherwise."""
+    text = strip_reply_request(text)
     sender_id = payload.get("sender_id")
     sender = payload.get("sender")
     via = payload.get("via")
@@ -160,13 +184,18 @@ def _event_result(payload: Mapping[str, object]) -> tuple[bool, str | None]:
 
 
 def _event_tool_item(
-    payload: Mapping[str, object], results: dict[str, tuple[bool, str | None]]
+    payload: Mapping[str, object], results: dict[str, tuple[bool, str | None]], ours: set[str]
 ) -> dict[str, object] | None:
-    """Return a journal tool call as a tool row, with how it ended when its result is among the events read."""
+    """Return a journal tool call as the row it draws: a reply when it spoke to this gateway, otherwise a tool."""
     name = payload.get("name")
     if not isinstance(name, str) or not name.strip():
         return None
     arguments = payload.get("arguments")
+    if name == SEND_TOOL and isinstance(arguments, Mapping):
+        spoken_to = arguments.get("to")
+        said = arguments.get("message")
+        if isinstance(spoken_to, str) and spoken_to in ours and isinstance(said, str):
+            return {"kind": "reply", "text": said.strip()}
     item: dict[str, object] = {
         "kind": "tool",
         "name": name,
