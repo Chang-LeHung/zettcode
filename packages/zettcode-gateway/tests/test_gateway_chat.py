@@ -6,18 +6,25 @@ from zettcode.gateway.chat import (
     OUTPUT_LIMIT,
     first_unread,
     items_of,
+    items_of_events,
     preview,
     spoken,
     strip_reply_request,
     with_reply_request,
 )
+from zettcode.sdk.external_history import HistoryEvent
 from zettcode.sdk.types import Message, Relay, ToolCallInfo
 
 GATEWAY = "01gateway"
+HANDLE = "web-gateway"
 
 
 def relayed(text: str, *, sender: str = GATEWAY, via: str = "user") -> Message:
     return Message("user", text, relay=Relay(sender, "web-gateway" if sender == GATEWAY else "peer", via, 1))
+
+
+def journal(turn: int, kind: str, **payload: object) -> HistoryEvent:
+    return HistoryEvent(turn, kind, payload)
 
 
 def test_the_request_for_an_answer_is_added_and_taken_off_again_whatever_id_it_carries():
@@ -133,3 +140,127 @@ def test_the_preview_is_the_last_thing_said_with_you_before_ours_and_is_cut_to_a
     assert preview([{"kind": "tool", "name": "x", "brief": ""}, {"kind": "note", "text": "n"}]) == ""
     assert preview([{"kind": "in", "text": "w" * 200}], limit=10) == "w" * 9 + "\u2026"
     assert preview([]) == ""
+
+
+# -- a harness daemon's external history journal ----------------------------------------------------------------
+def test_journal_user_events_are_ours_by_id_or_handle_and_another_senders_are_from_them():
+    events = [
+        journal(1, "user", text="run the tests", sender=HANDLE, via="user", group=None),
+        journal(2, "user", text="by id", sender="someone-else", via="agent", sender_id=GATEWAY),
+        journal(3, "user", text="by peer", sender="fix-parser", via="agent", group="review"),
+        journal(4, "user", text="no sender", sender=None, via=None),
+        journal(5, "user", text="same handle, other id", sender=HANDLE, via="user", sender_id="01someone"),
+    ]
+
+    assert items_of_events(events, GATEWAY, handle=HANDLE) == [
+        {"kind": "out", "text": "run the tests"},
+        {"kind": "out", "text": "by id"},
+        {"kind": "from", "text": "by peer", "sender": "fix-parser", "via": "agent"},
+        {"kind": "from", "text": "no sender", "sender": "?", "via": "external"},
+        {"kind": "from", "text": "same handle, other id", "sender": HANDLE, "via": "user"},
+    ]
+
+
+def test_a_journal_user_event_without_our_handle_is_never_taken_for_ours_and_empty_text_is_skipped():
+    events = [
+        journal(1, "user", text="hi", sender=HANDLE, via="user"),
+        journal(1, "user", text="   \n"),
+        journal(1, "user", text=7),
+        journal(1, "user"),
+        HistoryEvent(1, "user", ["not", "a", "mapping"]),  # type: ignore[arg-type]
+    ]
+
+    assert items_of_events(events, GATEWAY) == [{"kind": "from", "text": "hi", "sender": HANDLE, "via": "user"}]
+
+
+def test_journal_assistant_text_is_what_the_agent_said_and_empty_or_damaged_payloads_are_skipped():
+    events = [
+        journal(1, "assistant", text="Reading it now."),
+        journal(1, "assistant", text="  \n "),
+        journal(1, "assistant"),
+        journal(1, "assistant", text=7),
+        journal(1, "assistant", text="Done."),
+    ]
+
+    assert items_of_events(events, GATEWAY) == [
+        {"kind": "in", "text": "Reading it now."},
+        {"kind": "in", "text": "Done."},
+    ]
+
+
+def test_journal_tool_calls_are_paired_with_their_results_and_a_long_output_is_cut():
+    long = "x" * (OUTPUT_LIMIT + 50)
+    events = [
+        journal(1, "tool_call", call_id="c1", name="bash", arguments={"command": "pytest  -x\n  tests/"}),
+        journal(1, "tool_result", call_id="c1", text=long, error=False, cancelled=False),
+        journal(1, "tool_call", call_id="c2", name="read", arguments={"path": "src/a.py"}),
+        journal(1, "tool_result", call_id="c2", text=None, error=True),
+        journal(1, "tool_call", call_id="c3", name="bash", arguments={"command": "sleep 9"}),
+        journal(1, "tool_result", call_id="c3", text="stopped", cancelled=True),
+        journal(1, "tool_call", call_id="c4", name="grep", arguments={"pattern": "TODO"}),
+        journal(1, "tool_result", call_id="c9", text="for a call that is not here", error=True),
+    ]
+
+    items = items_of_events(events, GATEWAY)
+
+    assert [item["kind"] for item in items] == ["tool", "tool", "tool", "tool"], "the orphan result draws nothing"
+    assert items[0]["name"] == "bash" and items[0]["brief"] == "pytest -x tests/" and items[0]["ok"] is True
+    assert str(items[0]["output"]).endswith("\n...") and len(str(items[0]["output"])) == OUTPUT_LIMIT + 4
+    assert items[1] == {"kind": "tool", "name": "read", "brief": "src/a.py", "ok": False}, "no text, so no output"
+    assert items[2] == {"kind": "tool", "name": "bash", "brief": "sleep 9", "ok": False, "output": "stopped"}
+    assert items[3] == {"kind": "tool", "name": "grep", "brief": "TODO"}, "a call with no result has no ok"
+
+
+def test_journal_events_the_chat_does_not_draw_are_ignored_and_damaged_ones_are_tolerated():
+    events = [
+        journal(1, "user", text="go", sender=HANDLE, via="user"),
+        journal(1, "reasoning", text="let me think"),
+        journal(1, "plan", items=[["pending", "step"]]),
+        journal(1, "tool", name="grep"),
+        journal(1, "tool_call", call_id="bad-name", name=None, arguments={"command": "ls"}),
+        journal(1, "tool_call", call_id="bad-args", name="bash", arguments="not a mapping"),
+        journal(1, "tool_result", call_id=5, text="no call id"),
+        journal(1, "surprise", text="unknown"),
+        journal(1, "end", text="the answer is only in the end event", error=None),
+        journal(1, "assistant", text="the answer"),
+    ]
+
+    assert items_of_events(events, GATEWAY, handle=HANDLE) == [
+        {"kind": "out", "text": "go"},
+        {"kind": "tool", "name": "bash", "brief": ""},
+        {"kind": "in", "text": "the answer"},
+    ]
+
+
+def test_a_repeated_journal_call_id_pairs_deterministically_with_the_last_result():
+    events = [
+        journal(1, "tool_call", call_id="c1", name="bash", arguments={"command": "one"}),
+        journal(1, "tool_result", call_id="c1", text="first", error=True),
+        journal(1, "tool_call", call_id="c1", name="bash", arguments={"command": "two"}),
+        journal(1, "tool_result", call_id="c1", text="second"),
+    ]
+
+    items = items_of_events(events, GATEWAY)
+
+    assert [(item["brief"], item["ok"], item.get("output")) for item in items] == [
+        ("one", True, "second"),
+        ("two", True, "second"),
+    ]
+
+
+def test_journal_items_count_only_the_agents_words_as_spoken_and_preview_our_last_line():
+    items = items_of_events(
+        [
+            journal(1, "user", text="run it", sender=HANDLE, via="user"),
+            journal(1, "assistant", text="Reading it."),
+            journal(1, "tool_call", call_id="c1", name="bash", arguments={"command": "pytest"}),
+            journal(1, "tool_result", call_id="c1", text="ok"),
+            journal(1, "assistant", text="All green."),
+        ],
+        GATEWAY,
+        handle=HANDLE,
+    )
+
+    assert spoken(items) == 2, "what we said and what the agent did are not unread words"
+    assert preview(items) == "All green."
+    assert preview(items[:1]) == "You: run it"
