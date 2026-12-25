@@ -25,11 +25,13 @@ the ``{"kind": ..., "data": ...}`` envelope is the runtime's own
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cache
 from typing import Annotated, Any, Literal, TypeAlias, cast, overload
 
 from pydantic import BaseModel, Field, GetCoreSchemaHandler, TypeAdapter, field_serializer, field_validator
@@ -73,22 +75,78 @@ class LineKind(StrEnum):
     HEAD = "head"
 
 
+@cache
+def _stored_adapter(kind: int) -> TypeAdapter[Any]:
+    """Return the runtime's cached pydantic validator for one stored message kind.
+
+    The runtime's storage module owns the kind-to-type union and already caches one
+    ``TypeAdapter`` per kind, so this never restates the message schema and never asks
+    pydantic for a validator on a type chosen at run time that the structure test cannot
+    name; the import stays inside the call for the same reason as :func:`_load_messages`.
+    """
+    from zett_agent.storage import MessageKind, _message_adapter
+
+    return _message_adapter(MessageKind(kind))
+
+
+def _decode_stored_bytes(value: object) -> object:
+    """Decode ``{"__kcs_bytes__": base64}`` markers as the runtime's ``object_hook`` does.
+
+    Only a single-key object is a marker; every other dict and the items of a list are walked
+    for nested markers, copying a container only when something inside it actually changed.
+    Scalars and empty containers are returned untouched.
+    """
+    if isinstance(value, dict):
+        if not value:
+            return value
+        if len(value) == 1 and "__kcs_bytes__" in value:
+            inner = value["__kcs_bytes__"]
+            if isinstance(inner, (dict, list)) and inner:
+                inner = _decode_stored_bytes(inner)
+            return base64.b64decode(inner, validate=True)
+        changed = False
+        decoded: dict[object, object] = {}
+        for key, item in value.items():
+            child = _decode_stored_bytes(item) if isinstance(item, (dict, list)) and item else item
+            if child is not item:
+                changed = True
+            decoded[key] = child
+        return decoded if changed else value
+    if isinstance(value, list):
+        if not value:
+            return value
+        changed = False
+        items: list[object] = []
+        for item in value:
+            child = _decode_stored_bytes(item) if isinstance(item, (dict, list)) and item else item
+            if child is not item:
+                changed = True
+            items.append(child)
+        return items if changed else value
+    return value
+
+
 def _load_messages(value: object) -> object:
     """Decode stored ``{"kind", "data"}`` envelopes into runtime messages.
 
-    The runtime's decoder owns the kind-to-type union, so this module never
-    restates the message schema. A value that already holds decoded messages —
-    when a caller re-validates a line this process just built — passes through.
+    The runtime's decoder owns the kind-to-type union, so this module never restates the
+    message schema. A value that already holds decoded messages — when a caller re-validates a
+    line this process just built — passes through.
 
-    The import is inside the call on purpose: the runtime's storage module
-    builds on SQLAlchemy, and a session that is only being listed should not pay
-    for the engine that writes one.
+    The import is inside the call on purpose: the runtime's storage module builds on
+    SQLAlchemy, and a session that is only being listed should not pay for the engine that
+    writes one.
     """
-    from zett_agent.storage import decode_messages
+    from zett_agent.storage import MessageKind
 
     if isinstance(value, (tuple, list)) and (not value or not isinstance(value[0], dict)):
         return value
-    return tuple(decode_messages(json.dumps(list(cast("Sequence[object]", value)))))
+    decoded: list[AnyMessage] = []
+    for item in cast("Sequence[object]", value):
+        envelope = cast("dict[str, Any]", _decode_stored_bytes(item))
+        kind = MessageKind(envelope["kind"])
+        decoded.append(_stored_adapter(int(kind)).validate_python(envelope["data"]))
+    return tuple(decoded)
 
 
 def _dump_messages(messages: Sequence[AnyMessage]) -> list[dict[str, object]]:

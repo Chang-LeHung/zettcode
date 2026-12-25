@@ -81,6 +81,7 @@ from zett_agent.model import FIRST_CHUNK_LIMIT
 from .layout import find_workspace, workspace_folders, workspace_owner
 from .metadata import SESSION_METADATA_FILE
 from .records import SAFE_SESSION_ID, STORE_FILE
+from .session_core import scan_ledger
 
 #: The model a reply is filed under when its message does not say.
 UNKNOWN_MODEL = "unknown"
@@ -363,11 +364,19 @@ def _model_of(message: object) -> str:
     return name if isinstance(name, str) and name else UNKNOWN_MODEL
 
 
-def _row_of(line: str) -> Row | None:
-    """Return the reply a stored line records, or ``None`` when it records none."""
+def _row_of(line: str | bytes) -> Row | None:
+    """Return the reply a stored line records, or ``None`` when it records none.
+
+    A ``bytes`` line is filtered with byte searches first so a line without a usage block is
+    skipped without decoding it to text or parsing JSON.
+    """
     # Most lines carry no usage; this keeps them from being parsed at all. A serializer that
     # leaves out the space after the colon is read the same.
-    if '"usage":' not in line or '"usage": null' in line or '"usage":null' in line:
+    if isinstance(line, bytes):
+        if b'"usage":' not in line or b'"usage": null' in line or b'"usage":null' in line:
+            return None
+        line = line.decode("utf-8", errors="replace")
+    elif '"usage":' not in line or '"usage": null' in line or '"usage":null' in line:
         return None
     try:
         record = json.loads(line)
@@ -512,6 +521,7 @@ def _scan(path: Path, previous: _File | None) -> _File | None:
                     return replace(previous, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
                 offset, started, counted, rows = previous.offset, previous.started, True, list(previous.rows)
                 entries = previous.entries
+                continued = True
             else:
                 handle.seek(0)
                 first = handle.readline()
@@ -520,18 +530,35 @@ def _scan(path: Path, previous: _File | None) -> _File | None:
                 started, counted = _header_of(first)
                 rows = []
                 entries = 0
+                continued = False
             if counted and offset:
-                handle.seek(offset)
-                for raw in handle:
-                    # A line without its newline is still being written: leave it for next time.
-                    if not raw.endswith(b"\n"):
-                        break
-                    offset += len(raw)
-                    if any(mark in raw for mark in MESSAGE_MARKS):
-                        entries += 1
-                    row = _row_of(raw.decode("utf-8", errors="replace"))
-                    if row is not None:
-                        rows.append(row)
+                scanned = False
+                if not continued:
+                    # A full rescan is what the native scanner replaces; an append keeps the
+                    # incremental read so only the bytes that changed are looked at.
+                    fast = scan_ledger(path, offset)
+                    if fast is not None:
+                        fast_rows, fast_entries, fast_offset = fast
+                        try:
+                            rows = [_row_from_index(row) for row in fast_rows]
+                        except ValueError:
+                            pass
+                        else:
+                            entries = fast_entries
+                            offset = fast_offset
+                            scanned = True
+                if not scanned:
+                    handle.seek(offset)
+                    for raw in handle:
+                        # A line without its newline is still being written: leave it for next time.
+                        if not raw.endswith(b"\n"):
+                            break
+                        offset += len(raw)
+                        if any(mark in raw for mark in MESSAGE_MARKS):
+                            entries += 1
+                        row = _row_of(raw)
+                        if row is not None:
+                            rows.append(row)
             tail = _fingerprint(handle, offset - TAIL_BYTES, offset)
     except OSError:
         return None

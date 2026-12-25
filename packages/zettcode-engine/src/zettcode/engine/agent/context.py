@@ -19,6 +19,9 @@ from zettcode.engine.core import ZettCodeEngine, build_system_prompt
 from zettcode.engine.extensions.context import ContextReport
 from zettcode.engine.extensions.usage import UsageSnapshot
 from zettcode.engine.storage import Session
+from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, read_session_metadata
+from zettcode.engine.storage.records import LINES, CompactionLine, MessageLine
+from zettcode.engine.storage.session_core import load_session_context
 
 from .base import AgentBase
 
@@ -40,6 +43,91 @@ async def report_of(runtime: ZettCodeEngine, session_id: str) -> ContextReport |
     return runtime.context.report(session_id, window=window, tokenizer=tokenizer, reported=reported)
 
 
+async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> ContextReport | None:
+    """Return a context report measured from the stored session file, without opening the session.
+
+    The file is read once through the optional native core, its system prompt and stored tail rebuilt in the
+    same order :meth:`ContextMixin._stored_request` uses, and then restated so a write in flight turns into a
+    fallback instead of a torn report. A cached report is checked before the stored lines are parsed. ``None``
+    is returned whenever the file, extension, record shape or stat is not certain — the caller then opens the
+    session and reports the live request instead.
+
+    Args:
+        runtime: The engine whose model, tokenizer, context extension and persistence are used.
+        session_id: The stored session to report on.
+    """
+    try:
+        path = runtime.persistence.session_path(session_id)
+        before = path.stat()
+        stamp = (before.st_size, before.st_mtime_ns)
+    except Exception:
+        return None
+    try:
+        loaded = load_session_context(path)
+    except Exception:
+        return None
+    if loaded is None:
+        return None
+    context_bytes, context_tokens = loaded
+    try:
+        metadata = read_session_metadata(
+            runtime.persistence.session_dir(session_id) / SESSION_METADATA_FILE, session_id
+        )
+        model = runtime.find_model(metadata.model) if metadata is not None and metadata.model else None
+        if model is None:
+            model = runtime.active_model
+        tokenizer = runtime.tokenizer
+        await tokenizer.prepare()
+        window = 0 if model is None else (model.context_window or 0)
+        reported = context_tokens if 0 < context_tokens < window else None
+        extension = runtime.context
+        tools = extension.tools
+        cached = extension.cached_stored_report(
+            session_id,
+            stamp=stamp,
+            tools=tools,
+            window=window,
+            tokenizer=tokenizer,
+            reported=reported,
+        )
+        if cached is not None:
+            return cached
+        checkpoint: CompactionLine | None = None
+        tail: list[AnyMessage] = []
+        for raw in context_bytes.split(b"\n"):
+            if not raw.strip():
+                continue
+            line = LINES.validate_json(raw)
+            match line:
+                case CompactionLine():
+                    if checkpoint is not None:
+                        return None
+                    checkpoint = line
+                case MessageLine():
+                    tail.append(line.message[0])
+                case _:
+                    return None
+        prompt = build_system_prompt(runtime.config, model=model, role=runtime.system_prompt)
+        messages: list[AnyMessage] = [SystemMessage(content=prompt)]
+        if checkpoint is not None and checkpoint.message:
+            messages.append(checkpoint.message[0])
+        messages.extend(message for message in tail if message.include_in_messages)
+        after = path.stat()
+        if (after.st_size, after.st_mtime_ns) != stamp:
+            return None
+        return extension.stored_report(
+            session_id,
+            stamp=stamp,
+            messages=messages,
+            tools=tools,
+            window=window,
+            tokenizer=tokenizer,
+            reported=reported,
+        )
+    except Exception:
+        return None
+
+
 class ContextMixin(AgentBase):
     """Report the request the next turn would send, and compact the conversation behind it."""
 
@@ -56,6 +144,15 @@ class ContextMixin(AgentBase):
     async def context_report(self) -> ContextReport | None:
         """Return what the next request carries, or ``None`` before it was assembled."""
         return await report_of(self.runtime, self.session_id)
+
+    async def stored_context_report(self, session_id: str) -> ContextReport | None:
+        """Return a report measured from a stored session without opening it.
+
+        This is the fast path for a session another process or slot has not opened here: it reads the
+        conversation file directly and returns ``None`` whenever anything is uncertain, so the caller
+        falls back to opening the session and reporting the live request.
+        """
+        return await stored_context_report_of(self.runtime, session_id)
 
     async def ensure_compactable(self) -> None:
         """Refuse a compaction that would do nothing, before a row is put up for it.
