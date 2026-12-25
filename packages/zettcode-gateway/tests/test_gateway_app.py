@@ -466,6 +466,7 @@ def test_a_harness_model_list_is_write_only_and_needs_a_workspace(tmp_path):
         absent = client.get(
             url, params={"workspace": str(work / "missing")}, headers={"authorization": f"Bearer {TOKEN}"}
         )
+        broken = client.get(url, params={"workspace": "\x00"}, headers={"authorization": f"Bearer {TOKEN}"})
 
     assert reader.status_code == 403 and reader.json()["error"]["code"] == "read_only"
     assert allowed.status_code == 200
@@ -475,6 +476,7 @@ def test_a_harness_model_list_is_write_only_and_needs_a_workspace(tmp_path):
     assert outside.status_code == 403
     assert missing.status_code == 400
     assert absent.status_code == 400
+    assert broken.status_code == 400
 
 
 def test_a_harness_bot_is_started_as_an_owned_daemon_bot_through_the_daemons_route(tmp_path):

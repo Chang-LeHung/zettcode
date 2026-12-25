@@ -187,12 +187,17 @@ def test_the_stamp_of_an_external_journal_moves_with_the_file_and_creates_nothin
         appended.st_mtime_ns,
         appended.st_size,
     )
-    assert daemons.daemon_history_stamp(workspace, session_id, "codex") == (
-        appended.st_mtime_ns,
-        appended.st_size,
-    ), "the journal belongs to the daemon's session, whichever harness wrote it"
+    assert daemons.daemon_history_stamp(workspace, session_id, "codex") is None, (
+        "another harness's journal is not this daemon's history"
+    )
     assert daemons.daemon_history_stamp(workspace, "not-a-uuid", "codex") is None
     assert daemons.daemon_history_stamp(folders / "missing", session_id, "codex") is None
+
+    metadata = journal.path.with_name("events.jsonl.meta.json")
+    metadata.write_text("{not json", encoding="utf-8")
+    assert daemons.daemon_history_stamp(workspace, session_id, "claude-code") is None
+    metadata.unlink()
+    assert daemons.daemon_history_stamp(workspace, session_id, "claude-code") is None, "no index, no stamp"
 
 
 # -- peers -----------------------------------------------------------------------------------------------------

@@ -52,6 +52,7 @@ from .backend import (
     harness_history_page,
     harness_history_stamp,
     harness_model_choices,
+    installed_harness_supports_effort,
 )
 from .jsonfile import read_json, write_json
 
@@ -382,6 +383,9 @@ class ExternalBackend(Backend):
 
     def harnesses(self) -> list[dict[str, object]]:
         return harness_catalog()
+
+    def harness_supports_effort(self, harness: str) -> bool:
+        return installed_harness_supports_effort(harness)
 
     async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
         return await harness_model_choices(harness, workspace)

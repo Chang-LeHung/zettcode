@@ -289,15 +289,20 @@ def external_harness_title(value: object) -> str:
     return backend.title if backend else value
 
 
-def daemon_supported(capabilities: Capabilities, *, platform: str = os.name) -> bool:
+def _platform_name(platform: str | None) -> str:
+    return os.name if platform is None else platform
+
+
+def daemon_supported(capabilities: Capabilities, *, platform: str | None = None) -> bool:
     """Return whether this platform can host a daemon of a harness with these capabilities."""
+    current = _platform_name(platform)
     return not (
-        (capabilities.daemon_posix_only and platform != "posix") or (capabilities.daemon_read_only and platform == "nt")
+        (capabilities.daemon_posix_only and current != "posix") or (capabilities.daemon_read_only and current == "nt")
     )
 
 
-def _permission_modes(harness: str, capabilities: Capabilities) -> tuple[str, ...]:
-    """Return the daemon permissions this adapter accepts, in a stable order."""
+def daemon_modes(harness: str, capabilities: Capabilities) -> tuple[str, ...]:
+    """Return the daemon permissions this adapter accepts, whatever the host platform."""
     read_only = capabilities.daemon_read_only
     supports_auto = capabilities.operator_approval and capabilities.interrupt_timeout is not None
     if harness == HARNESS_AGY:
@@ -311,7 +316,7 @@ def _permission_modes(harness: str, capabilities: Capabilities) -> tuple[str, ..
 
 
 def daemon_permissions(
-    harness: str, capabilities: Capabilities | None = None, *, platform: str = os.name
+    harness: str, capabilities: Capabilities | None = None, *, platform: str | None = None
 ) -> tuple[str, ...]:
     """Return the daemon permissions an external harness accepts on this platform, in a stable order.
 
@@ -325,27 +330,29 @@ def daemon_permissions(
         capabilities = installed.descriptor.capabilities
     if not daemon_supported(capabilities, platform=platform):
         return ()
-    return _permission_modes(harness, capabilities)
+    return daemon_modes(harness, capabilities)
 
 
 def daemon_default_permission(
-    harness: str, capabilities: Capabilities | None = None, *, platform: str = os.name
+    harness: str, capabilities: Capabilities | None = None, *, platform: str | None = None
 ) -> str | None:
-    """Return the permission a new daemon of this harness starts with, or ``None`` when none can run here.
+    """Return the permission a new daemon of this harness is offered here, or ``None`` when none can run here.
 
-    Mirrors the daemon layer's default for a new daemon: Codex starts in ``workspace-write`` where POSIX can
-    enforce it, an adapter with operator approval starts in ``auto``, and one with no ``auto`` mode starts in the
-    first mode it accepts.
+    Follows the daemon layer's default for a new daemon: Codex starts in ``workspace-write`` where POSIX can
+    enforce it, an adapter that supports operator approval starts in ``auto``, and one with no ``auto`` mode
+    starts in the first mode it accepts. Antigravity CLI accepts only ``auto`` (its daemon layer requires it
+    explicitly rather than defaulting to it), so that is what a new daemon is offered here.
     """
     if capabilities is None:
         installed = external_backends().get(harness)
         if installed is None:
             return None
         capabilities = installed.descriptor.capabilities
-    modes = daemon_permissions(harness, capabilities, platform=platform)
+    current = _platform_name(platform)
+    modes = daemon_permissions(harness, capabilities, platform=current)
     if not modes:
         return None
-    if harness == "codex" and platform == "posix" and "workspace-write" in modes:
+    if harness == "codex" and current == "posix" and "workspace-write" in modes:
         return "workspace-write"
     if "auto" in modes:
         return "auto"

@@ -154,13 +154,38 @@ def test_daemon_permission_modes_come_from_adapter_capabilities_and_the_platform
     assert daemon_default_permission("agy", agy) == "auto"
     assert daemon_permissions("deny-only", Capabilities(resume=True)) == ("deny",)
     assert daemon_default_permission("deny-only", Capabilities(resume=True)) == "deny"
-    assert daemon_permissions("read-only", Capabilities(resume=True, daemon_read_only=True)) == ("read-only",)
-    assert daemon_default_permission("read-only", Capabilities(resume=True, daemon_read_only=True)) == "read-only"
+    read_only = Capabilities(resume=True, daemon_read_only=True)
+    assert daemon_permissions("read-only", read_only, platform="posix") == ("read-only",)
+    assert daemon_default_permission("read-only", read_only, platform="posix") == "read-only"
+    assert daemon_permissions("read-only", read_only, platform="nt") == ()
+    assert daemon_default_permission("read-only", read_only, platform="nt") is None
     assert daemon_permissions("posix-only", Capabilities(resume=True, daemon_posix_only=True), platform="nt") == ()
     assert (
         daemon_default_permission("posix-only", Capabilities(resume=True, daemon_posix_only=True), platform="nt")
         is None
     )
+
+
+def test_the_platform_default_is_read_when_called_and_the_daemon_layer_keeps_its_check_order(monkeypatch):
+    from types import SimpleNamespace
+
+    from zettcode.daemon.process import SpawnFailed, _check_external_modes
+    from zettcode.sdk.harnesses import daemon_default_permission, daemon_permissions, daemon_supported
+
+    codex = Capabilities(resume=True, daemon_read_only=True, daemon_workspace_write=True, daemon_posix_only=True)
+    monkeypatch.setattr(harnesses, "os", SimpleNamespace(name="nt"))
+    assert not daemon_supported(codex)
+    assert daemon_permissions("codex", codex) == ()
+    assert daemon_default_permission("codex", codex) is None
+    with pytest.raises(SpawnFailed, match="only support --permission read-only or workspace-write"):
+        _check_external_modes(codex, "codex", "Codex", "deny", "default")
+    planless = Capabilities(
+        resume=True, daemon_read_only=True, daemon_posix_only=True, daemon_plan=False, user_questions=True
+    )
+    with pytest.raises(SpawnFailed, match="do not support --collaboration-mode plan"):
+        _check_external_modes(planless, "codex", "Codex", "read-only", "plan")
+    with pytest.raises(SpawnFailed, match="not supported on Windows"):
+        _check_external_modes(codex, "codex", "Codex", "read-only", "default")
 
 
 def test_installed_harnesses_report_the_modes_their_daemons_accept(installed):
