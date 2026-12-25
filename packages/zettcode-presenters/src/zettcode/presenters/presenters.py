@@ -769,8 +769,9 @@ class SessionMessagePresenter(NamedToolPresenter[MessageEntry]):
             lines.append(TextLine((Span(f"{' ' * CONTENT_INDENT}\u2514 {ELLIPSIS} {omitted} more rows", muted),)))
         if entry.text:
             ended = Style(foreground=theme.error if entry.status is EntryStatus.FAILED else theme.muted)
-            # An arrow, so the answer is not read as the last line of the message above it.
-            outcome, more = bounded_rows(entry.text, max(1, inner - 2), 3 if entry.expanded else 1)
+            # An arrow, so the answer is not read as the last line of the message above it. The outcome and the
+            # hint below use the same body width as the message: the transcript already reserves the right margin.
+            outcome, more = bounded_rows(entry.text, inner, 3 if entry.expanded else 1)
             for index, row in enumerate(outcome):
                 lead = f"{' ' * CONTENT_INDENT}\u2192 " if index == 0 else " " * (CONTENT_INDENT * 2)
                 lines.append(TextLine((Span(f"{lead}{row}", ended),)))
@@ -782,7 +783,7 @@ class SessionMessagePresenter(NamedToolPresenter[MessageEntry]):
         if entry.text:
             suffix = f" {SEPARATOR} {MESSAGE_FOLLOW_HINT}"
             used = max(0, display_width(lines[-1].text) - (CONTENT_INDENT + 2))
-            if used + display_width(suffix) <= max(1, inner - 2):
+            if used + display_width(suffix) <= inner:
                 lines[-1] = TextLine((*lines[-1].spans, Span(suffix, hint)))
                 return lines
         lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}{truncate(MESSAGE_FOLLOW_HINT, inner)}", hint),)))

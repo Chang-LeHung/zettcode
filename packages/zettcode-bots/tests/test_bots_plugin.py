@@ -1664,6 +1664,102 @@ def test_bot_tools_presenter_renders_table_and_cards_and_registers_via_plugin():
     assert "Deleted: t-001 · Add pagination" in rendered_delete
 
 
+@pytest.mark.parametrize(
+    ("tool", "text"),
+    [
+        (
+            BOT_LIST_TASKS_TOOL,
+            json.dumps(
+                {
+                    "bot_id": "planner",
+                    "tasks": [
+                        {
+                            "task_id": "t-001",
+                            "title": "Add pagination",
+                            "status": "running",
+                            "branch": "bot/planner/page",
+                        },
+                        {"task_id": "t-002", "title": "Update docs", "status": "failed", "branch": "x/y"},
+                    ],
+                }
+            ),
+        ),
+        (BOT_LIST_TASKS_TOOL, json.dumps({"error": "x" * 200})),
+        (
+            BOT_DISPATCH_TASK_TOOL,
+            json.dumps(
+                {
+                    "task_id": "t-001",
+                    "title": "Add pagination",
+                    "status": "running",
+                    "branch": "bot/planner/" + "b" * 90,
+                    "daemon_session_id": "daemon-9",
+                    "worktree_path": "/tmp/wt/t-001",
+                    "model": "Model-A",
+                    "effort": "high",
+                }
+            ),
+        ),
+        (
+            BOT_GET_TASK_TOOL,
+            json.dumps(
+                {
+                    "task_id": "t-001",
+                    "title": "Add pagination",
+                    "status": "completed",
+                    "worktree_path": "/tmp/" + "w" * 120,
+                }
+            ),
+        ),
+        (
+            BOT_UPDATE_TASK_TOOL,
+            json.dumps(
+                {
+                    "task_id": "t-001",
+                    "title": "Add pagination",
+                    "status": "completed",
+                    "worktree_path": "/tmp/" + "w" * 120,
+                    "note": "All checks pass",
+                }
+            ),
+        ),
+        (
+            BOT_CANCEL_TASK_TOOL,
+            json.dumps({"task_id": "t-001", "title": "Add pagination", "status": "cancelled", "note": "n" * 120}),
+        ),
+        (
+            BOT_DELETE_TASK_TOOL,
+            json.dumps({"task_id": "t-001", "title": "Add pagination", "status": "cancelled", "branch": "b" * 120}),
+        ),
+        (BOT_LIST_TASKS_TOOL, "plain output " * 20),
+    ],
+    ids=["table", "error", "dispatch", "detail", "update", "cancel", "delete", "fallback"],
+)
+def test_bot_tool_rows_fill_the_transcript_inner_width_without_a_second_margin(tool: str, text: str):
+    """The transcript hands a presenter its inner width; bot tables and cards must not reserve the margin again."""
+    from zettcode.bots import BotToolsPresenter
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.plugin_api.presenters import CONTENT_RIGHT_MARGIN, Presenters
+    from zettcode.tui import DARK
+
+    width = 80
+    entry = ToolEntry(
+        id=1,
+        call_id="c1",
+        tool=tool,
+        title="bot_tool",
+        text=text,
+        status=EntryStatus.COMPLETED,
+        duration=1.0,
+    )
+    block = Presenters([BotToolsPresenter()]).block(entry, width, DARK, 0)
+    rows = [block.line(index, width) for index in range(block.count(width))]
+    limit = width - CONTENT_RIGHT_MARGIN
+
+    assert all(row.width <= limit for row in rows), [row.text for row in rows]
+    assert max(row.width for row in rows) == limit, [row.text for row in rows]
+
+
 async def test_round7_bot_command_extension_point_and_separate_status_sections(tmp_path: Path):
     """Verify mode-scoped Bot command extension point, stored-status sections, and accurate cancel reporting."""
     from zettcode.app.plugins import load_terminal_plugins
