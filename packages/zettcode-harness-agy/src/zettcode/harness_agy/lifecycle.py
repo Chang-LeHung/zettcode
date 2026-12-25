@@ -246,6 +246,8 @@ class _Turn:
     def update(self, update: Json) -> None:
         kind = update.get("sessionUpdate")
         if kind == "usage_update":
+            # ACP's usage_update reports only context occupancy (used/size). It carries no token totals,
+            # cache counters, generation timing or model-call count, so those telemetry fields stay unreported.
             used, size = update.get("used"), update.get("size")
             if type(used) is type(size) is int and 0 <= used < 2**53 and 0 < size < 2**53:
                 self.context_tokens, self.context_window = used, size

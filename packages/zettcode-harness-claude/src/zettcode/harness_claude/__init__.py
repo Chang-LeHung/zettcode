@@ -312,6 +312,11 @@ def _tokens(usage: Mapping[str, Any] | None, key: str) -> int | None:
     return value if type(value) is int and 0 <= value < 2**53 else None
 
 
+def _positive_int(value: object) -> int | None:
+    """Accept a positive SDK-reported count or millisecond clock, never zero or a bogus value."""
+    return value if type(value) is int and 0 < value < 2**53 else None
+
+
 def _input(usage: dict[str, Any] | None) -> tuple[int | None, int | None]:
     # Anthropic's input_tokens excludes both cache reads and writes.
     fresh = _tokens(usage, "input_tokens")
@@ -496,6 +501,13 @@ class ClaudeConversation(Conversation):
                             # its window for the exact model of this turn's last bound assistant reading.
                             usage_by_model = event.model_usage or {}
                             row = usage_by_model.get(model) if model is not None else None
+                            # duration_api_ms is accumulated API-call time, so it excludes tool execution and
+                            # is the generation window for output tok/s; duration_ms is the whole turn wall
+                            # clock, which would understate the rate whenever a tool ran. num_turns counts the
+                            # model round-trips of this turn. Both describe only the exact turn usage block
+                            # above: an injected or merged result also covers other prompts' calls and time.
+                            api_ms = _positive_int(event.duration_api_ms) if usage is not None else None
+                            turn_calls = _positive_int(event.num_turns) if usage is not None else None
                             telemetry = TurnTelemetry(
                                 model=model,
                                 context_tokens=context,
@@ -503,6 +515,8 @@ class ClaudeConversation(Conversation):
                                 input_tokens=sent,
                                 cached_input_tokens=read,
                                 output_tokens=_tokens(usage, "output_tokens"),
+                                generation_seconds=api_ms / 1000 if api_ms is not None else None,
+                                requests=turn_calls,
                             )
                         yield TurnEnd(event.result, interrupted=interrupted, telemetry=telemetry)
                     return

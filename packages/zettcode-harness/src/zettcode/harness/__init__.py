@@ -211,6 +211,15 @@ class TurnTelemetry:
     same observation. Input includes cache reads and writes; cached input is the read subset. Supply both
     counters for the same scope or leave cache unreported. A thread-total snapshot replaces earlier totals;
     a turn delta is counted at most once. ``None`` is unreported, unlike an explicit zero.
+
+    ``generation_seconds`` is the measured model-generation window in seconds for output tokens, never
+    wall-clock time that includes tool execution; ``requests`` is the number of model calls the vendor
+    reported. With ``thread_totals=False`` both describe this turn and the host adds them to the session:
+    ``generation_seconds`` pairs with this turn's ``output_tokens``. With ``thread_totals=True`` the token
+    fields are a thread snapshot instead: ``generation_seconds`` still measures this turn's generation,
+    which the host pairs with the turn's output-token delta from consecutive snapshots, while ``requests``
+    (when reported) is a thread total that replaces the previous count. A zero, negative or invalid window
+    and an invalid count are ignored rather than believed.
     """
 
     model: str | None = None
@@ -221,6 +230,8 @@ class TurnTelemetry:
     cached_input_tokens: int | None = None
     output_tokens: int | None = None
     thread_totals: bool = False
+    generation_seconds: float | None = None
+    requests: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

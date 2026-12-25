@@ -598,6 +598,7 @@ class BarsMixin(ShellState):
                     ),
                     external_mode=ext_mode,
                     external_tokens=(ext_usage.sent, ext_usage.made) if ext_usage is not None else None,
+                    external_speed=ext_usage.output_rate if ext_usage is not None else None,
                 ),
                 display=DisplayState(
                     theme=self.app.theme,
@@ -643,6 +644,7 @@ class BarsMixin(ShellState):
                 ),
                 external_mode=self._external_mode(),
                 external_tokens=(external.sent, external.made) if external is not None else None,
+                external_speed=external.output_rate if external is not None else None,
             ),
             display=DisplayState(
                 theme=self.app.theme,

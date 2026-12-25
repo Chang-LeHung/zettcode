@@ -2212,7 +2212,7 @@ class ZettCodeApp(
     @staticmethod
     def _external_turn_usage(before: ExternalUsage, telemetry: object) -> Usage:
         """Build a per-turn Usage snapshot from external TurnTelemetry for the settled turn line."""
-        from zettcode.daemon.external_usage import tokens
+        from zettcode.daemon.external_usage import generation_seconds, tokens
         from zettcode.harness import TurnTelemetry
 
         if not isinstance(telemetry, TurnTelemetry):
@@ -2232,11 +2232,16 @@ class ZettCodeApp(
             return Usage()
         input_total = inp or 0
         cache_ok = cached is not None and input_total > 0 and cached <= input_total
+        # A thread-total snapshot carries the thread's cumulative count, which is not this turn's model
+        # calls; only a per-turn report is shown, else the observed turn keeps tokens visible without a count.
+        calls = tokens(telemetry.requests)
+        requests = calls if calls is not None and calls > 0 and not telemetry.thread_totals else 1
         return Usage(
             input_tokens=input_total,
             output_tokens=out or 0,
             cache_read_tokens=cached if cache_ok and cached is not None else 0,
-            requests=1,
+            seconds=generation_seconds(telemetry.generation_seconds) or 0.0,
+            requests=requests,
             cache_reported=cache_ok,
         )
 

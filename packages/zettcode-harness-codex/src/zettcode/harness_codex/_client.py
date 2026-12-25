@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from threading import Event, Lock
 from openai_codex import CodexConfig, CodexError, TransportClosedError
 from openai_codex.client import CodexClient
 from openai_codex.generated.v2_all import TurnStartResponse, TurnStatus
-from openai_codex.models import JsonObject, JsonValue, TurnCompletedNotification
+from openai_codex.models import JsonObject, JsonValue, Notification, TurnCompletedNotification
 from pydantic import ValidationError
 
 from zettcode.harness import OpenOptions, ToolCall, ToolOutcome
@@ -23,6 +24,13 @@ from zettcode.harness import OpenOptions, ToolCall, ToolOutcome
 from ._interactions import COMMAND, QUESTION, RequestId, interaction, request_id
 from ._requests import refusal
 from ._tools import TOOL_METHOD, TurnTools, refused
+
+
+@dataclass(slots=True)
+class TimedNotification(Notification):
+    """An SDK notification stamped with the monotonic time its line reached the transport."""
+
+    received_at: float = 0.0
 
 
 def _set_pipe_blocking(fd: int, blocking: bool) -> None:
@@ -71,6 +79,12 @@ class DenyClient(CodexClient):
         self._interaction_items: set[tuple[str, str]] = set()
         self._commands: dict[str, tuple[str, str]] = {}
         super().__init__(config, approval_handler=self._handle_request)
+
+    def _coerce_notification(self, method: str, params: object) -> Notification:
+        # Keep the reader thread's receipt time with the notification: the turn consumer can run behind host
+        # painting, and that delay is not model generation time.
+        notification = super()._coerce_notification(method, params)
+        return TimedNotification(notification.method, notification.payload, time.monotonic())
 
     def _reject(self, reason: str) -> CodexError:
         self._reader_stopped.set()

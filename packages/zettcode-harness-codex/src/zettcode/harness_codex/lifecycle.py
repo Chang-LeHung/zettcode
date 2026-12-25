@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
@@ -47,6 +48,8 @@ from openai_codex.models import (
     ErrorNotification,
     ItemCompletedNotification,
     ItemStartedNotification,
+    ReasoningSummaryTextDeltaNotification,
+    ReasoningTextDeltaNotification,
     UnknownNotification,
 )
 from openai_codex.types import JsonObject, TurnCompletedNotification, TurnStatus
@@ -428,7 +431,44 @@ def _accounted(usage: ThreadTokenUsage) -> bool:
     return usage.total.total_tokens == usage.total.input_tokens + usage.total.output_tokens
 
 
-def _turn_telemetry(usage: ThreadTokenUsage | None, model: str, effort: str | None, *, fresh: bool) -> TurnTelemetry:
+class _GenerationWindow:
+    """Active model-generation time measured from Codex's streamed output deltas.
+
+    Codex reports a turn's wall time (``turn.durationMs``), which includes tool execution, and thread token
+    totals, but no per-call generation timer. Each streamed output delta is timestamped where the transport
+    reads it, and every streaming item contributes from its first delta to its last. That excludes
+    time-to-first-token, gaps between items and tool execution between model responses, so it is only paired
+    with this turn's output-token delta and never with the whole turn's wall time. A turn whose output came in
+    one delta has no measurable span and reports no generation time. Vendor-counted output that was never
+    streamed as deltas has no span either, so the rate can read high when such output exists.
+    """
+
+    def __init__(self) -> None:
+        self._first: dict[tuple[object, ...], float] = {}
+        self._last: dict[tuple[object, ...], float] = {}
+
+    def delta(self, key: tuple[object, ...], at: float) -> None:
+        self._first.setdefault(key, at)
+        self._last[key] = max(self._last.get(key, at), at)
+
+    def seconds(self) -> float | None:
+        total = sum(self._last[key] - start for key, start in self._first.items())
+        return total if total > 0 else None
+
+
+def _received_at(notification: object) -> float:
+    at = getattr(notification, "received_at", None)
+    return at if type(at) is float else time.monotonic()
+
+
+def _turn_telemetry(
+    usage: ThreadTokenUsage | None,
+    model: str,
+    effort: str | None,
+    *,
+    fresh: bool,
+    generation_seconds: float | None = None,
+) -> TurnTelemetry:
     if usage is None:
         return TurnTelemetry(model=model, effort=effort)
     last, total = usage.last, usage.total
@@ -437,6 +477,9 @@ def _turn_telemetry(usage: ThreadTokenUsage | None, model: str, effort: str | No
     # On overflow Codex can replace both totals with synthetic markers. The last
     # total is then a difference from prior thread spend, not context occupancy.
     has_totals = _accounted(usage)
+    # The vendor reports no model-call count, and turn.durationMs includes tool execution, so neither
+    # requests nor a wall-clock rate is invented here. generation_seconds is only paired by the host with
+    # the phase's output-token delta from consecutive thread-total snapshots.
     return TurnTelemetry(
         model=model,
         effort=effort,
@@ -446,6 +489,7 @@ def _turn_telemetry(usage: ThreadTokenUsage | None, model: str, effort: str | No
         cached_input_tokens=total.cached_input_tokens if has_totals else None,
         output_tokens=total.output_tokens if has_totals else None,
         thread_totals=True,
+        generation_seconds=generation_seconds,
     )
 
 
@@ -551,6 +595,7 @@ class _Conversation(Conversation):
         baseline = self._usage_baseline
         model, effort = self._model, self._effort
         usage = None
+        window = _GenerationWindow()
         self._client.expect_turn()
         self._starting = asyncio.create_task(
             asyncio.to_thread(self._client.turn_start, self._thread_id, prompt.text, self._turn_params)
@@ -575,6 +620,7 @@ class _Conversation(Conversation):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
                         model, effort = payload.to_model, None
                         usage = None  # The previous window and context belonged to the previous model.
+                        window = _GenerationWindow()
                 elif event.method == "item/agentMessage/delta":
                     if (
                         not isinstance(payload, AgentMessageDeltaNotification)
@@ -583,9 +629,25 @@ class _Conversation(Conversation):
                     ):
                         raise HarnessUnavailable("connection", "Codex returned text for another turn")
                     if payload.delta:
+                        window.delta(("agent", payload.item_id), _received_at(event))
                         seen_items.add(payload.item_id)
                         visible.append(payload.delta)
                         yield AssistantText(payload.delta)
+                elif event.method in ("item/reasoning/textDelta", "item/reasoning/summaryTextDelta"):
+                    if isinstance(payload, ReasoningTextDeltaNotification):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned reasoning for another turn")
+                        if payload.delta:
+                            window.delta(
+                                ("reasoning", payload.item_id, "text", payload.content_index), _received_at(event)
+                            )
+                    elif isinstance(payload, ReasoningSummaryTextDeltaNotification):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned reasoning for another turn")
+                        if payload.delta:
+                            window.delta(
+                                ("reasoning", payload.item_id, "summary", payload.summary_index), _received_at(event)
+                            )
                 elif isinstance(payload, TurnPlanUpdatedNotification):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
                         items = tuple(
@@ -731,7 +793,15 @@ class _Conversation(Conversation):
                         telemetry = invalidation
                         if telemetry is None and not interrupted:
                             # The usage message names no model, and the window can come from turn-start settings.
-                            telemetry = _turn_telemetry(usage, model, effort, fresh=fresh and model == self._model)
+                            # Codex reports no model-call count, and the generation window is the streamed-output
+                            # span measured above, never the turn's wall time (which includes tool execution).
+                            telemetry = _turn_telemetry(
+                                usage,
+                                model,
+                                effort,
+                                fresh=fresh and model == self._model,
+                                generation_seconds=window.seconds() if usage is not None else None,
+                            )
                         yield TurnEnd(text="".join(visible) or None, interrupted=interrupted, telemetry=telemetry)
                     return
         except (CodexError, OSError, ValidationError) as error:

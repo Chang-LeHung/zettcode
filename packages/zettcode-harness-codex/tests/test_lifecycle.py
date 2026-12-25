@@ -54,8 +54,10 @@ def reply(result):
     emit({"id": request["id"], "result": result})
 
 
-def completed(status, *, wrong_thread=False, items=()):
+def completed(status, *, wrong_thread=False, items=(), duration_ms=None):
     turn = {"id": turn_id, "items": items, "status": status}
+    if duration_ms is not None:
+        turn["durationMs"] = duration_ms
     if status == "interrupted":
         turn["error"] = {"message": "synthetic interrupted-turn diagnostic"}
     emit({"method": "turn/completed", "params": {"threadId": "other" if wrong_thread else thread_id, "turn": turn}})
@@ -455,7 +457,7 @@ for line in sys.stdin:
             continue
         # Buffer a delta before the reply.
         emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
-              "itemId": "message", "delta": "mock answer"}})
+              "itemId": "message", "delta": "mock " if mode == "telemetry-timed" else "mock answer"}})
         status = "completed" if mode == "tools-terminal" else "inProgress"
         reply({"turn": {"id": turn_id, "items": [], "status": status}})
         if mode.startswith("tools-"):
@@ -534,6 +536,28 @@ for line in sys.stdin:
                 emit({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id, "willRetry": False,
                       "error": {"message": "overflow", "codexErrorInfo": "contextWindowExceeded"}}})
             completed("failed" if overflow else "completed")
+        elif mode == "telemetry-timed":
+            def tokens(sent, cached, made):
+                return {"inputTokens": sent, "cachedInputTokens": cached, "outputTokens": made,
+                        "reasoningOutputTokens": 0, "totalTokens": sent + made}
+            time.sleep(0.03)
+            emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "itemId": "message", "delta": "answer"}})
+            # Reasoning delta streams measure generation time without adding visible text.
+            for method, index, delta in (
+                ("item/reasoning/summaryTextDelta", "summaryIndex", "think "),
+                ("item/reasoning/summaryTextDelta", "summaryIndex", "more"),
+                ("item/reasoning/textDelta", "contentIndex", "raw "),
+                ("item/reasoning/textDelta", "contentIndex", "text"),
+            ):
+                time.sleep(0.03)
+                emit({"method": method, "params": {"threadId": thread_id, "turnId": turn_id,
+                      "itemId": "reasoning", index: 0, "delta": delta}})
+            emit({"method": "thread/tokenUsage/updated", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "tokenUsage": {"last": tokens(75, 0, 25), "total": tokens(600, 0, 100),
+                                 "modelContextWindow": 1000}}})
+            # Wall time covers tool execution (there is none here) and must never become generation time.
+            completed("completed", duration_ms=60000)
         elif mode == "item-text":
             for item_id, text in (("message", "mock answer"), ("extra", "second message")):
                 emit({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
@@ -720,6 +744,27 @@ async def test_telemetry_uses_callback_for_the_exact_turn_and_keeps_totals_separ
         # Codex can attach the same occupied context to a new turn when the backend sent no usage.
         repeated = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
         assert repeated.telemetry == replace(end.telemetry, context_tokens=None, context_window=None)
+
+
+async def test_telemetry_measures_streamed_generation_time_not_turn_wall_time(opening):
+    async with _FakeServerHarness("telemetry-timed").open(opening) as conversation:
+        events = [event async for event in conversation.turn(Prompt("mock prompt"))]
+        assert "".join(event.text for event in events if isinstance(event, AssistantText)) == "mock answer"
+        end = events[-1]
+        assert isinstance(end, TurnEnd) and end.text == "mock answer"
+        telemetry = end.telemetry
+        assert telemetry is not None
+        assert (telemetry.model, telemetry.input_tokens, telemetry.cached_input_tokens, telemetry.output_tokens) == (
+            "opening-model",
+            600,
+            0,
+            100,
+        )
+        assert telemetry.thread_totals is True
+        # Codex reports no model-call count; the measured span is streamed time, far below the 60 s wall time.
+        assert telemetry.requests is None
+        assert telemetry.generation_seconds is not None
+        assert 0.05 < telemetry.generation_seconds < 10
 
 
 async def test_resumed_thread_uses_first_snapshot_as_baseline_not_fresh_context(opening):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from zettcode.harness import Capabilities, Conversation, Harness, OpenOptions
+from zettcode.harness import Capabilities, Conversation, Harness, OpenOptions, TurnTelemetry
 
 
 def test_missing_required_operations_prevent_construction():
@@ -32,3 +32,10 @@ def test_optional_capabilities_are_not_enabled_by_default():
     assert options.request_approval is None and not options.operator_approval and not options.vendor_managed_tools
     with pytest.raises(NotImplementedError):
         asyncio.run(Conversation.interrupt(object()))
+
+
+def test_turn_telemetry_speed_and_call_defaults_are_unreported_and_keep_positional_order():
+    telemetry = TurnTelemetry("model", "high", 10, 1000)
+    assert telemetry.model == "model" and telemetry.effort == "high"
+    assert (telemetry.context_tokens, telemetry.context_window) == (10, 1000)
+    assert telemetry.generation_seconds is None and telemetry.requests is None
