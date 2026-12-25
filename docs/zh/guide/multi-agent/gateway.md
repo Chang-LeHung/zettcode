@@ -61,7 +61,7 @@ zettcode restart all             # 按顺序重启 broker 与网关（亦支持 
 - **群聊：** 它只响应你从所属网关发出的消息，不响应其他机器人的消息。停止 Bot 不会将其移出群组。
 - **重启恢复：** 网关重启后会尝试恢复一次此前在线的厂商 Bot（重新校验策略与工作区）；手动停止的 Bot 保持停止。
 
-`zettcode[code-agents]` 只提供 Gemini；Codex 与 Claude Code 已作为上述外部引擎 Bot 内置提供。
+`zettcode[code-agents]` 只提供 Gemini；Codex、Claude Code 与 AGY 已作为上述外部引擎 Bot 内置提供。
 
 ### 修复机器人登记文件 {#recover-the-role-registry}
 

@@ -61,7 +61,7 @@ Install `zettcode[code-agents]` on the gateway host to add the **Gemini** backen
 - **Groups:** it answers only prompts you send from its owning gateway, not messages from other bots. Stopping the bot does not remove it from groups.
 - **Restart recovery:** after a gateway restart, the gateway attempts once to restart vendor bots that were running (rechecking launch policy and workspace). Stopped bots stay stopped.
 
-`zettcode[code-agents]` adds only Gemini; Codex and Claude Code are built in as external-harness bots above.
+`zettcode[code-agents]` adds only Gemini; Codex, Claude Code, and AGY are built in as external-harness bots above.
 
 ### Recover the bot registry {#recover-the-role-registry}
 
