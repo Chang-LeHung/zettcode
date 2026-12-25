@@ -1005,6 +1005,11 @@ def test_native_follows_symlinks_and_rejects_non_file_paths(tmp_path: Path):
     directory.mkdir()
     assert direct_window(directory, 2, 0) is None
     assert direct_context(directory) is None
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "fifo.jsonl"
+        os.mkfifo(fifo)
+        assert direct_window(fifo, 2, 0) is None
+        assert direct_context(fifo) is None
 
 
 def test_final_line_without_newline_and_blank_trailing_bytes(tmp_path: Path):
