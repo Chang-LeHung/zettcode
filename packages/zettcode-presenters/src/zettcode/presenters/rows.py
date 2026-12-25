@@ -61,7 +61,7 @@ class ShellRows(TuiPlugin):
         global _header_left_cache
         session = context.session
         key = (
-            session.workspace,
+            str(session.workspace),
             session.name,
             session.handle,
             session.harness,
