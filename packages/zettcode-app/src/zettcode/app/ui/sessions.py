@@ -324,6 +324,15 @@ class SessionMixin(ShellState):
         self._foreground_workspace_write = False
         self._foreground_collaboration = "default"
 
+    def _reset_foreground_draft(self) -> None:
+        """Leave any foreground conversation and make the primary an unbound draft session."""
+        self._leave_foreground()
+        self._harness_draft = True
+        self._sync_messaging()
+        self.composer._hits = None
+        self._refresh_completions()
+        self._start_model_discovery(retry=True)
+
     async def _prepend_foreground(self, session: ForegroundSession, previous: ForegroundHistory) -> None:
         try:
             history = await asyncio.to_thread(self._read_foreground_page, session, previous)

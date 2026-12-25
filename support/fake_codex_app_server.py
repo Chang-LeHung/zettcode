@@ -58,6 +58,7 @@ def serve() -> None:
     workspace_write = 'sandbox_mode="workspace-write"' in config
     sandbox_mode = "workspace-write" if workspace_write else "read-only"
     policy = "on-request" if workspace_write else "never"
+    reviewer = "auto_review" if workspace_write else "user"
     assert [option for option in config if option.startswith("sandbox_mode=")] == [f'sandbox_mode="{sandbox_mode}"']
     assert [option for option in config if option.startswith("approval_policy=")] == [f'approval_policy="{policy}"']
     sandbox = {"type": "workspaceWrite" if workspace_write else "readOnly", "networkAccess": False}
@@ -241,7 +242,7 @@ def serve() -> None:
                 cwd,
                 sandbox_mode,
                 policy,
-                "user",
+                reviewer,
             )
             assert params.get("model") == MODEL
             effort = "high" if "config" in params else None
@@ -262,7 +263,7 @@ def serve() -> None:
             reply(
                 {
                     "approvalPolicy": policy,
-                    "approvalsReviewer": "user",
+                    "approvalsReviewer": reviewer,
                     "cwd": cwd,
                     "model": MODEL,
                     "modelProvider": "openai",
@@ -290,7 +291,7 @@ def serve() -> None:
                 THREAD,
                 cwd,
                 policy,
-                "user",
+                reviewer,
             )
             assert params["sandboxPolicy"] == sandbox
             assert params.get("effort") == effort

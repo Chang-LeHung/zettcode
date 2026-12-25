@@ -39,7 +39,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `-n`, `--name LABEL` | Label shown in `daemon list`. |
 | `--title TEXT` | Session title (default: generated after the first reply). |
 | `--system TEXT` | Role appended to the system prompt on every turn. |
-| `--permission LEVEL` | For native daemons: `deny`, `ask`, `safe`, or `full` (default for new daemons). An external harness takes its own modes (`read-only`, `workspace-write`, `deny`, `auto`) as listed in its section. Resumed daemons keep their saved level unless overridden. |
+| `--permission LEVEL` | For native daemons: `deny`, `ask`, `safe`, or `full` (default for new daemons). An external harness takes its own modes (`read-only`, `workspace-write`, `deny`, `auto`) as listed in its section; new external daemons default to Claude Code Auto, Codex `workspace-write` on POSIX (with **Approve for me** escalations) or `read-only` elsewhere, and AGY Auto. Resumed daemons keep their saved level unless overridden. |
 | `--resume SESSION` | Resume an existing stored session instead of starting a new one. |
 | `--parent-session-id SESSION` | Record an online parent session by exact ID. Inside a ZettCode shell, `self` resolves to `ZETTCODE_SESSION_ID`. |
 | `--json` | Output structured JSON. |
@@ -168,9 +168,9 @@ Shell commands under native `--permission ask` and eligible external tool reques
 
 1. Press `Enter` to open the full command, working directory, and vendor-reported scope.
 2. Page through the entire request with `PgUp` / `PgDn` (every part must be viewed before approving).
-3. Choose **Deny** or **Allow once**.
+3. Choose **Deny**, **Allow once**, or **Full access** (harness approvals offer Full access; native shell approvals offer only **Deny / Allow once**).
 
-**Allow once** runs that single command without a sandbox and does not change the daemon's permission level or approve future calls. Native daemons review one command at a time even when requested in parallel. A new incoming message (including `followup`) withdraws pending choices and denies further shell approvals in that turn.
+**Allow once** runs that single command without a sandbox and does not change the daemon's permission level or approve future calls. **Full access** requires a separate confirmation and applies only to that daemon's active vendor connection: it is never written to vendor settings and never carried across daemon stop/resume or restart. Native daemons review one command at a time even when requested in parallel. A new incoming message (including `followup`) withdraws pending choices and denies further shell approvals in that turn.
 
 > Direct protocol clients holding the broker token can also view and answer inbox requests; a submitted choice does not prove human input.
 

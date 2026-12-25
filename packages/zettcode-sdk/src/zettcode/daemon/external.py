@@ -14,12 +14,13 @@ from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from zettcode.broker.choices import APPROVAL_OPTIONS, Choice, ChoiceAnswer
+from zettcode.broker.choices import APPROVAL_OPTIONS, HARNESS_APPROVAL_OPTIONS, Choice, ChoiceAnswer
 from zettcode.broker.external import ExternalError, ExternalSession
 from zettcode.broker.models import Incoming, Receipt, SendError
 from zettcode.broker.protocol import KIND_ZETTCODE, MAX_TEXT, VIA_AGENT, VIA_USER
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
+    ApprovalCapability,
     ApprovalDecision,
     ApprovalRequest,
     AssistantText,
@@ -172,18 +173,27 @@ class ExternalDaemon:
         # AGY supplies its own literal scope. Keep the directory and details intact for other adapters.
         if self.harness.id != HARNESS_AGY:
             body = f"Working directory: {json.dumps(request.work_dir, ensure_ascii=True)}\n\n{body}"
+        options = (
+            HARNESS_APPROVAL_OPTIONS
+            if self.harness.capabilities.foreground_approval is ApprovalCapability.FULL
+            else APPROVAL_OPTIONS
+        )
         choice = Choice(
             request.session_id,
             str(uuid4()),
             title,
             body,
-            APPROVAL_OPTIONS,
+            options,
             approval=True,
         )
         if Choice.parse(choice.session_id, choice.line()) != choice:
             return ApprovalDecision.DENY
         selected = await self._request_choice(choice, active)
-        return ApprovalDecision.ALLOW_ONCE if type(selected) is int and selected == 1 else ApprovalDecision.DENY
+        if type(selected) is int and selected == 1:
+            return ApprovalDecision.ALLOW_ONCE
+        if type(selected) is int and selected == 2 and options is HARNESS_APPROVAL_OPTIONS:
+            return ApprovalDecision.FULL
+        return ApprovalDecision.DENY
 
     async def ask_question(self, request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
         active = self._interaction_turn()
@@ -863,6 +873,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             request_question=daemon.ask_question if questions else None,
             request_approval=daemon.approve_tool if auto or workspace_write else None,
             operator_approval=auto,
+            hosted_approval=auto or workspace_write,
             vendor_managed_tools=auto or workspace_write or options.permission == "read-only",
             effort=effort,
             workspace_write=workspace_write,

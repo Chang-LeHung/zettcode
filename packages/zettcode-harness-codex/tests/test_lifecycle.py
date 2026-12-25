@@ -726,10 +726,7 @@ async def test_raw_exec_rows_precede_a_failed_terminal(opening):
     "changes",
     [
         {"vendor_managed_tools": False},
-        {"operator_approval": True},
         {"request_approval": Mock()},
-        {"workspace_write": True},
-        {"workspace_write": True, "request_approval": Mock(), "operator_approval": True},
         {"request_question": Mock()},
         {"tools": (Tool("test", "", {}, Mock()),)},
         {"resuming": True},
@@ -859,6 +856,80 @@ async def test_workspace_write_reviews_only_one_literal_command(opening, case, d
         assert '"reason": "Isolated fixture"' in request.details
     else:
         callback.assert_not_awaited()
+
+
+@requires_workspace_write
+async def test_full_access_widens_later_turns_and_auto_accepts_requests(opening):
+    callback = AsyncMock(return_value=ApprovalDecision.FULL)
+    options = replace(opening, workspace_write=True, request_approval=callback)
+    harness = _FakeServerHarness("review-full-turns")
+    async with harness.open(options) as conversation:
+        first = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        second = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+    assert first == second == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    callback.assert_awaited_once()
+    assert harness.client.full_access is False
+
+    # A new connection starts at the restricted approve-for-me defaults again.
+    reopens = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    async with _FakeServerHarness("review-accept").open(
+        replace(opening, workspace_write=True, request_approval=reopens)
+    ) as conversation:
+        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd(
+            "mock answer", telemetry=TurnTelemetry("opening-model")
+        )
+    reopens.assert_awaited_once()
+
+
+async def test_operator_approval_runs_read_only_with_auto_review(opening):
+    callback = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    options = replace(opening, operator_approval=True, request_approval=callback)
+    async with _FakeServerHarness("auto-read-only").open(options) as conversation:
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    callback.assert_awaited_once()
+
+
+@requires_workspace_write
+async def test_workspace_write_denies_escalations_without_a_presenter(opening):
+    options = replace(opening, workspace_write=True)
+    async with _FakeServerHarness("review-decline").open(options) as conversation:
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+@requires_workspace_write
+async def test_revoked_full_access_never_widens_the_connection(opening):
+    callback = AsyncMock(return_value=ApprovalDecision.FULL)
+
+    def commit(send) -> bool:
+        return False  # The host revoked the interaction before the vendor reply was committed.
+
+    options = replace(opening, workspace_write=True, request_approval=callback, commit_interaction=commit)
+    harness = _FakeServerHarness("review-decline")
+    async with harness.open(options) as conversation:
+        first = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert not harness.client.full_access
+        second = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert not harness.client.full_access
+    expected = TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert first == second == expected
+    callback.assert_awaited()
+
+    # The following turn would have asserted no-approval/danger-full-access if Full had leaked.
+    assert harness.client.full_access is False
+
+
+@requires_workspace_write
+async def test_auto_review_notifications_are_ignored_without_poisoning_the_connection(opening):
+    callback = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    options = replace(opening, workspace_write=True, request_approval=callback)
+    async with _FakeServerHarness("review-auto-notifications").open(options) as conversation:
+        first = [event async for event in conversation.turn(Prompt("mock prompt"))]
+        second = [event async for event in conversation.turn(Prompt("mock prompt"))]
+    expected = TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert first[-1] == second[-1] == expected
+    assert callback.await_count == 2
 
 
 @requires_workspace_write

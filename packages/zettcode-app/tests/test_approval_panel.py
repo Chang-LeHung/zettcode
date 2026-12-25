@@ -22,7 +22,7 @@ from test_zettcode_app import _approval_vendor, _review_scope, _vendor_page, bui
 from zettcode.app.ui.shell import PAGE_SCREEN, TOAST_SCREEN
 from zettcode.app.ui.widgets.approval_page import ApprovalPage
 from zettcode.app.ui.widgets.harness_approval_page import HarnessApprovalPage, painted_over
-from zettcode.broker.choices import APPROVAL_OPTIONS, Choice
+from zettcode.broker.choices import APPROVAL_OPTIONS, HARNESS_APPROVAL_OPTIONS, Choice
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.tui import MARKER, Anchor, ListPage, Overlay, OverlaySlot, Screen, Toast, walk
 from zettcode.tui.testing import Harness
@@ -167,6 +167,47 @@ async def test_the_inbox_review_is_the_same_bottom_panel(tmp_path, monkeypatch):
     assert app._choice_send is not None
     await asyncio.wait_for(app._choice_send, 2)
     assert sent == [(item, 1)]  # Allow once, answered through the same route as before
+    assert app._choice_review is None and "Operator inbox" in drive.text()
+
+
+async def test_the_inbox_review_offers_full_access_for_harness_choices(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
+    monkeypatch.setattr("zettcode.app.ui.inbox.list_daemons", lambda: [])
+    app = build_app()
+    app.app.begin_painting()
+    drive = Harness(app=app.app)
+    drive.resize(80, 24)
+    sent = []
+
+    class Client:
+        roster = ()
+
+        async def answer_choice(self, item, answer):
+            sent.append((item, answer))
+            return True
+
+    app._choice_client = Client()
+    item = Choice("daemon", str(uuid4()), "Review", SHORT_SCOPE, HARNESS_APPROVAL_OPTIONS, approval=True)
+    app._receive_choices((item,))
+    assert app.submit("/inbox")
+    await app.task
+    drive.press("enter")
+    _, review = app._choice_review
+    assert isinstance(review, HarnessApprovalPage)
+    frame = drive.render()
+    assert "Deny" in frame.text and "Allow once" in frame.text and "Full access" in frame.text
+    assert review.ready
+    drive.press("down")
+    drive.press("down")
+    drive.press("enter")
+    assert "Confirm Full access?" in drive.render().text
+    _review_scope(drive, review)
+    drive.press("down")
+    assert review.list.current is not None and review.list.current.value is ApprovalDecision.FULL
+    drive.write("F")
+    assert app._choice_send is not None
+    await asyncio.wait_for(app._choice_send, 2)
+    assert sent == [(item, 2)]
     assert app._choice_review is None and "Operator inbox" in drive.text()
 
 

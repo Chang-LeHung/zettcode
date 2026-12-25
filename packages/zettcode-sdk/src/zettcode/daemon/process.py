@@ -1294,9 +1294,9 @@ def _default_permission(
         return "read-only"
     if resuming:
         return "deny"
-    # AGY requires an explicit --permission auto opt-in; every other adapter that supports operator
-    # approval runs at auto by default.
-    if capabilities is not None and harness != HARNESS_AGY and "auto" in _external_modes(harness, capabilities):
+    # AGY runs only in vendor Auto; every other adapter that supports operator approval runs at auto
+    # by default. Codex defaults to workspace-write above where POSIX can enforce it.
+    if capabilities is not None and "auto" in _external_modes(harness, capabilities):
         return "auto"
     return "deny"
 
@@ -1333,7 +1333,7 @@ def _check_external_modes(
         if not _external_modes(harness, capabilities):
             raise SpawnFailed(f"{title} adapter does not support daemon Auto with operator approval")
         if permission != "auto":
-            raise SpawnFailed(f"{title} daemons require explicit --permission auto; deny is not supported")
+            raise SpawnFailed(f"{title} daemons only support --permission auto; deny is not supported")
     else:
         modes = _external_modes(harness, capabilities)
         if permission not in modes:

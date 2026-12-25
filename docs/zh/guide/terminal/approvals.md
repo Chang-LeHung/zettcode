@@ -45,14 +45,14 @@ Windows 以及未安装 `bwrap` 的 Linux 无系统级沙箱：`safe` 仅对所�
 
 ## 外部 harness 审批 {#external-harness-approvals}
 
-外部 harness 审批独立于 `/permission`（后者仅控制 ZettCode 自带的 `bash` 工具）。交互式 Claude Code 使用其原生工具集和默认权限模式；Claude 自身已放行的操作无需在 ZettCode 中再次确认。
+外部 harness 审批独立于 `/permission`（后者仅控制 ZettCode 自带的 `bash` 工具）。各引擎以自身的自动模式起步——Claude Code 的 **Auto**（`permission_mode="auto"`）、Codex 在 POSIX 上的 **workspace-write** 加 **Approve for me**（`approvalsReviewer="auto_review"`）、Antigravity CLI 的 **Auto**；引擎自身已放行的操作无需在 ZettCode 中再次确认，只有厂商发起的提权会进入宿主。
 
-当 Claude 请求工具审批时，底部审批面板会展示工具名、完整入参（包括技能、MCP 工具及启动子智能体请求）以及 Claude 提供的原因或受阻路径：
+当厂商提权到达 ZettCode 时，底部审批面板会展示工具名、完整入参或命令范围，以及厂商提供的原因、受阻路径或目录：
 
-- **子智能体**：批准启动子智能体不等于批准其后续工具调用。子智能体内部的工具请求会逐项显示为 `Subagent: <tool>`，并在范围中标明 `agent_id`。
-- **文件与 shell 限制**：`Read`、`Edit`、`Write` 审批限定在工作区内。`Bash` 显示完整命令（不显示实际工作目录或沙箱状态）；要求后台运行或显式禁用沙箱的请求会被拒绝。若请求无法完整展示或无可用审批面板，ZettCode 直接拒绝而不会回退到原生提示。
-- **操作与超时**：默认选中 **Deny**，`Esc` 和 `Ctrl+C` 均拒绝。**Allow once** 仅放行本次展示的调用，不改变权限规则。长内容需用 `PgUp` / `PgDn` 完整翻阅后方可批准。若已有其他交互面板打开，或 60 秒内未作决定，请求自动拒绝。
-- **Full access**：仅在适配器支持时提供（Claude Code 当前不提供），需二次确认、仅对当前连接生效，恢复会话不沿用。
+- **Claude Code 范围**：批准启动子智能体不等于批准其后续工具调用。子智能体内部的工具请求会逐项显示为 `Subagent: <tool>`，并在范围中标明 `agent_id`。提权展示精确工具名、有界字面入参，以及厂商上报的原因或受阻路径。在未启用 Auto 的受限前台会话中，`Read`、`Edit`、`Write` 审批额外限定在工作区内，`Bash` 会拒绝后台运行或显式禁用沙箱的请求。
+- **Codex 范围**：workspace-write 提权必须是普通的本地命令请求，且与实时的 `item/started` 命令及目录一致；文件、网络与持久授权会被拒绝。自动审阅通知（`item/autoApprovalReview/*`、`guardianWarning`、strict-review 通知）会被容忍且本身不授予任何权限。Plan 提问仍使用独立的本地面板。
+- **操作与超时**：默认选中 **Deny**，`Esc` 和 `Ctrl+C` 均拒绝。**Allow once** 仅放行本次展示的调用，不改变权限规则。长内容需用 `PgUp` / `PgDn` 完整翻阅后方可批准。若已有其他交互面板打开，或 60 秒内未作决定，请求自动拒绝。无法完整展示的请求会直接拒绝，不会回退到原生提示。
+- **Full access**：Claude Code、Codex 与 AGY 均提供；需二次确认（选择 **Full access…**，阅读警告，选中 **Confirm Full access** 后按 <kbd>Shift</kbd>+<kbd>F</kbd>）。它仅作用于当前引擎连接——前台本次回合的剩余操作，或 daemon 停止/恢复前的连接。Claude Code 会收到仅存于内存的会话级 `bypassPermissions` 模式更新（不会写入设置文件）；Codex 会把后续回合切换为无审批的全权模式，并在该连接上自动接受剩余请求；AGY 会在该连接上自动批准匹配的请求。Full access 不会随恢复、新的前台回合/会话或 daemon 重启沿用。
 
 ## Claude Code 提问 {#claude-code-questions}
 
@@ -81,6 +81,6 @@ zettcode inbox post '评审时间' '**哪个时段合适？**' --markdown --opti
 
 正文传入 `-` 可从标准输入读取。收件箱在当前系统账号的所有工作区间共享，存储于 `~/.zettcode/inbox.sqlite3`；在终端和投递进程中同时设置 `ZETTCODE_INBOX_DB` 可指定其他 SQLite 文件。
 
-本地便笺仅作展示——选择选项仅记录标签，不执行命令或变更权限。启用[会话消息](/zh/guide/multi-agent/messaging)后，实时[daemon 选项](/zh/guide/multi-agent/daemons)会显示在本地便笺上方，经由 broker 实时同步而无需等待 SQLite。普通选项不授予工具权限；仅 Claude Code Auto 标为 **Tool approval** 的请求可批准单次精确调用。前台审批仍在各自面板中处理。
+本地便笺仅作展示——选择选项仅记录标签，不执行命令或变更权限。启用[会话消息](/zh/guide/multi-agent/messaging)后，实时[daemon 选项](/zh/guide/multi-agent/daemons)会显示在本地便笺上方，经由 broker 实时同步而无需等待 SQLite。普通选项不授予工具权限；仅标为 **Tool approval** 的外部引擎请求（Claude Code、Codex 与 AGY 提权）可授权调用——**Allow once** 仅放行一次精确调用，经二次确认的 **Full access** 则作用于该连接的后续匹配调用。原生 shell 审批仍只有 **Deny / Allow once**。前台审批仍在各自面板中处理。
 
-当 broker 确认终端提交的 **Deny** 或 **Allow once** 响应后，该终端会写入一条本地回执，仅记录确认时间（UTC）、请求方会话 ID、审批结果及去重请求 ID（不含提示词、参数或回答内容）。共用同一收件箱文件的终端可查看相同回执；回执不会重放，不证明工具已执行，也不构成 broker 级全量审计日志。
+当 broker 确认终端提交的 **Deny**、**Allow once** 或 **Full access** 响应后，该终端会写入一条本地回执，仅记录确认时间（UTC）、请求方会话 ID、审批结果及去重请求 ID（不含提示词、参数或回答内容）。共用同一收件箱文件的终端可查看相同回执；回执不会重放，不证明工具已执行，也不构成 broker 级全量审计日志。

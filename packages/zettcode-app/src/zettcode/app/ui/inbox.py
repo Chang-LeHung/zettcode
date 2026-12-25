@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from zettcode.broker.choices import Choice, ChoiceAnswer
+from zettcode.broker.choices import HARNESS_APPROVAL_OPTIONS, Choice, ChoiceAnswer
 from zettcode.broker.client import REQUEST_TIMEOUT
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.presenters.text import terminal_safe
@@ -424,10 +424,10 @@ class OperatorInboxMixin(ShellState):
             self._choice_status = "Could not confirm the live choice."
         else:
             self._choice_status = "Live choice accepted." if accepted else "Choice no longer pending."
-            if accepted and item.approval and type(answer) is int and answer in (0, 1):
+            if accepted and item.approval and type(answer) is int and answer in (0, 1, 2):
                 # Only this answering connection receives the correlated acceptance. A choice_close by
                 # itself could be a withdrawal, disconnect, or someone else's answer.
-                receipt = ApprovalReceipt(item.session_id, item.id, datetime.now(timezone.utc), answer == 1)
+                receipt = ApprovalReceipt(item.session_id, item.id, datetime.now(timezone.utc), answer in (1, 2))
                 write = asyncio.create_task(self._save_approval_receipt(receipt))
                 self._receipt_writes.add(write)
                 write.add_done_callback(self._receipt_writes.discard)
@@ -600,17 +600,24 @@ class OperatorInboxMixin(ShellState):
         source = self._choice_source(item.session_id)
         review: LiveQuestionPage | HarnessApprovalPage
         if item.approval:
+            capability = (
+                ApprovalCapability.FULL if item.options == HARNESS_APPROVAL_OPTIONS else ApprovalCapability.ONCE
+            )
 
             def decide(decision: ApprovalDecision) -> None:
                 if item not in self._choices:
                     back()
-                elif decision in (ApprovalDecision.DENY, ApprovalDecision.ALLOW_ONCE):
-                    submit(int(decision is ApprovalDecision.ALLOW_ONCE))
+                elif decision is ApprovalDecision.DENY:
+                    submit(0)
+                elif decision is ApprovalDecision.ALLOW_ONCE:
+                    submit(1)
+                elif decision is ApprovalDecision.FULL and capability is ApprovalCapability.FULL:
+                    submit(2)
 
             review = HarnessApprovalPage(
                 "Tool approval",
                 ApprovalRequest(item.session_id, item.id, item.title, item.body),
-                ApprovalCapability.ONCE,
+                capability,
                 on_answer=decide,
                 deny_on_unmount=False,
                 source_fields=source,

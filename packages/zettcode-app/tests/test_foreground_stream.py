@@ -28,7 +28,7 @@ async def test_claude_paints_deltas_before_commit_and_replays_only_committed_blo
     class Wire:
         def __init__(self, *, options):
             assert options.include_partial_messages is True
-            assert options.permission_mode == "default"
+            assert options.permission_mode == "auto"
             self.session_id = options.session_id
 
         async def connect(self):
@@ -36,6 +36,9 @@ async def test_claude_paints_deltas_before_commit_and_replays_only_committed_blo
 
         async def disconnect(self):
             pass
+
+        async def get_server_info(self):
+            return {"current_permission_mode": "auto"}
 
         async def query(self, prompt):
             async for frame in prompt:
@@ -151,6 +154,9 @@ async def test_ctrl_c_interrupts_a_claude_foreground_turn_and_keeps_the_conversa
 
         async def disconnect(self):
             pass
+
+        async def get_server_info(self):
+            return {"current_permission_mode": "auto"}
 
         async def query(self, prompt):
             async for _frame in prompt:

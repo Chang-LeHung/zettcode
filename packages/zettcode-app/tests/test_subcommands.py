@@ -685,3 +685,133 @@ async def test_second_harness_model_picker_uses_entry_point_metadata_only(monkey
         assert app._foreground_choice == external[0].value
     finally:
         harnesses.external_backends.cache_clear()
+
+
+LIVE_FOREGROUND = (
+    ForegroundChoice("claude-code", "Claude Code", "opus", "Claude Opus (live)"),
+    ForegroundChoice("codex", "Codex", "gpt-5.4", "GPT-5.4 (Codex)"),
+    ForegroundChoice("agy", "Antigravity CLI (Auto)", "gemini-3", "Gemini 3 (AGY)"),
+)
+
+
+def _model_values(page: object) -> list[str]:
+    values = []
+    for item in page.list.items:  # type: ignore[attr-defined]
+        value = item.value
+        values.append(value.argument if isinstance(value, ForegroundChoice) else value.name)
+    return values
+
+
+def _choose_model(app: ZettCodeApp, harness: object, terminal: object, argument: str) -> None:
+    page = _presented_page(app)
+    values = [item.value.argument if isinstance(item.value, ForegroundChoice) else None for item in page.list.items]
+    page.list.select(values.index(argument))
+    terminal.press("enter")  # type: ignore[attr-defined]
+
+
+async def test_new_session_paths_leave_foreground_and_offer_every_model(monkeypatch, no_live_model_discovery):
+    from zettcode.harness import TurnEnd
+
+    async def discover(workspace):
+        return LIVE_FOREGROUND, False
+
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
+    monkeypatch.setattr(app_module, "discover_foreground_choices", discover)
+
+    class External:
+        id = "11111111-1111-4111-8111-111111111111"
+
+        async def prompt(self, prompt, **kwargs):
+            if kwargs.get("on_ready") is not None:
+                kwargs["on_ready"]()
+            return TurnEnd("external answer")
+
+    def create(workspace, backend, model, *, workspace_write, collaboration_mode):
+        return External()
+
+    monkeypatch.setattr(ForegroundSession, "create", create)
+
+    for path in ("new", "workbench"):
+        app = build_app(fresh_session=True)
+        terminal = _harness(app)
+        await _enter(app, terminal, "/model claude-code:opus")
+        assert app._foreground_choice is not None and app._foreground_choice.model == "opus"
+        assert app.submit("first")
+        await asyncio.wait_for(app.task, 2)
+        assert app._foreground_session is not None and not app._harness_draft
+
+        if path == "new":
+            assert app.submit("/new")
+            await asyncio.wait_for(app.task, 2)
+            if app._foreground_catalog_task is not None:
+                await asyncio.wait_for(app._foreground_catalog_task, 2)
+            assert app.submit("/model")
+            await asyncio.wait_for(app.task, 2)
+        else:
+            app._workbench_new_session()
+            if app._foreground_catalog_task is not None:
+                await asyncio.wait_for(app._foreground_catalog_task, 2)
+            assert app._foreground_choice is None and app._foreground_session is None and app._harness_draft
+            assert app._foreground_workspace_write is False and app._foreground_collaboration == "default"
+            assert app._foreground_model is None and app._foreground_effort is None
+            assert app.submit("/model")
+
+        page = _presented_page(app)
+        values = _model_values(page)
+        assert {"gpt-5-mini", "GPT-4o", "claude-code:opus", "codex:gpt-5.4", "agy:gemini-3"} <= set(values)
+
+        _choose_model(app, None, terminal, "codex:gpt-5.4")
+        if path == "new":
+            assert app._foreground_choice == LIVE_FOREGROUND[1] and app._harness_draft
+        else:
+            draft = app._workbench.active_session()
+            assert draft is not None and draft.runtime_kind == "external"
+            assert (draft.harness_id, draft.model, draft.workspace_write) == ("codex", "gpt-5.4", True)
+
+        if path == "new":
+            await _enter(app, terminal, "/model GPT-4o")
+            assert app._foreground_choice is None
+            assert app.agent.active_model.model == "gpt-4o"
+        else:
+            assert app.submit("/model")
+            _choose_model(app, None, terminal, "agy:gemini-3")
+            draft = app._workbench.active_session()
+            assert draft is not None and (draft.harness_id, draft.model) == ("agy", "gemini-3")
+            assert app.submit("/model")
+            page = _presented_page(app)
+            native = next(i for i, item in enumerate(page.list.items) if item.value.name == "GPT-4o")
+            page.list.select(native)
+            terminal.press("enter")
+            draft = app._workbench.active_session()
+            assert draft is not None and draft.runtime_kind == "native" and draft.harness_id is None
+            assert draft.model in ("GPT-4o", "gpt-4o")
+
+
+async def test_failed_discovery_in_a_new_draft_still_offers_the_other_harnesses(monkeypatch, no_live_model_discovery):
+    calls = []
+
+    async def discover(workspace):
+        calls.append(workspace)
+        # Codex fell back while Claude and AGY were discovered: the picker keeps all successful catalogs.
+        return LIVE_FOREGROUND, True
+
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
+    monkeypatch.setattr(app_module, "discover_foreground_choices", discover)
+    app = build_app(fresh_session=True)
+    _harness(app)
+    app._foreground_catalog = (ForegroundChoice("claude-code", "Claude Code", "opus", "Claude Opus"),)
+    app._foreground_catalog_fallback = True
+    assert app.submit("/model")
+    await asyncio.wait_for(app.task, 2)
+    if app._foreground_catalog_task is not None:
+        await asyncio.wait_for(app._foreground_catalog_task, 2)
+    page = _presented_page(app)
+    values = _model_values(page)
+    assert {"claude-code:opus", "codex:gpt-5.4", "agy:gemini-3"} <= set(values)
+    assert calls == [app.client.workspace]
+
+
+async def _enter(app: ZettCodeApp, terminal: object, line: str) -> None:
+    terminal.write(line)  # type: ignore[attr-defined]
+    terminal.press("enter")  # type: ignore[attr-defined]
+    await asyncio.wait_for(app.task, 2)

@@ -14,11 +14,14 @@ mode, cwd, mcp_override = sys.argv[1:]
 thread_id = "vendor-thread"
 turn_number = 0
 workspace_write = mode.startswith("review-")
+auto_read_only = mode == "auto-read-only"
 plan = mode.startswith("plan-")
 resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume", "tools-resume", "legacy-resume",
                     "effort-resume", "effort-coerced", "effort-alternate", "plan-effort-resume", "telemetry-resume")
 effort = ("high" if resuming else "low") if mode.startswith("effort-") or "-effort" in mode else None
-policy = "on-request" if workspace_write else "never"
+review = workspace_write or auto_read_only
+policy = "on-request" if review else "never"
+reviewer = "auto_review" if review else "user"
 sandbox = {"type": "workspaceWrite" if workspace_write else "readOnly", "networkAccess": False}
 if workspace_write:
     sandbox.update({"writableRoots": [], "excludeTmpdirEnvVar": True, "excludeSlashTmp": True})
@@ -225,13 +228,15 @@ def exec_command_items():
 def check_interaction():
     interaction_id = 100 + turn_number
     params = {"threadId": thread_id, "turnId": turn_id, "itemId": "interaction-item"}
-    if workspace_write:
+    if review:
         method = "item/commandExecution/requestApproval"
         amendment = ["/bin/echo", "nonce"]
+        decisions = ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": amendment}}, "cancel"]
+        if mode == "review-full-turns":
+            decisions.insert(1, "acceptForSession")
         params.update({"command": "/bin/echo nonce", "cwd": cwd, "reason": "Isolated fixture", "startedAtMs": 1,
             "kind": "command", "environmentId": "local", "proposedExecpolicyAmendment": amendment,
-            "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": amendment}},
-                                   "cancel"]})
+            "availableDecisions": decisions})
         if mode == "review-extra-field":
             params["futureApprovalField"] = {"kind": "unknown"}
         if mode != "review-missing-item":
@@ -239,6 +244,18 @@ def check_interaction():
                 "item": {"id": "interaction-item", "type": "commandExecution", "source": "agent", "cwd": cwd,
                          "status": "inProgress", "commandActions": [], "processId": None,
                          "command": "/bin/echo other" if mode == "review-scope" else params["command"]}}})
+        if mode == "review-auto-notifications":
+            action = {"type": "command", "command": "/bin/echo nonce", "cwd": cwd, "source": "shell"}
+            emit({"method": "item/autoApprovalReview/started", "params": {"threadId": thread_id,
+                "turnId": turn_id, "reviewId": "review-1", "targetItemId": "interaction-item", "startedAtMs": 1,
+                "action": action, "review": {"status": "inProgress", "riskLevel": "low"}}})
+            emit({"method": "item/autoApprovalReview/completed", "params": {"threadId": thread_id,
+                "turnId": turn_id, "reviewId": "review-1", "targetItemId": "interaction-item", "startedAtMs": 1,
+                "completedAtMs": 2, "decisionSource": "agent", "action": action,
+                "review": {"status": "approved", "riskLevel": "low"}}})
+            emit({"method": "autoApprovalReview/strictReviewRequired", "params": {"threadId": thread_id,
+                "turnId": turn_id, "startedAtMs": 1}})
+            emit({"method": "guardianWarning", "params": {"threadId": thread_id, "message": "fixture warning"}})
         if mode == "review-network":
             params["networkApprovalContext"] = {"host": "localhost", "protocol": "https"}
         elif mode == "review-session":
@@ -284,10 +301,15 @@ def check_interaction():
         assert not line, line
         return
     response = json.loads(line)
-    if workspace_write:
-        result = {"decision": "accept" if mode == "review-accept" else "decline"}
+    if review:
         if mode == "review-permissions":
             result = {"permissions": {}, "scope": "turn"}
+        elif mode == "review-full-turns":
+            result = {"decision": "acceptForSession" if turn_number == 1 else "accept"}
+        elif mode == "auto-read-only":
+            result = {"decision": "accept"}
+        else:
+            result = {"decision": "accept" if mode in ("review-accept", "review-full", "review-auto-notifications") else "decline"}
     else:
         result = {"answers": {"fixture": {"answers": ["Alpha"]}}} if mode in (
             "plan-answer", "plan-withdraw", "plan-terminal", "plan-effort-resume"
@@ -384,7 +406,7 @@ for line in sys.stdin:
         provider = "alternate" if mode == "effort-alternate" else "openai"
         assert method == ("thread/resume" if resuming else "thread/start"), request
         expected = {"cwd": cwd, "sandbox": "workspace-write" if workspace_write else "read-only",
-                    "approvalPolicy": policy, "approvalsReviewer": "user",
+                    "approvalPolicy": policy, "approvalsReviewer": reviewer,
                     "model": "opening-model", "developerInstructions": "extra instructions"}
         if resuming:
             expected["threadId"] = thread_id
@@ -411,7 +433,7 @@ for line in sys.stdin:
                   "ephemeral": mode == "effort-probe", "modelProvider": provider, "preview": "", "source": "appServer",
                   "status": {"type": "idle"}, "turns": []}
         response = {"approvalPolicy": "on-request" if mode == "approval-policy" else policy,
-                    "approvalsReviewer": "user", "cwd": cwd, "model": "opening-model", "modelProvider": provider,
+                    "approvalsReviewer": reviewer, "cwd": cwd, "model": "opening-model", "modelProvider": provider,
                     "sandbox": effective,
                     "reasoningEffort": "low" if mode == "effort-coerced" else expected.get("config", {}).get("model_reasoning_effort"),
                     "thread": thread}
@@ -430,8 +452,12 @@ for line in sys.stdin:
             assert not sys.stdin.readline(), "the client must disconnect without sending a result"
     elif method == "turn/start":
         assert mode not in ("effort-probe", "effort-coerced")
-        expected = {"cwd": cwd, "approvalPolicy": policy, "approvalsReviewer": "user",
-                    "sandboxPolicy": sandbox, "threadId": thread_id,
+        full = mode == "review-full-turns" and turn_number >= 1
+        expected = {"cwd": cwd,
+                    "approvalPolicy": "never" if full else policy,
+                    "approvalsReviewer": "user" if full else reviewer,
+                    "sandboxPolicy": {"type": "dangerFullAccess"} if full else sandbox,
+                    "threadId": thread_id,
                     "input": [{"type": "text", "text": "mock prompt"}]}
         if effort is not None:
             expected["effort"] = effort
@@ -470,7 +496,7 @@ for line in sys.stdin:
             if mode == "tools-interrupt":
                 completed("interrupted")
                 continue
-        elif workspace_write or plan:
+        elif review or plan:
             check_interaction()
             if mode == "plan-disconnect":
                 break

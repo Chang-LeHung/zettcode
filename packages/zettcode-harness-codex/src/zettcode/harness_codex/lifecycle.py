@@ -541,6 +541,17 @@ class _Conversation(Conversation):
         self._active = False
         self._finished = False
         self._closed = False
+        self._full_access = False
+
+    def enable_full_access(self) -> None:
+        """Widen this connection and every later turn to Full access after the host confirmed it."""
+        if self._full_access:
+            return
+        self._full_access = True
+        self._client.full_access = True
+        self._turn_params["approvalPolicy"] = "never"
+        self._turn_params["approvalsReviewer"] = "user"
+        self._turn_params["sandboxPolicy"] = {"type": "dangerFullAccess"}
 
     @property
     def resume_handle(self) -> str:
@@ -851,6 +862,7 @@ class _Conversation(Conversation):
 
     def _stop(self) -> None:
         self._closed = True
+        self._client.full_access = False
         for task in (self._starting, self._interrupting):
             if task is not None:
                 task.add_done_callback(_retrieve_exception)
@@ -872,20 +884,27 @@ class CodexHarness(Harness):
         overrides = (*_CONFIG, mcp_override)
         return DenyClient(CodexConfig(cwd=str(workspace), config_overrides=overrides, experimental_api=False))
 
-    def _runtime_client(self, workspace: Path, override: str, write: bool) -> DenyClient:
+    def _runtime_client(self, workspace: Path, override: str, *, write: bool, auto_review: bool) -> DenyClient:
         client = self._client(workspace, override)
-        config = client.config.config_overrides
+        config = tuple(
+            setting
+            for setting in client.config.config_overrides
+            if not setting.startswith(("approval_policy=", "approvals_reviewer=", "sandbox_mode="))
+        )
+        if write or auto_review:
+            settings: tuple[str, ...] = ('approval_policy="on-request"', 'approvals_reviewer="auto_review"')
+        else:
+            settings = ('approval_policy="never"', 'approvals_reviewer="user"')
         if write:
-            config = tuple(
-                setting for setting in config if not setting.startswith(("approval_policy=", "sandbox_mode="))
-            ) + (
-                'approval_policy="on-request"',
+            settings += (
                 'sandbox_mode="workspace-write"',
                 "sandbox_workspace_write={writable_roots=[],network_access=false,exclude_tmpdir_env_var=true,exclude_slash_tmp=true}",
             )
+        else:
+            settings += ('sandbox_mode="read-only"',)
         # Raw Responses items are an experimental field, so the capability must be declared for the
         # thread/start opt-in to be accepted. This only widens the event stream we already read.
-        client.config = replace(client.config, experimental_api=True, config_overrides=config)
+        client.config = replace(client.config, experimental_api=True, config_overrides=(*config, *settings))
         return client
 
     @asynccontextmanager
@@ -921,13 +940,15 @@ class CodexHarness(Harness):
             client.on_protocol_error = None
 
     @asynccontextmanager
-    async def _restricted_client(self, workspace: Path, *, write: bool) -> AsyncIterator[DenyClient]:
+    async def _restricted_client(self, workspace: Path, *, write: bool, auto_review: bool) -> AsyncIterator[DenyClient]:
         # A separate threadless probe is needed because {} merges with lower layers. The runtime
         # reloads config on thread/start and thread/resume. Explicit flags prevent re-enabling known
         # servers in ordinary layers, but this is not isolation against concurrent config edits.
         async with AsyncExitStack() as stack:
             client = await stack.enter_async_context(
-                self._connection(self._runtime_client(workspace, "mcp_servers={}", write))
+                self._connection(
+                    self._runtime_client(workspace, "mcp_servers={}", write=write, auto_review=auto_review)
+                )
             )
             global_servers = await asyncio.to_thread(_read_restrictions, client, None, write=write)
             workspace_servers = await asyncio.to_thread(_read_restrictions, client, workspace, write=write)
@@ -935,7 +956,7 @@ class CodexHarness(Harness):
                 override = _disabled_servers(workspace_servers, global_servers)
                 await stack.aclose()
                 client = await stack.enter_async_context(
-                    self._connection(self._runtime_client(workspace, override, write))
+                    self._connection(self._runtime_client(workspace, override, write=write, auto_review=auto_review))
                 )
                 names = global_servers.keys() | workspace_servers.keys()
                 for cwd in (None, workspace):
@@ -984,8 +1005,9 @@ class CodexHarness(Harness):
     ) -> AsyncIterator[tuple[_Conversation | None, EffortOptions]]:
         if not options.vendor_managed_tools:
             raise HarnessUnavailable("configuration", "Codex requires opt-in to vendor-managed tools")
-        if options.operator_approval or (options.request_approval is not None) != options.workspace_write:
-            raise HarnessUnavailable("configuration", "Codex workspace-write requires manual once-only review")
+        review = options.workspace_write or options.operator_approval
+        if options.request_approval is not None and not review:
+            raise HarnessUnavailable("configuration", "Codex read-only mode cannot present interactive escalations")
         if options.collaboration_mode not in ("default", "plan") or (
             options.request_question is not None and options.collaboration_mode != "plan"
         ):
@@ -1001,8 +1023,9 @@ class CodexHarness(Harness):
             handle = None
         workspace = options.workspace.resolve()
         _require_local_executor(workspace)
-        policy = "on-request" if options.workspace_write else "never"
-        base: JsonObject = {"cwd": str(workspace), "approvalPolicy": policy, "approvalsReviewer": "user"}
+        policy = "on-request" if review else "never"
+        reviewer = "auto_review" if review else "user"
+        base: JsonObject = {"cwd": str(workspace), "approvalPolicy": policy, "approvalsReviewer": reviewer}
         params: JsonObject = {**base, "sandbox": "workspace-write" if options.workspace_write else "read-only"}
         sandbox_type = "workspaceWrite" if options.workspace_write else "readOnly"
         sandbox_policy: JsonObject = {"type": sandbox_type, "networkAccess": False}
@@ -1027,7 +1050,7 @@ class CodexHarness(Harness):
                 DenyClient, ThreadStartResponse | ThreadResumeResponse | None, EffortOptions
             ]:
                 client = await stack.enter_async_context(
-                    self._restricted_client(workspace, write=options.workspace_write)
+                    self._restricted_client(workspace, write=options.workspace_write, auto_review=review)
                 )
                 levels = EffortOptions()
                 if options.model is not None and handle is None and (probe or options.effort is not None):
@@ -1073,7 +1096,7 @@ class CodexHarness(Harness):
             sandbox = opened.sandbox.root
             if (
                 getattr(opened.approval_policy.root, "value", None) != policy
-                or opened.approvals_reviewer.value != "user"
+                or opened.approvals_reviewer.value != reviewer
                 or sandbox.type != sandbox_type
                 or getattr(sandbox, "network_access", None) is not False
                 or (
@@ -1126,7 +1149,10 @@ class CodexHarness(Harness):
             conversation = _Conversation(
                 client, thread.id, turn_params, opened.model, effective, resumed=handle is not None
             )
+            client.on_full_access = conversation.enable_full_access
             try:
                 yield conversation, levels
             finally:
+                client.on_full_access = None
+                client.full_access = False
                 conversation._stop()

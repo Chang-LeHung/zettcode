@@ -7,8 +7,23 @@ import json
 from uuid import uuid4
 
 from broker_helpers import Host, RawPeer, client_for, eventually, reason, session
-from zettcode.broker.choices import Choice
+from zettcode.broker.choices import HARNESS_APPROVAL_OPTIONS, Choice
 from zettcode.broker.client import BrokerClient
+
+
+def test_harness_approvals_accept_a_third_full_access_choice_only():
+    line = {
+        "id": str(uuid4()),
+        "title": "Review",
+        "body": "Exact scope",
+        "options": list(HARNESS_APPROVAL_OPTIONS),
+        "approval": True,
+    }
+    parsed = Choice.parse("daemon", line)
+    assert parsed is not None and parsed.options == HARNESS_APPROVAL_OPTIONS
+    assert parsed.parse_answer({"selection": 2}) == 2
+    assert Choice.parse("daemon", {**line, "allow_text": True}) is None
+    assert Choice.parse("daemon", {**line, "options": [*HARNESS_APPROVAL_OPTIONS, "More"]}) is None
 
 
 async def test_withdrawal_wins_when_the_open_acknowledgement_arrives_with_cancellation():

@@ -206,6 +206,12 @@ class ShellState:
     async def _stop_primary_side_answer(self) -> None:
         raise NotImplementedError
 
+    def _reset_foreground_draft(self) -> None:
+        raise NotImplementedError
+
+    def _start_model_discovery(self, *, retry: bool = False) -> None:
+        raise NotImplementedError
+
     #: The palette in force before the ``/theme`` menu started showing others, or ``None`` when nothing is previewed.
     _theme_before: Theme | None
     #: The pet in front of the one the ``/pet`` menu is previewing, or ``None`` when nothing is previewed.

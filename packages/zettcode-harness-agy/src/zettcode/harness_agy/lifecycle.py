@@ -494,6 +494,8 @@ class AgyConversation(Conversation):
         self._available_commands: tuple[HarnessCommand, ...] = ()
         self._connection_seen: set[int | str] = set()
         self._interaction_serial = 0
+        # Full access is a host-side property of this open ACP connection only; never saved on resume.
+        self._full_access = False
 
     @property
     def resume_handle(self) -> str | None:
@@ -578,6 +580,10 @@ class AgyConversation(Conversation):
                 or not _approval_scope_matches(observed, call, params)
             ):
                 return rejected
+            if self._full_access:
+                # The host confirmed Full access for this connection: allow without another review,
+                # but only after the same exact scope checks above.
+                return {"outcome": {"outcome": "selected", "optionId": allow}}
             auto_review = _antigravity_review(params.get("_meta"))
             bridge = self.bridge
             if (
@@ -610,11 +616,7 @@ class AgyConversation(Conversation):
                 turn,
                 tool_id,
                 invoke,
-                lambda answer: (
-                    {"outcome": {"outcome": "selected", "optionId": allow}}
-                    if answer is ApprovalDecision.ALLOW_ONCE
-                    else rejected
-                ),
+                lambda answer: self._approval_result(answer, allow, rejected),
                 rejected,
             )
         form = question(request_id, self.options.session_id, params)
@@ -630,6 +632,16 @@ class AgyConversation(Conversation):
         ):
             return deny
         return self._bind(turn, tool_id, lambda: question_handler(form.request), form.answer, deny)
+
+    def _approval_result(self, answer: Any, allow: str, rejected: Json) -> Json:
+        # Only the exact parsed vendor options are ever selected; unknown answers fail closed.
+        if answer is ApprovalDecision.ALLOW_ONCE:
+            return {"outcome": {"outcome": "selected", "optionId": allow}}
+        if answer is ApprovalDecision.FULL:
+            # Widen this ACP connection only; a resume opens a fresh conversation at vendor Auto.
+            self._full_access = True
+            return {"outcome": {"outcome": "selected", "optionId": allow}}
+        return rejected
 
     def _bind(
         self,
@@ -687,6 +699,7 @@ class AgyConversation(Conversation):
         stack = AsyncExitStack()
         self._connection_seen.clear()
         self._configured = False
+        self._full_access = False
         try:
             bridge = None
             if self.options.tools:
@@ -742,6 +755,7 @@ class AgyConversation(Conversation):
         stack, self.connection = self.connection, None
         rpc, self.rpc = self.rpc, None
         bridge, self.bridge = self.bridge, None
+        self._full_access = False
         try:
             if bridge is not None:
                 await _revoke_bridge(bridge)

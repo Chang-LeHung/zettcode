@@ -339,9 +339,9 @@ def daemon_default_permission(
     """Return the permission a new daemon of this harness is offered here, or ``None`` when none can run here.
 
     Follows the daemon layer's default for a new daemon: Codex starts in ``workspace-write`` where POSIX can
-    enforce it, an adapter that supports operator approval starts in ``auto``, and one with no ``auto`` mode
-    starts in the first mode it accepts. Antigravity CLI accepts only ``auto`` (its daemon layer requires it
-    explicitly rather than defaulting to it), so that is what a new daemon is offered here.
+    enforce it, an adapter that supports operator approval starts in ``auto`` (Claude Code Auto, AGY's only
+    mode), and one with no ``auto`` mode starts in the first mode it accepts. That is what a new daemon is
+    offered here and what the gateway's New bot form shows as its default.
     """
     if capabilities is None:
         installed = external_backends().get(harness)

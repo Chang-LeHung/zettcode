@@ -92,7 +92,7 @@ async def test_foreground_preserves_vendor_settings_and_reviews_escalations(tmp_
         suggestions=[PermissionUpdate(type="setMode", mode="acceptEdits", destination="projectSettings")],
     )
 
-    assert harness_claude.ClaudeHarness.capabilities.foreground_approval is ApprovalCapability.ONCE
+    assert harness_claude.ClaudeHarness.capabilities.foreground_approval is ApprovalCapability.FULL
     async with harness_claude.ClaudeHarness().open(opening) as conversation:
         assert conversation.resume_handle == VENDOR_ID
         (config,) = configs
@@ -312,7 +312,7 @@ async def test_restricted_default_keeps_sdk_tool_free(tmp_path, capture_client):
     "mode, message",
     [
         ({}, "Restricted Claude sessions do not support tool approvals"),
-        ({"operator_approval": True}, "Claude Auto requires vendor-managed tools and an approval handler"),
+        ({"operator_approval": True}, "Claude Auto requires vendor-managed tools"),
     ],
 )
 async def test_unsupported_permission_combinations_do_not_open(tmp_path, capture_client, mode, message):
@@ -598,8 +598,8 @@ async def test_foreground_file_approval_checks_resolved_paths(tmp_path, alias_fi
     assert presenter.await_count == (0 if retarget == "before" else 1)
 
 
-@pytest.mark.parametrize("answer", [ApprovalDecision.DENY, ApprovalDecision.FULL, "allow_once", None, ValueError()])
-async def test_only_allow_once_is_a_valid_positive_answer(tmp_path, answer):
+@pytest.mark.parametrize("answer", [ApprovalDecision.DENY, "allow_once", None, ValueError()])
+async def test_only_allow_once_and_full_are_valid_positive_answers(tmp_path, answer):
     present = AsyncMock(return_value=answer, side_effect=answer if isinstance(answer, Exception) else None)
     approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
     approvals.turn = object()
@@ -609,6 +609,25 @@ async def test_only_allow_once_is_a_valid_positive_answer(tmp_path, answer):
         ),
         PermissionResultDeny,
     )
+    present.assert_awaited_once()
+
+
+async def test_full_access_switches_the_vendor_session_and_allows_later_requests(tmp_path):
+    present = AsyncMock(return_value=ApprovalDecision.FULL)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    original = {"file_path": str(tmp_path / "notes.txt"), "content": "fixture"}
+    result = await approvals.can_use_tool("Write", original, ToolPermissionContext(tool_use_id="toolu_full"))
+    assert isinstance(result, PermissionResultAllow)
+    assert result.updated_input == original and result.updated_input is not original
+    assert result.updated_permissions == [
+        PermissionUpdate(type="setMode", mode="bypassPermissions", destination="session")
+    ]
+    assert approvals.full is True
+    later = await approvals.can_use_tool(
+        "Bash", {"command": "echo ok"}, ToolPermissionContext(tool_use_id="toolu_after")
+    )
+    assert isinstance(later, PermissionResultAllow)
     present.assert_awaited_once()
 
 
@@ -649,3 +668,95 @@ async def test_pending_request_denies_despite_late_yes(tmp_path, monkeypatch, wi
     assert isinstance(await waiting, PermissionResultDeny)
     release.set()
     assert await presenter is ApprovalDecision.ALLOW_ONCE
+
+
+async def test_foreground_auto_uses_vendor_auto_and_keeps_foreground_review(tmp_path, capture_client):
+    client, configs = capture_client
+    client.get_server_info.return_value = {"current_permission_mode": "auto"}
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    opening = OpenOptions(
+        HOST_ID, tmp_path, request_approval=present, vendor_managed_tools=True, operator_approval=True
+    )
+
+    async def messages():
+        callback = configs[0].can_use_tool
+        result = await callback("Bash", {"command": "echo ok"}, ToolPermissionContext(tool_use_id="toolu_auto"))
+        assert isinstance(result, PermissionResultAllow)
+        yield ResultMessage("success", 1, 1, False, 1, HOST_ID)
+
+    client.receive_messages = messages
+    async with harness_claude.ClaudeHarness().open(opening) as conversation:
+        events = [event async for event in conversation.turn(Prompt("hello"))]
+    assert events[-1].text is None
+    (config,) = configs
+    assert config.permission_mode == "auto" and config.allowed_tools == []
+    assert "--permission-mode=auto" in assert_vendor_capabilities_are_delegated(config, host_mcp=False)
+    (request,) = present.await_args.args
+    assert request.action == "Bash" and request.work_dir is None
+    assert json.loads(request.details)["input"] == {"command": "echo ok"}
+    client.set_permission_mode.assert_not_called()
+
+
+async def test_full_access_returns_the_session_mode_update_and_allows_later_requests(tmp_path, capture_client):
+    client, configs = capture_client
+    client.get_server_info.return_value = {"current_permission_mode": "auto"}
+    present = AsyncMock(return_value=ApprovalDecision.FULL)
+    opening = OpenOptions(
+        HOST_ID, tmp_path, request_approval=present, vendor_managed_tools=True, operator_approval=True
+    )
+
+    async def messages():
+        callback = configs[0].can_use_tool
+        first = await callback("Bash", {"command": "echo ok"}, ToolPermissionContext(tool_use_id="toolu_1"))
+        assert isinstance(first, PermissionResultAllow)
+        assert first.updated_permissions == [
+            PermissionUpdate(type="setMode", mode="bypassPermissions", destination="session")
+        ]
+        later = await callback("Edit", {"file_path": "/tmp/x"}, ToolPermissionContext(tool_use_id="toolu_2"))
+        assert isinstance(later, PermissionResultAllow)
+        yield ResultMessage("success", 1, 1, False, 1, HOST_ID)
+
+    client.receive_messages = messages
+    async with harness_claude.ClaudeHarness().open(opening) as conversation:
+        events = [event async for event in conversation.turn(Prompt("hello"))]
+    assert events[-1].text is None
+    client.set_permission_mode.assert_not_called()
+    present.assert_awaited_once()
+
+
+async def test_full_access_is_not_carried_to_a_new_connection(tmp_path, capture_client):
+    client, configs = capture_client
+    client.get_server_info.return_value = {"current_permission_mode": "auto"}
+    present = AsyncMock(return_value=ApprovalDecision.FULL)
+    opening = OpenOptions(
+        HOST_ID, tmp_path, request_approval=present, vendor_managed_tools=True, operator_approval=True
+    )
+
+    async def first_messages():
+        callback = configs[0].can_use_tool
+        assert isinstance(
+            await callback("Bash", {"command": "echo ok"}, ToolPermissionContext(tool_use_id="toolu_1")),
+            PermissionResultAllow,
+        )
+        yield ResultMessage("success", 1, 1, False, 1, HOST_ID)
+
+    client.receive_messages = first_messages
+    async with harness_claude.ClaudeHarness().open(opening) as conversation:
+        _ = [event async for event in conversation.turn(Prompt("one"))]
+    present.reset_mock()
+    present.return_value = ApprovalDecision.DENY
+
+    async def second_messages():
+        # A new connection asks the host again instead of inheriting Full access.
+        assert isinstance(
+            await configs[1].can_use_tool("Bash", {"command": "echo ok"}, ToolPermissionContext(tool_use_id="toolu_2")),
+            PermissionResultDeny,
+        )
+        yield ResultMessage("success", 1, 1, False, 1, HOST_ID)
+
+    client.receive_messages = second_messages
+    async with harness_claude.ClaudeHarness().open(opening) as conversation:
+        _ = [event async for event in conversation.turn(Prompt("two"))]
+    assert configs[1].permission_mode == "auto"
+    present.assert_awaited_once()
+    client.set_permission_mode.assert_not_called()

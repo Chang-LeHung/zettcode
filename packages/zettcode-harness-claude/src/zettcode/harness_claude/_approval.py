@@ -124,14 +124,27 @@ def _consume_failure(task: asyncio.Future[ApprovalDecision]) -> None:
 class ClaudeApprovals:
     """One callback and one set of tool IDs per open connection."""
 
-    def __init__(self, session_id: str, workspace: Path, present: ApprovalHandler, *, operator: bool = False) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        workspace: Path,
+        present: ApprovalHandler,
+        *,
+        operator: bool = False,
+        auto: bool = False,
+    ) -> None:
         self.operator = operator
+        # Vendor Auto escalations are reviewed literally, not as restricted-mode foreground tools.
+        self.auto = auto or operator
         self.session_id = session_id
         self.workspace = workspace.resolve()
         self.present = present
         self.turn: object | None = None
         self.seen: set[str] = set()
         self.pending: asyncio.Task[ApprovalDecision] | None = None
+        # Full access was confirmed for this connection: the vendor gets a session-scoped mode
+        # update for this and later calls, and any residual callback is allowed without another review.
+        self.full = False
 
     def end_turn(self) -> None:
         self.turn = None
@@ -176,6 +189,9 @@ class ClaudeApprovals:
             or any(not isinstance(update, PermissionUpdate) for update in context.suggestions)
         ):
             return denial
+        if self.full:
+            # Full access was confirmed for this connection: no sandbox and no further approvals.
+            return PermissionResultAllow()
         action = f"Subagent: {name}" if not self.operator and agent_id is not None else name
         if len(action) > name_limit:
             return denial
@@ -183,7 +199,7 @@ class ClaudeApprovals:
         try:
             file_scope: list[tuple[str, Path]] = []
             blocked_path = context.blocked_path
-            generic = self.operator or name not in _SCOPED_TOOLS
+            generic = self.auto or name not in _SCOPED_TOOLS
             if generic:
                 literal = _literal_scope(arguments, context)
                 if literal is None:
@@ -249,12 +265,11 @@ class ClaudeApprovals:
             task.add_done_callback(_consume_failure)
             try:
                 done, _ = await asyncio.wait((task,), timeout=None if self.operator else _TIMEOUT)
-                if (
+                valid = (
                     done
                     and not task.cancelled()
                     and self.turn is turn
                     and (deadline is None or loop.time() < deadline)
-                    and task.result() is ApprovalDecision.ALLOW_ONCE
                     and (
                         self.operator
                         or (
@@ -268,8 +283,21 @@ class ClaudeApprovals:
                     # this does not make the later filesystem operation atomic with review.
                     and all(_workspace_file(path, self.workspace) == resolved for path, resolved in file_scope)
                     and getattr(context, "auto_mode_unchecked", False) is unchecked
-                ):
-                    return PermissionResultAllow(updated_input=reviewed)
+                )
+                if valid:
+                    decision = task.result()
+                    if decision is ApprovalDecision.ALLOW_ONCE:
+                        return PermissionResultAllow(updated_input=reviewed)
+                    if decision is ApprovalDecision.FULL:
+                        self.full = True
+                        # "session" keeps the mode update in memory for this connection only; it is
+                        # never written to Claude Code's user, project, or local settings files.
+                        return PermissionResultAllow(
+                            updated_input=reviewed,
+                            updated_permissions=[
+                                PermissionUpdate(type="setMode", mode="bypassPermissions", destination="session")
+                            ],
+                        )
             finally:
                 if not task.done():
                     task.cancel()

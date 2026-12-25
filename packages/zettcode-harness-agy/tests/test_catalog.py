@@ -21,7 +21,7 @@ assert isinstance(registered, HarnessRegistration)
 assert registered.descriptor.id == 'agy' and registered.discover_models is not None
 caps = registered.descriptor.capabilities
 assert caps.resume and caps.select_model and caps.user_questions
-assert caps.operator_approval and caps.foreground_approval is ApprovalCapability.ONCE
+assert caps.operator_approval and caps.foreground_approval is ApprovalCapability.FULL
 assert caps.daemon_posix_only
 assert 'zettcode.harness_agy.lifecycle' not in sys.modules
 """,
