@@ -24,3 +24,12 @@ The host does not interpret level IDs, use a native fallback, or mutate live dae
   effort. A typed first choice binds the handle and saves the effort only after confirmation and close. Later choices
   reopen the same handle and reapply model, effort and Auto. The first prompt also resumes that handle and can
   register turn-scoped MCP tools on resume. No discovery or selection sends a prompt.
+
+## Daemons and the gateway
+
+A daemon confirms its explicit or saved effort before accepting messages (EE3), and the gateway does not interpret the
+level either: the New bot form and `POST /api/daemons` accept at most a single token of at most 64 characters as
+`effort`, refuse it for a harness whose capabilities offer no effort at all, and leave acceptance to the adapter's
+open. Restart forwards the daemon record's `effort` unchanged. `collaboration_mode` is independent of effort: the
+gateway accepts `default` or `plan`, forwards only `plan` (so an omitted or `default` value leaves the daemon's own
+default), and refuses `plan` for a harness whose catalog does not advertise it; restart preserves `plan`.

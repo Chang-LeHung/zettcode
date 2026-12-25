@@ -36,7 +36,7 @@ Install all six official plugins with `zettcode[all]`, or install individual ext
 | `zettcode-models` | Current official model for each vendor key in the environment (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `ZAI_API_KEY`) | `zettcode[models]` |
 | `zettcode-recap` | `/recap`: brief summary of the current session when you return | `zettcode[recap]` |
 | `zettcode-monitor` | `/monitor`: record every model call and answer, export as unredacted HTML | `zettcode[monitor]` |
-| `zettcode-code-agents` | Codex, Claude Code, and Gemini backends for [Gateway](/guide/multi-agent/gateway) bots (not the terminal) | `zettcode[code-agents]` |
+| `zettcode-code-agents` | Gemini backend for [Gateway](/guide/multi-agent/gateway) bots (text only; Codex, Claude Code, and AGY are built-in [external harnesses](/guide/external-harnesses/)) | `zettcode[code-agents]` |
 | `zettcode-ssh` | Terminal `/ssh` panel: connect to an SSH host by key/agent or password and edit remote files over one persistent connection | `zettcode[ssh]` |
 | `zettcode-git-status` | Header or status line: the current git branch and uncommitted added/removed line counts | `zettcode[git-status]` |
 

@@ -28,6 +28,11 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 - 在 `/hub` → **Daemons** 中选中条目按 <kbd>h</kbd>，即可离线浏览本地记录，无需启动外部进程。
 - 使用 `zettcode daemon stop <id>` 停止、`zettcode daemon spawn --resume <id>` 恢复——保留本地 ID、引擎类型、权限模式与引擎恢复句柄。
 
+## 实时轮次与用量
+
+- 有观察者（网页网关）连接时，外部 daemon 会发布当前正在运行的轮次——`begin`、流式 `text`、`thinking`、`tool`/`tool_end` 以及一次 `end`——轮次结束时观察者先用本地日志记录替换实时视图。
+- 厂商上报的用量（token 与缓存、上下文占用，以及厂商提供时的实测速度与模型调用次数）会写入 daemon 记录与本地日志，并在恢复时还原。它显示在 `/hub` 行详情、前台状态行与轮次页脚、以及网页网关仪表盘中；各引擎上报口径与注意事项见[上下文与用量](/zh/guide/config/context-and-usage#external-harnesses)。
+
 ## 各引擎 daemon 专项说明
 
 ### Claude Code（`--harness claude-code`）
@@ -60,8 +65,17 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 
 完整 `/inbox` 按键操作见 [审批与安全沙箱](/zh/guide/terminal/approvals)。
 
-## 网页网关 Bot（`zettcode[code-agents]`）
+## 网页网关 Bot
 
-在网关机器安装 `zettcode[code-agents]`（已包含在 `zettcode[all]` 中），即可在网页网关 **New bot → Backend** 中直接创建与重启 **Codex**、**Claude Code** 与 **Gemini** Bot。
+在网页网关的 **新建机器人 → 后端** 中选择 **Codex**、**Claude Code** 或 **AGY**。三者均已内置，无需插件或额外安装；表单列出已安装的引擎，并将当前平台无法托管的引擎标为不可用（Codex daemon 需 macOS 或 Linux）。
 
-凭据配置、模型选择与重启行为详见 [网页网关与 Graph](/zh/guide/multi-agent/gateway)。
+- **权限：** 各引擎使用自己的模式而非 ZettCode 的 shell 级别——Claude Code **Deny / Auto**（默认 Auto）、Codex **Read-only / Workspace write**（macOS / Linux 默认 Workspace write）、AGY **Auto**。网关无法放宽这些模式；`--no-full` 会同时禁止创建与重启外部 Bot。
+- **模型：** 选择器按所选工作区加载引擎的模型目录，也可保留 **默认** 沿用引擎自身的模型配置。目录探测失败时回退到适配器的静态模型列表。
+- **重启：** 已停止的引擎 Bot 会在同一对话上重启，并保留引擎、权限、模型、推理强度和 Plan 模式。尚未产生首轮对话就停止的 Bot 没有可恢复内容。
+- **群聊：** 在线的引擎 Bot 可加入群组并接收群消息，通过该引擎暴露的消息总线工具回复（Codex 提供这些工具；Claude Code 与 AGY 视适配器支持而定）。
+- **历史与统计：** 会话读取 ZettCode 本地外部日志，流式回答的增量会合并为一条消息；引擎会话不提供图片；仪表盘使用 daemon 记录中的计数。
+- **删除：** 删除引擎 Bot 会移除其 daemon 记录；本地外部日志仍保留在 `~/.zettcode/daemon/external-history/` 下。
+
+**Gemini** 是唯一由插件提供的厂商后端：在网关机器安装 `zettcode[code-agents]`（已包含在 `zettcode[all]` 中），并使用 `GEMINI_API_KEY` 或 `GOOGLE_API_KEY`。
+
+凭据配置、模型选择、群聊规则与重启行为详见 [网页网关与 Graph](/zh/guide/multi-agent/gateway)。

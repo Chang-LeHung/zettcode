@@ -47,6 +47,10 @@
 - **Claude Code**：使用其原生工具集与权限机制。ZettCode 会在本地面板展示 `AskUserQuestion` 提问，以及受支持的工具、shell 与工作区文件审批（含 `Subagent: <tool>` 子代理来源标识）。
 - **Antigravity CLI（Auto）**：运行在 AGY 自身的 **Auto** 权限模式（而非 ZettCode `safe` 沙箱）。AGY 可自主执行工具；当其发起审批或结构化提问时，ZettCode 会弹出本地 **Deny / Allow once** 或问答面板。连接 broker 后，AGY 也可通过 ZettCode 消息工具与其他会话收发文本消息。
 
+## 用量、速度与模型调用次数
+
+状态行与轮次页脚展示厂商上报的用量：token 与缓存、上下文占用，以及引擎提供时的实测速度与模型调用次数。Claude Code 上报 token、缓存、上下文、速度与调用次数；Codex 上报 token、缓存、上下文与速度，但没有调用次数；AGY 仅上报上下文占用。详见[外部引擎用量](/zh/guide/config/context-and-usage#external-harnesses)。
+
 ## 推理强度（`/effort`）
 
 - **Codex 与 AGY**：`/effort` 的档位直接来自对应引擎的模型目录，可在首条消息前或轮次间隙调整，并在 `/resume` 时恢复。
@@ -56,5 +60,6 @@
 
 ## 下一步
 
-- [后台托管与网关 Bot](/zh/guide/external-harnesses/background) — 将 Claude Code、Codex 或 AGY 作为后台 daemon 运行。
+- [后台托管与网关 Bot](/zh/guide/external-harnesses/background) — 将 Claude Code、Codex 或 AGY 作为后台 daemon 或网关 Bot 运行。
 - [审批与安全沙箱](/zh/guide/terminal/approvals) — 对比原生与外部引擎的审批规则。
+- [上下文与用量](/zh/guide/config/context-and-usage#external-harnesses) — 各引擎上报的 token、缓存、速度与调用次数的口径。

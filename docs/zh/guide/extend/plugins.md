@@ -36,7 +36,7 @@ zettcode plugin uninstall <name>
 | `zettcode-models` | 为环境中的每个厂商 key 注册当前官方模型（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`ZAI_API_KEY`） | `zettcode[models]` |
 | `zettcode-recap` | `/recap`：离开后返回时生成当前会话的简短摘要 | `zettcode[recap]` |
 | `zettcode-monitor` | `/monitor`：记录每次模型调用与回答，导出为不脱敏 HTML | `zettcode[monitor]` |
-| `zettcode-code-agents` | 为[网关](/zh/guide/multi-agent/gateway)机器人提供 Codex、Claude Code 和 Gemini 后端（不影响终端） | `zettcode[code-agents]` |
+| `zettcode-code-agents` | 为[网关](/zh/guide/multi-agent/gateway)机器人提供 Gemini 后端（纯文本；Codex、Claude Code 与 AGY 已作为内置[外部引擎](/zh/guide/external-harnesses/)提供） | `zettcode[code-agents]` |
 | `zettcode-ssh` | 终端 `/ssh` 面板：通过密钥/agent 或密码连接 SSH 主机，经单条长连接操作远端文件 | `zettcode[ssh]` |
 | `zettcode-git-status` | 在 header 或状态行展示当前 git 分支与未提交的新增/删除行数 | `zettcode[git-status]` |
 

@@ -23,37 +23,51 @@ zettcode restart all             # 按顺序重启 broker 与网关（亦支持 
 | `--host 0.0.0.0` | 必须设置 `--token`。页面为明文 HTTP，公网或不可信网络请前置 TLS。 |
 | `--read-token` | 只读 token（可看不可改），必须与完整权限 `--token` 同时配置。 |
 | `-r`、`--root DIR` | 限制机器人/daemon 可启动的目录范围。 |
-| `--no-full` | 禁止 `full` shell 权限，并禁止启动网关托管的厂商机器人（Codex、Claude Code、Gemini）。 |
+| `--no-full` | 禁止 `full` shell 权限，并禁止一切外部机器人：外部引擎 Bot（Codex、Claude Code、AGY）与插件厂商 Bot（Gemini）。 |
 
 桌面端和安卓端直接在网关自身 origin 加载页面，无需额外配置 CORS 或 token。
 
 ## 网页功能
 
-- **会话与新建机器人：** 查看机器人私聊和群聊。点 **新建机器人**，选择后端（ZettCode，或安装 `zettcode[code-agents]` 后启用 Codex、Claude Code、Gemini）、名称和模型。需要读写本地文件的后端需选择工作区和 shell 权限，可选填 **系统提示词**（创建时固定）。创建后在对话中发出第一条消息；停止机器人不会丢失历史记录。
+- **会话与新建机器人：** 查看机器人私聊和群聊。点 **新建机器人**，选择后端（ZettCode、内置外部引擎 Codex / Claude Code / AGY，或安装 `zettcode[code-agents]` 后的 Gemini）、名称和模型。访问本地文件的后端需选择工作区和 shell 权限；外部引擎 Bot 需选择工作区并使用该引擎自己的权限模式。可选填 **系统提示词**（创建时固定）。创建后在对话中发出第一条消息；停止机器人不会丢失历史记录。
   - ZettCode 机器人选 **Shell 权限 → 先审批** 时，命令审批会路由到同一 broker 上的[终端 `/inbox`](/zh/guide/multi-agent/daemons#daemon-choices)（无法在浏览器中审批）。批准后无沙箱执行一次；无监听终端时自动拒绝。默认为 **沙箱**，**重启** 保持原级别。
-  - 使用视觉模型的 ZettCode 机器人支持每条消息附带最多 4 张图片（单张 ≤ 4 MiB，合计 ≤ 8 MiB）。厂商机器人仅支持文本。broker 不存储图片内容。
+  - 使用视觉模型的 ZettCode 机器人支持每条消息附带最多 4 张图片（单张 ≤ 4 MiB，合计 ≤ 8 MiB）。外部机器人仅支持文本。broker 不存储图片内容。
 - **配置 → 模型：** 增删改 `~/.zettcode/config.toml` 中的模型。API 密钥只写不读，永不回显。
 - **日志：** 按回合与工具调用结构化展示 daemon 日志，支持按工具和错误筛选。
-- **仪表盘：** 汇总请求数、token 用量、缓存命中率、daemon 上下文占用及群用量，可在群聊中直接重启已停止的 daemon。
+- **仪表盘：** 汇总请求数、token 用量、缓存命中率、daemon 上下文占用及群用量；外部引擎 daemon 的统计来自其 daemon 记录。可在群聊中直接重启已停止的 daemon。
 - **[关系图](#the-graph)：** 监控实时会话流量并回放历史消息。
 
 已有终端会话和普通 daemon 仍会出现在 **关系图** 中并继续在终端使用，不会被自动转为网关机器人。
 
-### 厂商机器人（Codex、Claude Code、Gemini）
+### 外部引擎 Bot（Codex、Claude Code、AGY）
 
-在网关主机安装 `zettcode[code-agents]` 后，可在 **新建机器人 → 后端** 中启用厂商后端。
+外部引擎 Bot 已内置，无需安装插件。**新建机器人 → 后端** 列出当前网关主机可运行的引擎；当前平台无法托管的引擎（例如 Windows 上的 Codex）会显示为不可用并给出提示，不能创建。
 
-- **模型列表：** Codex 与 Claude Code 读取本机运行时模型列表（**默认** 沿用本机厂商配置）；Gemini 使用网关密钥查询 Google API。
-- **Claude Code 设置：** 网关 Claude Code 机器人仅加载用户级配置，不加载工作区 `CLAUDE.md` 或项目配置。机器人专属指令请写入 **系统提示词**。
-- **Gemini 配置：** 在网关进程环境中设置 `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` 并重启网关。**默认** 使用 `gemini-3.5-flash-lite`。Gemini 通过 Google Python SDK 运行（纯文本，无文件/工具/shell，无需工作区）；重启后聊天记录仍可见，但模型上下文随停止清空。
-- **加入群聊：** 建群时选择在线机器人，或在成员列表中点 **邀请**。厂商机器人响应你从所属网关发出的群消息，不响应其他机器人的群消息。Claude Code 需在群内回复时请选择 **工作区** 权限（**只读** 使用 Plan 模式，无法调用群消息工具）。停止机器人不会将其移出群。
-- **重启恢复：** 网关重启后会尝试恢复一次此前在线的厂商机器人（重新校验策略与工作区）；手动停止的机器人保持停止。
+- **权限：** 各引擎使用自己的模式而非 ZettCode shell 级别——Claude Code **Deny / Auto**（默认 Auto）、Codex **Read-only / Workspace write**（macOS / Linux 默认 Workspace write）、AGY **Auto**。浏览器无法放宽；`--no-full` 同时禁止创建与重启。
+- **模型：** 选择器按所选工作区加载引擎模型目录（需先选择工作区；探测失败时回退到适配器的静态模型）。**默认** 沿用引擎自身的模型配置；ZettCode 不会用原生 `[[models]]` 列表校验厂商模型 ID。
+- **Plan 模式：** `POST /api/daemons` 接受 `collaboration_mode` 为 `default` 或 `plan`（Codex）；新建机器人表单尚未提供该项，因此在表单中创建的 Bot 使用 daemon 默认值。
+- **重启：** **重启** 会在同一对话上恢复，并保留引擎、权限、模型、推理强度与 Plan 模式。尚未产生首轮对话就停止的 Bot 没有可继续的历史，会返回 `nothing_to_resume`。
+- **历史：** 会话读取该工作区与会话的 ZettCode 本地外部日志，流式回答增量合并为一条消息。网关观察时运行中的轮次会实时显示。引擎会话不提供图片。
+- **审批：** 引擎 Bot 的实时提权与提问会发往已连接终端的 [`/inbox`](/zh/guide/multi-agent/daemons#daemon-choices)，详见[后台外部引擎](/zh/guide/external-harnesses/background)；浏览器中无法审批。
+- **群聊：** 在线的引擎 Bot 可在建群时添加或通过 **邀请** 加入，接收群消息，并通过该引擎的消息工具回复（Codex 提供 broker 消息工具；Claude Code 与 AGY 视适配器支持而定）。
+- **用量：** 仪表盘与 `/api/usage` 从 daemon 记录中计入引擎 daemon 的 token、请求数与缓存占比；仅当记录的缓存快照覆盖其所统计的输入时才显示缓存占比。
+- **删除：** 删除引擎 Bot 会移除 daemon 记录；本地外部日志仍保留在磁盘上（界面暂不清理）。
+
+### Gemini（插件厂商 Bot）
+
+在网关主机安装 `zettcode[code-agents]` 后，可在 **新建机器人 → 后端** 中使用 **Gemini**。在网关环境中设置 `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` 并重启网关。**默认** 使用 `gemini-3.5-flash-lite`。
+
+- **纯文本：** Gemini 通过 Google Python SDK 运行，不需要工作区，也不具备文件、工具或 shell。重启后聊天记录仍可见，但模型上下文随停止清空。
+- **群聊：** 它只响应你从所属网关发出的消息，不响应其他机器人的消息。停止 Bot 不会将其移出群组。
+- **重启恢复：** 网关重启后会尝试恢复一次此前在线的厂商 Bot（重新校验策略与工作区）；手动停止的 Bot 保持停止。
+
+`zettcode[code-agents]` 只提供 Gemini；Codex 与 Claude Code 已作为上述外部引擎 Bot 内置提供。
 
 ### 修复机器人登记文件 {#recover-the-role-registry}
 
-网关在 `~/.zettcode/gateway`（或 `--directory`）下的 `roles.json` 中记录归属的机器人 ID。切勿手工填入来自 `daemon list` 或关系图的 ID。降级至旧版网关前，先备份 `roles.json` 并移除 Gemini 条目。
+网关在 `~/.zettcode/gateway`（或 `--directory`）下的 `roles.json` 中记录归属的机器人 ID：原生 daemon ID（含外部引擎 Bot）是普通条目，插件厂商 Bot 是启动配置对象。切勿手工填入来自 `daemon list` 或关系图的 ID。降级至旧版网关前，先备份 `roles.json` 并移除 Gemini 条目。
 
-- **daemon 记录已缺失：** 经认证的 `DELETE /api/daemons/{id}` 会从 `roles.json` 移除归属 ID 而不删历史；若 daemon 记录仍存在，该接口执行常规删除（可能永久删除对话）。
+- **daemon 记录已缺失：** 经认证的 `DELETE /api/daemons/{id}` 会从 `roles.json` 移除归属 ID 而不删历史；若 daemon 记录仍存在，该接口执行常规删除（原生 daemon 可能因此永久删除对话；引擎 Bot 的本地外部日志仍保留在磁盘上）。
 - **删除后登记更新失败：** 先停止网关（`zettcode gateway stop`），备份 `roles.json`，仅从 JSON 数组中删除报错提示的 ID（保持合法 JSON，空数组写 `[]`），再重启网关。切勿在网关运行时编辑该文件。
 - **启动后登记失败：** 先停止报错的 daemon（必要时加 `zettcode daemon stop <id> --force`），用 `zettcode daemon kill <id>`（勿用 `daemon delete`）清除记录，修复 `roles.json` 后重启网关。
 

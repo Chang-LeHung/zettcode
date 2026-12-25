@@ -33,11 +33,13 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `-w DIR` | 工作目录（默认当前目录）。 |
 | `--model NAME` | `zettcode daemon model` 列出的模型（默认首个已配置模型）。使用 `--harness <id>` 时为 `zettcode daemon model --harness <id>` 列出的 ID（省略则使用该 harness 的默认模型）。 |
 | `--effort LEVEL` | 推理档位（默认模型支持范围的中点）。 |
+| `--harness ID` | 以外部引擎（`codex`、`claude-code`、`agy`）daemon 方式运行，而不是原生 ZettCode 会话。见[后台外部引擎](/zh/guide/external-harnesses/background)。 |
+| `--collaboration-mode MODE` | 对支持该选项的引擎（Codex）设置 `default` 或 `plan`，与沙箱独立。 |
 | `--compact PERCENT` | 自动压缩阈值，按上下文窗口百分比设置（`> 0` 且 `<= 100`，如 `60` 或 `60%`）。仅覆盖本次运行，不改配置文件；`--resume` 时需重新传入以保持。 |
 | `-n`、`--name LABEL` | 在 `daemon list` 中显示的标签。 |
 | `--title TEXT` | 会话标题（默认在首次回复后自动生成）。 |
 | `--system TEXT` | 追加到每轮 system prompt 的角色说明。 |
-| `--permission LEVEL` | `deny`、`ask`、`safe` 或 `full`（新建默认）。恢复已有 daemon 时不传则沿用原级别。 |
+| `--permission LEVEL` | 原生 daemon 取 `deny`、`ask`、`safe` 或 `full`（新建默认）；外部引擎使用各自模式（`read-only`、`workspace-write`、`deny`、`auto`，见各引擎小节）。恢复已有 daemon 时不传则沿用原级别。 |
 | `--resume SESSION` | 恢复已有会话，而不是新建空会话。 |
 | `--parent-session-id SESSION` | 按精确 ID 记录在线父会话。在 ZettCode 终端 shell 内，`self` 解析为 `ZETTCODE_SESSION_ID`。 |
 | `--json` | 输出结构化 JSON。 |
@@ -78,7 +80,7 @@ zettcode daemon spawn --resume <id> --system "你负责实现。宣称完成前�
 - **在会话中：** 用 `@<名称>` 提及它，或让模型调用 `send_message(to="<id>", message="...")`。
 - **在 shell 中：** 运行 `zettcode daemon prompt <id> "运行单元测试"`，不打开会话直接发送一条消息。daemon 不会回复 shell 发送者，但该回合会写入历史。
 
-daemon 一次处理一条消息。忙碌时最多 64 条消息合并为下一轮处理（每条标明发送方）；超过 64 条由 broker 暂存，待有空位再投递。超时、断线、限流等瞬时失败会从断点自动重试，最多三次。
+daemon 一次处理一条消息。忙碌时最多 64 条消息合并为下一轮处理（每条标明发送方）；超过 64 条由 broker 暂存，待有空位再投递。超时、断线、限流等瞬时失败会从断点自动重试，最多三次。外部引擎 daemon 还会向观察者发布正在运行的轮次（见[网页网关](/zh/guide/multi-agent/gateway)），网关据此实时展示轮次，并在轮次结束时用本地日志记录替换。
 
 ## 管理 daemon
 
@@ -125,7 +127,9 @@ daemon 一次处理一条消息。忙碌时最多 64 条消息合并为下一轮
 
 - **`CTX`：** 最近一次测得的上下文 token 数及占模型窗口比例。在 **Daemons** 与 **Subdaemons** 页，`→ 80%`（首轮前显示 `— · compact at 80%`）表示自动压缩阈值。`*` 表示 daemon 尚未上报实时上下文时，回退读取的本地原生会话元数据。
 - **`MODEL`：** 记录的模型名加上最近上报的推理档位（如 `GPT-6.2-sol · high`）。
-- **`CACHE`：** 当前选中分支的缓存读取 token 除以总输入 token（含工具循环，不含临时 `/btw` 旁问、压缩摘要与已回退分支）。`0.00%` 为实测未命中；`—` 表示无输入或缺少缓存计数。外部 harness 仅展示厂商上报值。
+- **`CACHE`：** 当前选中分支的缓存读取 token 除以总输入 token（含工具循环，不含临时 `/btw` 旁问、压缩摘要与已回退分支）。`0.00%` 为实测未命中；`—` 表示无输入或缺少缓存计数。外部 harness 仅展示厂商上报值，且仅当快照覆盖记录统计的输入时才显示缓存占比。
+
+行详情（`i`）还会展示 daemon 记录中的 **Tokens**、**Speed** 与 **Model calls**。外部 harness 只展示厂商上报的内容——Claude Code 上报速度与模型调用次数，Codex 上报速度但无调用次数，AGY 两者都不上报；详见[外部引擎用量](/zh/guide/config/context-and-usage#external-harnesses)。
 
 ### Hub Graph 页
 
