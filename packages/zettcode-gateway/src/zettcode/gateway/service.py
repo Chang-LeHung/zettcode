@@ -1258,7 +1258,9 @@ class Gateway:
         if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
             collaboration_mode = None
         elif raw_mode in COLLABORATION_MODES:
-            collaboration_mode = "plan" if raw_mode == "plan" else "default"
+            # Only ``plan`` is passed on: a daemon refuses ``--collaboration-mode default`` unless its adapter declares
+            # collaboration modes, while omitting the option always means the daemon's own default.
+            collaboration_mode = "plan" if raw_mode == "plan" else None
         else:
             raise GatewayError(400, "invalid", "collaboration_mode must be default or plan")
         raw_modes = entry.get("collaboration_modes")
