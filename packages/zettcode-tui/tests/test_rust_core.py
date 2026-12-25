@@ -491,6 +491,15 @@ def test_rust_and_python_canvas_blit_row_match_including_mixed_backends():
         (-(2**63), 0, -(2**63) + 5, 0, None),
         (-(2**63) + 1, 0, -(2**63), 0, None),
         (-(2**63) + 2, 0, -(2**63), 0, None),
+        # Python ints beyond isize take the Python path instead of raising OverflowError.
+        (2**63, 0, 0, 0, None),
+        (-(2**63) - 1, 0, 0, 0, None),
+        (0, 0, 2**63, 0, 10),
+        (2**100, 0, 0, 0, None),
+        (0, 0, -(2**100), 0, None),
+        (-(2**100), 0, -(2**100), 0, None),
+        (0, 0, 0, 0, 2**100),
+        (0, 0, 0, 0, 2**63),
     ]
     destinations = {
         "filled": lambda use_rust: _filled(12, 3, use_rust),

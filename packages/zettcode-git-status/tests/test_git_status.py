@@ -556,7 +556,7 @@ def test_a_finished_turn_or_focus_refreshes_the_reading(repo: Path):
 @needs_git
 def test_untracked_cache_reuses_an_unchanged_file_without_reopening_it(repo: Path, monkeypatch):
     target = repo / "a.txt"
-    target.write_text("1\n2\n", encoding="utf-8")
+    target.write_bytes(b"1\n2\n")
     cache: dict[tuple[Path, int, int], tuple[int, int]] = {}
 
     assert read_git_status(repo, untracked_cache=cache).added == 2
@@ -575,7 +575,7 @@ def test_untracked_cache_reuses_an_unchanged_file_without_reopening_it(repo: Pat
     assert read_git_status(repo, untracked_cache=cache).added == 2
     assert opens == [], "an unchanged untracked file is served from the cache"
 
-    target.write_text("1\n2\n3\n", encoding="utf-8")
+    target.write_bytes(b"1\n2\n3\n")
     opens.clear()
     assert read_git_status(repo, untracked_cache=cache).added == 3
     assert len(opens) == 1, "a changed file is read again"
@@ -584,12 +584,12 @@ def test_untracked_cache_reuses_an_unchanged_file_without_reopening_it(repo: Pat
 @needs_git
 def test_untracked_cache_rereads_a_same_size_file_whose_mtime_changed(repo: Path):
     target = repo / "a.txt"
-    target.write_text("a\nb\n", encoding="utf-8")
+    target.write_bytes(b"a\nb\n")
     cache: dict[tuple[Path, int, int], tuple[int, int]] = {}
     assert read_git_status(repo, untracked_cache=cache).added == 2
 
     info = target.stat()
-    target.write_text("abcd", encoding="utf-8")  # same 4 bytes, but one line now
+    target.write_bytes(b"abcd")  # same 4 bytes, but one line now
     os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
     assert target.stat().st_size == info.st_size
     assert read_git_status(repo, untracked_cache=cache).added == 1

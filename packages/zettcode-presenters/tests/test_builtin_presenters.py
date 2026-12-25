@@ -364,16 +364,39 @@ def test_shell_rows_rebuilds_when_a_label_constant_changes(monkeypatch):
     monkeypatch.setattr(labels, "ELLIPSIS", "...")
     narrow = rows.render_header_left(context)
     assert narrow is not cut
+
+    workspace_text = str(context.session.workspace)
+
+    class FakePath:
+        @staticmethod
+        def home() -> str:
+            return workspace_text
+
+    monkeypatch.setattr(labels, "Path", FakePath)
+    collapsed = rows.render_header_left(context)
+    assert collapsed.text().endswith("~")
+
     monkeypatch.setattr(labels, "compact_path", lambda path, **_kwargs: "patched-workspace")
     patched = rows.render_header_left(context)
-    assert patched is not narrow and "patched-workspace" in patched.text()
+    assert patched is not collapsed and "patched-workspace" in patched.text()
 
     empty_model = replace(base, model=replace(base.model, name="", effort=""))
     right = rows.render_header_right(empty_model)
     monkeypatch.setattr(labels, "NO_MODEL", "nothing configured")
     newer = rows.render_header_right(empty_model)
     assert newer is not right and "nothing configured" in newer.text()
-    sentinel = labels.Row(lead=" ")
+
+    status = rows.render_status_right(context)
+    original_row = labels.Row
+    monkeypatch.setattr(labels, "Row", lambda **kwargs: original_row(**{**kwargs, "lead": ">>"}))
+    marked = rows.render_header_left(context)
+    assert marked is not patched and marked.text().startswith(">>")
+    marked_right = rows.render_header_right(empty_model)
+    assert marked_right is not newer and marked_right.text().startswith(">>")
+    marked_status = rows.render_status_right(context)
+    assert marked_status is not status and marked_status.text().startswith(">>")
+
+    sentinel = original_row(lead=" ")
     monkeypatch.setattr(labels, "header_right", lambda model, effort: sentinel)
     assert rows.render_header_right(empty_model) is sentinel
 
