@@ -301,12 +301,102 @@ async def test_a_journal_that_could_not_be_read_does_not_make_its_answers_unread
 
     assert gateway.threads()[0]["unread"] == 0 and DAEMON not in gateway._seen, "no baseline from a journal nobody read"
 
+    await gateway.read(DAEMON)
+    assert DAEMON not in gateway._seen, "marking read takes no baseline from a journal nobody could read"
+
     backend.external_history = readable  # type: ignore[method-assign]
     backend.set_external_history(DAEMON, [user("hi"), said("hello")])
     await gateway.refresh()
 
     view = gateway.threads()[0]
     assert (view["preview"], view["unread"]) == ("hello", 0)
+
+
+async def test_marking_read_while_the_journal_is_unreadable_keeps_the_last_baseline(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    readable = backend.external_history
+    events = [user("hi"), said("hello")]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+
+    events = [*events, user("again", turn=2), said("new", turn=2)]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    assert gateway.threads()[0]["unread"] == 1
+
+    async def broken(*args: object, **kwargs: object) -> HistoryPage:
+        raise OSError("the journal is busy")
+
+    backend.external_history = broken  # type: ignore[method-assign]
+    backend.set_external_history(DAEMON, [*events, user("third", turn=3)])
+    await gateway.refresh()
+    assert gateway.threads()[0]["unread"] == 0, "a journal that cannot be read says nothing"
+
+    await gateway.read(DAEMON)
+
+    backend.external_history = readable  # type: ignore[method-assign]
+    backend.set_external_history(DAEMON, [*events, user("third", turn=3), said("newer", turn=3)])
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("newer", 2), "the answers since last read, not the read ones"
+
+
+async def test_marking_read_while_the_journal_has_no_stamp_keeps_the_last_baseline(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    stamp = backend.external_stamp
+    events = [user("hi"), said("hello")]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+
+    events = [*events, user("again", turn=2), said("new", turn=2)]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    assert gateway.threads()[0]["unread"] == 1
+
+    backend.external_stamp = lambda *args: None  # type: ignore[method-assign]
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+
+    backend.external_stamp = stamp  # type: ignore[method-assign]
+    backend.set_external_history(DAEMON, [*events, user("third", turn=3), said("newer", turn=3)])
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("newer", 2), "the answers since last read, not the read ones"
+
+
+async def test_a_journal_whose_read_failed_is_read_again_when_it_can_be(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    readable = backend.external_history
+    events = [user("hi"), said("hello")]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+
+    events = [*events, user("again", turn=2), said("new", turn=2)]
+    backend.set_external_history(DAEMON, events)
+
+    async def broken(*args: object, **kwargs: object) -> HistoryPage:
+        raise OSError("the journal is busy")
+
+    backend.external_history = broken  # type: ignore[method-assign]
+    await gateway.refresh()
+    assert gateway.threads()[0]["unread"] == 0, "a journal that cannot be read says nothing"
+
+    backend.external_history = readable  # type: ignore[method-assign]
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("new", 1), "the stamp that failed is tried again, so nothing is hidden"
 
 
 @pytest.mark.parametrize("cursors", [(5, 5), (5, 9)])
@@ -419,6 +509,10 @@ async def test_a_harness_thread_with_no_journal_falls_back_to_what_reached_the_g
     assert opened["unread_from"] == 0 and not opened["truncated"]
     view = gateway.threads()[0]
     assert view["preview"] == "a message from a daemon that keeps no journal" and view["unread"] == 1
+
+    await gateway.read(DAEMON)
+
+    assert gateway.threads()[0]["unread"] == 0, "a thread with no journal marks what reached the inbox read"
 
 
 @pytest.mark.parametrize("notice", [f"{DIRECT_FAILED}the model stopped", DIRECT_UNFINISHED, DIRECT_EMPTY])
@@ -721,6 +815,19 @@ async def test_a_harness_cache_snapshot_that_does_not_cover_the_rows_input_claim
     assert (team["input_tokens"], team["cache_read_tokens"], team["cache_input_tokens"]) == (2000, 250, 1000)
     assert team["cache_rate"] == pytest.approx(0.25)
     assert body["total"]["cache_rate"] == pytest.approx(0.25)
+
+
+async def test_usage_keeps_a_native_daemons_context_tokens_when_no_harness_thread_is_listed(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    info = backend.add_daemon(DAEMON, work, name="native")
+    backend.daemon_list[DAEMON] = dataclasses.replace(info, context_tokens=32_000, context_window=128_000)
+    await gateway.refresh()
+
+    body = await gateway.usage()
+
+    row = next(row for row in body["sessions"] if row["id"] == DAEMON)
+    assert (row["context_tokens"], row["context_window"]) == (32_000, 128_000), "the dashboard ring reads the record"
 
 
 async def test_a_harness_daemon_that_reported_nothing_and_a_harness_peer_without_a_record_are_rows_of_zeros(tmp_path):

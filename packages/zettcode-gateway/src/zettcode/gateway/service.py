@@ -390,6 +390,9 @@ class Meta:
     #: A harness thread: whether ``spoken`` counted the journal from its first event, not only the newest window
     #: ``_learn`` reads of a journal longer than :data:`JOURNAL_LEARN_EVENTS`.
     whole: bool = False
+    #: A harness thread: whether the last look could read the journal. A journal that could not be read (or has no
+    #: stamp to find it by) reads as an empty conversation, and its empty count is not a baseline to mark read from.
+    readable: bool = False
 
 
 EventFilter = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -649,18 +652,25 @@ class Gateway:
         A harness thread's conversation is its local external journal, read the same way: its newest events hold
         the last words, and up to ``JOURNAL_LEARN_EVENTS`` events are counted for what it said to us.
         """
+        before_stamp, before_updated = meta.stamp, meta.updated
         meta.stamp = stamp
         meta.updated = stamp[0] / 1e9 if stamp else 0.0
+        if harness is not None and stamp is None:
+            # No journal to read: a baseline can wait for one, as when a damaged record cannot be read at all.
+            meta.readable = False
         if stamp is None or not wanted:
             return
         if harness is not None:
             items, whole, found = await self._learned_external(session_id, workspace, harness)
             meta.whole = whole
+            meta.readable = found
             if not found:
-                # An unreadable journal reads as an empty conversation, and the baseline waits for a journal read
-                # so that one damaged record does not turn every older answer unread when the record is repaired.
+                # An unreadable journal reads as an empty conversation, and its stamp is not taken: the baseline
+                # waits for a journal read and the next refresh tries the record again, so a damaged look neither
+                # turns older answers unread nor hides what arrived once the record can be read.
                 meta.preview = ""
                 meta.spoken = 0
+                meta.stamp, meta.updated = before_stamp, before_updated
                 return
             if whole:
                 meta.preview = preview(items)
@@ -774,6 +784,7 @@ class Gateway:
         if not found:
             # No readable journal: the gateway shows only what reached it, as for a sender with no conversation.
             return [], False, False
+        meta.readable = True
         items = items_of_events(events, gateway_id, handle=handle)
         if not older_remains:
             meta.preview = preview(items)
@@ -1113,6 +1124,18 @@ class Gateway:
             raise GatewayError(404, "not_found", "No such session is listed")
         meta = self._meta.setdefault(session_id, Meta())
         stored = meta.stamp is not None
+        if _external_harness(view.get("harness")) is not None and not meta.readable:
+            # The journal could not be read, so its empty count is not a baseline to mark read from: the baseline
+            # waits for a readable journal, as ``_learn`` does, so a damaged record does not make older answers
+            # unread once it is repaired. Without a stamped journal the thread shows only what reached the inbox, and
+            # that is what marking it read counts.
+            if not stored:
+                count = spoken(self._inbox.get(session_id, ()))
+                if count:
+                    self._seen[session_id] = count
+                    self._save_seen()
+            await self.refresh()
+            return
         self._seen[session_id] = meta.spoken if stored else spoken(self._inbox.get(session_id, ()))
         self._save_seen()
         await self.refresh()
@@ -1948,7 +1971,14 @@ class Gateway:
             }
         )
         found = await asyncio.to_thread(self.backend.session_totals, wanted, unplaced)
-        daemons = {item.session_id: item for item in await asyncio.to_thread(self.backend.daemons)} if harnessed else {}
+        listed = [item for ids in wanted.values() for item in ids] + harnessed
+        # A daemon record holds the context a row's dashboard ring reads, and is a harness row's ledger, so the records
+        # are read when a listed row is a daemon; a row that is only a broker session has no record to look up.
+        daemons = (
+            {item.session_id: item for item in await asyncio.to_thread(self.backend.daemons)}
+            if any(views[session_id]["kind"] == "daemon" for session_id in listed)
+            else {}
+        )
         # A harness daemon's record is its ledger. A session the ledger already measured is left as it is, so no
         # native daemon is counted twice; a harness thread with no record left on the machine has nothing to show.
         for session_id in harnessed:
@@ -1957,7 +1987,7 @@ class Gateway:
         rows: dict[str, dict[str, Any]] = {}
         # Every listed session is a row, also one with no stored conversation yet (a daemon started and not used): it spent
         # nothing, and is where its Restart button is.
-        for session_id in [item for ids in wanted.values() for item in ids] + harnessed:
+        for session_id in listed:
             stats = found.get(session_id) or SessionStatsInfo(session_id)
             view, daemon = views[session_id], daemons.get(session_id)
             rows[session_id] = {
