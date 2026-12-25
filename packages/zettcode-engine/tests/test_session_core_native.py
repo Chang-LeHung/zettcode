@@ -465,6 +465,96 @@ def test_numeric_values_never_stand_for_objects_and_ambiguous_dates_fall_back(tm
     assert direct_context(compact) is None
 
 
+def test_array_shaped_records_and_bytes_markers_fall_back(tmp_path: Path):
+    """Serde's array-positional structs and Python's bytes-marker decoding may not disagree with pydantic."""
+    header = _header_record()
+    message = _valid_message_record()
+    marker = {"__kcs_bytes__": "YQ=="}
+    bad_marker = {"__kcs_bytes__": "bad!!"}
+
+    def data(**fields: object) -> dict[str, object]:
+        return {**message, "message": [{"kind": 3, "data": {"content": "x", **fields}}]}
+
+    cases: dict[str, list[object]] = {
+        "root array": [header, ["message"]],
+        "usage array": [header, {**message, "usage": []}],
+        "timing array": [header, {**message, "timing": []}],
+        "data array": [header, {**message, "message": [{"kind": 3, "data": []}]}],
+        "data marker": [header, {**message, "message": [{"kind": 3, "data": marker}]}],
+        "data unknown bad marker": [header, data(extra=bad_marker)],
+        "attributes marker": [header, data(attributes=marker)],
+        "tool item marker": [header, data(tool_calls=[marker])],
+        "tool arguments bad marker": [
+            header,
+            data(tool_calls=[{"id": "1", "name": "n", "arguments": bad_marker}]),
+        ],
+        "replay block marker": [header, data(replay_blocks=[marker])],
+        "text bad source marker": [
+            header,
+            data(content=[{"text": "x", "source": {"data": bad_marker}}]),
+        ],
+        "source marker": [header, data(content=[{"source": marker}])],
+        "source unknown bad marker": [
+            header,
+            data(content=[{"source": {"url": "https://x", "extra": bad_marker}}]),
+        ],
+        "source url bad marker": [
+            header,
+            data(content=[{"text": "x", "source": {"url": bad_marker}}]),
+        ],
+    }
+    for label, records in cases.items():
+        path = support.write_session(support.session_file(tmp_path, label.replace(" ", "-")), records)
+        rejected = False
+        try:
+            for raw in path.read_bytes().split(b"\n"):
+                if not raw.strip():
+                    continue
+                parsed = support.LINES.validate_json(raw)
+                if isinstance(parsed, support.MessageLine):
+                    _ = parsed.message[0]
+                elif isinstance(parsed, support.CompactionLine):
+                    _ = parsed.message
+        except Exception:
+            rejected = True
+        assert rejected, f"{label}: pydantic should reject the record"
+        assert direct_window(path, 0, 0) is None, f"{label}: window should fall back"
+        assert direct_context(path) is None, f"{label}: context should fall back"
+
+    # A valid marker in a skipped extra field is accepted by pydantic; the native parser still hands it back.
+    accepted = support.write_session(support.session_file(tmp_path, "data-extra-marker"), [header, data(extra=marker)])
+    parsed = support.LINES.validate_json(support.line_json(data(extra=marker)).encode())
+    assert isinstance(parsed, support.MessageLine) and parsed.message[0].content == "x"
+    assert direct_window(accepted, 0, 0) is None
+    assert direct_context(accepted) is None
+
+    # A non-object envelope passes through the lazy Messages reader; the native window still refuses it.
+    positional = support.write_session(
+        support.session_file(tmp_path, "envelope-positional"),
+        [header, {**message, "message": [[3, {"content": "x"}]]}],
+    )
+    assert direct_window(positional, 0, 0) is None
+    assert direct_context(positional) is None
+
+    # Python keeps the last value of a repeated object key, so a repeated `__kcs_bytes__` key is still a marker.
+    line = support.line_json(data(attributes=marker)).encode()
+    field = b'"__kcs_bytes__": "YQ=="'
+    assert line.count(field) == 1
+    duplicate = line.replace(field, b'"__kcs_bytes__": "YQ==", "__kcs_bytes__": "YQ=="')
+    rejected = False
+    try:
+        _ = support.LINES.validate_json(duplicate).message[0]
+    except Exception:
+        rejected = True
+    assert rejected, "Python treats the repeated marker key as one marker object"
+    repeated = support.write_session_bytes(
+        support.session_file(tmp_path, "repeated-marker-key"),
+        support.line_json(header).encode() + b"\n" + duplicate + b"\n",
+    )
+    assert direct_window(repeated, 0, 0) is None
+    assert direct_context(repeated) is None
+
+
 def test_usage_timing_and_cache_reporting_variants_match_python(tmp_path: Path):
     t0 = support.utc(2026, 1, 1, 0, 0, 0)
     t1 = support.utc(2026, 1, 1, 0, 0, 2)
@@ -541,6 +631,28 @@ def test_usage_timing_and_cache_reporting_variants_match_python(tmp_path: Path):
     hand_path = support.write_session(support.session_file(tmp_path, "hand"), raw_records)
     hand = assert_window_matches(hand_path, 0, 0)
     assert hand["usage"]["requests"] == 5
+
+
+def test_far_apart_segment_timestamps_round_like_python(tmp_path: Path):
+    """``timedelta.total_seconds()`` divides the exact microsecond span once; the native core must agree."""
+    start = datetime(1900, 1, 1, tzinfo=timezone.utc)
+    end = datetime(2300, 1, 1, 0, 0, 0, 123457, tzinfo=timezone.utc)
+    path = support.write_session(
+        support.session_file(tmp_path, "far"),
+        [
+            support.header("far"),
+            support.message(
+                "m1",
+                None,
+                [AssistantMessage(content="answer")],
+                session_id="far",
+                usage_value=support.usage(10, 2),
+                timing_value=support.timing(1_000_000, reasoning=(start, end, 1)),
+            ),
+        ],
+    )
+    raw = assert_window_matches(path, 0, 0)
+    assert raw["usage"]["seconds"] == (end - start).total_seconds()
 
 
 def test_images_and_multimodal_content_match_python(tmp_path: Path):

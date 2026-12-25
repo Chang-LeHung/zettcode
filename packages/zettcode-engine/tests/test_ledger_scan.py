@@ -122,16 +122,16 @@ def test_scan_ledger_differential_table(tmp_path: Path):
         "2026-01-01T00:00:00+02:00",
         "2026-01-01T00:00:00-05:30",
         "2026-01-01T00:00:00.123456Z",
+        "2026-01-01T00:00:00.123Z",
+        "2026-01-01T00:00:00.123456-05:30",
+        "2026-01-01T00:00:00-00:00",
+        "2026-01-01T00:00:00+23:59",
         "2026-01-01 00:00:00Z",
         "2026-01-01T00:00:00",
         "2026-01-01",
         "1969-12-31T23:59:59.500000Z",
         "1969-12-31T23:59:59Z",
         "2024-02-29T00:00:00Z",
-        "2026-02-29T00:00:00Z",
-        "2026-13-01T00:00:00Z",
-        "2026-01-01T00:00:00z",
-        "bad",
     ]
     lines: list[bytes] = []
     lines.extend(usage_cases)
@@ -201,9 +201,12 @@ def test_scan_ledger_differential_table(tmp_path: Path):
     timestamps = {row[0]: (row[1], row[2]) for row in rows}
     assert timestamps["ts0"] == ("2026-01-01T00:00:00Z", 1767225600)
     assert timestamps["ts1"] == ("2026-01-01T00:00:00+02:00", 1767218400)
-    assert timestamps["ts8"] == ("1969-12-31T23:59:59Z", -1)
-    assert timestamps["ts7"] == ("1969-12-31T23:59:59.500000Z", 0)
-    assert not any(row[0] == "ts12" for row in rows)  # lowercase z is not a Python timestamp
+    assert timestamps["ts4"] == ("2026-01-01T00:00:00.123Z", 1767225600)
+    assert timestamps["ts5"] == ("2026-01-01T00:00:00.123456-05:30", 1767245400)
+    assert timestamps["ts6"] == ("2026-01-01T00:00:00-00:00", 1767225600)
+    assert timestamps["ts7"] == ("2026-01-01T00:00:00+23:59", 1767139260)
+    assert timestamps["ts11"] == ("1969-12-31T23:59:59.500000Z", 0)
+    assert timestamps["ts12"] == ("1969-12-31T23:59:59Z", -1)
     models = {row[0]: row[3] for row in rows}
     assert models["model0"] == "nested-model"
     assert models["model1"] == "unknown"
@@ -218,6 +221,102 @@ def test_scan_ledger_differential_table(tmp_path: Path):
     assert by_id["u5"][12] == 0
     assert by_id["u12"][4:8] == [0, 0, 0, 0]
     assert by_id["u13"][9] == 3 and by_id["u13"][7] == 2
+
+
+@requires_rust
+def test_scan_ledger_timestamp_forms_match_or_fall_back(tmp_path: Path):
+    """Only the canonical timestamp is decided natively; every other digit-leading form goes back to Python.
+
+    ``datetime.fromisoformat`` accepts week dates, short forms, whitespace before a zone and zero-digit fractions on
+    some Python versions and rejects them on others, and Python 3.14+ normalizes day 00 with 24:00. A form starting
+    with anything but a four-digit year is rejected by every supported version, so the scan may skip it directly.
+    """
+    canonical = [
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00+02:00",
+        "2026-01-01T00:00:00-05:30",
+        "2026-01-01T00:00:00.123Z",
+        "2026-01-01T00:00:00.123456Z",
+        "2026-01-01T00:00:00.123456-05:30",
+        "2026-01-01 00:00:00Z",
+        "2026-01-01T00:00:00",
+        "2026-01-01",
+        "1969-12-31T23:59:59.500000Z",
+        "1969-12-31T23:59:59Z",
+        "2024-02-29T00:00:00Z",
+        # Inside the exact float-second bound, at both ends and exactly on them.
+        "2514-05-30T01:53:03.999999Z",
+        "2514-05-30T01:53:04Z",
+        "1425-08-04T22:06:56Z",
+        "1425-08-04T22:06:56.000001Z",
+    ]
+    for index, stamp in enumerate(canonical):
+        line = record(**message_record(request_id="r", created_at=stamp))
+        path, offset = scan_file(tmp_path, f"canonical-{index}", line)
+        native = session_core.scan_ledger(path, offset)
+        assert native == support.reference_scan(path, offset), stamp
+        assert native is not None and [row[0] for row in native[0]] == ["r"], stamp
+
+    fallback = [
+        # Invalid dates and zones, which only Python may judge (formats can be normalized or rejected by version).
+        "2026-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-01-01T00:00:00z",
+        "2026-01-01T00:00:00ZZ",
+        "2026-01-01T00:00:00Z ",
+        "2026-01-01T00:00:60Z",
+        "2026-01-01T00:00:00+24:00",
+        "2026-01-01T00:00:00+05",
+        "2026-01-01T00:00:00+0530",
+        "2026-01-01T00:00:00+05:60",
+        "2026-01-01T00:00:00.1Z",
+        "2026-01-01T00:00:00.1234Z",
+        "2026-01-01T00:00:00.1234567Z",
+        "2026-01-01T00:00:00,123Z",
+        "2026-01-01X00:00:00Z",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T00:00Z",
+        # Whitespace and a zero-digit fraction before a zone, which CPython accepts on some versions.
+        "2026-01-01T00:00:00 +05:30",
+        "2026-01-01T00:00:00\tZ",
+        "2026-01-01T00:00:00\nZ",
+        "2026-01-01T00:00:00.Z",
+        "2026-01-01T00:00:00.+05:30",
+        "2026-01-01T00:00:00.123456 +05:30",
+        "2026-01-01T00:00:00.123456\tZ",
+        # Python 3.14+ normalizes day 00 through 24:00.
+        "2026-01-00T24:00:00",
+        "2026-01-00T24:00:00Z",
+        # Short and week forms newer Pythons accept.
+        "2026-W01",
+        "2026-W01-1",
+        "2026W01",
+        "2026W011",
+        "2026-W01Z",
+        "20260101",
+        "2026-001",
+        # Exact timestamps beyond the bound where Python's float division can round across a second.
+        "2514-05-30T01:53:04.000001Z",
+        "1425-08-04T22:06:55.999999Z",
+        "9999-12-31T23:59:59.999999Z",
+        "0001-01-01T00:00:00Z",
+    ]
+    for index, stamp in enumerate(fallback):
+        line = record(**message_record(request_id="r", created_at=stamp))
+        path, offset = scan_file(tmp_path, f"fallback-{index}", line)
+        native = session_core.scan_ledger(path, offset)
+        expected = support.reference_scan(path, offset)
+        assert native is None, f"{stamp}: must go back to Python instead of being decided natively"
+        assert expected is not None
+        python_row = _row_of(line.decode())
+        assert expected[0] == ([] if python_row is None else [list(python_row)]), stamp
+
+    for index, stamp in enumerate(("bad", "not-a-time", "", " 2026-01-01T00:00:00Z", "999-01-01")):
+        line = record(**message_record(request_id="r", created_at=stamp))
+        path, offset = scan_file(tmp_path, f"skip-{index}", line)
+        native = session_core.scan_ledger(path, offset)
+        assert native == support.reference_scan(path, offset), stamp
+        assert native is not None and native[0] == [], stamp
 
 
 @requires_rust
