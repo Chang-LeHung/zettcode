@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
   # The plugin base classes, and the factory the extension is built from (`engine.extensions.guidance`).
-  "zettcode-engine>=0.6.0,<0.7",
+  "zettcode-engine>=0.7.0,<0.8",
   # The type the factory returns; the module is only imported by the type checker.
   "zett-agent>=0.3.7,<0.4",
 ]

@@ -19,7 +19,7 @@ classifiers = [
   "Programming Language :: Python :: 3.15",
   "Typing :: Typed",
 ]
-dependencies = ["zettcode-plugin-api>=0.6.0,<0.7", "zett-agent>=0.3.7,<0.4", "pydantic>=2,<3"]
+dependencies = ["zettcode-plugin-api>=0.7.0,<0.8", "zett-agent>=0.3.7,<0.4", "pydantic>=2,<3"]
 
 [project.urls]
 Repository = "https://github.com/Chang-LeHung/zettcode/tree/main/packages/zettcode-ssh"

@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
   # The plugin base classes and the one helper that names a workspace's folder.
-  "zettcode-engine>=0.6.0,<0.7",
+  "zettcode-engine>=0.7.0,<0.8",
   # The extension hooks and the system message it adds.
   "zett-agent>=0.3.7,<0.4",
 ]

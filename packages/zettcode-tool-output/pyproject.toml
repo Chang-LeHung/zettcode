@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
   # The plugin contract, the shell settings bridge, and the session store.
-  "zettcode-engine>=0.6.0,<0.7",
+  "zettcode-engine>=0.7.0,<0.8",
   # The extension and its tool call middleware hook.
   "zett-agent>=0.3.7,<0.4",
 ]

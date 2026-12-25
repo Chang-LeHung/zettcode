@@ -17,15 +17,15 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "zettcode-engine>=0.6.0,<0.7",
-  "zettcode-tui>=0.6.0,<0.7",
-  "zettcode-sdk>=0.6.0,<0.7",
-  "zettcode-harness>=0.6.0,<0.7",
-  "zettcode-broker>=0.6.0,<0.7",
+  "zettcode-engine>=0.7.0,<0.8",
+  "zettcode-tui>=0.7.0,<0.8",
+  "zettcode-sdk>=0.7.0,<0.8",
+  "zettcode-harness>=0.7.0,<0.8",
+  "zettcode-broker>=0.7.0,<0.8",
   # The line to the other sessions, which the shell's agent carries and matches messages against.
-  "zettcode-messaging>=0.6.0,<0.7",
-  "zettcode-plugin-api>=0.6.0,<0.7",
-  "zettcode-presenters>=0.6.0,<0.7",
+  "zettcode-messaging>=0.7.0,<0.8",
+  "zettcode-plugin-api>=0.7.0,<0.8",
+  "zettcode-presenters>=0.7.0,<0.8",
   "zett-agent>=0.3.7,<0.4",
   # The release check verifies the index against the system trust store; imported by `update.py` with a
   # fallback, so it is a hint rather than a requirement.

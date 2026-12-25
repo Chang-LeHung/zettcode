@@ -51,7 +51,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
 
 #: The one place the version is written; ``pyproject.toml`` reads it from here.
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = ["RecapPlugin", "__version__"]
 

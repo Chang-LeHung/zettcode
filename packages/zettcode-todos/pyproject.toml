@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
   # The plugin base classes, the name the plan is provided under, and the switch the runtime provides.
-  "zettcode-engine>=0.6.0,<0.7",
+  "zettcode-engine>=0.7.0,<0.8",
   # The extension the plan is.
   "zett-agent>=0.3.7,<0.4",
 ]

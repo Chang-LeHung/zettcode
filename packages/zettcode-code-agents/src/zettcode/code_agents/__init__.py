@@ -39,7 +39,7 @@ from zettcode.code_agents.config import (
 from zettcode.gateway.agents import AgentError, BotProvider, BotSpec
 
 #: The one place this plugin's version is written.
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 logger = logging.getLogger(__name__)
 

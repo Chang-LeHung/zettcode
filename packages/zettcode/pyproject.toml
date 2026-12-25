@@ -27,32 +27,32 @@ dependencies = [
   # What this program is built from. Every part is a distribution of its own -- the engine, the widget framework, the
   # broker, the SDK, the server, the gateway, the terminal application -- and `pip install zettcode` still installs all
   # of them with one version, because this distribution is the one a reader asks for.
-  "zettcode-engine[tiktoken]>=0.6.0,<0.7",
-  "zettcode-tools>=0.6.0,<0.7",
-  "zettcode-tui>=0.6.0,<0.7",
-  "zettcode-broker>=0.6.0,<0.7",
-  "zettcode-sdk>=0.6.0,<0.7",
-  "zettcode-server>=0.6.0,<0.7",
-  "zettcode-gateway>=0.6.0,<0.7",
-  "zettcode-app>=0.6.0,<0.7",
-  "zettcode-plugin-api>=0.6.0,<0.7",
-  "zettcode-presenters>=0.6.0,<0.7",
-  "zettcode-pets>=0.6.0,<0.7",
-  "zettcode-commands>=0.6.0,<0.7",
-  "zettcode-bots>=0.6.0,<0.7",
-  "zettcode-skills>=0.6.0,<0.7",
-  "zettcode-messaging>=0.6.0,<0.7",
-  "zettcode-mcp>=0.6.0,<0.7",
-  "zettcode-files>=0.6.0,<0.7",
-  "zettcode-jit-harness>=0.6.0,<0.7",
-  "zettcode-ask-user>=0.6.0,<0.7",
-  "zettcode-instructions>=0.6.0,<0.7",
-  "zettcode-memory>=0.6.0,<0.7",
-  "zettcode-todos>=0.6.0,<0.7",
-  "zettcode-tool-output>=0.6.0,<0.7",
-  "zettcode-truncation>=0.6.0,<0.7",
-  "zettcode-guidance>=0.6.0,<0.7",
-  "zettcode-one-system>=0.6.0,<0.7",
+  "zettcode-engine[tiktoken]>=0.7.0,<0.8",
+  "zettcode-tools>=0.7.0,<0.8",
+  "zettcode-tui>=0.7.0,<0.8",
+  "zettcode-broker>=0.7.0,<0.8",
+  "zettcode-sdk>=0.7.0,<0.8",
+  "zettcode-server>=0.7.0,<0.8",
+  "zettcode-gateway>=0.7.0,<0.8",
+  "zettcode-app>=0.7.0,<0.8",
+  "zettcode-plugin-api>=0.7.0,<0.8",
+  "zettcode-presenters>=0.7.0,<0.8",
+  "zettcode-pets>=0.7.0,<0.8",
+  "zettcode-commands>=0.7.0,<0.8",
+  "zettcode-bots>=0.7.0,<0.8",
+  "zettcode-skills>=0.7.0,<0.8",
+  "zettcode-messaging>=0.7.0,<0.8",
+  "zettcode-mcp>=0.7.0,<0.8",
+  "zettcode-files>=0.7.0,<0.8",
+  "zettcode-jit-harness>=0.7.0,<0.8",
+  "zettcode-ask-user>=0.7.0,<0.8",
+  "zettcode-instructions>=0.7.0,<0.8",
+  "zettcode-memory>=0.7.0,<0.8",
+  "zettcode-todos>=0.7.0,<0.8",
+  "zettcode-tool-output>=0.7.0,<0.8",
+  "zettcode-truncation>=0.7.0,<0.8",
+  "zettcode-guidance>=0.7.0,<0.8",
+  "zettcode-one-system>=0.7.0,<0.8",
   # Ships with the program so `zettcode acp` works without an extra install.
   "agent-client-protocol>=1.1,<2",
   # Named here, not only inherited: the command line names the process with it.
@@ -65,27 +65,27 @@ dependencies = [
 # request and response unredacted, which is a debugging tool and not something to hand everyone. The range is the one
 # every distribution of ours carries (`make version` writes it): the plugins are published from this repository at
 # the same version as the program, so `zettcode 0.4.5` and `zettcode-monitor 0.4.5` are the pair that was tested.
-monitor = ["zettcode-monitor>=0.6.0,<0.7"]
+monitor = ["zettcode-monitor>=0.7.0,<0.8"]
 # `/recap` for a reader who steps away. An extra for the same reason as the one above, and on the same version line.
-recap = ["zettcode-recap>=0.6.0,<0.7"]
+recap = ["zettcode-recap>=0.7.0,<0.8"]
 # An official model for each vendor API key in the environment. Off until `[plugins] enable = ["models"]`
 # names it: ambient keys should not change a model list by themselves.
-models = ["zettcode-models>=0.6.0,<0.7"]
+models = ["zettcode-models>=0.7.0,<0.8"]
 # Gateway bot backends. Codex and Claude Code use local vendor runtimes; Gemini needs a server-side API key.
-code-agents = ["zettcode-code-agents>=0.6.0,<0.7"]
+code-agents = ["zettcode-code-agents>=0.7.0,<0.8"]
 # Kept for existing install commands; the SDK now installs the Claude adapter by default.
 claude-code = []
-ssh = ["zettcode-ssh>=0.6.0,<0.7"]
+ssh = ["zettcode-ssh>=0.7.0,<0.8"]
 # The git branch and uncommitted added/removed line counts in the header or status line. An extra on the same line.
-git-status = ["zettcode-git-status>=0.6.0,<0.7"]
+git-status = ["zettcode-git-status>=0.7.0,<0.8"]
 # Every plugin this repository publishes, for a reader who wants the lot: `pip install "zettcode[all]"`.
 all = [
-  "zettcode-monitor>=0.6.0,<0.7",
-  "zettcode-recap>=0.6.0,<0.7",
-  "zettcode-models>=0.6.0,<0.7",
-  "zettcode-code-agents>=0.6.0,<0.7",
-  "zettcode-ssh>=0.6.0,<0.7",
-  "zettcode-git-status>=0.6.0,<0.7",
+  "zettcode-monitor>=0.7.0,<0.8",
+  "zettcode-recap>=0.7.0,<0.8",
+  "zettcode-models>=0.7.0,<0.8",
+  "zettcode-code-agents>=0.7.0,<0.8",
+  "zettcode-ssh>=0.7.0,<0.8",
+  "zettcode-git-status>=0.7.0,<0.8",
 ]
 
 [project.scripts]

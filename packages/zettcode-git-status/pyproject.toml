@@ -22,7 +22,7 @@ classifiers = [
 ]
 dependencies = [
   # Imported directly: the plugin contract (`TuiPlugin`, `PluginContext`, `ShellContext`) and the row's text types.
-  "zettcode-plugin-api>=0.6.0,<0.7",
+  "zettcode-plugin-api>=0.7.0,<0.8",
 ]
 
 [project.urls]
