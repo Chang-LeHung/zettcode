@@ -63,6 +63,11 @@ async def test_a_configured_token_is_required_everywhere_but_on_health():
         lower = await http.get("/models", headers={"authorization": "bearer s3cret"})
         assert lower.status_code == 200, "the scheme is case-insensitive"
 
+        state_refused = await http.get("/sessions/session-2/state")
+        assert state_refused.status_code == 401 and state_refused.json()["error"] == "unauthorized"
+        state_accepted = await http.get("/sessions/session-2/state", headers={"Authorization": "Bearer s3cret"})
+        assert state_accepted.status_code == 200 and state_accepted.json()["open"] is False
+
 
 async def test_without_a_configured_token_nothing_is_asked_for():
     async with serve(FakeClient()) as http:

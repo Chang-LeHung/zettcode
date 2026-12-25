@@ -17,7 +17,7 @@ from zettcode.app.agent.session_driver import (
     PendingQuestion,
     SessionSink,
 )
-from zettcode.app.agent.worker_pool import StdioServerError, StdioTransport, WorkspaceWorkerPool
+from zettcode.app.agent.worker_pool import StdioReply, StdioServerError, StdioTransport, WorkspaceWorkerPool
 from zettcode.harness import TurnEnd
 from zettcode.plugin_api.entries import EntryKind, EntryStatus, TextEntry, WaitEntry
 from zettcode.plugin_api.state import TurnContext
@@ -261,6 +261,78 @@ async def test_workspace_worker_pool_warm_deduplicates_and_closes_cleanly(tmp_pa
     assert t_inflight is not None
     await failing_pool.close_all()
     assert failing_pool.get(tmp_path / "other") is None
+
+
+@pytest.mark.parametrize("prewarm_fails", [False, True])
+async def test_workspace_worker_pool_warm_requests_settings_once_and_ignores_failure(
+    tmp_path: Path, prewarm_fails: bool
+):
+    """Warm sends one authorized GET /settings and still returns the worker when prewarming fails."""
+    calls: list[tuple[str, str, float | None]] = []
+
+    class _Worker:
+        usable = True
+
+        async def request(self, method: str, path: str, body: object = None, *, timeout: float | None = 60.0):
+            calls.append((method, path, timeout))
+            if prewarm_fails:
+                raise RuntimeError("no model configured")
+            return StdioReply(status=200, body={})
+
+    worker = _Worker()
+
+    class _Pool(WorkspaceWorkerPool):
+        async def acquire(self, workspace: Path) -> Any:
+            return worker
+
+    pool = _Pool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(lambda *_: []))
+    repo = tmp_path / "repo"
+    task = pool.warm(repo)
+    assert isinstance(task, asyncio.Task)
+    assert pool.warm(repo) is task, "one warming task is kept per workspace"
+    assert await task is worker
+    assert calls == [("GET", "/settings", 30.0)]
+    await pool.close_all()
+
+
+async def test_stdio_client_session_state_quotes_the_id_and_returns_dict_or_empty():
+    from zettcode.app.agent.worker_pool import StdioServerClient
+
+    seen: list[tuple[str, str, object]] = []
+
+    async def handle(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        seen.append((params["method"], params["path"], params.get("body")))
+        if "missing" in params["path"]:
+            return [
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"status": 404, "body": {"error": "not_found", "message": "No route"}},
+                }
+            ]
+        if "list" in params["path"]:
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": ["not", "a", "dict"]}}]
+        return [
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"status": 200, "body": {"id": "sess/1", "open": False, "locked": True}},
+            }
+        ]
+
+    client = StdioServerClient(_FakeStdioTransport(handle))
+    await client.start()
+    state = await client.session_state("sess/1")
+    empty = await client.session_state("a b list")
+    with pytest.raises(StdioServerError) as error:
+        await client.session_state("missing")
+
+    assert state == {"id": "sess/1", "open": False, "locked": True}
+    assert empty == {}
+    assert error.value.status == 404
+    assert seen[0] == ("GET", "/sessions/sess%2F1/state", None)
+    assert seen[1][:2] == ("GET", "/sessions/a%20b%20list/state")
+    await client.aclose()
 
 
 async def test_stdio_client_registers_waiters_before_sending():

@@ -340,6 +340,21 @@ class CurrentSessionOut(BaseModel):
     bot_id: str | None = None
 
 
+class SessionStateOut(BaseModel):
+    """Whether a session is open in this process, and its live state when it is.
+
+    A probe that never opens a stored conversation: when the server holds no slot for ``id``, ``open`` is false and
+    only the lock state is filled in, so a front end can check the lock without reading the session's file.
+    """
+
+    id: str
+    open: bool = False
+    locked: bool = False
+    usage: UsageOut | None = None
+    mode: str | None = None
+    bot_id: str | None = None
+
+
 class SessionCreate(BaseModel):
     """The body of a new session: a name for it, or none until one is written."""
 
