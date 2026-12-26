@@ -291,7 +291,11 @@ class DifferentialRenderer:
             #    atomically replaces moved placements with zero blank intermediate frame.
             for slot, (img, state) in desired_slots.items():
                 existing = self._kitty_slots.get(slot)
-                if existing is not None and existing[1] == state and not full:
+                if (
+                    existing is not None
+                    and existing[1] == state
+                    and not (painted and self._rect_repainted(canvas, img, full=full))
+                ):
                     continue
                 if img.image_id not in self._kitty_uploaded:
                     out.append(_encode_kitty_upload(img.image_id, img.png_bytes))
@@ -315,11 +319,15 @@ class DifferentialRenderer:
                 self._kitty_slots[slot] = (pid, state)
 
                 crop_params = ""
-                if img.total_rows > 0 and 0 < img.src_row_count < img.total_rows and img.px_height > 0:
-                    crop_y = (img.px_height * img.src_row_start) // img.total_rows
-                    crop_y_end = (img.px_height * (img.src_row_start + img.src_row_count)) // img.total_rows
-                    crop_h = max(1, min(img.px_height - crop_y, crop_y_end - crop_y))
-                    crop_params = f",y={crop_y},h={crop_h}"
+                if img.px_width > 0 and img.px_height > 0:
+                    if img.total_rows > 0 and 0 < img.src_row_count < img.total_rows:
+                        crop_y = (img.px_height * img.src_row_start) // img.total_rows
+                        crop_y_end = (img.px_height * (img.src_row_start + img.src_row_count)) // img.total_rows
+                        crop_h = max(1, min(img.px_height - crop_y, crop_y_end - crop_y))
+                    else:
+                        crop_y = 0
+                        crop_h = img.px_height
+                    crop_params = f",x=0,y={crop_y},w={img.px_width},h={crop_h}"
                 out.append(
                     f"\x1b[{img.y + 1};{img.x + 1}H"
                     f"\x1b_Ga=p,i={img.image_id},p={pid}{crop_params},c={img.cols},r={img.rows},C=1,q=2;\x1b\\"
@@ -360,6 +368,9 @@ class DifferentialRenderer:
                 if old_key not in desired_set:
                     _, ox, oy, ocols, orows, _, _, _ = old_key
                     for sx0, sy0, sx1, sy1 in self._repaint_uncovered_rect(canvas, ox, oy, ocols, orows, desired_rects):
+                        strip = CanvasImage(image_id=0, x=sx0, y=sy0, cols=sx1 - sx0, rows=sy1 - sy0, png_bytes=b"")
+                        if painted and self._rect_repainted(canvas, strip, full=False):
+                            continue
                         cleared_rects.append((sx0, sy0, sx1, sy1))
                         chunks.append(self._repaint_rect(canvas, sx0, sy0, sx1 - sx0, sy1 - sy0))
         for key, img in zip(desired_keys, images, strict=True):

@@ -3393,8 +3393,14 @@ class HubCommand(TuiPlugin):
         accounted = {me, *roster, *(row.session_id for row in ours if row.harness == HARNESS_ZETTCODE)}
         offline_ids = [info.id for info in listed if info.id not in accounted]
         offline_stats: dict[str, Any] = {}
-        if history and offline_ids:
-            offline_stats = await _fetch_session_stats(client, offline_ids)
+        if offline_ids:
+            if history:
+                offline_stats = await _fetch_session_stats(client, offline_ids)
+            else:
+                graph_ids = {node.key for node in nodes}
+                graph_offline_ids = [sid for sid in offline_ids if sid in graph_ids]
+                if graph_offline_ids:
+                    offline_stats = await _fetch_session_stats(client, graph_offline_ids)
         offline = tuple(
             Daemon(
                 session_id=info.id,
@@ -3570,10 +3576,18 @@ def _history_cache_rows(rows: tuple[Daemon, ...], history: Mapping[str, BranchCa
 
 
 def _kept_history_cache(rows: tuple[Daemon, ...], previous: tuple[Daemon, ...]) -> tuple[Daemon, ...]:
-    """Keep the stored rows' branch counters when a reading did not ask History for them again."""
+    """Keep the stored rows' branch counters and ledger stats when a reading did not ask History for them again."""
     cached = {row.session_id: row for row in previous}
     return tuple(
-        dataclasses.replace(row, branch_cache=old.branch_cache, cache_note=old.cache_note)
+        dataclasses.replace(
+            row,
+            branch_cache=old.branch_cache,
+            cache_note=old.cache_note,
+            input_tokens=row.input_tokens if row.input_tokens is not None else old.input_tokens,
+            output_tokens=row.output_tokens if row.output_tokens is not None else old.output_tokens,
+            output_rate=row.output_rate if row.output_rate is not None else old.output_rate,
+            requests=row.requests if row.requests is not None else old.requests,
+        )
         if (old := cached.get(row.session_id)) is not None
         else row
         for row in rows

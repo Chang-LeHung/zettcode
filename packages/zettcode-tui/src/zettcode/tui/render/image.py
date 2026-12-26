@@ -82,6 +82,38 @@ _IMAGE_CACHE: OrderedDict[tuple[object, ...], RenderedImage] = OrderedDict()
 
 _KITTY_TERM_PROGRAMS = frozenset({"ghostty", "wezterm", "warpterminal", "kitty", "konsole"})
 _ITERM_TERM_PROGRAMS = frozenset({"iterm.app", "vscode", "tabby", "hyper", "mintty"})
+_SEXTANT_TERM_PROGRAMS = frozenset(
+    {
+        "ghostty",
+        "iterm.app",
+        "wezterm",
+        "kitty",
+        "alacritty",
+        "vscode",
+        "warpterminal",
+        "konsole",
+        "tabby",
+        "rio",
+        "foot",
+    }
+)
+_SEXTANT_TERM_MARKERS = ("kitty", "ghostty", "wezterm", "alacritty", "foot")
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    """Extract leading dot-separated integer version parts (e.g. ``'3.7.3beta1' -> (3, 7, 3)``)."""
+    parts: list[int] = []
+    for token in raw.strip().split("."):
+        digits = ""
+        for ch in token:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
 
 
 def detect_graphics_protocol(output: object | None = None) -> str:
@@ -90,6 +122,8 @@ def detect_graphics_protocol(output: object | None = None) -> str:
     Honors ``ZETTCODE_IMAGE_PROTOCOL`` (``kitty``, ``iterm2``, ``unicode``/``none``, ``auto``).
     Non-TTY streams (tests, pipes, SVG renders) and multiplexers (``TMUX`` / ``STY``) default
     to ``"none"`` so escape sequences never leak into unsupported environments.
+    iTerm2 3.5.5+ supports the stateful Kitty Graphics Protocol natively (GPU upload once +
+    atomic in-place scroll updates with zero re-transmission flicker), so it prefers ``"kitty"``.
     """
     override = os.environ.get("ZETTCODE_IMAGE_PROTOCOL", "").strip().lower()
     if override in ("none", "unicode", "off", "0", "false"):
@@ -119,7 +153,13 @@ def detect_graphics_protocol(output: object | None = None) -> str:
     term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
     if term_program in _KITTY_TERM_PROGRAMS:
         return "kitty"
-    if term_program in _ITERM_TERM_PROGRAMS or os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
+    lc_terminal = os.environ.get("LC_TERMINAL", "").strip().lower()
+    if term_program == "iterm.app" or lc_terminal == "iterm2":
+        ver_raw = os.environ.get("TERM_PROGRAM_VERSION") or os.environ.get("LC_TERMINAL_VERSION") or ""
+        if _parse_version_tuple(ver_raw) >= (3, 5, 5):
+            return "kitty"
+        return "iterm2"
+    if term_program in _ITERM_TERM_PROGRAMS:
         return "iterm2"
     if os.environ.get("KONSOLE_VERSION"):
         return "kitty"
@@ -130,17 +170,31 @@ def supports_unicode_sextants() -> bool:
     """Return whether Unicode 13.0 Sextants & Smooth Diagonals should be emitted in symbol mode.
 
     Honors ``ZETTCODE_IMAGE_SYMBOLS`` (``sextants``/``chafa`` vs ``quadrants``/``blocks``).
-    Modern terminals (Ghostty, iTerm2, Kitty, WezTerm, Alacritty, VS Code, Foot, Windows
-    Terminal) render ``U+1FB00..U+1FB6B`` edge-to-edge on the GPU; Apple Terminal.app lacks
-    those glyphs by default and falls back cleanly to universal Block Elements.
+    Uses an explicit allowlist of modern GPU terminals that render ``U+1FB00..U+1FB6B``
+    edge-to-edge; unknown terminals, xterm, Apple Terminal.app, tmux, and non-TTY streams
+    safely fall back to universal Block Elements.
     """
     override = os.environ.get("ZETTCODE_IMAGE_SYMBOLS", "").strip().lower()
     if override in ("quadrants", "blocks", "basic", "off", "0", "false"):
         return False
     if override in ("sextants", "chafa", "full", "on", "1", "true"):
         return True
+    if os.environ.get("TMUX") or os.environ.get("STY"):
+        return False
+    if (
+        os.environ.get("KITTY_WINDOW_ID")
+        or os.environ.get("GHOSTTY_RESOURCES_DIR")
+        or os.environ.get("KONSOLE_VERSION")
+        or os.environ.get("WT_SESSION")
+    ):
+        return True
     term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
-    return term_program != "apple_terminal"
+    if term_program in _SEXTANT_TERM_PROGRAMS:
+        return True
+    if os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
+        return True
+    term = os.environ.get("TERM", "").lower()
+    return any(marker in term for marker in _SEXTANT_TERM_MARKERS)
 
 
 def image_rendering_available() -> bool:

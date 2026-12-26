@@ -561,7 +561,8 @@ class NativeServerDriver(SessionDriver):
         cache: str | None = None,
     ) -> None:
         self._cancelled = False
-        self.transcript.begin_turn(shown or text)
+        attached_images = tuple(part for part in parts if isinstance(part, tuple))[:4]
+        self.transcript.begin_turn(shown or text, images=attached_images)
         await self._execute_stream(
             lambda worker, sid: worker.run_prompt(
                 sid,

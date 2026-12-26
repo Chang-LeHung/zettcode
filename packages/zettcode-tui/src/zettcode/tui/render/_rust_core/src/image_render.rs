@@ -296,8 +296,7 @@ fn best_chafa_cell(p: &[Rgb; 24], use_sextants: bool) -> CellGlyph {
         return ('▌', first, Some(right0));
     }
 
-    // Precompute row sums (6), col sums (4), quadrant sums (4), sextant sums (6), and total sum.
-    let mut row_s = [(0u32, 0u32, 0u32); 6];
+    // Precompute col sums (4), quadrant sums (4), sextant sums (6), and total sum.
     let mut col_s = [(0u32, 0u32, 0u32); 4];
     let mut quad_s = [(0u32, 0u32, 0u32); 4];
     let mut sext_s = [(0u32, 0u32, 0u32); 6];
@@ -312,9 +311,6 @@ fn best_chafa_cell(p: &[Rgb; 24], use_sextants: bool) -> CellGlyph {
             tr += r;
             tg += g;
             tb += b;
-            row_s[y].0 += r;
-            row_s[y].1 += g;
-            row_s[y].2 += b;
             col_s[x].0 += r;
             col_s[x].1 += g;
             col_s[x].2 += b;
@@ -346,7 +342,7 @@ fn best_chafa_cell(p: &[Rgb; 24], use_sextants: bool) -> CellGlyph {
         }};
     }
 
-    // 1. Universal 2x2 Quadrants (7 unique masks).
+    // 1. Universal 2x2 Quadrants (7 unique masks, exact on 4x6 grid).
     for &(ch, qmask, fc) in &QUAD_SHAPES {
         let (mut fr, mut fg, mut fb) = (0u32, 0u32, 0u32);
         for (bit, &qs) in quad_s.iter().enumerate() {
@@ -359,22 +355,8 @@ fn best_chafa_cell(p: &[Rgb; 24], use_sextants: bool) -> CellGlyph {
         consider!(ch, fr, fg, fb, fc as u32);
     }
 
-    // 2. Universal horizontal & vertical eighth-bars aligned to 4x6 grid.
-    // Bottom 1/6 ('▁'), 2/6 ('▃'), 4/6 ('▅'), 5/6 ('▇')
+    // 2. Exact quarter-width vertical bars on the 4x6 grid: Left 1/4 ('▎') and Left 3/4 ('▊').
     {
-        let (r5, g5, b5) = row_s[5];
-        consider!('▁', r5, g5, b5, 4);
-        let (r45, g45, b45) = (r5 + row_s[4].0, g5 + row_s[4].1, b5 + row_s[4].2);
-        consider!('▃', r45, g45, b45, 8);
-        let (r25, g25, b25) = (
-            r45 + row_s[3].0 + row_s[2].0,
-            g45 + row_s[3].1 + row_s[2].1,
-            b45 + row_s[3].2 + row_s[2].2,
-        );
-        consider!('▅', r25, g25, b25, 16);
-        let (r15, g15, b15) = (r25 + row_s[1].0, g25 + row_s[1].1, b25 + row_s[1].2);
-        consider!('▇', r15, g15, b15, 20);
-        // Left 1/4 ('▎') and Left 3/4 ('▊')
         let (c0r, c0g, c0b) = col_s[0];
         consider!('▎', c0r, c0g, c0b, 6);
         let (c02r, c02g, c02b) = (

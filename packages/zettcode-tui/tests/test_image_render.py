@@ -103,7 +103,9 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
         "KITTY_WINDOW_ID",
         "GHOSTTY_RESOURCES_DIR",
         "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
         "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
         "KONSOLE_VERSION",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -118,8 +120,12 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     assert detect_graphics_protocol(_FakeTty()) == "none"
     monkeypatch.delenv("TMUX", raising=False)
 
+    # Older iTerm2 (<3.5.5) uses OSC 1337; modern iTerm2 (>=3.5.5) uses stateful Kitty Graphics Protocol.
     monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    monkeypatch.setenv("TERM_PROGRAM_VERSION", "3.4.23")
     assert detect_graphics_protocol(_FakeTty()) == "iterm2"
+    monkeypatch.setenv("TERM_PROGRAM_VERSION", "3.7.3")
+    assert detect_graphics_protocol(_FakeTty()) == "kitty"
     monkeypatch.setenv("ZETTCODE_IMAGE_PROTOCOL", "unicode")
     assert detect_graphics_protocol(_FakeTty()) == "none"
     monkeypatch.delenv("ZETTCODE_IMAGE_PROTOCOL", raising=False)
@@ -165,7 +171,7 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     )
     kitty_renderer.render(c1_scrolled)
     scroll_out = kitty_out.getvalue()
-    assert "\x1b[1;3H\x1b_Ga=p,i=42,p=1,y=32,h=32,c=4,r=1,C=1,q=2;\x1b\\" in scroll_out
+    assert "\x1b[1;3H\x1b_Ga=p,i=42,p=1,x=0,y=32,w=64,h=32,c=4,r=1,C=1,q=2;\x1b\\" in scroll_out
     assert "a=d," not in scroll_out
 
     # Clearing the image on the next frame emits Kitty placement delete (d=p, preserving uploaded image data).
@@ -257,9 +263,25 @@ def test_chafa_sextants_and_symbol_detection(monkeypatch) -> None:
 
     from zettcode.tui.render import supports_unicode_sextants
 
-    monkeypatch.delenv("ZETTCODE_IMAGE_SYMBOLS", raising=False)
+    for var in (
+        "ZETTCODE_IMAGE_SYMBOLS",
+        "TMUX",
+        "STY",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "KONSOLE_VERSION",
+        "WT_SESSION",
+        "TERM_PROGRAM",
+        "LC_TERMINAL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    assert supports_unicode_sextants() is False
     monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
     assert supports_unicode_sextants() is True
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+    assert supports_unicode_sextants() is False
+    monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
     assert supports_unicode_sextants() is False
     monkeypatch.setenv("ZETTCODE_IMAGE_SYMBOLS", "sextants")
@@ -270,6 +292,13 @@ def test_chafa_sextants_and_symbol_detection(monkeypatch) -> None:
 
     if not image_rendering_available():
         pytest.skip("Rust _tui_core extension is not built in this test environment")
+
+    # Exact top-1/3 blue + bottom-2/3 red 4x6 cell must select exact BLOCK SEXTANT-12 (U+1FB02), never '▅'.
+    thirds_rows = [bytes([0, 0, 255, 255] * 4)] * 2 + [bytes([255, 0, 0, 255] * 4)] * 4
+    thirds_png = _make_png(4, 6, thirds_rows)
+    thirds = render_image_bytes(thirds_png, max_cols=1, max_rows=1, background="#000000", sextants=True)
+    assert thirds is not None
+    assert thirds.lines[0].spans[0].text == "\U0001fb02"
 
     # 64x64 filled circle exercises curved/diagonal boundaries.
     rows = []
