@@ -603,14 +603,18 @@ def _fitted_workspace(path: str, budget: int) -> str:
         home = str(Path.home())
     except (OSError, RuntimeError):
         home = ""
-    if home and (short == home or short.startswith(home + "/")):
-        short = "~" + short[len(home) :]
+    if home:
+        for separator in ("/", "\\"):
+            if short == home or short.startswith(home + separator):
+                short = "~" + short[len(home) :]
+                break
         if display_width(short) <= budget:
             return short
-    if "/" in short and budget >= 4:
-        segments = [seg for seg in short.split("/") if seg]
+    separator = "/" if "/" in short else "\\" if "\\" in short else ""
+    if separator and budget >= 4:
+        segments = [seg for seg in short.split(separator) if seg]
         kept: list[str] = []
-        used = 2  # leading "…/"
+        used = 2  # leading "…/" or "…\\"
         for seg in reversed(segments):
             add = display_width(seg) + (1 if kept else 0)
             if used + add > budget:
@@ -618,7 +622,7 @@ def _fitted_workspace(path: str, budget: int) -> str:
             kept.append(seg)
             used += add
         if kept:
-            return "\u2026/" + "/".join(reversed(kept))
+            return "\u2026" + separator + separator.join(reversed(kept))
     return _tail(short, budget)
 
 
@@ -1761,20 +1765,47 @@ class HubPage(ListPage):
                 return
         draw_rule(canvas, theme, x, y, room)
 
+    @staticmethod
+    def _column_budget(view: _TableView, index: int) -> int:
+        """Return the visible width a column gets, with the last one clipped to the remaining detail room."""
+        return min(view.widths[index], view.room) if view.first == view.last - 1 else view.widths[index]
+
+    @staticmethod
+    def _cell_truncated(title: str, raw: str, budget: int) -> bool:
+        """Return whether drawing ``raw`` in a column of ``budget`` cells would drop information."""
+        if title == "CTX":
+            clean_ctx = _unpad_context(raw)
+            if display_width(clean_ctx) <= budget:
+                return False
+            fitted = _fitted_context(raw, budget)
+            _, mark, limit = _context_parts(raw)
+            return bool(mark and limit not in fitted) or display_width(fitted) > budget
+        return display_width(raw) > budget
+
     def _view_has_overflow(self, view: _TableView) -> bool:
-        """Return whether any column is scrolled off-screen or any table cell exceeds its visible column width."""
+        """Return whether any column is scrolled off-screen or any visible cell exceeds its column width."""
         table = view.table
         if not table.widths or not view.items:
             return False
         if view.first > 0 or view.last < len(table.widths):
             return True
-        if view.name < table.full_name_width:
-            return True
         full_widths = table.full_widths or table.widths
-        for index in range(view.first, view.last):
-            budget = min(view.widths[index], view.room) if view.first == view.last - 1 else view.widths[index]
-            if index < len(full_widths) and full_widths[index] > budget:
+        if view.name >= table.full_name_width and all(
+            full_widths[index] <= self._column_budget(view, index) for index in range(view.first, view.last)
+        ):
+            return False
+        short = _short_ids(table.fallback_ids, view.name)
+        titles = table.titles
+        for item, cells in zip(table.items, table.cells, strict=True):
+            if item.disabled or not cells:
+                continue
+            if display_width(short.get(str(item.value), item.label)) > view.name:
                 return True
+            for index in range(view.first, view.last):
+                if index >= len(cells):
+                    continue
+                if self._cell_truncated(titles[index + 1], cells[index], self._column_budget(view, index)):
+                    return True
         return False
 
     def _sync_list_height(self, view: _TableView) -> int:
@@ -1803,15 +1834,7 @@ class HubPage(ListPage):
         def _is_truncated(col_idx: int, title: str, raw: str) -> bool:
             if col_idx not in visible:
                 return False
-            budget = min(view.widths[col_idx], view.room) if view.first == view.last - 1 else view.widths[col_idx]
-            if title == "CTX":
-                clean_ctx = _unpad_context(raw)
-                if display_width(clean_ctx) <= budget:
-                    return False
-                fitted = _fitted_context(raw, budget)
-                _, mark, limit = _context_parts(raw)
-                return bool(mark and limit not in fitted) or display_width(fitted) > budget
-            return display_width(raw) > budget
+            return self._cell_truncated(title, raw, self._column_budget(view, col_idx))
 
         labels = {
             "STATE": "State",
@@ -1871,6 +1894,9 @@ class HubPage(ListPage):
         muted = Style(foreground=theme.muted, background=bg)
         label_style = Style(foreground=theme.subtle, background=bg, bold=True)
         value_style = Style(foreground=theme.text, background=bg)
+        fields = self._selected_overflow_fields(view)
+        if not fields:
+            return
         header = " Selected "
         header_w = display_width(header)
         draw_rule(canvas, theme, x, top, room)
@@ -1881,9 +1907,6 @@ class HubPage(ListPage):
         if header_w + hint_w + 8 <= room:
             canvas.draw_text(x + room - hint_w - 1, top, hint_badge, muted, max_width=hint_w)
 
-        fields = self._selected_overflow_fields(view)
-        if not fields:
-            return
         max_rows = height - 1
         # Pack short scalar fields onto shared lines, and wrap long prose/path fields cleanly across rows.
         lines: list[list[tuple[str, Style]]] = []
@@ -1948,14 +1971,19 @@ class HubPage(ListPage):
         for row_idx, spans in enumerate(lines[:max_rows]):
             ry = top + 1 + row_idx
             cx = x
-            row_limit = room - 1 if clipped_tail and row_idx == max_rows - 1 and room > 2 else room
+            cut_row = clipped_tail and row_idx == max_rows - 1
+            row_limit = room - 1 if cut_row and room > 2 else room
             for text, st in spans:
                 avail = x + row_limit - cx
                 if avail <= 0:
                     break
-                shown = truncate(text, avail) if display_width(text) > avail else text
+                if display_width(text) <= avail:
+                    shown = text
+                else:
+                    # The tail is marked by the single ellipsis drawn below, so cut without a second one here.
+                    shown = truncate(text, avail, ellipsis="") if cut_row else truncate(text, avail)
                 cx += canvas.draw_text(cx, ry, shown, st, max_width=avail)
-            if clipped_tail and row_idx == max_rows - 1 and room > 2:
+            if cut_row and room > 2:
                 canvas.draw_text(min(cx, x + room - 1), ry, "\u2026", muted, max_width=1)
 
     def _stamp(self, room: int) -> str:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import PurePath
+
 import pytest
 
 from zettcode.commands import hub_graph
@@ -21,7 +23,7 @@ from zettcode.commands.hub import (
 )
 from zettcode.commands.hub_edit import DaemonEditPage, DaemonEditTarget, DaemonPatch, ModelChoice
 from zettcode.commands.hub_graph import Link, Node
-from zettcode.tui import Canvas, Rect
+from zettcode.tui import Canvas, KeyEvent, Rect, TextEvent, TuiApp
 from zettcode.tui.render import display_width
 from zettcode.wire import HARNESS_CLAUDE_CODE, BranchCache
 
@@ -197,7 +199,7 @@ def test_narrow_width_60_trims_name_slightly_to_fit_ctx_column() -> None:
 
 @pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, SUBDAEMONS, HISTORY])
 @pytest.mark.parametrize("width", [200, 160, 140, 120, 100, 80, 60, 40])
-@pytest.mark.parametrize("height", [60, 40, 24])
+@pytest.mark.parametrize("height", [60, 40, 24, 14])
 def test_hub_tables_render_cleanly_with_cjk_and_inspector_across_matrix(tab: int, width: int, height: int) -> None:
     page = HubPage(_rich_data(), on_close=lambda: None)
     page._show(tab)
@@ -205,6 +207,7 @@ def test_hub_tables_render_cleanly_with_cjk_and_inspector_across_matrix(tab: int
     assert len(rows) == height
     for row in rows:
         assert display_width(row) <= width
+        assert "……" not in row, "clipped rows should end with one ellipsis"
     assert "NAME" in rows[3]
     assert "Esc" in rows[-1]
     # Selected row's full name and title are always reachable either in the table row or the inspector strip.
@@ -220,6 +223,7 @@ def test_hub_tables_render_cleanly_with_cjk_and_inspector_across_matrix(tab: int
     assert "中文" in cjk_joined
     for row in cjk_rows:
         assert display_width(row) <= width
+        assert "……" not in row
 
 
 def test_inspector_omits_false_ctx_truncation_and_wraps_on_word_boundaries() -> None:
@@ -272,6 +276,9 @@ def test_fitted_workspace_preserves_tail_and_cjk_boundaries() -> None:
     cjk = _fitted_workspace("/opt/中文路径/超长子目录名称/目标项目", 16)
     assert display_width(cjk) <= 16
     assert "目标项目" in cjk
+    windows = _fitted_workspace("D:\\work\\zettcode\\very-long-group\\zettcode-core", 22)
+    assert display_width(windows) <= 22
+    assert windows == "…\\zettcode-core"
 
 
 def test_graph_uses_wider_routed_bounds_and_alternate_phase_fits_more_nodes() -> None:
@@ -306,11 +313,12 @@ def test_daemon_edit_page_expands_on_wide_screens_and_wraps_pills_on_narrow_scre
     )
     title = "Optimize /hub tables and panels to eliminate blank space and truncation"
     role = "\n".join(f"Role line {i}" for i in range(1, 7))
+    workspace = "/opt/org/worktrees/demo/agy-tui-hub"
     target = DaemonEditTarget(
         session_id="0199d100-1111-2222-3333-444444444444",
         label="tui-hub-optimizer-agent",
         status="idle",
-        workspace="/opt/org/worktrees/demo/agy-tui-hub",
+        workspace=workspace,
         name="tui-hub-optimizer-agent",
         title=title,
         model="gemini-3-pro-preview-very-long-name",
@@ -329,7 +337,7 @@ def test_daemon_edit_page_expands_on_wide_screens_and_wraps_pills_on_narrow_scre
     assert title in wide
     assert "gemini-3-pro-preview-very-long-name" in wide
     assert "1/2 · 1M ctx" in wide
-    assert "/opt/org/worktrees/demo/agy-tui-hub" in wide
+    assert str(PurePath(workspace)) in wide
     for i in range(1, 7):
         assert f"Role line {i}" in wide
 
@@ -448,3 +456,126 @@ def test_daemon_edit_narrow_model_picker_and_locked_multiline_role() -> None:
     assert "Locked line one." in locked_text
     assert "Locked line two." in locked_text
     assert "Locked line three." in locked_text
+
+
+def test_filter_to_a_fitting_row_drops_the_inspector_and_restores_the_list_height() -> None:
+    page = HubPage(_rich_data(), on_close=lambda: None)
+    page._show(DAEMONS)
+    rows = _render_lines(page, 200, 24)
+    assert any("Selected" in row for row in rows)
+    assert page.list.rect.height == 14
+
+    page._set_query("short")
+    rows = _render_lines(page, 200, 24)
+    assert not any("Selected" in row for row in rows)
+    assert page.list.rect.height == 18
+    assert "short-d" in rows[5]
+
+
+def test_daemon_edit_keeps_bounds_stable_while_dirty_and_keeps_caret_at_end() -> None:
+    models = (ModelChoice("gemini-3-pro", "g3", ("low", "medium", "high", "ultra"), "medium", 1_000_000),)
+
+    async def _noop(_patch: DaemonPatch) -> None:
+        return None
+
+    stopped = DaemonEditPage(
+        DaemonEditTarget(
+            session_id="0199c2",
+            label="stopped",
+            status="dead",
+            workspace="/opt/org/worktrees/demo/agy-tui-hub",
+            name="stopped",
+            title="Stopped daemon title",
+            model="gemini-3-pro",
+            effort="medium",
+            permission="safe",
+            system_prompt="Role line.",
+        ),
+        models=models,
+        on_save=_noop,
+        on_close=lambda: None,
+    )
+    _render_lines(stopped, 80, 24)
+    before = (stopped.name_editor.rect, stopped.title_editor.rect, stopped.role_editor.rect)
+    stopped.name_editor.set_text("renamed")
+    _render_lines(stopped, 80, 24)
+    assert (stopped.name_editor.rect, stopped.title_editor.rect, stopped.role_editor.rect) == before
+
+    running = DaemonEditPage(
+        DaemonEditTarget(
+            session_id="0199c3",
+            label="worker",
+            status="idle",
+            name="worker",
+            title="Working daemon",
+            model="gemini-3-pro",
+            effort="medium",
+            permission="safe",
+            system_prompt="Role line.",
+        ),
+        models=models,
+        on_save=_noop,
+        on_close=lambda: None,
+    )
+    running._focus_field("effort")
+    clean = _render_lines(running, 60, 24)
+    running.capture_event(KeyEvent(key="right"))
+    dirty = _render_lines(running, 60, 24)
+    assert next(i for i, row in enumerate(dirty) if "Permission" in row) == next(
+        i for i, row in enumerate(clean) if "Permission" in row
+    ), "editing effort must not reshuffle fields below it"
+    assert next(i for i, row in enumerate(dirty) if "Role" in row) == next(
+        i for i, row in enumerate(clean) if "Role" in row
+    )
+
+    titled = DaemonEditPage(
+        DaemonEditTarget(
+            session_id="0199c4",
+            label="writer",
+            status="idle",
+            name="writer",
+            title="First words of a very long title that later words continue beyond the field",
+            model="gemini-3-pro",
+            effort="medium",
+            permission="safe",
+            system_prompt="Role line.",
+        ),
+        models=models,
+        on_save=_noop,
+        on_close=lambda: None,
+    )
+    app = TuiApp(titled, width=100, height=24)
+    app.mount()
+    try:
+        assert titled.name_editor.focused
+        unfocused = "\n".join(_render_lines(titled, 100, 24))
+        assert "First words of a very long title" in unfocused, "the unfocused title shows its start, not its tail"
+        assert app.dispatch(KeyEvent(key="tab"))
+        assert titled.title_editor.focused
+        assert titled.title_editor.position == len(titled.title_editor.text)
+        assert app.dispatch(TextEvent(text="!"))
+        assert titled.title_editor.text.endswith("!")
+    finally:
+        titled.unmount()
+
+
+def test_locked_role_clipping_ends_with_a_single_ellipsis() -> None:
+    async def _noop(_patch: DaemonPatch) -> None:
+        return None
+
+    locked = DaemonEditPage(
+        DaemonEditTarget(
+            session_id="0199c5",
+            label="claude-worker",
+            status="idle",
+            harness=HARNESS_CLAUDE_CODE,
+            harness_title="Claude Code",
+            system_prompt=" ".join(["word"] * 60),
+        ),
+        models=(),
+        on_save=_noop,
+        on_close=lambda: None,
+    )
+    text = "\n".join(_render_lines(locked, 40, 24))
+    assert "…" in text
+    assert "……" not in text
