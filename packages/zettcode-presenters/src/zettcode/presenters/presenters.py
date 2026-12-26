@@ -86,7 +86,7 @@ from zettcode.tui.render import (
 )
 from zettcode.tui.widgets.markdown import MarkdownSource
 
-from .pulse import RUNNING_GLYPHS, WAIT_RAMP, moving, sweep_column
+from .pulse import ANIMATION_FPS, RUNNING_GLYPHS, WAIT_RAMP, moving, sweep_column
 from .text import (
     COMPACTING_LABEL,
     LIVE_SHELL_ROWS,
@@ -594,15 +594,15 @@ class ToolPresenter(Presenter[T]):
         return self if entry.kind is EntryKind.TOOL else next(entry)
 
     def look(self, entry: T, frame: int) -> tuple[object, ...]:
-        """Include pulse frame only for running shell rows that render a live animated stream."""
-        pulse = frame % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) and entry.running else 0
+        """Include a calm 1-second header pulse for running shell rows."""
+        pulse = (frame // ANIMATION_FPS) % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) and entry.running else 0
         return (super().look(entry, frame), pulse)
 
     def lines(self, entry: T, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Show the call, elapsed time, and whatever body the tool's entry has."""
         running = entry.running
         symbol = (
-            RUNNING_GLYPHS[frame % len(RUNNING_GLYPHS)]
+            RUNNING_GLYPHS[(frame // ANIMATION_FPS) % len(RUNNING_GLYPHS)]
             if running and isinstance(entry, ShellEntry)
             else RUNNING_GLYPHS[0]
             if running
@@ -732,7 +732,6 @@ class ToolPresenter(Presenter[T]):
             if entry.expanded and not _has_picture_preview(raw) and len(raw) > TOOL_EXPANDED_VIEWPORT:
                 return self._fit_body_rows(self._viewport_window(raw, entry.scroll_offset, width, theme, muted), width)
             return self._fit_body_rows(raw, width)
-        pulse = frame % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) else 0
         try:
             key = (
                 type(self),
@@ -742,7 +741,6 @@ class ToolPresenter(Presenter[T]):
                 theme,
                 muted,
                 compact,
-                pulse,
                 tuple(getattr(entry, name) for name in _body_key_fields(type(entry))),
             )
             cached = _RUNNING_BODY_CACHE.get(key)
@@ -1140,7 +1138,6 @@ class ShellPresenter(NamedToolPresenter[ToolEntry]):
             # Stay single-line in compact mode until live stdout/stderr bytes begin streaming.
             return []
         shell_hue = tool_color("bash", theme)
-        pulse = RUNNING_GLYPHS[frame % len(RUNNING_GLYPHS)]
         lines: list[TextLine] = []
         if entry.description and entry.command:
             cmd_limit = 1 if compact else 2
@@ -1172,14 +1169,14 @@ class ShellPresenter(NamedToolPresenter[ToolEntry]):
                         )
                     )
                 )
-            footer = f"{' ' * CONTENT_INDENT}\u2514 {pulse} live {SEPARATOR} {len(all_raw)} lines"
+            footer = f"{' ' * CONTENT_INDENT}\u2514 live {SEPARATOR} {len(all_raw)} lines"
             lines.append(TextLine((Span(truncate(footer, width), Style(foreground=shell_hue)),)))
         elif not compact:
             lines.append(
                 TextLine(
                     (
                         Span(f"{' ' * CONTENT_INDENT}\u2514 ", muted),
-                        Span(f"{pulse} Running{ELLIPSIS}", Style(foreground=shell_hue)),
+                        Span(f"Running{ELLIPSIS}", muted),
                     )
                 )
             )
