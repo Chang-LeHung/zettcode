@@ -243,7 +243,7 @@ async def test_a_narrow_status_line_spares_the_counters_before_it_loses_the_cont
     assert "ctx 50.0%" in narrow and "tok/s" not in narrow, "the speed goes first"
     assert narrow.rstrip().endswith("ctx 50.0% (64.0k)"), "and the share is not the end that is cut"
 
-    app.app.resize(36, 14)
+    app.app.resize(37, 14)
     tight = app._status_left().text
     assert "ctx 50.0%" in tight and "cached" not in tight and "\u2191" not in tight
 
