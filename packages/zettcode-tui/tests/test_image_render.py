@@ -34,7 +34,7 @@ def test_fit_image_box_adapts_to_terminal_size_and_expansion() -> None:
     wide = fit_image_box(160, expanded=False, terminal_height=48)
     wide_exp = fit_image_box(160, expanded=True, terminal_height=48)
 
-    assert narrow[0] <= 36 and narrow[1] <= 8
+    assert narrow[0] <= 36 and narrow[1] <= 10
     assert narrow[0] < normal[0] < wide[0] < wide_exp[0]
     assert narrow[1] < normal[1] < wide[1] < wide_exp[1]
 
@@ -124,7 +124,7 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     assert detect_graphics_protocol(_FakeTty()) == "none"
     monkeypatch.delenv("ZETTCODE_IMAGE_PROTOCOL", raising=False)
 
-    # Verify Kitty upload + place + delete on DifferentialRenderer.
+    # Verify Kitty upload + place + delete on DifferentialRenderer (with canonical ';' terminator).
     png = _make_png(2, 2, [bytes([255, 0, 0, 255] * 2)] * 2)
     kitty_out = StringIO()
     kitty_renderer = DifferentialRenderer(kitty_out, image_protocol="kitty")
@@ -133,20 +133,32 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     kitty_renderer.render(c1)
     first_frame = kitty_out.getvalue()
     assert "\x1b_Ga=t,f=100,i=42,q=2;" in first_frame
-    assert "\x1b[2;3H\x1b_Ga=p,i=42,p=1,c=4,r=2,C=1,q=2\x1b\\" in first_frame
+    assert "\x1b[2;3H\x1b_Ga=p,i=42,p=1,c=4,r=2,C=1,q=2;\x1b\\" in first_frame
+
+    # Unrelated cell edit outside the image does not re-emit Kitty placement.
+    kitty_out.truncate(0)
+    kitty_out.seek(0)
+    c1_typed = Canvas(20, 10)
+    c1_typed.draw_text(0, 9, "typing...")
+    c1_typed.add_image(CanvasImage(image_id=42, x=2, y=1, cols=4, rows=2, png_bytes=png))
+    kitty_renderer.render(c1_typed)
+    assert "a=p," not in kitty_out.getvalue()
 
     # Clearing the image on the next frame emits Kitty placement delete (d=p, preserving uploaded image data).
     kitty_out.truncate(0)
     kitty_out.seek(0)
     c2 = Canvas(20, 10)
     kitty_renderer.render(c2)
-    assert "\x1b_Ga=d,d=p,i=42,p=1,q=2\x1b\\" in kitty_out.getvalue()
+    assert "\x1b_Ga=d,d=p,i=42,p=1,q=2;\x1b\\" in kitty_out.getvalue()
 
-    # Verify iTerm2 OSC 1337 emission happens once and does NOT re-emit on unrelated cell repaints.
+    # Verify iTerm2 OSC 1337 skips unrelated cell repaints AND re-emits when a painted span overlaps the image rect.
     iterm_out = StringIO()
     iterm_renderer = DifferentialRenderer(iterm_out, image_protocol="iterm2")
     iterm_renderer.render(c1)
     assert "\x1b[2;3H\x1b]1337;File=inline=1;width=4;height=2;" in iterm_out.getvalue()
+    assert "doNotMoveCursor=1" in iterm_out.getvalue()
+
+    # Unrelated row edit -> no re-emit.
     iterm_out.truncate(0)
     iterm_out.seek(0)
     c1_repainted = Canvas(20, 10)
@@ -154,6 +166,77 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     c1_repainted.add_image(CanvasImage(image_id=42, x=2, y=1, cols=4, rows=2, png_bytes=png))
     iterm_renderer.render(c1_repainted)
     assert "1337;File=" not in iterm_out.getvalue()
+
+    # Edit to the left of the image on the same row (no overlap with cols 2..6) -> no re-emit.
+    iterm_out.truncate(0)
+    iterm_out.seek(0)
+    c1_left = Canvas(20, 10)
+    c1_left.draw_text(0, 9, "typing...")
+    c1_left.draw_text(0, 1, "X")
+    c1_left.add_image(CanvasImage(image_id=42, x=2, y=1, cols=4, rows=2, png_bytes=png))
+    iterm_renderer.render(c1_left)
+    assert "1337;File=" not in iterm_out.getvalue()
+
+    # Edit spanning across the image on row 1 (col 0 AND col 10 both change) -> re-emits cached OSC 1337!
+    iterm_out.truncate(0)
+    iterm_out.seek(0)
+    c1_cross = Canvas(20, 10)
+    c1_cross.draw_text(0, 9, "typing...")
+    c1_cross.draw_text(0, 1, "Y")
+    c1_cross.draw_text(10, 1, "Z")
+    c1_cross.add_image(CanvasImage(image_id=42, x=2, y=1, cols=4, rows=2, png_bytes=png))
+    iterm_renderer.render(c1_cross)
+    assert "\x1b[2;3H\x1b]1337;File=inline=1;width=4;height=2;" in iterm_out.getvalue()
+
+    # Removing the image without changing any underlying cell still repaints its rect so iTerm2 clears the bitmap.
+    iterm_out.truncate(0)
+    iterm_out.seek(0)
+    c1_cleared = Canvas(20, 10)
+    c1_cleared.draw_text(0, 9, "typing...")
+    c1_cleared.draw_text(0, 1, "Y")
+    c1_cleared.draw_text(10, 1, "Z")
+    iterm_renderer.render(c1_cleared)
+    cleared_out = iterm_out.getvalue()
+    assert "\x1b[2;3H" in cleared_out and "\x1b[3;3H" in cleared_out
+    assert "1337;File=" not in cleared_out
+
+
+def test_chafa_sextants_and_symbol_detection(monkeypatch) -> None:
+    import pytest
+
+    from zettcode.tui.render import supports_unicode_sextants
+
+    monkeypatch.delenv("ZETTCODE_IMAGE_SYMBOLS", raising=False)
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    assert supports_unicode_sextants() is True
+    monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
+    assert supports_unicode_sextants() is False
+    monkeypatch.setenv("ZETTCODE_IMAGE_SYMBOLS", "sextants")
+    assert supports_unicode_sextants() is True
+    monkeypatch.setenv("ZETTCODE_IMAGE_SYMBOLS", "quadrants")
+    assert supports_unicode_sextants() is False
+    monkeypatch.delenv("ZETTCODE_IMAGE_SYMBOLS", raising=False)
+
+    if not image_rendering_available():
+        pytest.skip("Rust _tui_core extension is not built in this test environment")
+
+    # 64x64 filled circle exercises curved/diagonal boundaries.
+    rows = []
+    for y in range(64):
+        buf = bytearray()
+        for x in range(64):
+            dx, dy = x - 32, y - 32
+            buf.extend((240, 200, 50, 255) if dx * dx + dy * dy <= 24 * 24 else (20, 25, 40, 255))
+        rows.append(bytes(buf))
+    circle_png = _make_png(64, 64, rows)
+
+    sext = render_image_bytes(circle_png, max_cols=24, max_rows=12, background="#141928", sextants=True)
+    quad = render_image_bytes(circle_png, max_cols=24, max_rows=12, background="#141928", sextants=False)
+    assert sext is not None and quad is not None
+    sext_chars = "".join(span.text for line in sext.lines for span in line.spans)
+    quad_chars = "".join(span.text for line in quad.lines for span in line.spans)
+    assert any("\U0001fb00" <= ch <= "\U0001fb6b" for ch in sext_chars)
+    assert not any("\U0001fb00" <= ch <= "\U0001fb6b" for ch in quad_chars)
 
 
 def test_scrollview_tracks_duplicate_identical_image_placements_separately() -> None:

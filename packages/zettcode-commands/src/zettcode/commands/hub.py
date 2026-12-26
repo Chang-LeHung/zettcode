@@ -2835,12 +2835,23 @@ class HubCommand(TuiPlugin):
 
     async def _reading(self, page: HubPage, client: object) -> HubData:
         """Read the page again; History's branch counters and ledger stats are read while its tab is in front."""
-        want_history = bool(page.tab == HISTORY and page.history_requested)
-        data = await self._read(client, history=want_history)
-        if want_history:
-            history = await _history_caches(client, data.stored)
+        data = await self._read(client)
+        if page.tab == HISTORY and page.history_requested:
+            history, stats = await asyncio.gather(
+                _history_caches(client, data.stored),
+                _history_stats(client, data.stored),
+            )
+            stored = data.stored
             if history is not None:
-                data = dataclasses.replace(data, stored=_history_cache_rows(data.stored, history), history_cached=True)
+                stored = _history_cache_rows(stored, history)
+            if stats:
+                stored = _history_stats_rows(stored, stats)
+            if history is not None or stats:
+                data = dataclasses.replace(
+                    data,
+                    stored=stored,
+                    history_cached=bool(history is not None or data.history_cached),
+                )
         return data
 
     async def _history(self, page: HubPage, client: object) -> None:

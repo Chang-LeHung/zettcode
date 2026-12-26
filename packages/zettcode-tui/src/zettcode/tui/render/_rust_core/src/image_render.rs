@@ -1,15 +1,19 @@
-//! Pure-Rust terminal image decoder, Chafa-style 2x2 Unicode quadrant renderer,
-//! and Retina PNG preparer for native terminal graphics protocols (Kitty / iTerm2).
+//! Pure-Rust terminal image decoder, Chafa-style 4x6 (24-subpixel) Sextant + Diagonal +
+//! Quadrant renderer, and Retina PNG preparer for native terminal graphics protocols
+//! (Kitty / iTerm2).
 //!
 //! Features:
 //! - Strict byte (10 MiB), dimension (8192 px), and total pixel-buffer (64 MiB) guards
 //!   checked *before* full decoding, plus race-safe bounded file reading.
-//! - Bounded decoded-image LRU cache in Rust so terminal resizes and sidebar drags never
+//! - Byte-capped decoded-image LRU cache in Rust so terminal resizes and sidebar drags never
 //!   re-read or re-decode source files.
-//! - Chafa-style 2x2 Unicode Quadrant (`▘▝▀▖▌▞▛▗▚▐▜▄▙▟█`) optimal perceptual 2-color
-//!   quantizer (redmean perceptual RGB error + Lanczos3 resampling + mild unsharp mask),
-//!   doubling horizontal resolution over 1x2 half-blocks while remaining 100% compatible
-//!   with every monospace font.
+//! - Chafa-style 4x6 (24-subpixel/cell) optimal perceptual 2-color quantizer over:
+//!   - Unicode 13.0 2x3 Sextants (`U+1FB00..U+1FB3B`) — 60 patterns + half/full blocks,
+//!   - Unicode 13.0 Smooth Block Diagonals (`U+1FB3C..U+1FB51`) — 22 diagonal wedges
+//!     (covering all 44 orientations via fg/bg symmetry),
+//!   - Universal 2x2 Quadrants (`▘▝▀▖▌▞▛`) & Eighth-bars (`▁▃▅▇▎▊`),
+//!     with exact O(1)-per-mask perceptual variance minimization, Lanczos3 resampling, and
+//!     mild unsharp masking.
 //! - Fast Retina PNG preparation (`prepare_terminal_image_png`) for zero-blur native
 //!   pixel rendering via Kitty Graphics Protocol and iTerm2 OSC 1337.
 
@@ -48,10 +52,70 @@ const DECODED_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// One rendered terminal row: sequence of RLE spans `(text, fg_hex, bg_hex_or_none)`.
 pub type HalfBlockRow = Vec<(String, String, Option<String>)>;
 
-/// Universal Unicode Block Elements for 2x2 quadrants (bit 0=TL, 1=TR, 2=BL, 3=BR).
-const QUAD_CHARS: [char; 16] = [
-    ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+type Rgb = (u8, u8, u8);
+type CellGlyph = (char, Rgb, Option<Rgb>);
+
+/// Universal 2x2 Quadrant glyphs (masks 1..=7; bit 0=TL, 1=TR, 2=BL, 3=BR).
+const QUAD_SHAPES: [(char, u8, u8); 7] = [
+    ('▘', 0b0001, 6),
+    ('▝', 0b0010, 6),
+    ('▀', 0b0011, 12),
+    ('▖', 0b0100, 6),
+    ('▌', 0b0101, 12),
+    ('▞', 0b0110, 12),
+    ('▛', 0b0111, 18),
 ];
+
+/// Unicode 13.0 Smooth Block Diagonals (`U+1FB3C..U+1FB51`) on a 4x6 (24-bit, row-major) grid.
+/// Foreground/background symmetry automatically covers `U+1FB52..U+1FB67`.
+const DIAGONAL_SHAPES: [(char, u32, u8); 22] = [
+    ('\u{1FB3C}', 0x100000, 1),  // LL: lower-mid-left -> lower-centre
+    ('\u{1FB3D}', 0x710000, 4),  // LL: lower-mid-left -> lower-right
+    ('\u{1FB3E}', 0x311000, 4),  // LL: upper-mid-left -> lower-centre
+    ('\u{1FB3F}', 0x731000, 6),  // LL: upper-mid-left -> lower-right
+    ('\u{1FB40}', 0x311100, 5),  // LL: upper-left -> lower-centre
+    ('\u{1FB41}', 0xFFFFEC, 21), // LR: upper-mid-left -> upper-centre
+    ('\u{1FB42}', 0xFFFFE8, 20), // LR: upper-mid-left -> upper-right
+    ('\u{1FB43}', 0xFFFEEC, 20), // LR: lower-mid-left -> upper-centre
+    ('\u{1FB44}', 0xFFEC80, 14), // LR: lower-mid-left -> upper-right
+    ('\u{1FB45}', 0xFEEECC, 17), // LR: lower-left -> upper-centre
+    ('\u{1FB46}', 0xFFE800, 12), // LR: lower-mid-left -> upper-mid-right
+    ('\u{1FB47}', 0x800000, 1),  // LR: lower-centre -> lower-mid-right
+    ('\u{1FB48}', 0xE80000, 4),  // LR: lower-left -> lower-mid-right
+    ('\u{1FB49}', 0xC88000, 4),  // LR: lower-centre -> upper-mid-right
+    ('\u{1FB4A}', 0xEC8000, 6),  // LR: lower-left -> upper-mid-right
+    ('\u{1FB4B}', 0xC88800, 5),  // LR: lower-centre -> upper-right
+    ('\u{1FB4C}', 0xFFFF73, 21), // LL: upper-centre -> upper-mid-right
+    ('\u{1FB4D}', 0xFFFF71, 20), // LL: upper-left -> upper-mid-right
+    ('\u{1FB4E}', 0xFFF773, 20), // LL: upper-centre -> lower-mid-right
+    ('\u{1FB4F}', 0xFF7310, 14), // LL: upper-left -> lower-mid-right
+    ('\u{1FB50}', 0xF77733, 17), // LL: upper-centre -> lower-right
+    ('\u{1FB51}', 0xFF7100, 12), // LL: upper-mid-left -> lower-mid-right
+];
+
+/// Map a 6-bit row-major sextant mask (`bit 0=TL, 1=TR, 2=ML, 3=MR, 4=BL, 5=BR`) to its Unicode char.
+#[inline]
+const fn sextant_char(mask: u8) -> char {
+    match mask {
+        0 => ' ',
+        21 => '▌',
+        42 => '▐',
+        63 => '█',
+        m => {
+            let mut cp = 0x1FB00u32 + (m as u32) - 1;
+            if m > 21 {
+                cp -= 1;
+            }
+            if m > 42 {
+                cp -= 1;
+            }
+            match char::from_u32(cp) {
+                Some(c) => c,
+                None => '█',
+            }
+        }
+    }
+}
 
 type DecodedCacheEntry = (u128, Arc<RgbaImage>, usize);
 
@@ -128,7 +192,7 @@ fn cache_put_decoded(key: u128, img: Arc<RgbaImage>) {
 
 /// Parse a `#rrggbb` hex colour string into `(r, g, b)`, defaulting to dark charcoal.
 /// Always ASCII-safe and panic-free on arbitrary UTF-8 input.
-fn parse_bg_rgb(bg_hex: Option<&str>) -> (u8, u8, u8) {
+fn parse_bg_rgb(bg_hex: Option<&str>) -> Rgb {
     if let Some(raw) = bg_hex {
         let hex = raw.trim().trim_start_matches('#');
         if hex.len() == 6 && hex.is_ascii() {
@@ -145,7 +209,7 @@ fn parse_bg_rgb(bg_hex: Option<&str>) -> (u8, u8, u8) {
 }
 
 #[inline]
-fn composite_rgba(px: [u8; 4], bg: (u8, u8, u8)) -> (u8, u8, u8) {
+fn composite_rgba(px: [u8; 4], bg: Rgb) -> Rgb {
     let a = px[3] as u32;
     if a == 255 {
         return (px[0], px[1], px[2]);
@@ -161,98 +225,205 @@ fn composite_rgba(px: [u8; 4], bg: (u8, u8, u8)) -> (u8, u8, u8) {
 }
 
 #[inline]
-fn rgb_hex(rgb: (u8, u8, u8)) -> String {
+fn rgb_hex(rgb: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
 }
 
-/// Fast perceptual squared color error (redmean weighted RGB).
+/// Perceptual weighted variance-reduction score for a 2-color partition `(fg_sum, fg_cnt)`
+/// vs `(tot - fg_sum, 24 - fg_cnt)`. Maximizing this is algebraically identical to
+/// minimizing `sum(2*dr^2 + 4*dg^2 + 3*db^2)` across all 24 subpixels.
 #[inline]
-fn perceptual_sq_err(a: (u8, u8, u8), b: (u8, u8, u8)) -> u64 {
-    let dr = a.0 as i64 - b.0 as i64;
-    let dg = a.1 as i64 - b.1 as i64;
-    let db = a.2 as i64 - b.2 as i64;
-    let rbar = (a.0 as i64 + b.0 as i64) / 2;
-    let wr = 512 + rbar;
-    let wg = 1024;
-    let wb = 767 - rbar;
-    (wr * dr * dr + wg * dg * dg + wb * db * db) as u64
+fn partition_score(fr: u32, fg: u32, fb: u32, fc: u32, tr: u32, tg: u32, tb: u32) -> f64 {
+    let br = tr - fr;
+    let bg = tg - fg;
+    let bb = tb - fb;
+    let bc = 24 - fc;
+    let f_dot = (2 * (fr as u64) * (fr as u64)
+        + 4 * (fg as u64) * (fg as u64)
+        + 3 * (fb as u64) * (fb as u64)) as f64;
+    let b_dot = (2 * (br as u64) * (br as u64)
+        + 4 * (bg as u64) * (bg as u64)
+        + 3 * (bb as u64) * (bb as u64)) as f64;
+    f_dot / (fc as f64) + b_dot / (bc as f64)
 }
 
-type Rgb = (u8, u8, u8);
-type QuadCell = (char, Rgb, Option<Rgb>);
-
-/// Choose the optimal Unicode 2x2 quadrant glyph `(char, fg, bg_opt)` minimizing perceptual error.
 #[inline]
-fn best_quadrant_cell(p: [Rgb; 4]) -> QuadCell {
-    // Fast path: all 4 subpixels identical -> solid block with no background needed.
-    if p[0] == p[1] && p[1] == p[2] && p[2] == p[3] {
-        return ('█', p[0], None);
-    }
-    // Fast path: top pair uniform and bottom pair uniform -> exact half-block '▀' with 0 error.
-    if p[0] == p[1] && p[2] == p[3] {
-        return ('▀', p[0], Some(p[2]));
-    }
-    // Fast path: left pair uniform and right pair uniform -> exact vertical half-block '▌' with 0 error.
-    if p[0] == p[2] && p[1] == p[3] {
-        return ('▌', p[0], Some(p[1]));
+fn avg_rgb(r: u32, g: u32, b: u32, cnt: u32) -> Rgb {
+    (
+        ((r + cnt / 2) / cnt) as u8,
+        ((g + cnt / 2) / cnt) as u8,
+        ((b + cnt / 2) / cnt) as u8,
+    )
+}
+
+/// Choose the optimal Chafa-style glyph `(char, fg, bg_opt)` for a 4x6 (24-subpixel) cell.
+#[inline]
+fn best_chafa_cell(p: &[Rgb; 24], use_sextants: bool) -> CellGlyph {
+    // Fast path 1: all 24 subpixels identical -> solid block with no background needed.
+    let first = p[0];
+    if p.iter().all(|&c| c == first) {
+        return ('█', first, None);
     }
 
-    // Evaluate all 7 non-trivial unique 2-color partitions (masks 1..=7; masks 8..=14 are fg/bg swaps).
-    let mut best_mask: usize = 3;
-    let mut best_fg = p[0];
-    let mut best_bg = p[2];
-    let mut best_err = u64::MAX;
+    // Fast path 2: exact top/bottom 2-band -> '▀' with 0 error.
+    let bot0 = p[12];
+    if p[..12].iter().all(|&c| c == first) && p[12..].iter().all(|&c| c == bot0) {
+        return ('▀', first, Some(bot0));
+    }
 
-    for mask in 1usize..=7usize {
-        let (mut fr, mut fg, mut fb, mut fc) = (0u32, 0u32, 0u32, 0u32);
-        let (mut br, mut bg, mut bb, mut bc) = (0u32, 0u32, 0u32, 0u32);
-        for (bit, &col) in p.iter().enumerate() {
-            if (mask & (1 << bit)) != 0 {
-                fr += col.0 as u32;
-                fg += col.1 as u32;
-                fb += col.2 as u32;
-                fc += 1;
-            } else {
-                br += col.0 as u32;
-                bg += col.1 as u32;
-                bb += col.2 as u32;
-                bc += 1;
+    // Fast path 3: exact left/right 2-band -> '▌' with 0 error.
+    let right0 = p[2];
+    let mut exact_lr = true;
+    for y in 0..6 {
+        let base = y * 4;
+        if p[base] != first
+            || p[base + 1] != first
+            || p[base + 2] != right0
+            || p[base + 3] != right0
+        {
+            exact_lr = false;
+            break;
+        }
+    }
+    if exact_lr {
+        return ('▌', first, Some(right0));
+    }
+
+    // Precompute row sums (6), col sums (4), quadrant sums (4), sextant sums (6), and total sum.
+    let mut row_s = [(0u32, 0u32, 0u32); 6];
+    let mut col_s = [(0u32, 0u32, 0u32); 4];
+    let mut quad_s = [(0u32, 0u32, 0u32); 4];
+    let mut sext_s = [(0u32, 0u32, 0u32); 6];
+    let (mut tr, mut tg, mut tb) = (0u32, 0u32, 0u32);
+
+    for y in 0..6 {
+        let qy = y / 3;
+        let sy = y / 2;
+        for x in 0..4 {
+            let c = p[y * 4 + x];
+            let (r, g, b) = (c.0 as u32, c.1 as u32, c.2 as u32);
+            tr += r;
+            tg += g;
+            tb += b;
+            row_s[y].0 += r;
+            row_s[y].1 += g;
+            row_s[y].2 += b;
+            col_s[x].0 += r;
+            col_s[x].1 += g;
+            col_s[x].2 += b;
+            let qi = qy * 2 + (x / 2);
+            quad_s[qi].0 += r;
+            quad_s[qi].1 += g;
+            quad_s[qi].2 += b;
+            let si = sy * 2 + (x / 2);
+            sext_s[si].0 += r;
+            sext_s[si].1 += g;
+            sext_s[si].2 += b;
+        }
+    }
+
+    let mut best_char = '▀';
+    let mut best_score = -1.0f64;
+    let mut best_fg_sum = (0u32, 0u32, 0u32);
+    let mut best_fc = 12u32;
+
+    macro_rules! consider {
+        ($ch:expr, $fr:expr, $fg:expr, $fb:expr, $fc:expr) => {{
+            let score = partition_score($fr, $fg, $fb, $fc, tr, tg, tb);
+            if score > best_score {
+                best_score = score;
+                best_char = $ch;
+                best_fg_sum = ($fr, $fg, $fb);
+                best_fc = $fc;
+            }
+        }};
+    }
+
+    // 1. Universal 2x2 Quadrants (7 unique masks).
+    for &(ch, qmask, fc) in &QUAD_SHAPES {
+        let (mut fr, mut fg, mut fb) = (0u32, 0u32, 0u32);
+        for (bit, &qs) in quad_s.iter().enumerate() {
+            if (qmask & (1 << bit)) != 0 {
+                fr += qs.0;
+                fg += qs.1;
+                fb += qs.2;
             }
         }
-        let fg_avg = (
-            ((fr + fc / 2) / fc) as u8,
-            ((fg + fc / 2) / fc) as u8,
-            ((fb + fc / 2) / fc) as u8,
+        consider!(ch, fr, fg, fb, fc as u32);
+    }
+
+    // 2. Universal horizontal & vertical eighth-bars aligned to 4x6 grid.
+    // Bottom 1/6 ('▁'), 2/6 ('▃'), 4/6 ('▅'), 5/6 ('▇')
+    {
+        let (r5, g5, b5) = row_s[5];
+        consider!('▁', r5, g5, b5, 4);
+        let (r45, g45, b45) = (r5 + row_s[4].0, g5 + row_s[4].1, b5 + row_s[4].2);
+        consider!('▃', r45, g45, b45, 8);
+        let (r25, g25, b25) = (
+            r45 + row_s[3].0 + row_s[2].0,
+            g45 + row_s[3].1 + row_s[2].1,
+            b45 + row_s[3].2 + row_s[2].2,
         );
-        let bg_avg = (
-            ((br + bc / 2) / bc) as u8,
-            ((bg + bc / 2) / bc) as u8,
-            ((bb + bc / 2) / bc) as u8,
+        consider!('▅', r25, g25, b25, 16);
+        let (r15, g15, b15) = (r25 + row_s[1].0, g25 + row_s[1].1, b25 + row_s[1].2);
+        consider!('▇', r15, g15, b15, 20);
+        // Left 1/4 ('▎') and Left 3/4 ('▊')
+        let (c0r, c0g, c0b) = col_s[0];
+        consider!('▎', c0r, c0g, c0b, 6);
+        let (c02r, c02g, c02b) = (
+            c0r + col_s[1].0 + col_s[2].0,
+            c0g + col_s[1].1 + col_s[2].1,
+            c0b + col_s[1].2 + col_s[2].2,
         );
-        let mut err = 0u64;
-        for (bit, &col) in p.iter().enumerate() {
-            let target = if (mask & (1 << bit)) != 0 {
-                fg_avg
-            } else {
-                bg_avg
-            };
-            err += perceptual_sq_err(col, target);
-        }
-        if err < best_err {
-            best_err = err;
-            best_mask = mask;
-            best_fg = fg_avg;
-            best_bg = bg_avg;
-            if err == 0 {
-                break;
+        consider!('▊', c02r, c02g, c02b, 18);
+    }
+
+    // 3. Unicode 13.0 2x3 Sextants (masks 1..=31; fg/bg swap covers 32..=62; skip 21='▌' already tested).
+    if use_sextants {
+        for mask in 1u8..=31u8 {
+            if mask == 21 {
+                continue;
             }
+            let (mut fr, mut fg, mut fb) = (0u32, 0u32, 0u32);
+            let mut m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                fr += sext_s[bit].0;
+                fg += sext_s[bit].1;
+                fb += sext_s[bit].2;
+                m &= m - 1;
+            }
+            let fc = mask.count_ones() * 4;
+            consider!(sextant_char(mask), fr, fg, fb, fc);
+        }
+
+        // 4. Unicode 13.0 Smooth Block Diagonals (22 wedges covering all 44 diagonal edges).
+        for &(ch, dmask, fc) in &DIAGONAL_SHAPES {
+            let (mut fr, mut fg, mut fb) = (0u32, 0u32, 0u32);
+            let mut m = dmask;
+            while m != 0 {
+                let idx = m.trailing_zeros() as usize;
+                let c = p[idx];
+                fr += c.0 as u32;
+                fg += c.1 as u32;
+                fb += c.2 as u32;
+                m &= m - 1;
+            }
+            consider!(ch, fr, fg, fb, fc as u32);
         }
     }
 
-    if best_fg == best_bg {
-        ('█', best_fg, None)
+    let fg_avg = avg_rgb(best_fg_sum.0, best_fg_sum.1, best_fg_sum.2, best_fc);
+    let bg_avg = avg_rgb(
+        tr - best_fg_sum.0,
+        tg - best_fg_sum.1,
+        tb - best_fg_sum.2,
+        24 - best_fc,
+    );
+    if fg_avg == bg_avg {
+        ('█', fg_avg, None)
     } else {
-        (QUAD_CHARS[best_mask], best_fg, Some(best_bg))
+        (best_char, fg_avg, Some(bg_avg))
     }
 }
 
@@ -283,20 +454,6 @@ fn read_bounded_file(path: &str) -> Result<(Vec<u8>, u128), String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let key = hash_file_key(path, reported_len, mtime_ns);
-    if cache_get_decoded(key).is_some() {
-        // Still return the key; callers that only need decoded pixels can reuse cache without reading.
-        let mut buf = Vec::with_capacity(reported_len as usize);
-        file.take(MAX_IMAGE_INPUT_BYTES as u64 + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("cannot read image file: {e}"))?;
-        if buf.len() > MAX_IMAGE_INPUT_BYTES {
-            return Err(format!(
-                "image exceeds {} byte limit",
-                MAX_IMAGE_INPUT_BYTES
-            ));
-        }
-        return Ok((buf, key));
-    }
     let mut buf = Vec::with_capacity(reported_len.min(MAX_IMAGE_INPUT_BYTES as u64) as usize);
     file.take(MAX_IMAGE_INPUT_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -415,25 +572,26 @@ fn fit_cell_grid(orig_w: u32, orig_h: u32, max_cols: u32, max_rows: u32) -> (u32
     (cell_cols, cell_rows)
 }
 
-/// Render a decoded `RgbaImage` using Chafa-style 2x2 Unicode quadrants with perceptual 2-color fitting.
-fn render_rgba_quadrants(
+/// Render a decoded `RgbaImage` using Chafa-style 4x6 (24-subpixel) Sextant + Diagonal + Quadrant fitting.
+fn render_rgba_chafa(
     rgba: &RgbaImage,
     max_cols: u32,
     max_rows: u32,
     bg_hex: Option<&str>,
+    use_sextants: bool,
 ) -> (u32, u32, Vec<HalfBlockRow>) {
     let orig_w = rgba.width();
     let orig_h = rgba.height();
     let (cell_cols, cell_rows) = fit_cell_grid(orig_w, orig_h, max_cols, max_rows);
 
-    let target_w = cell_cols * 2;
-    let target_h = cell_rows * 2;
+    let target_w = cell_cols * 4;
+    let target_h = cell_rows * 6;
 
     // Two-stage downscale for very large images (>6x) keeps resizing sub-10ms while ending with crisp Lanczos3.
     let sampled: RgbaImage = if orig_w == target_w && orig_h == target_h {
         rgba.clone()
     } else if orig_w <= cell_cols && orig_h <= cell_rows * 2 {
-        // Exact pixel-art / small synthetic images: keep crisp nearest sampling so solid bands never bleed.
+        // Small pixel-art / synthetic test images: keep crisp nearest sampling so solid bands never bleed.
         image::imageops::resize(rgba, target_w, target_h, FilterType::Nearest)
     } else {
         let ratio = (orig_w as f64 / target_w as f64).max(orig_h as f64 / target_h as f64);
@@ -445,9 +603,9 @@ fn render_rgba_quadrants(
         } else {
             image::imageops::resize(rgba, target_w, target_h, FilterType::Lanczos3)
         };
-        // Mild unsharp mask enhances text/UI contrast when downscaling screenshots.
-        if ratio > 1.5 && target_w >= 24 && target_h >= 12 {
-            image::imageops::unsharpen(&base, 0.45, 4)
+        // Mild unsharp mask enhances facial features and UI edges when downscaling photos/screenshots.
+        if ratio > 1.4 && target_w >= 48 && target_h >= 36 {
+            image::imageops::unsharpen(&base, 0.5, 3)
         } else {
             base
         }
@@ -457,23 +615,24 @@ fn render_rgba_quadrants(
     let mut rendered: Vec<HalfBlockRow> = Vec::with_capacity(cell_rows as usize);
 
     for cell_y in 0..cell_rows {
-        let y0 = cell_y * 2;
-        let y1 = (y0 + 1).min(target_h - 1);
+        let y_base = cell_y * 6;
         let mut spans: HalfBlockRow = Vec::new();
         let mut run_text = String::new();
-        let mut run_fg: Option<(u8, u8, u8)> = None;
-        let mut run_bg: Option<Option<(u8, u8, u8)>> = None;
+        let mut run_fg: Option<Rgb> = None;
+        let mut run_bg: Option<Option<Rgb>> = None;
 
         for cell_x in 0..cell_cols {
-            let x0 = cell_x * 2;
-            let x1 = (x0 + 1).min(target_w - 1);
-            let p = [
-                composite_rgba(sampled.get_pixel(x0, y0).0, bg),
-                composite_rgba(sampled.get_pixel(x1, y0).0, bg),
-                composite_rgba(sampled.get_pixel(x0, y1).0, bg),
-                composite_rgba(sampled.get_pixel(x1, y1).0, bg),
-            ];
-            let (ch, fg_rgb, bg_rgb) = best_quadrant_cell(p);
+            let x_base = cell_x * 4;
+            let mut p = [(0u8, 0u8, 0u8); 24];
+            for dy in 0..6 {
+                let py = y_base + dy;
+                let row_off = (dy * 4) as usize;
+                for dx in 0..4 {
+                    p[row_off + dx as usize] =
+                        composite_rgba(sampled.get_pixel(x_base + dx, py).0, bg);
+                }
+            }
+            let (ch, fg_rgb, bg_rgb) = best_chafa_cell(&p, use_sextants);
 
             if run_fg == Some(fg_rgb) && run_bg == Some(bg_rgb) {
                 run_text.push(ch);
@@ -555,46 +714,71 @@ pub fn encode_native_terminal_png(
     Ok((orig_w, orig_h, cell_cols, cell_rows, png_bytes))
 }
 
-/// Core pure-Rust decoder and 2x2 quadrant encoder (usable directly in `cargo test` without Python).
+/// Core pure-Rust decoder and Chafa symbol encoder (usable directly in `cargo test` without Python).
+#[cfg(test)]
 pub fn decode_and_render_halfblocks(
     data: &[u8],
     max_cols: u32,
     max_rows: u32,
     bg_hex: Option<&str>,
 ) -> Result<(u32, u32, Vec<HalfBlockRow>), String> {
-    let key = hash_bytes_128(data);
-    let rgba = decode_rgba_strict(data, key)?;
-    Ok(render_rgba_quadrants(&rgba, max_cols, max_rows, bg_hex))
+    decode_and_render_chafa(data, max_cols, max_rows, bg_hex, true)
 }
 
-/// Decode raw PNG/JPEG/GIF/WebP bytes and render them as adaptive truecolor 2x2 quadrant rows.
+/// Core pure-Rust decoder with explicit `use_sextants` control.
+pub fn decode_and_render_chafa(
+    data: &[u8],
+    max_cols: u32,
+    max_rows: u32,
+    bg_hex: Option<&str>,
+    use_sextants: bool,
+) -> Result<(u32, u32, Vec<HalfBlockRow>), String> {
+    let key = hash_bytes_128(data);
+    let rgba = decode_rgba_strict(data, key)?;
+    Ok(render_rgba_chafa(
+        &rgba,
+        max_cols,
+        max_rows,
+        bg_hex,
+        use_sextants,
+    ))
+}
+
+/// Decode raw PNG/JPEG/GIF/WebP bytes and render them as adaptive truecolor Chafa symbol rows.
 #[pyfunction]
-#[pyo3(signature = (data, max_cols, max_rows, bg_hex=None))]
+#[pyo3(signature = (data, max_cols, max_rows, bg_hex=None, sextants=true))]
 pub fn render_image_halfblocks(
     data: &[u8],
     max_cols: u32,
     max_rows: u32,
     bg_hex: Option<&str>,
+    sextants: bool,
 ) -> PyResult<(u32, u32, Vec<HalfBlockRow>)> {
-    decode_and_render_halfblocks(data, max_cols, max_rows, bg_hex).map_err(PyValueError::new_err)
+    decode_and_render_chafa(data, max_cols, max_rows, bg_hex, sextants)
+        .map_err(PyValueError::new_err)
 }
 
-/// Read an image file from disk (bounded read + Rust decoded cache) and render 2x2 quadrant rows.
+/// Read an image file from disk (bounded read + Rust decoded cache) and render Chafa symbol rows.
 #[pyfunction]
-#[pyo3(signature = (path, max_cols, max_rows, bg_hex=None))]
+#[pyo3(signature = (path, max_cols, max_rows, bg_hex=None, sextants=true))]
 pub fn render_image_file_halfblocks(
     path: &str,
     max_cols: u32,
     max_rows: u32,
     bg_hex: Option<&str>,
+    sextants: bool,
 ) -> PyResult<(u32, u32, Vec<HalfBlockRow>)> {
     let (key, _size) = stat_file_key(path).map_err(PyValueError::new_err)?;
     if let Some(cached) = cache_get_decoded(key) {
-        return Ok(render_rgba_quadrants(&cached, max_cols, max_rows, bg_hex));
+        return Ok(render_rgba_chafa(
+            &cached, max_cols, max_rows, bg_hex, sextants,
+        ));
     }
     let (data, read_key) = read_bounded_file(path).map_err(PyValueError::new_err)?;
     let rgba = decode_rgba_strict(&data, read_key).map_err(PyValueError::new_err)?;
-    Ok(render_rgba_quadrants(&rgba, max_cols, max_rows, bg_hex))
+    Ok(render_rgba_chafa(
+        &rgba, max_cols, max_rows, bg_hex, sextants,
+    ))
 }
 
 /// Prepare Retina PNG bytes from raw image bytes for native Kitty / iTerm2 display.
@@ -674,8 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_vertical_edge_with_2x2_quadrant_left_half_block() {
-        // 80x40 image: left half white, right half black -> vertical boundary picks crisp '▌' or solid blocks.
+    fn renders_vertical_edge_with_subcell_precision() {
         let png = make_png(80, 40, |x, _y| {
             if x < 41 {
                 [255, 255, 255, 255]
@@ -688,10 +871,48 @@ mod tests {
             .iter()
             .flat_map(|r| r.iter().map(|s| s.0.as_str()))
             .collect();
-        // Sub-cell horizontal precision emits vertical half-block '▌' along the odd pixel boundary!
         assert!(
-            all_chars.contains('▌'),
-            "expected vertical quadrant glyph in {all_chars:?}"
+            all_chars.contains('▌') || all_chars.contains('▎') || all_chars.contains('▊'),
+            "expected vertical subcell glyph in {all_chars:?}"
+        );
+    }
+
+    #[test]
+    fn renders_sextants_and_diagonals_on_curved_shapes_and_respects_sextants_flag() {
+        // Draw a crisp circle on a 120x120 canvas so diagonal and sextant cells appear.
+        let png = make_png(120, 120, |x, y| {
+            let dx = x as i32 - 60;
+            let dy = y as i32 - 60;
+            if dx * dx + dy * dy <= 42 * 42 {
+                [245, 210, 60, 255]
+            } else {
+                [20, 30, 55, 255]
+            }
+        });
+        let (_, _, rows_sext) =
+            decode_and_render_chafa(&png, 30, 15, Some("#141e37"), true).unwrap();
+        let chars_sext: String = rows_sext
+            .iter()
+            .flat_map(|r| r.iter().map(|s| s.0.as_str()))
+            .collect();
+        assert!(
+            chars_sext
+                .chars()
+                .any(|c| ('\u{1FB00}'..='\u{1FB6B}').contains(&c)),
+            "expected Unicode 13.0 sextant/diagonal glyphs on circle edge, got {chars_sext:?}"
+        );
+
+        let (_, _, rows_quad) =
+            decode_and_render_chafa(&png, 30, 15, Some("#141e37"), false).unwrap();
+        let chars_quad: String = rows_quad
+            .iter()
+            .flat_map(|r| r.iter().map(|s| s.0.as_str()))
+            .collect();
+        assert!(
+            !chars_quad
+                .chars()
+                .any(|c| ('\u{1FB00}'..='\u{1FB6B}').contains(&c)),
+            "sextants=false must stay strictly in universal Block Elements"
         );
     }
 
@@ -717,7 +938,6 @@ mod tests {
 
     #[test]
     fn parse_bg_rgb_never_panics_on_non_ascii_six_byte_strings() {
-        // Two 3-byte CJK chars = 6 UTF-8 bytes; must fall back cleanly instead of slicing mid-char.
         assert_eq!(parse_bg_rgb(Some("中文")), (0x23, 0x2a, 0x2e));
         assert_eq!(parse_bg_rgb(Some("#中文")), (0x23, 0x2a, 0x2e));
         assert_eq!(parse_bg_rgb(Some("#12ab34")), (0x12, 0xab, 0x34));
