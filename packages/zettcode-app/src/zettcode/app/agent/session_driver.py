@@ -312,6 +312,8 @@ def project_server_event(
         transcript.start_tool(call_id, name, dict(args) if isinstance(args, dict) else {})
     elif kind == "subagent_activity":
         transcript.update_task_activity(str(payload.get("call_id", "")), str(payload.get("activity", "")))
+    elif kind == "tool_progress":
+        transcript.update_tool_progress(str(payload.get("call_id", "")), str(payload.get("output", "")))
     elif kind == "tool_finished":
         call_id = str(payload.get("call_id", ""))
         name = str(payload.get("name", ""))

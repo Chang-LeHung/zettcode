@@ -37,6 +37,7 @@ from zettcode.sdk.events import (
     SubagentActivity,
     TextDelta,
     ToolFinished,
+    ToolProgress,
     ToolStarted,
     UsageUpdated,
 )
@@ -204,6 +205,8 @@ class TranscriptProjector(AgentEventDispatcher):
                 transcript.start_tool(call_id, name, arguments)
             case SubagentActivity(call_id=call_id, activity=activity):
                 transcript.update_task_activity(call_id, activity)
+            case ToolProgress(call_id=call_id, output=output):
+                transcript.update_tool_progress(call_id, output)
             case ToolFinished(call_id=call_id, name=name, output=output, ok=ok, skipped=skipped):
                 logger.debug("tool.finish", extra={"tool": name, "call": call_id, "ok": ok, "skipped": skipped})
                 self._tool_finished(call_id, name, output, ok, skipped)

@@ -181,6 +181,17 @@ class StreamMixin(TurnMixin):
                     self._changed(entry)
                 break
 
+    def update_tool_progress(self, call_id: str, output: str) -> None:
+        """Update one running shell tool's bounded live stdout/stderr tail in place."""
+        for index in range(len(self.entries) - 1, self._turn_from - 1, -1):
+            entry = self.entries[index]
+            if isinstance(entry, ToolEntry) and entry.call_id == call_id:
+                if isinstance(entry, ShellEntry) and entry.running and entry.live_output != output:
+                    entry.live_output = output
+                    self._touch(index, in_place=True)
+                    self.version += 1
+                break
+
     def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
         """Open a display-only row from a vendor call or its locally journaled payload."""
         self.complete_thinking()

@@ -753,3 +753,68 @@ def test_boot_frame_respects_compact_tool_display_config(tmp_path: Path):
     app.mount()
     bottom = "".join(cell.character for cell in app.render().cells[-1])
     assert "Ctrl+O expand tools" in bottom
+
+
+def test_compact_mode_hides_settled_thinking_and_streams_running_thinking_and_bash():
+    transcript = Transcript()
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+
+    # Running thinking shows a rolling live tail even in compact mode.
+    transcript.start_thinking()
+    transcript.append_thinking("\n".join(f"thought step {i}" for i in range(8)))
+    running_think = _source_lines(transcript, width=80)
+    assert any("┆" in row and "thought step 7" in row for row in running_think)
+    assert not any("thought step 0" in row for row in running_think)
+
+    # Once thinking settles in compact mode, it collapses out of sight cleanly.
+    transcript.complete_thinking()
+    settled_think = _source_lines(transcript, width=80)
+    assert not any("Thinking" in row for row in settled_think)
+
+    # Switching back to detailed mode brings the collapsible Thinking row back.
+    transcript.set_tool_display(ToolDisplayMode.DETAILED)
+    assert any("Thinking" in row for row in _source_lines(transcript, width=80))
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+
+    # Running bash streams live output tail in compact mode and folds cleanly once completed.
+    transcript.start_tool("b1", "bash", {"command": "pytest -q", "description": "Run tests"})
+    transcript.update_tool_progress("b1", "\n".join(f"test_{i} PASSED" for i in range(10)))
+    running_bash = _source_lines(transcript, width=80)
+    assert any("$ pytest -q" in row for row in running_bash)
+    assert any("test_9 PASSED" in row for row in running_bash)
+    assert any("live" in row for row in running_bash)
+
+    transcript.complete_tool("b1", "10 passed", wait=False)
+    settled_bash = _source_lines(transcript, width=80)
+    assert not any("live" in row for row in settled_bash)
+    assert not any("test_9 PASSED" in row for row in settled_bash)
+
+
+def test_expanded_tool_scrolls_in_place_on_wheel_and_bubbles_at_edges():
+    from zettcode.app.ui.widgets.transcript import TranscriptView
+    from zettcode.tui import MouseAction, MouseEvent
+    from zettcode.tui.testing import Harness
+
+    transcript = Transcript()
+    transcript.user_message("check output")
+    transcript.start_tool("b1", "bash", {"command": "seq 1 80", "description": "Print numbers"})
+    transcript.complete_tool("b1", "\n".join(f"out-line-{i:02d}" for i in range(80)), wait=False)
+    tool = next(e for e in transcript.entries if isinstance(e, ToolEntry))
+    assert transcript.toggle(tool.id) is True
+
+    view = TranscriptView(transcript, theme=DARK)
+    harness = Harness(view, width=80, height=34)
+    snap = harness.render()
+    assert "out-line-00" in snap.text
+    assert "scroll wheel" in snap.text
+    assert tool.scroll_offset == 0
+
+    body_y = next(i for i, line in enumerate(snap.lines) if "out-line-05" in line)
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert tool.scroll_offset == 3
+    assert "out-line-03" in harness.render().text
+
+    # Scroll to the very bottom of the tool's output so the final line is visible.
+    for _ in range(30):
+        harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert "out-line-79" in harness.render().text

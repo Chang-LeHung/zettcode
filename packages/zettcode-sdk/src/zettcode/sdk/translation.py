@@ -22,6 +22,7 @@ from zett_agent.messages import TextContent
 
 from zettcode.engine.dialogue.ask import question_from
 from zettcode.engine.extensions.context import ContextReport as EngineContextReport
+from zettcode.engine.extensions.files import MAX_TOOL_PROGRESS, TOOL_PROGRESS
 from zettcode.engine.extensions.mcp_notice import notice_from, notice_level_from
 from zettcode.engine.extensions.relay import MAX_ACTIVITY, SUBAGENT_ACTIVITY
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageSnapshot
@@ -49,6 +50,7 @@ from .events import (
     SubagentActivity,
     TextDelta,
     ToolFinished,
+    ToolProgress,
     ToolStarted,
     UsageUpdated,
     _Reply,
@@ -628,6 +630,12 @@ def _custom(event: AgentEvent, session: str, bridge: Bridge) -> list[AnyEvent]:
         if isinstance(call_id, str) and call_id and isinstance(activity, str) and 0 < len(activity) <= MAX_ACTIVITY:
             if activity.isprintable():
                 return [SubagentActivity(session, call_id, activity)]
+        return []
+    if name == TOOL_PROGRESS:
+        payload = _payload(event)
+        call_id, output = payload.get("call_id"), payload.get("output")
+        if isinstance(call_id, str) and call_id and isinstance(output, str) and 0 < len(output) <= MAX_TOOL_PROGRESS:
+            return [ToolProgress(session, call_id, output)]
         return []
     if name == SHELL_APPROVAL_EVENT_NAME:
         payload = _payload(event)

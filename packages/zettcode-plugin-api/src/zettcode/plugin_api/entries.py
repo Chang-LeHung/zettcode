@@ -233,6 +233,8 @@ class ToolEntry(TimedEntry):
     title: str
     text: str = ""
     expanded: bool = False
+    #: Vertical row offset inside an expanded tool's scrollable viewport (reset on collapse).
+    scroll_offset: int = 0
     #: Bounded raw arguments for an external call; ``None`` for a native call.
     external_arguments: str | None = None
     #: The native presentation family an external call can reuse, if any. ``tool`` stays the actual name.
@@ -345,6 +347,13 @@ class ShellEntry(ToolEntry):
     command: str = ""
     description: str = ""
     work_dir: str = ""
+    #: Bounded live stdout/stderr tail streamed while the command is running; cleared on finish.
+    live_output: str = ""
+
+    def finish(self, status: EntryStatus, now: float) -> None:
+        """Clear transient live tail once the final captured output arrives."""
+        self.live_output = ""
+        ToolEntry.finish(self, status, now)
 
     @property
     def foldable(self) -> bool:

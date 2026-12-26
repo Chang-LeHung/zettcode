@@ -12,11 +12,12 @@ At the ``safe`` permission level the command is rewritten to run inside the sand
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import signal
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -35,10 +36,83 @@ MAX_TIMEOUT_SECONDS = 600
 
 _ENVIRONMENT: ContextVar[Mapping[str, str | None] | None] = ContextVar("zettcode_shell_environment", default=None)
 _OUTPUT_DIRECTORY: ContextVar[Path | None] = ContextVar("zettcode_shell_output_directory", default=None)
+_OUTPUT_SINK: ContextVar[Callable[[str], Awaitable[None]] | None] = ContextVar(
+    "zettcode_shell_output_sink", default=None
+)
+
+#: Maximum bytes tailed from stdout/stderr for live streaming progress previews.
+LIVE_TAIL_BYTES = 2048
+#: Polling cadence for live stdout/stderr capture files while a shell command runs.
+LIVE_POLL_SECONDS = 0.10
 
 #: The exact native run this shell belongs to, for ``daemon spawn --parent-session-id self``. It is handed only to
 #: subprocesses of one tool call; a process-level copy is what an outside launcher left behind and is not inherited.
 SESSION_ENV = "ZETTCODE_SESSION_ID"
+
+
+@contextmanager
+def shell_output_sink(sink: Callable[[str], Awaitable[None]] | None) -> Iterator[None]:
+    """Stream bounded stdout/stderr tail previews to ``sink`` while a shell command runs."""
+    token = _OUTPUT_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _OUTPUT_SINK.reset(token)
+
+
+def _read_tail_text(path: Path, max_bytes: int = LIVE_TAIL_BYTES) -> str:
+    """Read up to ``max_bytes`` from the end of ``path`` without blocking or growing memory."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return ""
+    if size <= 0:
+        return ""
+    try:
+        with path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            raw = handle.read(max_bytes)
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    if size > max_bytes and "\n" in text:
+        # Drop the partial first line when seeking mid-file.
+        text = text.split("\n", 1)[1]
+    return text
+
+
+async def _watch_live_output(
+    stdout_file: Path,
+    stderr_file: Path,
+    sink: Callable[[str], Awaitable[None]],
+) -> None:
+    """Poll the capture files at a modest cadence and push changed tail snapshots to ``sink``."""
+    last_sizes: tuple[int, int] = (0, 0)
+    last_sent = ""
+    while True:
+        await asyncio.sleep(LIVE_POLL_SECONDS)
+        try:
+            out_size = stdout_file.stat().st_size if stdout_file.exists() else 0
+            err_size = stderr_file.stat().st_size if stderr_file.exists() else 0
+        except OSError:
+            continue
+        sizes = (out_size, err_size)
+        if sizes == last_sizes:
+            continue
+        last_sizes = sizes
+        out_text = _read_tail_text(stdout_file)
+        err_text = _read_tail_text(stderr_file)
+        parts: list[str] = []
+        if out_text:
+            parts.append(out_text.rstrip("\n"))
+        if err_text:
+            parts.append(f"[stderr]\n{err_text.rstrip(chr(10))}")
+        combined = "\n".join(parts)
+        if combined and combined != last_sent:
+            last_sent = combined
+            with contextlib.suppress(Exception):
+                await sink(combined)
 
 
 @contextmanager
@@ -169,6 +243,10 @@ async def run_command(command: str, timeout_seconds: int, directory: Path | None
                 start_new_session=os.name == "posix",
                 env=subprocess_environment(),
             )
+            sink = _OUTPUT_SINK.get()
+            watcher: asyncio.Task[None] | None = (
+                asyncio.create_task(_watch_live_output(stdout_file, stderr_file, sink)) if sink is not None else None
+            )
             try:
                 await asyncio.wait_for(process.wait(), timeout_seconds)
             # ``asyncio.TimeoutError`` is the builtin from 3.11 on and a class of its own before.
@@ -178,6 +256,11 @@ async def run_command(command: str, timeout_seconds: int, directory: Path | None
             except asyncio.CancelledError:
                 await _stop(process)
                 raise
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
         stdout, stderr = stream_preview(stdout_file), stream_preview(stderr_file)
         truncated = stdout.truncated or stderr.truncated
         composed = _compose(stdout, stderr, (stdout_file, stderr_file) if truncated else None)
@@ -265,6 +348,7 @@ __all__ = [
     "shell_environment",
     "shell_environment_values",
     "shell_output_directory",
+    "shell_output_sink",
     "subprocess_environment",
     "shell_tool",
 ]

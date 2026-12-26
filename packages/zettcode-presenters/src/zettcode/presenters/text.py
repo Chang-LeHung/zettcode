@@ -34,7 +34,15 @@ COMPACTING_LABEL = "Compacting"
 
 MAX_TOOL_OUTPUT = 64_000
 TOOL_PREVIEW_ROWS = 5
-TOOL_EXPANDED_ROWS = 40
+#: Maximum expanded output rows retained for general tool outputs (scrollable in-place past ``TOOL_EXPANDED_VIEWPORT``).
+TOOL_EXPANDED_ROWS = 500
+#: Maximum expanded diff rows retained for Edit/Write file changes (scrollable in-place).
+TOOL_EXPANDED_DIFF_ROWS = 2000
+#: Visible viewport height for an expanded tool block before an in-place scrollable window activates.
+TOOL_EXPANDED_VIEWPORT = 24
+#: Rolling tail rows shown while reasoning or bash commands actively stream.
+LIVE_THINKING_ROWS = 4
+LIVE_SHELL_ROWS = 5
 
 #: Label of a row shown while the model is working and has not answered yet.
 #: One request can show it more than once: every tool batch is followed by
