@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -187,7 +188,7 @@ def test_usage_workspaces_tab_shows_full_paths_on_wide_and_detail_strip_on_narro
     ws_path = "/Users/dev/projects/very-long-workspace-name-organization/service-0-backend"
     wide = UsagePage(ws, workspace="~/api", workspace_path=ws_path, global_ledger=gl, today=TODAY, tab="Workspaces")
     wide_text = Harness(wide, width=160, height=28, theme=DARK).render().text
-    assert "/Users/dev/projects/very-long-workspace-name-organization/service-0-backend" in wide_text
+    assert str(Path(ws_path)) in wide_text
     assert "\u2026" not in wide_text
 
     narrow = UsagePage(ws, workspace="~/api", workspace_path=ws_path, global_ledger=gl, today=TODAY, tab="Workspaces")
@@ -215,7 +216,8 @@ def test_usage_calendar_tab_shows_untruncated_day_breakdown_and_wraps_on_narrow(
     wide_text = Harness(wide, width=140, height=28, theme=DARK).render().text
     assert "claude-opus-4-5-20251101-extended-thinking-preview" in wide_text
     assert "deepseek-reasoner-v3-2-chinese-model-\u6d4b\u8bd5\u6a21\u578b" in wide_text
-    assert "very-long-workspace-name-organization/service-0" in wide_text
+    day_workspace = "/Users/dev/projects/very-long-workspace-name-organization/service-0"
+    assert str(Path(day_workspace)) in wide_text
 
     narrow = UsagePage(ws, workspace="~/api", global_ledger=gl, scope="global", today=TODAY, tab="Calendar")
     narrow_text = Harness(narrow, width=60, height=28, theme=DARK).render().text
@@ -300,9 +302,11 @@ def test_usage_short_names_at_200w_avoid_blank_canyon() -> None:
         days=(DayTotals(TODAY, short_models[0].tokens),),
         total=short_models[0].tokens,
     )
+    api_path = str(Path("/tmp/api"))
+    web_path = str(Path("/tmp/web"))
     ws = (
-        WorkspaceTotals("/tmp/api", 2, NOW, NOW, short_models[0].tokens, ("gpt-5",), short_models[:1], local.days),
-        WorkspaceTotals("/tmp/web", 1, NOW, NOW, short_models[1].tokens, ("o3-mini",), short_models[1:], local.days),
+        WorkspaceTotals(api_path, 2, NOW, NOW, short_models[0].tokens, ("gpt-5",), short_models[:1], local.days),
+        WorkspaceTotals(web_path, 1, NOW, NOW, short_models[1].tokens, ("o3-mini",), short_models[1:], local.days),
     )
     global_u = GlobalUsage(
         workspaces=ws, sessions=(), models=short_models, days=local.days, total=short_models[0].tokens
@@ -316,7 +320,7 @@ def test_usage_short_names_at_200w_avoid_blank_canyon() -> None:
 
     page_ws = UsagePage(local, workspace="~/api", global_ledger=global_u, today=TODAY, tab="Workspaces")
     ws_snap = Harness(page_ws, width=200, height=22, theme=DARK).render()
-    ws_row = next(line for line in ws_snap.text.splitlines() if "/tmp/api" in line and "\u2501" in line)
+    ws_row = next(line for line in ws_snap.text.splitlines() if api_path in line and "\u2501" in line)
     assert " " * 40 not in ws_row
     assert "\u2501" * 28 in ws_row
 
@@ -463,7 +467,7 @@ def test_usage_workspaces_detail_wraps_the_full_path_and_figures_at_40_columns()
     snap = Harness(_usage_page("Workspaces"), width=40, height=24, theme=DARK).render()
     joined = " ".join(snap.text.split())
     compact = "".join(snap.text.split())
-    assert "organization/service-0-backend" in compact
+    assert str(Path(WS_PATH)) in compact
     assert "in 15.0M" in joined and "out 600K" in joined
     assert "cached 73.33%" in joined and "12 sess" in joined
 
