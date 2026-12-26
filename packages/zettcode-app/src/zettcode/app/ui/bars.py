@@ -1030,11 +1030,13 @@ class BarsMixin(ShellState):
             if isinstance(value, tuple):
                 value, overrides = value
             if isinstance(value, Row):
-                is_builtin = type(getattr(segment.builder, "__self__", None)) is ShellRows
+                owner = getattr(segment.builder, "__self__", None)
+                is_builtin = isinstance(owner, ShellRows)
+                is_exact_builtin = type(owner) is ShellRows
                 if (
                     header_room is not None
                     and len(segments) == 1
-                    and is_builtin
+                    and is_exact_builtin
                     and getattr(segment.builder, "__name__", "") == "render_header_left"
                 ):
                     fitted_row, effective_hidden = _fit_header_left_row(context, value, hidden, header_room)
