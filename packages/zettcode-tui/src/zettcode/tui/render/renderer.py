@@ -110,7 +110,7 @@ class DifferentialRenderer:
         """Forget the previous frame so the next render repaints everything."""
         if self._image_protocol == "kitty" and (self._kitty_placed or self._kitty_uploaded):
             try:
-                self.output.write("\x1b_Ga=d,d=a,q=2\x1b\\")
+                self.output.write("\x1b_Ga=d,d=a,q=2;\x1b\\")
                 self.output.flush()
             except OSError:
                 pass
@@ -129,13 +129,13 @@ class DifferentialRenderer:
             cursor: Cell to place the terminal cursor on, or ``None`` to hide it.
                 A size change on canvas forces a full repaint regardless.
         """
+        full = self.previous is None or (self.previous.width, self.previous.height) != (canvas.width, canvas.height)
         if canvas._rust is not None and (self.previous is None or self.previous._rust is not None):
             prev_rust = None if self.previous is None else self.previous._rust
             body, painted = _rust_core.render_diff(canvas._rust, prev_rust, int(self.color_depth))
-            self._finish_frame(body, painted, canvas, cursor)
+            self._finish_frame(body, painted, canvas, cursor, full=full)
             return
 
-        full = self.previous is None or (self.previous.width, self.previous.height) != (canvas.width, canvas.height)
         stream = StringIO()
         painted = False
         if full:
@@ -166,9 +166,60 @@ class DifferentialRenderer:
             # SGR 0 resets colour and attributes before the next CUP, so a run
             # cannot bleed past the row it belongs to.
             stream.write("\x1b[0m")
-        self._finish_frame(stream.getvalue(), painted, canvas, cursor)
+        self._finish_frame(stream.getvalue(), painted, canvas, cursor, full=full)
 
-    def _emit_images(self, canvas: Canvas, *, painted: bool) -> str:
+    def _rect_repainted(self, canvas: Canvas, img: CanvasImage, *, full: bool) -> bool:
+        """Return whether the current frame's text diff wrote across ``img``'s rectangle."""
+        if full or self.previous is None:
+            return True
+        if canvas._rust is not None and self.previous._rust is not None and hasattr(_rust_core, "rect_overlaps_diff"):
+            return bool(
+                _rust_core.rect_overlaps_diff(canvas._rust, self.previous._rust, img.x, img.y, img.cols, img.rows)
+            )
+        x_end = min(canvas.width, img.x + img.cols)
+        y_end = min(canvas.height, img.y + img.rows)
+        for y in range(max(0, img.y), y_end):
+            row = canvas.cells[y]
+            prev_row = self.previous.cells[y]
+            if row == prev_row:
+                continue
+            start, end = _changed_bounds(row, prev_row)
+            if start < x_end and end >= img.x:
+                return True
+        return False
+
+    def _repaint_rect(self, canvas: Canvas, x: int, y: int, cols: int, rows: int) -> str:
+        """Emit the cells of ``canvas`` inside ``[x, x+cols) x [y, y+rows)`` to clear a removed inline image."""
+        x0 = max(0, x)
+        x1 = min(canvas.width, x + cols)
+        y0 = max(0, y)
+        y1 = min(canvas.height, y + rows)
+        if x0 >= x1 or y0 >= y1:
+            return ""
+        depth = self.color_depth
+        out = StringIO()
+        cells = canvas.cells
+        for ry in range(y0, y1):
+            row = cells[ry]
+            start = x0
+            while start > 0 and row[start].continuation:
+                start -= 1
+            end = x1 - 1
+            while end + 1 < canvas.width and row[end + 1].continuation:
+                end += 1
+            out.write(f"\x1b[{ry + 1};{start + 1}H")
+            active_style: Style | None = None
+            for cell in row[start : end + 1]:
+                if cell.continuation:
+                    continue
+                if cell.style is not active_style and cell.style != active_style:
+                    out.write(_cached_encode_style(cell.style, depth))
+                    active_style = cell.style
+                out.write(cell.character or " ")
+            out.write("\x1b[0m")
+        return out.getvalue()
+
+    def _emit_images(self, canvas: Canvas, *, painted: bool, full: bool) -> str:
         """Return native terminal graphics escape sequences for ``canvas.images``."""
         proto = self._image_protocol
         if proto not in ("kitty", "iterm2"):
@@ -184,10 +235,10 @@ class DifferentialRenderer:
             for key in list(self._kitty_placed):
                 if key not in desired:
                     pid = self._kitty_placed.pop(key)
-                    out.append(f"\x1b_Ga=d,d=p,i={key[0]},p={pid},q=2\x1b\\")
-            # Upload new image payloads and create any new placements.
+                    out.append(f"\x1b_Ga=d,d=p,i={key[0]},p={pid},q=2;\x1b\\")
+            # Upload new image payloads and create any new placements (or restore after full ED2 screen clear).
             for key, img in desired.items():
-                if key in self._kitty_placed and not painted:
+                if key in self._kitty_placed and not full:
                     continue
                 if img.image_id not in self._kitty_uploaded:
                     out.append(_encode_kitty_upload(img.image_id, img.png_bytes))
@@ -200,7 +251,7 @@ class DifferentialRenderer:
                                 break
                             if candidate_id not in in_use_ids:
                                 self._kitty_uploaded.pop(candidate_id, None)
-                                out.append(f"\x1b_Ga=d,d=I,i={candidate_id},q=2\x1b\\")
+                                out.append(f"\x1b_Ga=d,d=I,i={candidate_id},q=2;\x1b\\")
                 else:
                     self._kitty_uploaded.move_to_end(img.image_id)
                 existing_pid = self._kitty_placed.get(key)
@@ -212,24 +263,44 @@ class DifferentialRenderer:
                     pid = existing_pid
                 out.append(
                     f"\x1b[{img.y + 1};{img.x + 1}H"
-                    f"\x1b_Ga=p,i={img.image_id},p={pid},c={img.cols},r={img.rows},C=1,q=2\x1b\\"
+                    f"\x1b_Ga=p,i={img.image_id},p={pid},c={img.cols},r={img.rows},C=1,q=2;\x1b\\"
                 )
             return "".join(out)
 
-        # iTerm2 / VS Code OSC 1337: emit only when placement geometry/set actually changes (cached base64 payload).
+        # iTerm2 / VS Code OSC 1337: emit only images that are new/moved OR whose cell rect was repainted in `body`.
+        prev_keys = self._iterm_placed
+        prev_set = set(prev_keys)
         desired_keys = tuple((img.image_id, img.x, img.y, img.cols, img.rows) for img in images)
-        if desired_keys == self._iterm_placed:
-            return ""
+        desired_set = set(desired_keys)
         self._iterm_placed = desired_keys
         chunks: list[str] = []
-        for img in images:
+        cleared_rects: list[tuple[int, int, int, int]] = []
+        if not full:
+            # Repaint the cell rect of every removed/moved inline image before placing new ones so iTerm2 never
+            # leaves behind stale or half-erased inline bitmap slices when underlying cells didn't all change.
+            for old_key in prev_keys:
+                if old_key not in desired_set:
+                    _, ox, oy, ocols, orows = old_key
+                    cleared_rects.append((ox, oy, ox + ocols, oy + orows))
+                    chunks.append(self._repaint_rect(canvas, ox, oy, ocols, orows))
+        for key, img in zip(desired_keys, images, strict=True):
+            ix1, iy1 = img.x + img.cols, img.y + img.rows
+            overlapped_clear = any(
+                img.x < rx1 and ix1 > rx0 and img.y < ry1 and iy1 > ry0 for rx0, ry0, rx1, ry1 in cleared_rects
+            )
+            if (
+                key in prev_set
+                and not overlapped_clear
+                and not (painted and self._rect_repainted(canvas, img, full=full))
+            ):
+                continue
             payload_key = (img.image_id, img.cols, img.rows)
             osc_body = self._iterm_osc_cache.get(payload_key)
             if osc_body is None:
                 encoded = b64encode(img.png_bytes).decode("ascii")
                 osc_body = (
                     f"\x1b]1337;File=inline=1;width={img.cols};height={img.rows};"
-                    f"preserveAspectRatio=1;size={len(img.png_bytes)}:{encoded}\x07"
+                    f"preserveAspectRatio=1;doNotMoveCursor=1;size={len(img.png_bytes)}:{encoded}\x07"
                 )
                 self._iterm_osc_cache[payload_key] = osc_body
                 if len(self._iterm_osc_cache) > _KITTY_UPLOAD_LIMIT:
@@ -245,9 +316,11 @@ class DifferentialRenderer:
         painted: bool,
         canvas: Canvas,
         cursor: tuple[int, int] | None,
+        *,
+        full: bool = False,
     ) -> None:
         """Append native image overlays, cursor positioning, wrap in synchronized output, and flush."""
-        image_ops = self._emit_images(canvas, painted=painted)
+        image_ops = self._emit_images(canvas, painted=painted, full=full)
         if image_ops:
             body = f"{body}{image_ops}"
             painted = True

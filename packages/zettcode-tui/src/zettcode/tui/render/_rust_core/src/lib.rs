@@ -1621,6 +1621,67 @@ fn render_diff(current: &RustCanvas, previous: Option<&RustCanvas>, depth: u32) 
     (out, painted)
 }
 
+/// Return whether `render_diff(current, previous)` repaints any cell inside `[x, x+cols) x [y, y+rows)`.
+///
+/// Mirrors `render_diff`'s per-row `[start, end]` bounds (including wide-glyph expansion) so
+/// cell-bound inline image protocols (iTerm2 OSC 1337) know precisely when a painted row span
+/// touched an image rectangle without materializing Python cells.
+#[pyfunction]
+#[pyo3(signature = (current, previous, x, y, cols, rows))]
+fn rect_overlaps_diff(
+    current: &RustCanvas,
+    previous: Option<&RustCanvas>,
+    x: usize,
+    y: usize,
+    cols: usize,
+    rows: usize,
+) -> bool {
+    if cols == 0 || rows == 0 {
+        return false;
+    }
+    let w = current.width;
+    let h = current.height;
+    let prev = match previous {
+        None => return true,
+        Some(p) if p.width != w || p.height != h => return true,
+        Some(p) => p,
+    };
+    let x_end = x.saturating_add(cols).min(w);
+    let y_end = y.saturating_add(rows).min(h);
+    if x >= x_end || y >= y_end {
+        return false;
+    }
+    for row_y in y..y_end {
+        let row_start = row_y * w;
+        let row = &current.cells[row_start..row_start + w];
+        let prev_row = &prev.cells[row_start..row_start + w];
+        if row == prev_row {
+            continue;
+        }
+        let mut s = 0usize;
+        while s < w && row[s] == prev_row[s] {
+            s += 1;
+        }
+        if s == w {
+            continue;
+        }
+        let mut e = w - 1;
+        while e > s && row[e] == prev_row[e] {
+            e -= 1;
+        }
+        while s > 0 && (cell_is_cont(row[s]) || cell_is_cont(prev_row[s])) {
+            s -= 1;
+        }
+        while e + 1 < w && (cell_is_cont(row[e + 1]) || cell_is_cont(prev_row[e + 1])) {
+            e += 1;
+        }
+        if s < x_end && e >= x {
+            return true;
+        }
+    }
+    false
+}
+
 #[pyfunction]
 fn get_style(style_id: u32) -> (Option<String>, Option<String>, bool, bool, bool, bool, bool) {
     let tbl = styles().read().unwrap();
@@ -1643,6 +1704,7 @@ fn _tui_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_style, m)?)?;
     m.add_function(wrap_pyfunction!(register_wcwidth, m)?)?;
     m.add_function(wrap_pyfunction!(render_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(rect_overlaps_diff, m)?)?;
     m.add_function(wrap_pyfunction!(image_render::render_image_halfblocks, m)?)?;
     m.add_function(wrap_pyfunction!(
         image_render::render_image_file_halfblocks,

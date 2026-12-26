@@ -1,18 +1,20 @@
-"""Terminal image rendering via Rust ``_tui_core`` with native graphics & 2x2 Quadrant fallback.
+"""Terminal image rendering via Rust ``_tui_core`` with native graphics & Chafa Unicode fallback.
 
 Supports two complementary rendering tiers:
 1. **Native pixel-perfect protocols** (Kitty Graphics Protocol on Ghostty / Kitty / WezTerm /
    Konsole / Warp; iTerm2 OSC 1337 on iTerm2 / VS Code / Tabby / Hyper / mintty) using
    Retina-scaled PNGs prepared in Rust and placed cleanly by :class:`DifferentialRenderer`.
-2. **Chafa-style 2x2 Unicode Quadrants** (``▘▝▀▖▌▞▛▗▚▐▜▄▙▟█``) with perceptual 2-color
-   fitting and Lanczos3 resampling for plain terminals, tmux, SSH, partial scroll, overlays,
-   and deterministic tests/SVGs.
+2. **Chafa-style 4x6 (24-subpixel) Unicode Symbols** combining Unicode 13.0 2x3 Sextants
+   (``U+1FB00..U+1FB3B``), Smooth Block Diagonals (``U+1FB3C..U+1FB51``), 2x2 Quadrants
+   (``▘▝▀▖▌▞▛``), and Eighth-bars (``▁▃▅▇▎▊``) with perceptual variance minimization and
+   Lanczos3 resampling for plain terminals, tmux, SSH, partial scroll, overlays, and tests.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -112,6 +114,23 @@ def detect_graphics_protocol(output: object | None = None) -> str:
     return "none"
 
 
+def supports_unicode_sextants() -> bool:
+    """Return whether Unicode 13.0 Sextants & Smooth Diagonals should be emitted in symbol mode.
+
+    Honors ``ZETTCODE_IMAGE_SYMBOLS`` (``sextants``/``chafa`` vs ``quadrants``/``blocks``).
+    Modern terminals (Ghostty, iTerm2, Kitty, WezTerm, Alacritty, VS Code, Foot, Windows
+    Terminal) render ``U+1FB00..U+1FB6B`` edge-to-edge on the GPU; Apple Terminal.app lacks
+    those glyphs by default and falls back cleanly to universal Block Elements.
+    """
+    override = os.environ.get("ZETTCODE_IMAGE_SYMBOLS", "").strip().lower()
+    if override in ("quadrants", "blocks", "basic", "off", "0", "false"):
+        return False
+    if override in ("sextants", "chafa", "full", "on", "1", "true"):
+        return True
+    term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
+    return term_program != "apple_terminal"
+
+
 def image_rendering_available() -> bool:
     """Return whether the native Rust image decoder/encoder is loaded."""
     return _rust_core is not None and hasattr(_rust_core, "render_image_halfblocks")
@@ -121,30 +140,38 @@ def fit_image_box(
     available_cols: int,
     *,
     expanded: bool = False,
-    terminal_height: int = 36,
+    terminal_height: int | None = None,
 ) -> tuple[int, int]:
     """Compute adaptive ``(max_cols, max_rows)`` for a terminal viewport width and height.
 
-    Small terminals receive compact previews so prose remains readable; wider terminals
-    get progressively crisper previews while still capping height so huge images never
-    flood the screen.
+    Small terminals receive compact previews so prose remains readable; wider and taller
+    terminals get progressively crisper previews while still capping height so huge images
+    never flood the screen.
     """
     usable = max(8, available_cols)
+    if terminal_height is None:
+        try:
+            height = shutil.get_terminal_size((120, 44)).lines if sys.stdout.isatty() else 44
+        except OSError:
+            height = 44
+    else:
+        height = terminal_height
+
     if usable < 44:
         max_cols = usable
-        base_rows = 14 if expanded else 8
+        base_rows = 16 if expanded else 10
     elif usable < 88:
-        max_cols = min(usable, 72 if expanded else 56)
-        base_rows = 22 if expanded else 13
+        max_cols = min(usable, 76 if expanded else 60)
+        base_rows = 26 if expanded else 16
     elif usable < 130:
-        max_cols = min(usable, 96 if expanded else 68)
-        base_rows = 28 if expanded else 16
+        max_cols = min(usable, 104 if expanded else 76)
+        base_rows = 34 if expanded else 20
     else:
-        max_cols = min(usable, 116 if expanded else 76)
-        base_rows = 34 if expanded else 18
+        max_cols = min(usable, 128 if expanded else 88)
+        base_rows = 42 if expanded else 24
 
-    # Respect terminal height too: cap at ~65% when expanded and ~40% when compact preview.
-    height_cap = max(6, int(max(12, terminal_height) * (0.65 if expanded else 0.40)))
+    # Respect terminal height too: cap at ~75% when expanded and ~50% when compact preview.
+    height_cap = max(6, int(max(12, height) * (0.75 if expanded else 0.50)))
     max_rows = min(base_rows, height_cap)
     return max_cols, max_rows
 
@@ -186,6 +213,7 @@ def render_image_bytes(
     max_rows: int,
     background: str | None = None,
     include_native: bool | None = None,
+    sextants: bool | None = None,
 ) -> RenderedImage | None:
     """Decode ``data`` (PNG/JPEG/GIF/WebP) in Rust and return cached preview lines (+ optional native PNG)."""
     if not image_rendering_available() or not data or len(data) > MAX_IMAGE_BYTES:
@@ -193,12 +221,13 @@ def render_image_bytes(
     cols = max(1, int(max_cols))
     rows = max(1, int(max_rows))
     want_native = (detect_graphics_protocol() != "none") if include_native is None else bool(include_native)
+    use_sextants = supports_unicode_sextants() if sextants is None else bool(sextants)
     digest = hashlib.blake2b(data, digest_size=16).digest()
-    key = ("bytes", digest, len(data), cols, rows, background, want_native)
+    key = ("bytes", digest, len(data), cols, rows, background, want_native, use_sextants)
     if (cached := _cache_get(key)) is not None:
         return cached
     try:
-        orig_w, orig_h, raw_rows = _rust_core.render_image_halfblocks(data, cols, rows, background)
+        orig_w, orig_h, raw_rows = _rust_core.render_image_halfblocks(data, cols, rows, background, use_sextants)
     except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
@@ -235,6 +264,7 @@ def render_image_file(
     max_rows: int,
     background: str | None = None,
     include_native: bool | None = None,
+    sextants: bool | None = None,
 ) -> RenderedImage | None:
     """Read an image file in Rust (capped at 10 MiB) and return cached preview lines (+ optional native PNG)."""
     if not image_rendering_available():
@@ -249,11 +279,14 @@ def render_image_file(
     cols = max(1, int(max_cols))
     rows = max(1, int(max_rows))
     want_native = (detect_graphics_protocol() != "none") if include_native is None else bool(include_native)
-    key = ("file", str(resolved), stat.st_mtime_ns, stat.st_size, cols, rows, background, want_native)
+    use_sextants = supports_unicode_sextants() if sextants is None else bool(sextants)
+    key = ("file", str(resolved), stat.st_mtime_ns, stat.st_size, cols, rows, background, want_native, use_sextants)
     if (cached := _cache_get(key)) is not None:
         return cached
     try:
-        orig_w, orig_h, raw_rows = _rust_core.render_image_file_halfblocks(str(resolved), cols, rows, background)
+        orig_w, orig_h, raw_rows = _rust_core.render_image_file_halfblocks(
+            str(resolved), cols, rows, background, use_sextants
+        )
     except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise

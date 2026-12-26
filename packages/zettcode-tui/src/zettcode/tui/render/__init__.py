@@ -35,6 +35,7 @@ from .image import (
     image_rendering_available,
     render_image_bytes,
     render_image_file,
+    supports_unicode_sextants,
 )
 from .renderer import DifferentialRenderer
 from .rich_text import Alignment, inset_line, layout_rich_lines
@@ -100,6 +101,7 @@ __all__ = [
     "layout_rich_lines",
     "render_image_bytes",
     "render_image_file",
+    "supports_unicode_sextants",
     "language_for",
     "language_for_path",
     "languages",
