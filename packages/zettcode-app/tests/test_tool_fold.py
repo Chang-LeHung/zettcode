@@ -818,3 +818,63 @@ def test_expanded_tool_scrolls_in_place_on_wheel_and_bubbles_at_edges():
     for _ in range(30):
         harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
     assert "out-line-79" in harness.render().text
+
+
+def test_compact_mode_folds_consecutive_tools_separated_by_hidden_settled_thinking():
+    """Hidden settled Thinking rows between tools must not break consecutive ToolGroup folding."""
+    transcript = Transcript()
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+
+    transcript.start_thinking()
+    transcript.append_thinking("checking file a")
+    transcript.complete_thinking()
+    transcript.start_tool("r1", "read_file", {"file_path": "a.py"})
+    transcript.complete_tool("r1", "x = 1\n", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("now checking file b")
+    transcript.complete_thinking()
+    transcript.start_tool("r2", "read_file", {"file_path": "b.py"})
+    transcript.complete_tool("r2", "y = 2\n", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("searching references")
+    transcript.complete_thinking()
+    transcript.start_tool("g1", "grep", {"pattern": "foo", "path": "src"})
+    transcript.complete_tool("g1", "src/a.py:1: foo", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("running tests")
+    transcript.complete_thinking()
+    transcript.start_tool("s1", "bash", {"command": "pytest -q", "description": "Run tests"})
+    transcript.complete_tool("s1", "ok", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("running lint")
+    transcript.complete_thinking()
+    transcript.start_tool("s2", "bash", {"command": "ruff check .", "description": "Lint"})
+    transcript.complete_tool("s2", "ok", wait=False)
+
+    rows = _source_lines(transcript, width=120)
+    assert len(rows) == 3  # leading gap + 1 Explored group + 1 Ran commands group (no phantom gaps!)
+    assert rows[0] == ""
+    assert "Explored 2 files, 1 search" in rows[1]
+    assert "Ran 2 commands" in rows[2]
+
+
+def test_live_rolling_tail_shows_newest_characters_of_single_long_line():
+    """A single very long line with no newlines must stream its newest end, not the start."""
+    transcript = Transcript()
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+    long_chunk = ("alpha-" * 200) + "NEWEST_END_MARKER"
+
+    transcript.start_thinking()
+    transcript.append_thinking(long_chunk)
+    think_text = "\n".join(_source_lines(transcript, width=60))
+    assert "NEWEST_END_MARKER" in think_text
+
+    transcript.complete_thinking()
+    transcript.start_tool("b1", "bash", {"command": "long", "description": "Long stream"})
+    transcript.update_tool_progress("b1", long_chunk)
+    bash_text = "\n".join(_source_lines(transcript, width=60))
+    assert "NEWEST_END_MARKER" in bash_text

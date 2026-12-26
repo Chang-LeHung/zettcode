@@ -3583,6 +3583,36 @@ def test_session_and_history_row_details_show_usage_and_speed(tab):
     assert ["Model", "calls", "5"] in rows
 
 
+async def test_read_populates_history_row_usage_and_speed_from_session_stats_info(tmp_path, monkeypatch):
+    """_read(history=True) maps real SessionStatsInfo (.id + .tokens_per_second) onto History rows."""
+    from zettcode.sdk import daemons
+    from zettcode.sdk.types import SessionStatsInfo
+
+    monkeypatch.setattr(daemons, "list_daemons", lambda: [])
+    stat = SessionStatsInfo(
+        id="old-9",
+        entries=6,
+        requests=4,
+        input_tokens=18_000,
+        output_tokens=2_400,
+        timed_output_tokens=2_400,
+        timed_duration_ns=40_000_000_000,  # 60 tok/s
+    )
+    client = _FakeClient(tmp_path)
+
+    async def _session_stats(session_ids):
+        assert "old-9" in list(session_ids)
+        return (stat,)
+
+    client.session_stats = _session_stats  # type: ignore[attr-defined]
+    read = await HubCommand()._read(client, history=True)
+    row = next(item for item in read.stored if item.session_id == "old-9")
+    assert row.input_tokens == 18_000
+    assert row.output_tokens == 2_400
+    assert row.requests == 4
+    assert row.output_rate == pytest.approx(60.0)
+
+
 def test_graph_node_details_show_usage_and_speed_for_daemons_and_stored_rows():
     from zettcode.tui.testing import Harness
 

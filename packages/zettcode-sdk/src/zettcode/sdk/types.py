@@ -1081,6 +1081,8 @@ class SessionStatsInfo:
     cache_read_tokens: int = 0
     reasoning_tokens: int = 0
     cache_reported: bool = True
+    timed_output_tokens: int = 0
+    timed_duration_ns: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -1093,6 +1095,13 @@ class SessionStatsInfo:
         if not self.cache_reported or not self.input_tokens:
             return None
         return self.cache_read_tokens / self.input_tokens
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        """Return decode output throughput in tokens/sec across timed replies."""
+        if self.timed_duration_ns <= 0 or self.timed_output_tokens <= 0:
+            return None
+        return self.timed_output_tokens / (self.timed_duration_ns / 1_000_000_000)
 
 
 @dataclass(frozen=True, slots=True)

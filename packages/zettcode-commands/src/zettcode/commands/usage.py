@@ -155,7 +155,7 @@ class UsageCommand(TuiPlugin):
 
         tui.register_command(
             "usage",
-            "Token use by model, by session, by day and across workspaces",
+            "token use by model, session and day: /usage opens a panel, or /usage [session|global]",
             show,
             when_busy="now",
         )

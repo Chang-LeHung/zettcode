@@ -176,8 +176,10 @@ async def test_the_summary_is_written_beside_the_sessions_and_is_small(tmp_path:
     written = json.loads(summary_of(tmp_path).read_text(encoding="utf-8"))
     assert summary_of(tmp_path).name == SUMMARY_FILE == "sessions.json"
     assert summary_of(tmp_path).parent == ledger.index_path.parent
-    assert written["version"] == 2 and set(written["sessions"]) == {"a", "b"}
-    assert all(len(item) == 9 for item in written["sessions"].values()), "a stamp, six numbers and the cache flag"
+    assert written["version"] == SUMMARY_VERSION and set(written["sessions"]) == {"a", "b"}
+    assert all(len(item) == 11 for item in written["sessions"].values()), (
+        "a stamp, six numbers, the cache flag, and timed output/duration counters"
+    )
     assert summary_of(tmp_path).stat().st_size < ledger.index_path.stat().st_size
 
 

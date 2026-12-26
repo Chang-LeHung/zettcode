@@ -102,7 +102,7 @@ class ShellCommands(CommandProvider):
             # /compact and /export wait in the queue.
             Command(
                 "/config",
-                "add, change or remove models: /config [add|remove|list]",
+                "add, change or remove models: /config opens a panel, or /config [add|remove|list]",
                 "app",
                 self.config,
                 when_busy=self._config_busy_policy,
@@ -131,8 +131,20 @@ class ShellCommands(CommandProvider):
                 self.codex,
                 subcommands=self.codex_words,
             ),
-            Command("/inbox", "read and handle items in your local inbox", "app", self.inbox, when_busy="now"),
-            Command("/tree", "browse active and historical sessions by parent", "app", self.tree, when_busy="now"),
+            Command(
+                "/inbox",
+                "read and handle local inbox items: /inbox opens a panel",
+                "app",
+                self.inbox,
+                when_busy="now",
+            ),
+            Command(
+                "/tree",
+                "browse active and historical sessions by parent: /tree opens a panel",
+                "app",
+                self.tree,
+                when_busy="now",
+            ),
             Command(
                 "/statusline",
                 "choose which parts of the header and status line show: /statusline opens a panel",
@@ -153,7 +165,7 @@ class ShellCommands(CommandProvider):
             ),
             Command(
                 "/keybinds",
-                "inspect or customize keyboard shortcuts: /keybinds [<action> <key> | reset]",
+                "inspect or customize shortcuts: /keybinds opens a panel, or /keybinds [<action> <key> | reset]",
                 "app",
                 self.keybinds,
                 when_busy="now",

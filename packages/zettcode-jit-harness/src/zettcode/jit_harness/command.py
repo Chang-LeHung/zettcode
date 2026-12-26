@@ -98,7 +98,7 @@ class HarnessCommand(TuiPlugin):
         self.choices = ctx.find(HARNESS_CHOICES, HarnessChoices)
         ctx.tui.register_command(
             "harness",
-            "workspace JIT harnesses: browse, create, switch, unload, or generate tools",
+            "workspace JIT harnesses: /harness opens a panel, or /harness <subcommand>",
             self.harness,
             when_busy=self._busy_policy,
             subcommands=SUBCOMMANDS,

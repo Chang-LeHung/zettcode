@@ -220,6 +220,12 @@ class ModelPage(ListPage):
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         """Type directly to filter models; Esc clears an active query before closing the picker."""
+        search_enabled = self._has_search_bar(self.rect) if not self.rect.empty else not self._bound
+        if not search_enabled:
+            if self._query:
+                self._query = ""
+                self._apply_filter()
+            return super().capture_event(event, host)
         if isinstance(event, KeyEvent):
             if event.key == "escape" and self._query:
                 current = self.list.current
@@ -238,10 +244,13 @@ class ModelPage(ListPage):
                     )
                     host.invalidate()
                 return True
-            if event.control and event.key == "ctrl_u":
+            if event.key == "ctrl_u" or (event.control and event.key == "u"):
                 if self._query:
+                    current = self.list.current
                     self._query = ""
-                    self._apply_filter()
+                    self._apply_filter(
+                        preferred_value=current.value if (current is not None and not current.disabled) else None
+                    )
                     host.invalidate()
                 return True
         if isinstance(event, PasteEvent) and not (event.alt or event.control or event.meta):
@@ -262,7 +271,7 @@ class ModelPage(ListPage):
                     preferred_value=current.value if (current is not None and not current.disabled) else None
                 )
                 host.invalidate()
-                return True
+            return True
         return super().capture_event(event, host)
 
     def _has_search_bar(self, rect: Rect) -> bool:

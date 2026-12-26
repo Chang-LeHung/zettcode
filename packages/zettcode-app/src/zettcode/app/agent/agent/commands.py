@@ -152,16 +152,15 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
         from zettcode.session_mode import MODE_BOT
 
         if self.session_mode == MODE_BOT:
+            from zettcode.engine.extensions.usage import UsageSnapshot
+
             sid = self.session_id
             self.require_session()
             if self.runtime.persistence.exists(sid):
                 if self.runtime.persistence.rewind(sid, None):
                     self.install_session(self.load_session(sid))
-            else:
-                from zettcode.engine.extensions.usage import UsageSnapshot
-
-                self.runtime.usage.seed(sid, UsageSnapshot())
-                self.runtime.usage.seed_context(sid, self.runtime.active_model, None)
+            self.runtime.usage.seed(sid, UsageSnapshot())
+            self.runtime.usage.seed_context(sid, self.runtime.active_model, None)
             return CommandResult(notification=f"reset context for Bot session {sid[:8]} (session ID kept)")
         session_id = self.new_session()
         return CommandResult(notification=f"started session {session_id[:8]}")

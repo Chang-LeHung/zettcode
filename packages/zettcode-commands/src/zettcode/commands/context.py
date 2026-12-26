@@ -115,4 +115,6 @@ class ContextPagePlugin(TuiPlugin):
                 )
             )
 
-        tui.register_command("context", "what is filling the context window", show, when_busy="now")
+        tui.register_command(
+            "context", "what is filling the context window: /context opens a panel", show, when_busy="now"
+        )
