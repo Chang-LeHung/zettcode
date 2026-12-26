@@ -409,8 +409,11 @@ fn best_chafa_cell(p: &[Rgb; 24], use_sextants: bool) -> CellGlyph {
         tb - best_fg_sum.2,
         24 - best_fc,
     );
-    if fg_avg == bg_avg {
-        ('█', fg_avg, None)
+    let delta = (fg_avg.0 as i32 - bg_avg.0 as i32).abs()
+        + (fg_avg.1 as i32 - bg_avg.1 as i32).abs()
+        + (fg_avg.2 as i32 - bg_avg.2 as i32).abs();
+    if delta <= 3 {
+        ('█', avg_rgb(tr, tg, tb, 24), None)
     } else {
         (best_char, fg_avg, Some(bg_avg))
     }

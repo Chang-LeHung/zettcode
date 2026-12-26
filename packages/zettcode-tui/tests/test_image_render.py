@@ -282,8 +282,18 @@ def test_chafa_sextants_and_symbol_detection(monkeypatch) -> None:
     monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,1,0")
     assert supports_unicode_sextants() is False
     monkeypatch.delenv("TMUX", raising=False)
-    monkeypatch.setenv("TERM_PROGRAM", "Apple_Terminal")
+    # xterm.js-based terminals (VS Code, Tabby, Hyper) apply minimumContrastRatio to U+1FB00..U+1FB67,
+    # and Alacritty/Warp/Terminal.app/Windows Terminal depend on fonts -> stay on universal U+2580..U+259F blocks.
+    for safe_quad_term in ("vscode", "Tabby", "Hyper", "Alacritty", "WarpTerminal", "Apple_Terminal"):
+        monkeypatch.setenv("TERM_PROGRAM", safe_quad_term)
+        assert supports_unicode_sextants() is False, f"{safe_quad_term} must use universal Block Elements"
+    for full_sextant_term in ("iTerm.app", "ghostty", "WezTerm", "kitty", "konsole", "rio", "foot"):
+        monkeypatch.setenv("TERM_PROGRAM", full_sextant_term)
+        assert supports_unicode_sextants() is True, f"{full_sextant_term} supports procedural Sextants"
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    monkeypatch.setenv("WT_SESSION", "1")
     assert supports_unicode_sextants() is False
+    monkeypatch.delenv("WT_SESSION", raising=False)
     monkeypatch.setenv("ZETTCODE_IMAGE_SYMBOLS", "sextants")
     assert supports_unicode_sextants() is True
     monkeypatch.setenv("ZETTCODE_IMAGE_SYMBOLS", "quadrants")
