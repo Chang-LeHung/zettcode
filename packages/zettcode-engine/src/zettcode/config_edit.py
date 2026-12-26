@@ -491,9 +491,40 @@ def set_boolean(text: str, table: str, key: str, enabled: bool, *, where: Path, 
     return _set_key(text, table, key, "true" if enabled else "false", enabled, where=where, command=command)
 
 
-def _toml_key_segment(name: str) -> str:
+def toml_key_segment(name: str) -> str:
     """Return ``name`` as a bare TOML key when valid, else a quoted basic string."""
     return name if _BARE_KEY.match(name) else toml_string(name)
+
+
+def _trailing_comment(line: str) -> str:
+    """Return any trailing ``# ...`` comment (with its preceding spaces) outside TOML quotes."""
+    in_double = False
+    in_single = False
+    escaped = False
+    for index, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#":
+            start = index
+            while start > 0 and line[start - 1] in (" ", "\t"):
+                start -= 1
+            return line[start:]
+    return ""
 
 
 def _segment_pattern(name: str) -> str:
@@ -544,8 +575,8 @@ def set_plugin_setting(
 
     before = _parse(text, where)
     lines = text.split("\n")
-    table_label = f"[plugins.{_toml_key_segment(plugin)}]"
-    line = f"{_toml_key_segment(key)} = {literal}"
+    table_label = f"[plugins.{toml_key_segment(plugin)}]"
+    line = f"{toml_key_segment(key)} = {literal}"
     header_pattern = re.compile(
         rf"^\s*\[\s*(?:plugins|\"plugins\"|'plugins')\s*\.\s*{_segment_pattern(plugin)}\s*\]\s*(#.*)?$"
     )
@@ -573,7 +604,9 @@ def set_plugin_setting(
             None,
         )
         if existing is not None:
-            new = [*lines[:existing], line, *lines[existing + 1 :]]
+            comment = _trailing_comment(lines[existing])
+            replacement = f"{line}{comment}" if comment else line
+            new = [*lines[:existing], replacement, *lines[existing + 1 :]]
         else:
             new = [*lines[: header + 1], line, *lines[header + 1 :]]
 

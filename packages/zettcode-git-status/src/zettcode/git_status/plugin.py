@@ -58,6 +58,8 @@ class GitStatusPlugin(TuiPlugin):
         self._explicit_branch_width = False
         self._icon = BRANCH_MARK
         self._show_diff = True
+        self._refresh_seconds = 2.0
+        self._timeout_seconds = GIT_TIMEOUT
         self._cache = GitStatusCache()
         self._host_link: HostLink | None = None
 
@@ -78,6 +80,7 @@ class GitStatusPlugin(TuiPlugin):
             "position",
             label="Position",
             choices=POSITIONS,
+            aliases={"statusline": "status"},
             hint="Row where git status appears (header or status; restart to move rows).",
         )
         ctx.settings.describe(
@@ -145,6 +148,8 @@ class GitStatusPlugin(TuiPlugin):
         self._explicit_branch_width = "branch_width" in ctx.config.plugin_settings.get(ctx.settings.plugin, {})
         self._icon = str(given["icon"]).strip()
         self._show_diff = bool(given["show_diff"])
+        self._refresh_seconds = refresh_seconds
+        self._timeout_seconds = timeout_seconds
         self._cache.close()
         self._cache = GitStatusCache(
             refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
@@ -170,15 +175,24 @@ class GitStatusPlugin(TuiPlugin):
         branch_width = cast(int, values["branch_width"])
         refresh_seconds = float(cast(float, values["refresh_seconds"]))
         timeout_seconds = float(cast(float, values["timeout_seconds"]))
+        show_diff = bool(values["show_diff"])
         if branch_width != self._branch_width:
             self._branch_width = branch_width
             self._explicit_branch_width = True
         self._icon = str(values["icon"]).strip()
-        self._show_diff = bool(values["show_diff"])
-        self._cache.close()
-        self._cache = GitStatusCache(
-            refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
+        cache_changed = (
+            refresh_seconds != self._refresh_seconds
+            or timeout_seconds != self._timeout_seconds
+            or show_diff != self._show_diff
         )
+        self._show_diff = show_diff
+        self._refresh_seconds = refresh_seconds
+        self._timeout_seconds = timeout_seconds
+        if cache_changed:
+            self._cache.close()
+            self._cache = GitStatusCache(
+                refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
+            )
         self._notify_ready()
         return position == self._position and side == self._side
 

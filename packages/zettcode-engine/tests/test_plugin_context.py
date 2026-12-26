@@ -118,3 +118,32 @@ def test_plugin_settings_describe_validate_apply_and_loader_collection(tmp_path:
     assert schema.apply({"limit": 80, "mode": "accurate", "enabled": False}) is True
     assert observed[-1] == {"enabled": False, "limit": 80, "mode": "accurate", "api_key": ""}
     assert schema.get("limit") == 80 and schema.get("mode") == "accurate" and schema.get("enabled") is False
+
+
+def test_plugin_settings_rejects_non_finite_out_of_bounds_default_and_callback_rollback():
+    """Verify finite float enforcement on get(), default bounds check on describe(), safe check(), and atomic apply()."""
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    bad_float = PluginSettings("demo", {"ratio": float("nan")})
+    with pytest.raises(ValueError, match="finite number"):
+        bad_float.declare(ratio=1.0)
+
+    s = PluginSettings("demo")
+    s.declare(count=0, pos="header")
+    with pytest.raises(ValueError, match="default 0 must be at least 1"):
+        s.describe("count", minimum=1)
+    s.describe("pos", choices=("header", "status"), aliases={"statusline": "status"})
+    assert s.specs()[1].canonical_choice("statusline") == "status"
+    assert s.specs()[1].canonical_choice("STATUS") == "status"
+
+    # Non-ValueError exception in validator turns into an inline refusal string.
+    s.validate(lambda _vals: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert s.check({"count": 0, "pos": "header"}) == "boom"
+
+    # Failing on_change callback does not mutate stored _given values.
+    s2 = PluginSettings("demo", {"count": 2})
+    s2.declare(count=1)
+    s2.on_change(lambda _vals: (_ for _ in ()).throw(RuntimeError("hook failed")))
+    with pytest.raises(RuntimeError, match="hook failed"):
+        s2.apply({"count": 5})
+    assert s2.get("count") == 2

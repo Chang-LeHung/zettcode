@@ -144,17 +144,25 @@ def detect_graphics_protocol(output: object | None = None) -> str:
     if os.environ.get("TMUX") or os.environ.get("STY"):
         return "none"
 
+    # Prefer explicit TERM_PROGRAM first so a terminal launched from inside another terminal
+    # (e.g. VS Code or Alacritty launched from Ghostty/Kitty) is not misidentified via inherited
+    # parent environment variables like GHOSTTY_RESOURCES_DIR or KITTY_WINDOW_ID.
+    term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
+    if term_program:
+        if term_program in _KITTY_TERM_PROGRAMS:
+            return "kitty"
+        if term_program in _ITERM_TERM_PROGRAMS:
+            return "iterm2"
+        return "none"
+
     if os.environ.get("KITTY_WINDOW_ID") or os.environ.get("GHOSTTY_RESOURCES_DIR"):
         return "kitty"
+    if os.environ.get("KONSOLE_VERSION"):
+        return "kitty"
+    if os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
+        return "iterm2"
     term = os.environ.get("TERM", "").lower()
     if "kitty" in term or "ghostty" in term:
-        return "kitty"
-    term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
-    if term_program in _KITTY_TERM_PROGRAMS:
-        return "kitty"
-    if term_program in _ITERM_TERM_PROGRAMS or os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
-        return "iterm2"
-    if os.environ.get("KONSOLE_VERSION"):
         return "kitty"
     return "none"
 
@@ -176,14 +184,16 @@ def supports_unicode_sextants() -> bool:
         return True
     if os.environ.get("TMUX") or os.environ.get("STY"):
         return False
+    # Check explicit TERM_PROGRAM first so child terminals (e.g. VS Code launched from Ghostty/Kitty)
+    # do not inherit sextant eligibility from a parent terminal's env vars.
+    term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
+    if term_program:
+        return term_program in _SEXTANT_TERM_PROGRAMS
     if (
         os.environ.get("KITTY_WINDOW_ID")
         or os.environ.get("GHOSTTY_RESOURCES_DIR")
         or os.environ.get("KONSOLE_VERSION")
     ):
-        return True
-    term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
-    if term_program in _SEXTANT_TERM_PROGRAMS:
         return True
     if os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
         return True
