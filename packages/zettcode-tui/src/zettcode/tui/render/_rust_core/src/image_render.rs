@@ -649,7 +649,7 @@ fn render_rgba_chafa(
 
 /// Return whether `rgba` contains any non-opaque pixel (`alpha < 255`).
 fn has_transparency(rgba: &RgbaImage) -> bool {
-    rgba.as_raw().chunks_exact(4).any(|px| px[3] < 255)
+    rgba.pixels().any(|px| px[3] < 255)
 }
 
 /// Encode `img` compactly as JPEG (when `prefer_jpeg` and opaque) or PNG.
