@@ -492,3 +492,40 @@ def test_usage_header_keeps_the_scope_span_when_the_workspace_path_is_long(width
 def test_usage_workspaces_footer_stays_readable_at_40_columns() -> None:
     snap = Harness(_usage_page("Workspaces"), width=40, height=24, theme=DARK).render()
     assert snap.text.splitlines()[-1].rstrip().endswith("Esc back")
+
+
+def test_usage_sessions_detail_matches_the_viewport_after_a_clamped_offset() -> None:
+    lengths = (1, 30, 2, 25, 3, 20, 4, 15, 5, 10, 6, 8, 2, 28, 1, 22, 3, 18, 4, 12)
+    sessions = tuple(
+        SessionTotals(
+            f"sess-{i:08x}",
+            ("word " * n).strip(),
+            NOW - timedelta(days=1),
+            NOW - timedelta(hours=i),
+            Totals(
+                requests=10 + i,
+                input_tokens=5_000_000 // (i + 1),
+                output_tokens=300_000 // (i + 1),
+                cache_read_tokens=3_500_000 // (i + 1),
+            ),
+            ("m",),
+            workspace=WS_PATH if i % 2 else "",
+        )
+        for i, n in enumerate(lengths)
+    )
+    total = Totals(
+        requests=100,
+        input_tokens=10_000_000,
+        output_tokens=500_000,
+        cache_read_tokens=5_000_000,
+    )
+    ledger = WorkspaceUsage(sessions=sessions, models=(), days=(DayTotals(TODAY, total),), total=total)
+    page = UsagePage(ledger, workspace="~/api", workspace_path=WS_PATH, today=TODAY, tab="Sessions")
+    page.offset = 15
+    snap = Harness(page, width=48, height=28, theme=DARK).render()
+    # Clamping an out-of-range offset can change the detail strip's height, which changes the offset again:
+    # the strip must belong to the row actually shown at the top, not an intermediate offset.
+    assert page.offset == 3
+    joined = " ".join(snap.text.split())
+    assert "service-0-backend" in joined
+    assert "4-15/20" in snap.text
