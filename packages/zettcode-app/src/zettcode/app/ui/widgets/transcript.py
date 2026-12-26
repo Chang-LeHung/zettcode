@@ -950,6 +950,7 @@ class TranscriptView(ScrollView):
         wheel_speed: float = 1.0,
         back_badge: bool = True,
         on_scroll_above: Callable[[], None] | None = None,
+        on_scroll_state_change: Callable[[], None] | None = None,
     ) -> None:
         """Scroll the transcript and keep its line source in sync with the theme.
 
@@ -971,8 +972,14 @@ class TranscriptView(ScrollView):
         self._fold_press: _FoldPress | None = None
         self._back_badge = back_badge
         self._on_scroll_above = on_scroll_above
+        self._on_scroll_state_change = on_scroll_state_change
         self._reflow_timer: asyncio.TimerHandle | None = None
         self._pending_anchor: tuple[Entry | ToolGroup, int] | None = None
+        self._badge_hovered = False
+        self._scrollbar_dragging = False
+        self._scrollbar_drag_offset = 0
+        self._pointer_cursor_active = False
+        self._last_scrolled_up = False
 
     def _presenting(self) -> bool:
         """Return whether a live runner is painting this view, enabling viewport-first lazy reflow."""
@@ -1018,6 +1025,10 @@ class TranscriptView(ScrollView):
         """Drop any pending background reflow so a closed view cannot wake the event loop."""
         self._cancel_reflow()
         self._pending_anchor = None
+        if self._pointer_cursor_active:
+            self._pointer_cursor_active = False
+            if self.app is not None:
+                self.app.set_pointer_shape(None)
         super().on_unmount()
 
     def set_transcript(self, transcript: Transcript) -> None:
@@ -1066,6 +1077,7 @@ class TranscriptView(ScrollView):
             elif not presenting:
                 self._cancel_reflow()
         super().render(canvas)
+        self._render_scrollbar(canvas)
         self._render_badge(canvas)
 
     @property
@@ -1132,14 +1144,65 @@ class TranscriptView(ScrollView):
         layout = self._badge_layout()
         return None if layout is None else layout[0]
 
+    def _scrollbar_geometry(self) -> tuple[int, int, int, int] | None:
+        """Return ``(x, thumb_top, thumb_size, total_rows)`` when the quiet scrolled-up scrollbar is visible."""
+        if not self.scrolled_up or self.rect.empty or self.rect.height < 4 or self.rect.width < 20:
+            return None
+        if right_margin(self.rect.width) < 1:
+            return None
+        total = self.transcript_source.count(self.line_width)
+        height = self.rect.height
+        if total <= height:
+            return None
+        size = max(1, min(height - 1, round(height * height / total)))
+        travel = height - size
+        max_top = max(1, total - height)
+        clamped_top = max(0, min(self.top, max_top))
+        thumb_top = round(travel * clamped_top / max_top)
+        return self.rect.right - 1, thumb_top, size, total
+
+    def _render_scrollbar(self, canvas: Canvas) -> None:
+        """Draw a whisper-quiet 1-cell scrollbar in the right margin while scrolled up."""
+        geom = self._scrollbar_geometry()
+        if geom is None:
+            return
+        x, thumb_top, thumb_size, _total = geom
+        badge = self.badge_rect()
+        track_style = Style(foreground=self.theme.border)
+        thumb_style = Style(foreground=self.theme.accent if self._scrollbar_dragging else self.theme.subtle)
+        for row in range(self.rect.height):
+            y = self.rect.y + row
+            if badge is not None and y == badge.y:
+                continue
+            in_thumb = thumb_top <= row < thumb_top + thumb_size
+            canvas.draw_text(
+                x, y, "\u2503" if in_thumb else "\u2502", thumb_style if in_thumb else track_style, max_width=1
+            )
+
+    def _scroll_to_scrollbar_y(self, y: int) -> None:
+        geom = self._scrollbar_geometry()
+        if geom is None:
+            return
+        _x, _thumb_top, thumb_size, total = geom
+        height = self.rect.height
+        travel = max(1, height - thumb_size)
+        local = max(0, min(travel, y - self.rect.y - self._scrollbar_drag_offset))
+        max_top = max(0, total - height)
+        target = round(max_top * local / travel)
+        if target >= max_top:
+            self.scroll_end()
+        else:
+            self.scroll_to(target)
+
     def _render_badge(self, canvas: Canvas) -> None:
-        """Paint the return badge in the composer's raised-surface colours."""
+        """Paint the return badge in the composer's raised-surface colours (highlighted on hover)."""
         layout = self._badge_layout()
         if layout is None:
             return
         rect, label = layout
-        style = Style(foreground=self.theme.text, background=self.theme.surface_alt)
-        arrow = Style(foreground=self.theme.accent_bright, background=self.theme.surface_alt, bold=True)
+        bg = self.theme.selection if self._badge_hovered else self.theme.surface_alt
+        style = Style(foreground=self.theme.text, background=bg, bold=self._badge_hovered)
+        arrow = Style(foreground=self.theme.accent_bright, background=bg, bold=True)
         spans = (
             (Span(" ", style), Span(BADGE_ARROW, arrow), Span(label, style), Span(" ", style))
             if label
@@ -1193,23 +1256,80 @@ class TranscriptView(ScrollView):
             self._cancel_reflow()
         super().on_resize(rect)
 
+    def clear_hover(self, host: Host) -> None:
+        """Reset badge hover and pointer shape when the pointer leaves the transcript."""
+        changed = False
+        if self._badge_hovered:
+            self._badge_hovered = False
+            changed = True
+        if self._pointer_cursor_active:
+            self._pointer_cursor_active = False
+            host.set_pointer_shape(None)
+        if changed:
+            host.invalidate()
+
+    def _sync_scroll_state(self) -> None:
+        """Clear stale badge/pointer hover on returning to tail and notify hover-tracking owners."""
+        scrolled = self.scrolled_up
+        if not scrolled:
+            self._badge_hovered = False
+            if self._pointer_cursor_active:
+                self._pointer_cursor_active = False
+                if self.app is not None:
+                    self.app.set_pointer_shape(None)
+        if scrolled != self._last_scrolled_up:
+            self._last_scrolled_up = scrolled
+            if self._on_scroll_state_change is not None:
+                self._on_scroll_state_change()
+
     def scroll_end(self) -> None:
         """Following the tail cancels a pending fold click."""
         self._fold_press = None
         self._pending_anchor = None
         super().scroll_end()
+        self._sync_scroll_state()
 
     def scroll_to(self, index: int) -> None:
         """Scrolling cancels a click even if the viewport later returns."""
         self._fold_press = None
         self._pending_anchor = None
         super().scroll_to(index)
+        self._sync_scroll_state()
 
     def handle(self, event, host: Host) -> bool:
         """Let selection finish before folding a stationary fold click."""
         press = self._fold_press
         if not isinstance(event, MouseEvent):
             self._fold_press = None
+            self._scrollbar_dragging = False
+            return super().handle(event, host)
+        if self._scrollbar_dragging:
+            if event.action is MouseAction.MOVE:
+                self._scroll_to_scrollbar_y(event.y)
+                host.invalidate()
+                return True
+            if event.action is MouseAction.UP:
+                self._scrollbar_dragging = False
+                host.invalidate()
+                return True
+        if event.action is MouseAction.MOVE and event.button == 3:
+            if press is not None and (not self._press_valid(press) or (event.x, event.y) != (press.x, press.y)):
+                self._fold_press = None
+            badge = self.badge_rect()
+            over_badge = badge is not None and badge.contains(event.x, event.y)
+            if over_badge != self._badge_hovered:
+                self._badge_hovered = over_badge
+                host.invalidate()
+            geom = self._scrollbar_geometry()
+            over_bar = geom is not None and event.x == geom[0] and self.rect.y <= event.y < self.rect.bottom
+            want_pointer = over_badge or over_bar
+            if not want_pointer and self.rect.contains(event.x, event.y):
+                index = self.top + event.y - self.rect.y
+                target = self.transcript_source.target_at(index, self.line_width)
+                want_pointer = isinstance(target, ToolGroup) or self.transcript.can_toggle(target)
+            if want_pointer != self._pointer_cursor_active:
+                self._pointer_cursor_active = want_pointer
+                host.set_pointer_shape("pointer" if want_pointer else None)
             return super().handle(event, host)
         if (
             event.action is MouseAction.SCROLL_UP
@@ -1232,7 +1352,23 @@ class TranscriptView(ScrollView):
             self._fold_press = None
             badge = self.badge_rect()
             if badge is not None and badge.contains(event.x, event.y):
+                self._badge_hovered = False
+                if self._pointer_cursor_active:
+                    self._pointer_cursor_active = False
+                    host.set_pointer_shape(None)
                 self.scroll_end()
+                host.invalidate()
+                return True
+            geom = self._scrollbar_geometry()
+            if primary and geom is not None and event.x == geom[0] and self.rect.y <= event.y < self.rect.bottom:
+                _x, thumb_top, thumb_size, _total = geom
+                local_y = event.y - self.rect.y
+                if thumb_top <= local_y < thumb_top + thumb_size:
+                    self._scrollbar_drag_offset = local_y - thumb_top
+                else:
+                    self._scrollbar_drag_offset = thumb_size // 2
+                    self._scroll_to_scrollbar_y(event.y)
+                self._scrollbar_dragging = True
                 host.invalidate()
                 return True
             handled = super().handle(event, host)

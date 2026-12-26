@@ -118,6 +118,8 @@ class ZettCodeRoot(Widget):
         want = self._should_breathe_ultra()
         if want != self._breathing:
             self._breathing = want
+            if not want:
+                self._last_ultra_step: int | None = None
             if app is not None:
                 app.scheduler.animate(self._breathe_token, active=want)
         return want
@@ -169,9 +171,14 @@ class ZettCodeRoot(Widget):
             Whether the activity animation's picture is different from the last one
             drawn. ``False`` for most of the steps of a long wait: they repeat.
         """
-        self.controller.settle_flash()
+        changed = self.controller.settle_flash()
         self.controller.settle_effort_animation()
-        changed = self.sync_ultra_breathe()
+        if self.sync_ultra_breathe():
+            now = self.app.clock() if self.app is not None else 0.0
+            step = int(now / 0.2)
+            if step != getattr(self, "_last_ultra_step", None):
+                self._last_ultra_step = step
+                changed = True
         if self.controller._sidebar is not None and (self.app is None or not self.app.reduced_motion):
             changed = self.controller._sidebar.advance_spinner() or changed
         if self.controller.busy and (self.app is None or not self.app.reduced_motion):

@@ -1452,3 +1452,59 @@ def test_sidebar_rows_matches_the_individual_queries(tmp_path: Path) -> None:
     assert model.workspaces_summary == wb.workspaces_summary()
     assert model.global_summary == wb.global_summary()
     assert model.spinning is True
+
+
+def test_workspace_sidebar_focused_header_preserves_leading_accent_bar(tmp_path: Path) -> None:
+    from zettcode.app.ui.widgets.workspace_sidebar import WorkspaceSidebar
+    from zettcode.tui import DARK, TuiApp
+
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    wb = WorkbenchState(repo)
+
+    def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    sidebar = WorkspaceSidebar(
+        wb,
+        on_activate=noop,
+        on_new_session=noop,
+        on_toggle_collapse=noop,
+        on_toggle_show_all=noop,
+        on_toggle_pin_workspace=noop,
+        on_toggle_pin_session=noop,
+        on_close_session=noop,
+        on_add_workspace=noop,
+        on_leave=noop,
+    )
+    app = TuiApp(sidebar, width=28, height=10, theme=DARK)
+    app.mount()
+    sidebar.on_focus()
+    canvas = app.render()
+    first_cell = canvas.cells[0][0]
+    assert first_cell.character == "\u258c"
+    assert first_cell.style.foreground == DARK.accent_bright
+
+
+def test_scan_session_entries_preserves_file_mtime_and_deterministic_tie_order(tmp_path: Path) -> None:
+    import os
+
+    from zettcode.app.agent.workbench import _scan_session_entries
+
+    folder = tmp_path / "ws"
+    folder.mkdir()
+    for name in ("sess-b", "sess-a"):
+        d = folder / name
+        d.mkdir()
+        f = d / "events.jsonl"
+        f.write_bytes(b"{}\n")
+        # Give data file an older mtime than its directory, and identical mtimes across both sessions.
+        os.utime(f, (1_700_000_100.0, 1_700_000_100.0))
+        os.utime(d, (1_700_000_500.0, 1_700_000_500.0))
+
+    scanned = _scan_session_entries(folder, "events.jsonl")
+    assert [entry[3].name for entry in scanned] == ["sess-a", "sess-b"]
+    for sort_mtime, file_mtime, data_size, _path in scanned:
+        assert sort_mtime == pytest.approx(1_700_000_500.0)
+        assert file_mtime == pytest.approx(1_700_000_100.0)
+        assert data_size == 3

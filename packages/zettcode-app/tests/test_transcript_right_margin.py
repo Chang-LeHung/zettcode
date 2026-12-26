@@ -446,3 +446,130 @@ def test_dragging_and_copying_keeps_only_the_row_text_inside_the_margin():
 
     assert view.selected_text() == text
     host.copy.assert_called_once_with(text)
+
+
+def test_scrolled_up_transcript_draws_quiet_scrollbar_and_sets_pointer_on_hover():
+    from zettcode.tui.render import Canvas
+
+    transcript = Transcript(clock=lambda: 0.0)
+    for index in range(25):
+        transcript.notice(f"line {index}")
+    view = TranscriptView(transcript, theme=DARK)
+    view.layout(Rect(0, 0, 40, 8))
+    host = MagicMock()
+
+    # At live tail, no scrollbar clutters the right margin.
+    tail_canvas = Canvas(40, 8)
+    view.render(tail_canvas)
+    assert all(tail_canvas.cells[row][39].character == " " for row in range(8))
+
+    # Scrolled up: quiet 1-cell scrollbar appears on rightmost column (skipping the badge row).
+    view.scroll_to(0)
+    up_canvas = Canvas(40, 8)
+    view.render(up_canvas)
+    bar_chars = [up_canvas.cells[row][39].character for row in range(7)]
+    assert "\u2503" in bar_chars and "\u2502" in bar_chars
+    assert up_canvas.cells[7][39].character == " "
+
+    # Hovering the return badge highlights it and requests a pointer cursor.
+    badge = view.badge_rect()
+    assert badge is not None
+    view.handle(MouseEvent(action=MouseAction.MOVE, x=badge.x + 1, y=badge.y, button=3), host)
+    assert view._badge_hovered is True
+    host.set_pointer_shape.assert_called_with("pointer")
+
+    # Moving onto ordinary transcript text clears the pointer cursor and badge hover.
+    host.set_pointer_shape.reset_mock()
+    view.handle(MouseEvent(action=MouseAction.MOVE, x=5, y=1, button=3), host)
+    assert view._badge_hovered is False
+    host.set_pointer_shape.assert_called_with(None)
+
+    # Moving directly off the badge outside the transcript clears hover via clear_hover().
+    host.set_pointer_shape.reset_mock()
+    view.handle(MouseEvent(action=MouseAction.MOVE, x=badge.x + 1, y=badge.y, button=3), host)
+    assert view._badge_hovered is True
+    host.set_pointer_shape.assert_called_with("pointer")
+    host.set_pointer_shape.reset_mock()
+    view.clear_hover(host)
+    assert view._badge_hovered is False
+    host.set_pointer_shape.assert_called_with(None)
+
+    # Scrolling to the tail via scroll_to() clears badge hover and pointer shape, and notifies scroll-state owners.
+    state_events: list[bool] = []
+    view._on_scroll_state_change = lambda: state_events.append(view.scrolled_up)
+    app = TuiApp(view, width=40, height=8, theme=DARK)
+    app.mount()
+    app.render()
+    view.scroll_to(0)
+    badge = view.badge_rect()
+    assert badge is not None
+    view.handle(MouseEvent(action=MouseAction.MOVE, x=badge.x + 1, y=badge.y, button=3), app)
+    assert view._badge_hovered is True and view._pointer_cursor_active is True
+    view.scroll_to(10_000)
+    assert view.scrolled_up is False
+    assert view._badge_hovered is False
+    assert view._pointer_cursor_active is False
+    assert state_events[-1] is False
+
+
+def test_hover_move_off_cell_cancels_pending_fold_press_and_scrolled_up_enables_hover_tracking(tmp_path, monkeypatch):
+    from zettcode.app.agent.agent import TerminalAgent
+    from zettcode.app.ui import ZettCodeApp
+    from zettcode.cli import resolve_config
+
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.start_tool("c1", "bash", {"command": "echo hi"})
+    transcript.complete_tool("c1", "line1\nline2\nline3\nline4\nline5\n", wait=False)
+    tool = transcript._find_tool("c1")
+    assert tool is not None and tool.expanded is False
+
+    view = TranscriptView(transcript, theme=DARK)
+    view.layout(Rect(0, 0, 50, 8))
+    host = MagicMock()
+    header_y = next(y for y in range(8) if view.transcript_source.target_at(view.top + y, view.line_width) is tool)
+    view.handle(MouseEvent(action=MouseAction.DOWN, x=5, y=header_y, button=0), host)
+    assert view._fold_press is not None
+    # Passive hover move at a different cell cancels the pending fold press.
+    view.handle(MouseEvent(action=MouseAction.MOVE, x=20, y=header_y + 1, button=3), host)
+    assert view._fold_press is None
+    view.handle(MouseEvent(action=MouseAction.UP, x=5, y=header_y, button=3), host)
+    assert tool.expanded is False
+
+    # In the default layout (sidebars hidden), scrolling up activates DECSET 1003h hover tracking
+    # and returning to tail restores DECSET 1002h.
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[skills]\nenabled = false\n[mcp]\nenabled = false\n", encoding="utf-8")
+    monkeypatch.setenv("ZETTCODE_CONFIG", str(cfg))
+    shell = ZettCodeApp(TerminalAgent.preview(resolve_config(["-w", str(tmp_path)])), auto_theme=False)
+    controls: list[str] = []
+    shell.app.set_control_handler(controls.append)
+    shell.app.resize(80, 20)
+    shell.app.mount()
+    shell.transcript.start_tool("c2", "bash", {"command": "echo hi"})
+    shell.transcript.complete_tool("c2", "l1\nl2\nl3\nl4\nl5\n", wait=False)
+    for i in range(40):
+        shell.transcript.notice(f"row {i}")
+    shell.app.render()
+    assert shell._sidebar_visible is False
+    # At live tail with both sidebars hidden, DECSET 1003 stays off to avoid idle mouse-motion wakeups.
+    assert "\x1b[?1003h" not in controls
+    shell.view.scroll_to(0)
+    assert "\x1b[?1003h" in controls
+    # While scrolled up (1003h active), hovering a foldable tool header emits OSC 22 pointer and resets on leave.
+    shell.app.render()
+    tool2 = shell.transcript._find_tool("c2")
+    assert tool2 is not None
+    fold_y = next(
+        shell.view.rect.y + row
+        for row in range(shell.view.rect.height)
+        if shell.view.transcript_source.target_at(shell.view.top + row, shell.view.line_width) is tool2
+    )
+    controls.clear()
+    shell.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=shell.view.rect.x + 4, y=fold_y, button=3))
+    assert "\x1b]22;pointer\x1b\\" in controls
+    controls.clear()
+    shell.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=shell.view.rect.x + 4, y=shell.view.rect.y, button=3))
+    assert "\x1b]22;\x1b\\" in controls
+    controls.clear()
+    shell.view.scroll_end()
+    assert "\x1b[?1003l\x1b[?1002h" in controls

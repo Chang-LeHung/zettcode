@@ -12,7 +12,7 @@ from ..core.geometry import Constraints, Size
 from ..core.host import Host
 from ..core.theme import Theme
 from ..core.widget import Widget
-from ..render import Canvas, Span, Style, truncate, truncate_spans
+from ..render import Canvas, Span, Style, blend, truncate, truncate_spans
 from ..render.text import display_width
 
 #: Text and the colour to draw it in; ``None`` leaves the colour the row would have had.
@@ -316,8 +316,19 @@ class ListView(Widget):
                 # description left by one column per wide glyph.
                 room = self.rect.width - start
                 if room > 3:
+                    selected_quiet = blend(theme.subtle, theme.text, 0.5)
                     quiet = Style(
-                        foreground=theme.error if item.danger else theme.accent if item.current else theme.muted,
+                        foreground=(
+                            theme.error
+                            if item.danger
+                            else theme.accent_bright
+                            if item.current and selected
+                            else theme.accent
+                            if item.current
+                            else selected_quiet
+                            if selected
+                            else theme.muted
+                        ),
                         background=style.background,
                     )
                     if item.parts is None or item.disabled:

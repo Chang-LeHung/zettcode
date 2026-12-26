@@ -666,3 +666,152 @@ def test_the_plugin_api_range_admits_the_release_the_plugin_runs_on():
 
 def test_the_plugin_answers_to_its_entry_point_name():
     assert GitStatusPlugin.name == "git-status"
+
+
+async def test_git_status_cache_refreshes_asynchronously_without_blocking_the_event_loop(tmp_path: Path):
+    import asyncio
+    from time import perf_counter, sleep
+
+    ready = asyncio.Event()
+    calls: list[Path] = []
+
+    def slow_reader(workspace: Path) -> GitStatus:
+        calls.append(workspace)
+        sleep(0.08)
+        return GitStatus("main", 3, 1)
+
+    cache = GitStatusCache(refresh_seconds=2.0, reader=slow_reader)
+    start = perf_counter()
+    first = cache.get(tmp_path, on_ready=ready.set)
+    elapsed = perf_counter() - start
+
+    assert first is None, "cold async lookup returns immediately without blocking"
+    assert elapsed < 0.04
+    await asyncio.wait_for(ready.wait(), timeout=2.0)
+    assert cache.get(tmp_path, on_ready=ready.set) == GitStatus("main", 3, 1)
+    assert len(calls) == 1
+    cache.close()
+
+
+async def test_git_status_cache_discards_stale_workspace_and_invalidated_inflight_results(tmp_path: Path):
+    import asyncio
+    from threading import Event
+
+    ws_a = tmp_path / "a"
+    ws_b = tmp_path / "b"
+    release_a = Event()
+    started_a = Event()
+    a_calls = 0
+
+    def reader(workspace: Path) -> GitStatus:
+        nonlocal a_calls
+        if workspace == ws_a:
+            a_calls += 1
+            started_a.set()
+            release_a.wait(timeout=2.0)
+            return GitStatus(f"a-{a_calls}", 1, 0)
+        return GitStatus("b-branch", 2, 0)
+
+    ready_b = asyncio.Event()
+    cache = GitStatusCache(refresh_seconds=60.0, reader=reader)
+    assert cache.get(ws_a, on_ready=lambda: None) is None
+    await asyncio.to_thread(started_a.wait, 2.0)
+
+    # Switch to B while slow A is still running; B finishes first, then A completes and must NOT overwrite B.
+    assert cache.get(ws_b, on_ready=ready_b.set) is None
+    await asyncio.wait_for(ready_b.wait(), timeout=2.0)
+    release_a.set()
+    await asyncio.sleep(0.05)
+    assert cache.get(ws_b, on_ready=lambda: None) == GitStatus("b-branch", 2, 0)
+    assert cache._workspace == ws_b
+
+    # A -> B -> A must keep the newest A task tracked rather than clearing it in the cancelled task's finally.
+    ws_c = tmp_path / "c"
+    release_a.clear()
+    started_a.clear()
+    assert cache.get(ws_a, on_ready=lambda: None) is None
+    await asyncio.to_thread(started_a.wait, 2.0)
+    first_task = cache._refresh_task
+    cache.get(ws_c, on_ready=lambda: None)
+    cache.get(ws_a, on_ready=lambda: None)
+    newest_task = cache._refresh_task
+    assert newest_task is not None and newest_task is not first_task
+    release_a.set()
+    await asyncio.sleep(0.05)
+    assert cache._workspace == ws_a
+
+    # invalidate() during an in-flight read must discard that stale result and leave _checked unset.
+    release_inv = Event()
+    started_inv = Event()
+
+    def inv_reader(_ws: Path) -> GitStatus:
+        started_inv.set()
+        release_inv.wait(timeout=2.0)
+        return GitStatus("stale", 9, 9)
+
+    inv_cache = GitStatusCache(refresh_seconds=60.0, reader=inv_reader)
+    inv_cache.get(ws_a, on_ready=lambda: None)
+    await asyncio.to_thread(started_inv.wait, 2.0)
+    inv_cache.invalidate()
+    release_inv.set()
+    await asyncio.sleep(0.05)
+    assert inv_cache._checked is None
+    assert inv_cache._value is None
+    cache.close()
+    inv_cache.close()
+
+
+async def test_git_status_plugin_aclose_cancels_pending_refresh(tmp_path: Path):
+    import asyncio
+    from threading import Event
+
+    release = Event()
+    started = Event()
+    plugin, ctx = _activate(tmp_path)
+    plugin._cache = GitStatusCache(
+        refresh_seconds=60.0,
+        reader=lambda _ws: (started.set(), release.wait(timeout=2.0), GitStatus("main", 0, 0))[2],
+    )
+    segment = _segment(ctx)
+    assert segment.builder(_context(tmp_path)) is None
+    await asyncio.to_thread(started.wait, 2.0)
+    task = plugin._cache._refresh_task
+    assert task is not None and not task.done()
+    await plugin.aclose()
+    release.set()
+    await asyncio.sleep(0.02)
+    assert plugin._cache._refresh_task is None
+    assert task.cancelled() or task.done()
+
+
+def test_git_status_cache_concurrent_sync_get_never_returns_other_workspace_status(tmp_path: Path):
+    from threading import Event, Thread
+
+    ws_a = tmp_path / "a"
+    ws_b = tmp_path / "b"
+    started_a = Event()
+    release_a = Event()
+
+    def reader(workspace: Path) -> GitStatus:
+        if workspace == ws_a:
+            started_a.set()
+            release_a.wait(timeout=2.0)
+            return GitStatus("branch-A", 1, 0)
+        return GitStatus("branch-B", 2, 0)
+
+    cache = GitStatusCache(refresh_seconds=60.0, reader=reader)
+    result_a: list[GitStatus | None] = []
+
+    def worker() -> None:
+        result_a.append(cache.get(ws_a))
+
+    thread = Thread(target=worker)
+    thread.start()
+    assert started_a.wait(timeout=2.0)
+
+    assert cache.get(ws_b) == GitStatus("branch-B", 2, 0)
+    release_a.set()
+    thread.join(timeout=2.0)
+    assert result_a == [GitStatus("branch-A", 1, 0)]
+    assert cache._workspace == ws_b
+    assert cache._value == GitStatus("branch-B", 2, 0)

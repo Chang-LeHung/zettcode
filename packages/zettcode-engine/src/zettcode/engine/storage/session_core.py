@@ -13,9 +13,9 @@ import importlib
 import os
 from typing import Any, TypeGuard
 
-#: Files below this size keep the Python path: parsing them costs less than the trip across the
-#: extension boundary, and the cold Rust parse is only worth it for large conversation files.
-MIN_RUST_BYTES = 2 * 1024 * 1024
+#: Files below this size keep the Python path: parsing tiny files costs less than the trip across
+#: the extension boundary, while everyday multi-turn conversations (>= 64 KiB) use the Rust parser.
+MIN_RUST_BYTES = 64 * 1024
 
 _USAGE_INT_FIELDS = (
     "input_tokens",

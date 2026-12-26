@@ -2180,28 +2180,57 @@ def _daemon_session_ids(registry_root: Path | None, bot_tasks_dir: Path | None) 
     return registry, daemon_ids
 
 
+def _scan_session_entries(folder: Path, data_name: str) -> list[tuple[float, float, int | None, Path]]:
+    """Collect ``(sort_mtime, file_mtime, data_size, session_dir)`` for each non-hidden child directory in one pass."""
+    entries: list[tuple[float, float, int | None, Path]] = []
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir():
+                        continue
+                    dir_mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                s_dir = Path(entry.path)
+                data_path = s_dir / data_name
+                try:
+                    d_stat = data_path.stat()
+                    if stat.S_ISREG(d_stat.st_mode):
+                        sort_mtime = max(dir_mtime, d_stat.st_mtime)
+                        entries.append((sort_mtime, d_stat.st_mtime, d_stat.st_size, s_dir))
+                    else:
+                        entries.append((dir_mtime, dir_mtime, None, s_dir))
+                except OSError:
+                    entries.append((dir_mtime, dir_mtime, None, s_dir))
+    except OSError:
+        return []
+    # Match the prior stable sort over alphabetically ordered workspace_folders().
+    entries.sort(key=lambda item: (-item[0], item[3].name))
+    return entries
+
+
 def _scan_native_folder(
     folder: Path,
     ws_path: Path,
     daemon_ids: set[str],
     *,
     limit: int | None,
+    prescanned: list[tuple[float, float, int | None, Path]] | None = None,
 ) -> tuple[list[DiscoveredSession], bool]:
-    from zettcode.engine.storage.layout import workspace_folders
     from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, effective_updated_at, read_session_metadata
     from zettcode.engine.storage.records import STORE_FILE
 
-    def _mtime(s_dir: Path) -> float:
-        return max(_folder_mtime(s_dir), _folder_mtime(s_dir / STORE_FILE))
-
     items: list[DiscoveredSession] = []
     more = False
-    session_dirs = sorted(workspace_folders(folder), key=_mtime, reverse=True)
-    for idx, s_dir in enumerate(session_dirs):
+    scanned = prescanned if prescanned is not None else _scan_session_entries(folder, STORE_FILE)
+    for idx, (_sort_mtime, file_mtime, data_size, s_dir) in enumerate(scanned):
         sid = s_dir.name
-        data_path = s_dir / STORE_FILE
-        if sid in daemon_ids or not data_path.is_file():
+        if sid in daemon_ids or data_size is None:
             continue
+        data_path = s_dir / STORE_FILE
         meta_path = s_dir / SESSION_METADATA_FILE
         metadata = read_session_metadata(meta_path, sid) if meta_path.is_file() else None
         if metadata is not None and (metadata.is_daemon or metadata.daemon_parent_session_id is not None):
@@ -2213,11 +2242,9 @@ def _scan_native_folder(
         if has_parent_link and not header_is_fork and _is_legacy_subagent_metadata(metadata):
             continue
         if limit is not None and len(items) >= limit:
-            more = idx < len(session_dirs)
+            more = idx < len(scanned)
             break
-        updated_at = (
-            effective_updated_at(metadata, data_path).timestamp() if metadata is not None else _folder_mtime(data_path)
-        )
+        updated_at = effective_updated_at(metadata, data_path).timestamp() if metadata is not None else file_mtime
         items.append(
             DiscoveredSession(
                 key=native_session_key(sid),
@@ -2230,7 +2257,7 @@ def _scan_native_folder(
                 effort=metadata.effort if metadata is not None else None,
                 updated_at=updated_at,
                 has_messages=has_messages,
-                conversation_bytes=_file_size(data_path),
+                conversation_bytes=data_size,
                 mode=metadata.mode if metadata is not None else MODE_GENERAL,
                 bot_id=metadata.bot_id if metadata is not None else None,
             )
@@ -2244,23 +2271,18 @@ def _scan_external_folder(
     daemon_ids: set[str],
     *,
     limit: int | None,
+    prescanned: list[tuple[float, float, int | None, Path]] | None = None,
 ) -> tuple[list[DiscoveredSession], bool]:
-    from zettcode.engine.storage.layout import workspace_folders
     from zettcode.sdk.external_history import ExternalHistory
-
-    def _mtime(directory: Path) -> float:
-        return max(_folder_mtime(directory), _folder_mtime(directory / "events.jsonl"))
 
     items: list[DiscoveredSession] = []
     more = False
-    ext_dirs = sorted(workspace_folders(folder), key=_mtime, reverse=True)
-    for directory in ext_dirs:
+    scanned = prescanned if prescanned is not None else _scan_session_entries(folder, "events.jsonl")
+    for _sort_mtime, file_mtime, data_size, directory in scanned:
         sid = directory.name
-        if sid in daemon_ids:
+        if sid in daemon_ids or data_size is None:
             continue
         events_path = directory / "events.jsonl"
-        if not events_path.is_file():
-            continue
         history = ExternalHistory(events_path)
         summary = history.summary(sid)
         if summary is None or not summary.foreground:
@@ -2284,9 +2306,9 @@ def _scan_external_folder(
                 harness_id=summary.harness,
                 model=summary.model if isinstance(summary.model, str) else None,
                 effort=summary.effort if isinstance(summary.effort, str) else None,
-                updated_at=_folder_mtime(events_path),
+                updated_at=file_mtime,
                 has_messages=has_messages,
-                conversation_bytes=_file_size(events_path),
+                conversation_bytes=data_size,
             )
         )
     return items, more
@@ -2311,11 +2333,8 @@ def discover_disk_sessions(
     seen_workspaces: dict[Path, list[DiscoveredSession]] = {}
     has_more_map: dict[Path, bool] = {}
 
-    def _native_session_mtime(s_dir: Path) -> float:
-        return max(_folder_mtime(s_dir), _folder_mtime(s_dir / STORE_FILE))
-
     if store.is_dir():
-        native_candidates: list[tuple[float, Path, Path]] = []
+        native_candidates: list[tuple[float, Path, Path, list[tuple[float, float, int | None, Path]]]] = []
         for folder in workspace_folders(store):
             raw_ws = read_workspace_owner(folder)
             if not raw_ws:
@@ -2326,23 +2345,20 @@ def discover_disk_sessions(
                 continue
             if not ws_path.is_dir() or _is_managed_bot_worktree(ws_path, worktrees_root=worktrees_root):
                 continue
-            session_dirs = list(workspace_folders(folder))
-            latest = max((_native_session_mtime(s_dir) for s_dir in session_dirs), default=_folder_mtime(folder))
-            native_candidates.append((latest, folder, ws_path))
+            scanned = _scan_session_entries(folder, STORE_FILE)
+            latest = scanned[0][0] if scanned else _folder_mtime(folder)
+            native_candidates.append((latest, folder, ws_path, scanned))
 
         native_candidates.sort(key=lambda item: item[0], reverse=True)
-        for _latest, folder, ws_path in native_candidates[:max_workspaces]:
-            items, more = _scan_native_folder(folder, ws_path, daemon_ids, limit=max_per_workspace)
+        for _latest, folder, ws_path, scanned in native_candidates[:max_workspaces]:
+            items, more = _scan_native_folder(folder, ws_path, daemon_ids, limit=max_per_workspace, prescanned=scanned)
             seen_workspaces.setdefault(ws_path, []).extend(items)
             if more:
                 has_more_map[ws_path] = True
 
-    def _ext_session_mtime(directory: Path) -> float:
-        return max(_folder_mtime(directory), _folder_mtime(directory / "events.jsonl"))
-
     ext_root = registry.root / "external-history"
     if ext_root.is_dir():
-        ext_candidates: list[tuple[float, Path, Path]] = []
+        ext_candidates: list[tuple[float, Path, Path, list[tuple[float, float, int | None, Path]]]] = []
         for folder in workspace_folders(ext_root):
             raw_ws = read_workspace_owner(folder)
             if not raw_ws:
@@ -2353,15 +2369,17 @@ def discover_disk_sessions(
                 continue
             if not ws_path.is_dir() or _is_managed_bot_worktree(ws_path, worktrees_root=worktrees_root):
                 continue
-            ext_dirs = list(workspace_folders(folder))
-            latest = max((_ext_session_mtime(d) for d in ext_dirs), default=_folder_mtime(folder))
-            ext_candidates.append((latest, folder, ws_path))
+            scanned = _scan_session_entries(folder, "events.jsonl")
+            latest = scanned[0][0] if scanned else _folder_mtime(folder)
+            ext_candidates.append((latest, folder, ws_path, scanned))
 
         ext_candidates.sort(key=lambda item: item[0], reverse=True)
-        for _latest, folder, ws_path in ext_candidates:
+        for _latest, folder, ws_path, scanned in ext_candidates:
             if ws_path not in seen_workspaces and len(seen_workspaces) >= max_workspaces:
                 continue
-            items, more = _scan_external_folder(folder, ws_path, daemon_ids, limit=max_per_workspace)
+            items, more = _scan_external_folder(
+                folder, ws_path, daemon_ids, limit=max_per_workspace, prescanned=scanned
+            )
             seen_workspaces.setdefault(ws_path, []).extend(items)
             if more:
                 has_more_map[ws_path] = True
@@ -2374,6 +2392,45 @@ def discover_disk_sessions(
     return found
 
 
+def _matching_workspace_folders(root: Path, norm_ws: Path) -> list[Path]:
+    """Locate workspace storage folder(s) for ``norm_ws``, preferring O(1) key lookup before scanning."""
+    from zettcode.engine.storage.layout import (
+        legacy_workspace_key,
+        read_workspace_owner,
+        workspace_folders,
+        workspace_key,
+    )
+
+    if not root.is_dir():
+        return []
+    direct: list[Path] = []
+    for key in dict.fromkeys((workspace_key(norm_ws), legacy_workspace_key(norm_ws))):
+        candidate = root / key
+        if not candidate.is_dir():
+            continue
+        raw_ws = read_workspace_owner(candidate)
+        if not raw_ws:
+            continue
+        try:
+            if normalize_workspace(raw_ws) == norm_ws:
+                direct.append(candidate)
+        except OSError:
+            continue
+    if direct:
+        return direct
+    matched: list[Path] = []
+    for folder in workspace_folders(root):
+        raw_ws = read_workspace_owner(folder)
+        if not raw_ws:
+            continue
+        try:
+            if normalize_workspace(raw_ws) == norm_ws:
+                matched.append(folder)
+        except OSError:
+            continue
+    return matched
+
+
 def discover_workspace_sessions(
     workspace: Path,
     *,
@@ -2384,8 +2441,6 @@ def discover_workspace_sessions(
     worktrees_root: Path | None = None,
 ) -> tuple[list[DiscoveredSession], bool]:
     """Load additional native + external interactive sessions for one workspace."""
-    from zettcode.engine.storage.layout import read_workspace_owner, workspace_folders
-
     norm_ws = normalize_workspace(workspace)
     if not norm_ws.is_dir() or _is_managed_bot_worktree(norm_ws, worktrees_root=worktrees_root):
         return [], False
@@ -2393,34 +2448,16 @@ def discover_workspace_sessions(
     collected: list[DiscoveredSession] = []
     more = False
 
-    if store.is_dir():
-        for folder in workspace_folders(store):
-            raw_ws = read_workspace_owner(folder)
-            if not raw_ws:
-                continue
-            try:
-                if normalize_workspace(raw_ws) != norm_ws:
-                    continue
-            except OSError:
-                continue
-            items, native_more = _scan_native_folder(folder, norm_ws, daemon_ids, limit=limit)
-            collected.extend(items)
-            more = more or native_more
+    for folder in _matching_workspace_folders(store, norm_ws):
+        items, native_more = _scan_native_folder(folder, norm_ws, daemon_ids, limit=limit)
+        collected.extend(items)
+        more = more or native_more
 
     ext_root = registry.root / "external-history"
-    if ext_root.is_dir():
-        for folder in workspace_folders(ext_root):
-            raw_ws = read_workspace_owner(folder)
-            if not raw_ws:
-                continue
-            try:
-                if normalize_workspace(raw_ws) != norm_ws:
-                    continue
-            except OSError:
-                continue
-            items, ext_more = _scan_external_folder(folder, norm_ws, daemon_ids, limit=limit)
-            collected.extend(items)
-            more = more or ext_more
+    for folder in _matching_workspace_folders(ext_root, norm_ws):
+        items, ext_more = _scan_external_folder(folder, norm_ws, daemon_ids, limit=limit)
+        collected.extend(items)
+        more = more or ext_more
 
     collected.sort(key=lambda item: (-item.updated_at, item.key))
     if limit is not None and len(collected) > limit:

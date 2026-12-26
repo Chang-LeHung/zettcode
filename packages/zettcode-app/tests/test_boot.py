@@ -213,3 +213,50 @@ def test_the_first_frames_palette_costs_a_file_read_not_the_settings(tmp_path: P
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == ["nord #2e3440", "False False"]
+
+
+@pytest.mark.parametrize("width", [24, 28, WIDTH])
+def test_boot_and_live_style_state_dot_keycaps_and_high_effort(tmp_path: Path, monkeypatch, width: int):
+    from zettcode.app.ui.widgets.effort_page import heat_colour
+    from zettcode.tui import DARK
+
+    early = _cells(
+        TuiApp(
+            boot_tree(tmp_path.resolve(), model=labels.model_name(_config(tmp_path))),
+            width=width,
+            height=HEIGHT,
+        ),
+        width,
+    )
+    settled = _cells(_shell(tmp_path, monkeypatch), width)
+    status_row = early[-1]
+    settled_status = settled[-1]
+    if width == WIDTH:
+        for column, cell in enumerate(status_row):
+            if cell.character.strip():
+                assert cell == settled_status[column]
+
+    # Status dot ("state" part) must be semantically coloured with accent wherever it is rendered.
+    for row in (status_row, settled_status):
+        dot_cells = [cell for cell in row if cell.character == "\u25cf"]
+        if dot_cells:
+            assert dot_cells[0].style.foreground == DARK.accent
+        row_text = "".join(cell.character for cell in row)
+        for keycap in ("PgUp/PgDn", "Ctrl+C", "Ctrl+"):
+            if keycap in row_text:
+                idx = row_text.index(keycap)
+                assert row[idx].style.foreground == DARK.accent_bright
+                break
+
+    # High/ultra effort in boot_tree uses heat_colour matching the live shell.
+    ultra_cells = _cells(
+        TuiApp(
+            boot_tree(tmp_path.resolve(), model="m", effort="ultra", efforts=("low", "medium", "high", "ultra")),
+            width=WIDTH,
+            height=HEIGHT,
+        ),
+        WIDTH,
+    )
+    header_text = "".join(cell.character for cell in ultra_cells[0])
+    ultra_idx = header_text.index("ultra")
+    assert ultra_cells[0][ultra_idx].style.foreground == heat_colour(DARK, 1.0)

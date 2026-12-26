@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import TypeVar
 from weakref import WeakKeyDictionary
 
-from zettcode.plugin_api.entries import Entry, ToolEntry, WaitEntry
+from zettcode.plugin_api.entries import Entry, ThinkingEntry, ToolEntry, WaitEntry
 
 #: The entry subtype an add/look-up call works with, pinned by the caller.
 E = TypeVar("E", bound=Entry)
@@ -58,6 +58,11 @@ class EntryLog:
         #: Ids of the tool rows that have a body to fold; kept in step with add, change, remove and trim so the
         #: status line can ask in O(1) whether Ctrl+O has anything to fold without walking the transcript.
         self._foldable_ids: set[int] = set()
+        #: Currently open reasoning/compaction row so ``complete_thinking()`` is O(1) on every text delta.
+        self._open_thinking: ThinkingEntry | None = None
+        #: Latest tool entry per ``call_id`` so ``complete_tool`` and ``restate_tool``
+        #: resolve in O(1) instead of reverse-scanning the whole log.
+        self._tools_by_call_id: dict[str, ToolEntry] = {}
         self._next_id = 1
         # A resumed external session can explicitly load more of its saved prefix.
         self._history_entries = 0
@@ -183,6 +188,10 @@ class EntryLog:
         self._touch(index)
         self.entries.insert(index, entry)
         self._note_foldable(entry)
+        if isinstance(entry, ThinkingEntry) and entry.running:
+            self._open_thinking = entry
+        if isinstance(entry, ToolEntry) and entry.call_id:
+            self._tools_by_call_id[entry.call_id] = entry
         self._trim()
         self.version += 1
         return entry
@@ -192,6 +201,14 @@ class EntryLog:
             if item is entry:
                 self.entries.pop(index)
                 self._foldable_ids.discard(entry.id)
+                if entry is self._open_thinking:
+                    self._open_thinking = None
+                if (
+                    isinstance(entry, ToolEntry)
+                    and entry.call_id
+                    and self._tools_by_call_id.get(entry.call_id) is entry
+                ):
+                    del self._tools_by_call_id[entry.call_id]
                 if index < self._turn_from:
                     self._turn_from -= 1
                 self._touch(index)
@@ -211,10 +228,17 @@ class EntryLog:
         if len(self.entries) - start <= self._trim_threshold:
             return
         dropped = len(self.entries) - start - self.max_entries
+        dropped_entries = self.entries[start : start + dropped]
         del self.entries[start : start + dropped]
         alive = {item.id for item in self.entries}
         if self._foldable_ids:
             self._foldable_ids.intersection_update(alive)
+        if self._open_thinking is not None and self._open_thinking.id not in alive:
+            self._open_thinking = None
+        if self._tools_by_call_id:
+            for item in dropped_entries:
+                if isinstance(item, ToolEntry) and item.call_id and self._tools_by_call_id.get(item.call_id) is item:
+                    del self._tools_by_call_id[item.call_id]
         if self.expanded_groups:
             self.expanded_groups.intersection_update(alive)
         self._turn_from = max(start, self._turn_from - dropped)
@@ -229,11 +253,34 @@ class EntryLog:
         """Return the entry with this id, or None when it has been cleared."""
         return next((item for item in self.entries if item.id == entry_id), None)
 
+    def _find_tool(self, call_id: str) -> ToolEntry | None:
+        """Return the newest tool entry matching ``call_id`` in O(1), with a safe fallback."""
+        if not call_id:
+            return None
+        cached = self._tools_by_call_id.get(call_id)
+        if cached is not None:
+            return cached
+        found = next(
+            (item for item in reversed(self.entries) if isinstance(item, ToolEntry) and item.call_id == call_id),
+            None,
+        )
+        if found is not None:
+            self._tools_by_call_id[call_id] = found
+        return found
+
+    def _rebuild_tool_index(self) -> None:
+        """Rebuild the ``call_id`` -> latest ``ToolEntry`` index after a bulk replacement."""
+        self._tools_by_call_id = {
+            item.call_id: item for item in self.entries if isinstance(item, ToolEntry) and item.call_id
+        }
+
     def clear(self) -> None:
         """Drop every entry, for instance when starting a new session."""
         self.entries.clear()
         self.expanded_groups.clear()
         self._foldable_ids.clear()
+        self._open_thinking = None
+        self._tools_by_call_id.clear()
         self._history_entries = 0
         self._turn_from = 0
         self._dirty_from = 0
@@ -249,6 +296,11 @@ class EntryLog:
             self._next_id += 1
         self.entries[:previous] = entries
         self._foldable_ids = {item.id for item in self.entries if isinstance(item, ToolEntry) and item.foldable}
+        self._open_thinking = next(
+            (item for item in reversed(self.entries) if isinstance(item, ThinkingEntry) and item.running),
+            None,
+        )
+        self._rebuild_tool_index()
         if self.expanded_groups:
             alive = {item.id for item in self.entries}
             self.expanded_groups.intersection_update(alive)
@@ -264,6 +316,11 @@ class EntryLog:
         self.entries[:] = entries
         self.expanded_groups.clear()
         self._foldable_ids = {item.id for item in self.entries if isinstance(item, ToolEntry) and item.foldable}
+        self._open_thinking = next(
+            (item for item in reversed(self.entries) if isinstance(item, ThinkingEntry) and item.running),
+            None,
+        )
+        self._rebuild_tool_index()
         self._history_entries = 0
         self._next_id = max((entry.id for entry in entries), default=0) + 1
         # A rebuilt history is all in the past: no request is open in it, so the

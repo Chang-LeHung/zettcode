@@ -29,14 +29,16 @@ from zettcode.presenters import labels
 from zettcode.presenters.labels import shortcut_slot
 from zettcode.presenters.rows import ShellRows
 from zettcode.presenters.statusline import Row, StatusRow
-from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine
+from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine, Theme
 from zettcode.tui.render import blend, display_width
 from zettcode.tui.widgets.chrome import accent_ink
 from zettcode.wording import UNTITLED_SESSION
 
 from ..agent.conversation.shimmer import ShimmerFrame
+from .boot import _style_keycap
 from .shell import ShellState
 from .turns import plan_rows
+from .widgets.chrome import cache_colour, context_colour
 from .widgets.effort_page import bloom_background, heat_colour, overdrive_colour, plasma_colour
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -51,15 +53,112 @@ _EXTRA_SPARED = ("self-compact", "mode")
 _ULTRA_WORD = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
 
 
-def _build_header_left(
-    session: SessionState,
+#: Percentage pattern used to colour cache-hit and context-window parts semantically.
+_PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
+
+
+def _style_shell_part(
+    name: str,
+    text: str,
+    context: ShellContext,
+    theme: Theme,
+) -> tuple[Span, ...]:
+    """Style one builtin ``ShellRows`` part with restrained semantic hierarchy."""
+    muted = Style(foreground=theme.muted)
+    subtle = Style(foreground=theme.subtle)
+    if name == "app":
+        if text.startswith(HEADER):
+            return (
+                Span(HEADER, Style(foreground=theme.accent, bold=True)),
+                Span(text[len(HEADER) :], subtle),
+            )
+        return (Span(text, subtle),)
+    if name == "session":
+        return (Span(text, Style(foreground=theme.text)),)
+    if name == "handle":
+        return (Span(text, Style(foreground=theme.tools.message)),)
+    if name == "workspace":
+        return (Span(text, muted),)
+    if name == "model":
+        return (Span(text, muted if text == labels.NO_MODEL else subtle),)
+    if name == "effort":
+        if text in ("high", "xhigh", "max", "ultra"):
+            efforts = context.model.efforts
+            if text in efforts and len(efforts) > 1:
+                level = efforts.index(text)
+                return (Span(text, Style(foreground=heat_colour(theme, level / (len(efforts) - 1)))),)
+        return (Span(text, subtle),)
+    if name == "state":
+        head, sep, rest = text.partition(" ")
+        icon_fg = theme.accent_bright if context.activity.busy else theme.accent
+        word_fg = theme.text if context.activity.busy else theme.subtle
+        if sep:
+            return (Span(head, Style(foreground=icon_fg)), Span(f" {rest}", Style(foreground=word_fg)))
+        return (Span(text, Style(foreground=word_fg)),)
+    if name in ("permission", "mode"):
+        if text in ("full", "bypass"):
+            return (Span(text, Style(foreground=theme.warning, bold=True)),)
+        return (Span(text, subtle),)
+    if name == "tokens":
+        return (Span(text, subtle),)
+    if name == "cache":
+        match = _PERCENT.search(text)
+        if match:
+            rate = max(0.0, min(1.0, float(match.group(1)) / 100.0))
+            return (Span(text, Style(foreground=cache_colour(theme, rate))),)
+        return (Span(text, muted),)
+    if name == "ctx":
+        match = _PERCENT.search(text)
+        if match:
+            pct = float(match.group(1))
+            fg = context_colour(theme, pct)
+            return (Span(text, Style(foreground=fg, bold=pct >= 80.0)),)
+        return (Span(text, muted),)
+    if name == "keys":
+        return _style_keycap(text, theme)
+    return (Span(text, muted),)
+
+
+def _style_shell_row(
+    row: Row,
     hidden: tuple[str, ...],
+    context: ShellContext,
+    theme: Theme,
+    *,
+    shortcut: str | None = None,
+    short_context: bool = False,
+) -> TextLine:
+    """Turn a builtin ``ShellRows`` :class:`Row` into semantically styled spans with identical text."""
+    muted = Style(foreground=theme.muted)
+    if shortcut is not None:
+        pieces = row.shown(hidden if shortcut else (*hidden, "keys"))
+    else:
+        pieces = row.shown(hidden)
+    if not pieces:
+        return TextLine(())
+    spans: list[Span] = []
+    for piece in pieces:
+        if piece.glue:
+            spans.append(Span(piece.glue, muted))
+        part_name = piece.part.name
+        part_text = piece.part.text
+        if shortcut is not None and part_name == "keys":
+            part_text = shortcut
+        elif short_context and part_name == "ctx" and isinstance(row, StatusRow):
+            part_text = part_text.partition(" (")[0]
+        spans.extend(_style_shell_part(part_name, part_text, context, theme))
+    if row.trail:
+        spans.append(Span(row.trail, muted))
+    return TextLine(tuple(spans))
+
+
+def _build_header_left_row(
+    session: SessionState,
     *,
     title_limit: int,
     workspace_limit: int | None,
-    extra_hidden: tuple[str, ...] = (),
-) -> str:
-    """Build the builtin header-left row with explicit title/workspace column limits."""
+) -> Row:
+    """Build the builtin header-left ``Row`` with explicit title/workspace column limits."""
     rebuilt = Row(lead="  ")
     brand = f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
     rebuilt.add("app", "", brand).gap()
@@ -70,14 +169,19 @@ def _build_header_left(
         "",
         "" if workspace_limit == 0 else labels.compact_path(session.workspace, limit=workspace_limit),
     )
-    return rebuilt.text((*hidden, *extra_hidden))
+    return rebuilt
 
 
-def _fit_header_left_row(context: ShellContext, row: Row, hidden: tuple[str, ...], room: int | None) -> str:
-    """Adapt the builtin header-left row to ``room``: expand title/workspace when wide, avoid tiny stubs when tight."""
+def _fit_header_left_row(
+    context: ShellContext,
+    row: Row,
+    hidden: tuple[str, ...],
+    room: int | None,
+) -> tuple[Row, tuple[str, ...]]:
+    """Adapt the builtin header-left ``Row`` to ``room`` while preserving part names for semantic styling."""
     default_text = row.text(hidden)
     if room is None or room <= 0 or not default_text:
-        return default_text
+        return row, hidden
     default_w = display_width(default_text)
     session = context.session
     title_shown = "session" not in hidden and bool(session.name)
@@ -93,27 +197,32 @@ def _fit_header_left_row(context: ShellContext, row: Row, hidden: tuple[str, ...
         ws_default_w = display_width(ws_default)
         ws_need = max(0, display_width(ws_full) - ws_default_w) if workspace_shown else 0
         if title_need == 0 and ws_need == 0:
-            return default_text
+            return row, hidden
         title_grow = min(spare, title_need)
         spare -= title_grow
         ws_grow = min(spare, ws_need)
-        return _build_header_left(
-            session,
+        return (
+            _build_header_left_row(
+                session,
+                title_limit=labels.TITLE_COLUMNS + title_grow,
+                workspace_limit=ws_default_w + ws_grow,
+            ),
             hidden,
-            title_limit=labels.TITLE_COLUMNS + title_grow,
-            workspace_limit=ws_default_w + ws_grow,
         )
 
     if room < default_w:
         if room < 3:
-            return ""
+            return Row(), hidden
         if room <= 4 and "app" not in hidden:
-            return f"  {HEADER}"
-        app_only = row.text((*hidden, "session", "handle", "workspace"))
+            tiny = Row(lead="  ")
+            tiny.add("app", "", HEADER)
+            return tiny, ()
+        app_hidden = (*hidden, "session", "handle", "workspace")
+        app_only = row.text(app_hidden)
         app_w = display_width(app_only)
         # Avoid cutting right inside the gap after the brand (`◈ zettcode …`) when no title chars fit.
         if app_only and app_w < room <= app_w + 3:
-            return app_only
+            return row, app_hidden
 
         # Balance a long session title beside @handle and/or workspace to prevent dangling `· …` or `/tmp/w…` stubs.
         if title_shown and display_width(session.name) > 18:
@@ -125,63 +234,62 @@ def _fit_header_left_row(context: ShellContext, row: Row, hidden: tuple[str, ...
                 if ws_room < min(ws_default_w, 14):
                     target_ws = min(ws_default_w, 16)
                     overhead = (
-                        display_width(_build_header_left(session, hidden, title_limit=1, workspace_limit=target_ws)) - 1
+                        display_width(
+                            _build_header_left_row(session, title_limit=1, workspace_limit=target_ws).text(hidden)
+                        )
+                        - 1
                     )
                     rebalanced_title = room - overhead
                     if rebalanced_title >= 18 and rebalanced_title < labels.TITLE_COLUMNS:
-                        fitted = _build_header_left(
-                            session, hidden, title_limit=rebalanced_title, workspace_limit=target_ws
+                        fitted_row = _build_header_left_row(
+                            session, title_limit=rebalanced_title, workspace_limit=target_ws
                         )
-                        if display_width(fitted) <= room:
-                            return fitted
+                        if display_width(fitted_row.text(hidden)) <= room:
+                            return fitted_row, hidden
             # Next, drop workspace and keep title + @handle if both fit cleanly.
             if handle_shown:
+                without_ws_hidden = (*hidden, "workspace")
                 without_ws_handle = row.text((*hidden, "handle", "workspace"))
                 handle_room = room - display_width(without_ws_handle) - (3 if without_ws_handle else 0)
                 if handle_room < display_width(f"@{session.handle}"):
                     overhead = (
                         display_width(
-                            _build_header_left(
-                                session, hidden, title_limit=1, workspace_limit=0, extra_hidden=("workspace",)
-                            )
+                            _build_header_left_row(session, title_limit=1, workspace_limit=0).text(without_ws_hidden)
                         )
                         - 1
                     )
                     rebalanced_title = room - overhead
                     if rebalanced_title >= 18:
-                        fitted = _build_header_left(
-                            session,
-                            hidden,
-                            title_limit=rebalanced_title,
-                            workspace_limit=0,
-                            extra_hidden=("workspace",),
-                        )
-                        if display_width(fitted) <= room:
-                            return fitted
+                        fitted_row = _build_header_left_row(session, title_limit=rebalanced_title, workspace_limit=0)
+                        if display_width(fitted_row.text(without_ws_hidden)) <= room:
+                            return fitted_row, without_ws_hidden
 
         # Finally, drop any trailing tiny stub (< 6 cols remaining for workspace or handle) cleanly.
         if workspace_shown:
-            without_ws = row.text((*hidden, "workspace"))
+            without_ws_hidden = (*hidden, "workspace")
+            without_ws = row.text(without_ws_hidden)
             ws_room = room - display_width(without_ws) - (3 if without_ws else 0)
             if 0 <= ws_room < 6:
                 if title_shown:
                     free_for_title = room - display_width(without_ws)
                     if free_for_title > 0 and display_width(session.name) > labels.TITLE_COLUMNS:
-                        return _build_header_left(
-                            session,
-                            hidden,
-                            title_limit=labels.TITLE_COLUMNS + free_for_title,
-                            workspace_limit=0,
-                            extra_hidden=("workspace",),
+                        return (
+                            _build_header_left_row(
+                                session,
+                                title_limit=labels.TITLE_COLUMNS + free_for_title,
+                                workspace_limit=0,
+                            ),
+                            without_ws_hidden,
                         )
-                return without_ws
+                return row, without_ws_hidden
         if handle_shown:
-            without_hw = row.text((*hidden, "handle", "workspace"))
+            without_hw_hidden = (*hidden, "handle", "workspace")
+            without_hw = row.text(without_hw_hidden)
             handle_room = room - display_width(without_hw) - (3 if without_hw else 0)
             if 0 <= handle_room < 6:
-                return without_hw
+                return row, without_hw_hidden
 
-    return default_text
+    return row, hidden
 
 
 def _is_static_shell_rows(segments: Sequence[UiSegment]) -> bool:
@@ -828,13 +936,24 @@ class BarsMixin(ShellState):
             if isinstance(value, tuple):
                 value, overrides = value
             if isinstance(value, Row):
+                is_builtin = type(getattr(segment.builder, "__self__", None)) is ShellRows
                 if (
                     header_room is not None
                     and len(segments) == 1
-                    and type(getattr(segment.builder, "__self__", None)) is ShellRows
+                    and is_builtin
                     and getattr(segment.builder, "__name__", "") == "render_header_left"
                 ):
-                    value = _fit_header_left_row(context, value, hidden, header_room)
+                    fitted_row, effective_hidden = _fit_header_left_row(context, value, hidden, header_room)
+                    value = _style_shell_row(fitted_row, effective_hidden, context, self.app.theme)
+                elif is_builtin:
+                    value = _style_shell_row(
+                        value,
+                        hidden,
+                        context,
+                        self.app.theme,
+                        shortcut=shortcut,
+                        short_context=short_context,
+                    )
                 elif short_context and isinstance(value, StatusRow):
                     value = value.text_without_context_count(hidden)
                 elif shortcut is None:

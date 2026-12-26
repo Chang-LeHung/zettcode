@@ -50,7 +50,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.clipboard import copy_route
 from zettcode.tui.layout import Slot
-from zettcode.tui.render import display_width
+from zettcode.tui.render import blend, display_width
 from zettcode.tui.widgets import Rule
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -357,6 +357,7 @@ class ZettCodeApp(
             theme=theme,
             wheel_speed=agent.runtime.config.mouse_scroll_speed,
             on_scroll_above=self._load_older_foreground,
+            on_scroll_state_change=self._sync_pointer_hover_tracking,
         )
         self._native_surface = NativeInputSurface(
             lambda: self._commands,
@@ -718,6 +719,28 @@ class ZettCodeApp(
             return
         self.app.invalidate()
 
+    _flash_timer: asyncio.TimerHandle | None = None
+
+    def _cancel_flash_timer(self) -> None:
+        timer = self._flash_timer
+        if timer is not None:
+            timer.cancel()
+            self._flash_timer = None
+
+    def _expire_flash(self) -> None:
+        self._flash_timer = None
+        if self._flash is None:
+            return
+        if not self._flash_text():
+            self.app.invalidate()
+        elif self._flash is not None:
+            remaining = max(0.0, self._flash[1] - monotonic())
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._flash_timer = loop.call_later(remaining, self._expire_flash)
+
     def flash(self, message: str, *, seconds: float = FLASH_SECONDS, level: str = "info") -> None:
         """Say something in the row above the composer, for a few seconds.
 
@@ -730,7 +753,15 @@ class ZettCodeApp(
                 have worked.
         """
         self._copy_flash_screen = None
-        self._flash = (message, monotonic() + seconds, level)
+        delay = max(0.0, seconds)
+        self._flash = (message, monotonic() + delay, level)
+        self._cancel_flash_timer()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            self._flash_timer = loop.call_later(delay, self._expire_flash)
         self.app.request_layout()
 
     def _flash_line(self, *, in_panel: bool = False) -> TextLine:
@@ -748,11 +779,28 @@ class ZettCodeApp(
         if not message or (self._copy_flash_screen is not None and not in_panel):
             return TextLine(())
         theme = self.app.theme
-        if self._flash is not None and self._flash[2] == "success":
+        level = self._flash[2] if self._flash is not None else "info"
+        if level == "success":
             fill = theme.selection
             return TextLine(
                 (
                     Span(f" {DONE} ", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+                    Span(f"{message} ", Style(foreground=theme.text, background=fill)),
+                )
+            )
+        if level == "error":
+            fill = blend(theme.surface, theme.error, 0.18)
+            return TextLine(
+                (
+                    Span(" \u2715 ", Style(foreground=theme.error, background=fill, bold=True)),
+                    Span(f"{message} ", Style(foreground=theme.text, background=fill)),
+                )
+            )
+        if level == "warning":
+            fill = blend(theme.surface, theme.warning, 0.16)
+            return TextLine(
+                (
+                    Span(" ! ", Style(foreground=theme.warning, background=fill, bold=True)),
                     Span(f"{message} ", Style(foreground=theme.text, background=fill)),
                 )
             )
@@ -769,10 +817,15 @@ class ZettCodeApp(
             return ""
         return message
 
-    def settle_flash(self) -> None:
-        """Ask for a repaint while a flash is alive, so it can expire on its own."""
-        if self._flash is not None and self._flash_text():
-            self.app.invalidate()
+    def settle_flash(self) -> bool:
+        """Clear an expired flash and request one repaint; never poll while it is still active."""
+        if self._flash is None:
+            return False
+        if self._flash_text():
+            return False
+        self._cancel_flash_timer()
+        self.app.invalidate()
+        return True
 
     def start_background(self) -> None:
         """Begin the work that belongs behind the first frame.
@@ -857,6 +910,7 @@ class ZettCodeApp(
         if input_tasks:
             await asyncio.gather(*input_tasks, return_exceptions=True)
         self.collector.close()
+        self._cancel_flash_timer()
         self._effort_animation = None
         self.app.scheduler.animate(EFFORT_TOKEN, active=False)
         measure, self._measure_task = self._measure_task, None

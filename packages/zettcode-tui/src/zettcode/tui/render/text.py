@@ -11,6 +11,7 @@ from wcwidth import wcwidth
 from .style import Span, Style
 
 ELLIPSIS = "…"
+_WORD_SPLIT = re.compile(r" +|[^ ]+")
 
 
 def cell_glyph(character: str) -> tuple[str, int]:
@@ -239,6 +240,8 @@ def expand_tabs(text: str, *, tab_size: int = 4, start_column: int = 0) -> str:
         start_column: Column the text begins at, so tab stops continue from the
             caller's indentation rather than restarting at zero.
     """
+    if "\t" not in text:
+        return text
     expanded: list[str] = []
     column = start_column
     for character in text:
@@ -402,7 +405,7 @@ def wrap_styled_words(
         word.clear()
 
     for span in spans:
-        for part in re.findall(r" +|[^ ]+", span.text):
+        for part in _WORD_SPLIT.findall(span.text):
             if part.startswith(" "):
                 if not (rows or row or word):
                     indent.append(Span(part, span.style))

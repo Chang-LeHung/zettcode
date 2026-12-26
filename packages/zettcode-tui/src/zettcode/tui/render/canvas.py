@@ -34,6 +34,8 @@ RUST_CORE_AVAILABLE: bool = _rust_core is not None
 
 _STYLE_TO_ID: dict[Style, int] = {DEFAULT_STYLE: 0}
 _ID_TO_STYLE: dict[int, Style] = {0: DEFAULT_STYLE}
+if RUST_CORE_AVAILABLE:
+    object.__setattr__(DEFAULT_STYLE, "_rust_id", 0)
 _BG_CACHE: dict[tuple[Style, str], Style] = {}
 _INVERT_CACHE: dict[Style, Style] = {}
 _CELL_CACHE: dict[tuple[str, Style], Cell] = {(" ", DEFAULT_STYLE): BLANK_CELL}
@@ -43,22 +45,25 @@ _STYLE_CACHE_LIMIT = 16384
 
 def _style_id(style: Style) -> int:
     """Return the interned Rust style identifier for ``style``."""
-    sid = _STYLE_TO_ID.get(style)
+    sid = style._rust_id
     if sid is not None:
         return sid
-    sid = int(
-        _rust_core.register_style(
-            style.foreground,
-            style.background,
-            bool(style.bold),
-            bool(style.italic),
-            bool(style.dim),
-            bool(style.strike),
-            bool(style.reverse),
+    sid = _STYLE_TO_ID.get(style)
+    if sid is None:
+        sid = int(
+            _rust_core.register_style(
+                style.foreground,
+                style.background,
+                bool(style.bold),
+                bool(style.italic),
+                bool(style.dim),
+                bool(style.strike),
+                bool(style.reverse),
+            )
         )
-    )
-    _STYLE_TO_ID[style] = sid
-    _ID_TO_STYLE[sid] = style
+        _STYLE_TO_ID[style] = sid
+        _ID_TO_STYLE[sid] = style
+    object.__setattr__(style, "_rust_id", sid)
     return sid
 
 
@@ -77,6 +82,7 @@ def _style_from_id(sid: int) -> Style:
         strike=strike,
         reverse=reverse,
     )
+    object.__setattr__(style, "_rust_id", sid)
     _ID_TO_STYLE[sid] = style
     _STYLE_TO_ID[style] = sid
     return style
@@ -340,6 +346,90 @@ class Canvas:
             used += width
         return used
 
+    def clear(self, style: Style = DEFAULT_STYLE) -> None:
+        """Reset every cell in this canvas to a blank space in ``style``."""
+        if self._rust is not None:
+            self._cells = None
+            self._rust.clear(_style_id(style))
+            return
+        blank = BLANK_CELL if style is DEFAULT_STYLE or style == DEFAULT_STYLE else _shared_cell(" ", style)
+        width = self.width
+        self._cells = [[blank] * width for _ in range(self.height)]
+
+    def copy_from(self, source: Canvas) -> None:
+        """Overwrite every cell of this canvas from a same-sized ``source`` canvas."""
+        if not isinstance(source, Canvas):
+            raise TypeError(f"copy_from source must be a Canvas, not {type(source).__name__}")
+        if self.width != source.width or self.height != source.height:
+            raise ValueError(f"canvas size mismatch: {self.width}x{self.height} != {source.width}x{source.height}")
+        if source is self:
+            return
+        if self._rust is not None and source._rust is not None:
+            self._cells = None
+            self._rust.copy_from(source._rust)
+            return
+        if self._rust is None and source._rust is None:
+            assert source._cells is not None
+            self._cells = [list(row) for row in source._cells]
+            return
+        self.blit_rect(source, 0, 0, 0, 0, self.width, self.height)
+
+    def blit_rect(
+        self,
+        source: Canvas,
+        x: int,
+        y: int,
+        source_x: int = 0,
+        source_y: int = 0,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        """Copy one clipped rectangle from ``source`` into this canvas, keeping wide glyphs whole."""
+        if not isinstance(source, Canvas):
+            raise TypeError(f"blit_rect source must be a Canvas, not {type(source).__name__}")
+        if (
+            self._rust is not None
+            and source._rust is not None
+            and _ISIZE_MIN <= x <= _ISIZE_MAX
+            and _ISIZE_MIN <= y <= _ISIZE_MAX
+            and _ISIZE_MIN <= source_x <= _ISIZE_MAX
+            and _ISIZE_MIN <= source_y <= _ISIZE_MAX
+            and (width is None or _ISIZE_MIN <= width <= _ISIZE_MAX)
+            and (height is None or _ISIZE_MIN <= height <= _ISIZE_MAX)
+        ):
+            self._cells = None
+            if source is self:
+                self._rust.blit_rect_self(x, y, source_x, source_y, width, height)
+            else:
+                self._rust.blit_rect(source._rust, x, y, source_x, source_y, width, height)
+            return
+        row_count = source.height - source_y if height is None else height
+        if row_count <= 0:
+            return
+        sy = source_y
+        dy = y
+        if sy < 0:
+            cut = min(-sy, row_count)
+            dy += cut
+            sy += cut
+            row_count -= cut
+        if dy < 0:
+            cut = min(-dy, row_count)
+            sy += cut
+            dy += cut
+            row_count -= cut
+        if row_count <= 0 or dy >= self.height or sy >= source.height:
+            return
+        rows = min(row_count, self.height - dy, source.height - sy)
+        if rows <= 0:
+            return
+        if source is self and dy > sy:
+            for offset in range(rows - 1, -1, -1):
+                self.blit_row(source, x, dy + offset, source_x, sy + offset, width)
+        else:
+            for offset in range(rows):
+                self.blit_row(source, x, dy + offset, source_x, sy + offset, width)
+
     def draw_spans(self, x: int, y: int, spans: tuple[Span, ...], *, max_width: int | None = None) -> int:
         """Draw styled fragments without crossing the requested width.
 
@@ -355,11 +445,25 @@ class Canvas:
         """
         used = 0
         limit = self.width - x if max_width is None else min(max_width, self.width - x)
-        if limit <= 0:
+        if limit <= 0 or not spans:
             return 0
         if self._rust is not None:
             self._cells = None
             rust = self._rust
+            if len(spans) == 1:
+                span = spans[0]
+                if not span.text:
+                    return 0
+                return int(rust.draw_text(x, y, span.text, _style_id(span.style), limit, 4))
+            if _ISIZE_MIN <= x <= _ISIZE_MAX and _ISIZE_MIN <= y <= _ISIZE_MAX and _ISIZE_MIN <= limit <= _ISIZE_MAX:
+                return int(
+                    rust.draw_spans(
+                        x,
+                        y,
+                        [(span.text, _style_id(span.style)) for span in spans if span.text],
+                        limit,
+                    )
+                )
             for span in spans:
                 if used >= limit:
                     break

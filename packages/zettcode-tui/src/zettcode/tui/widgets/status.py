@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TypeAlias
 
 from ..core.geometry import Constraints, Size
@@ -139,5 +140,9 @@ class StatusBar(Widget):
 
     @staticmethod
     def _tint(span: Span, fallback: Style) -> Span:
-        """Give an unstyled span the bar's style, leaving designed spans alone."""
-        return span if span.style != DEFAULT_STYLE else Span(span.text, fallback)
+        """Give an unstyled span the bar's style, and inherit surface background on styled spans."""
+        if span.style == DEFAULT_STYLE:
+            return Span(span.text, fallback)
+        if fallback.background is not None and span.style.background is None:
+            return Span(span.text, replace(span.style, background=fallback.background))
+        return span

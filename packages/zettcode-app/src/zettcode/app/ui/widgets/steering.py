@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 from zettcode.plugin_api.presenters import CONTENT_INDENT
 from zettcode.tui import STEERING, Canvas, Constraints, Size, Style, Widget
-from zettcode.tui.render import display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate
 
 from .follow_up import one_line
 
@@ -94,26 +94,31 @@ class SteeringQueue(Widget):
             " ",
         )
         width = self.rect.width
-        badge = display_width(STEER_BADGE)
+        badge_text = f" {STEER_BADGE} "
+        badge = display_width(badge_text)
         left = INDENT + MARKER_COLUMNS
-        reserved = left + badge + BADGE_GAP
+        right_margin = INDENT
+        reserved = left + badge + BADGE_GAP + right_margin
         # A row too narrow for both drops the badge rather than the message.
         show_badge = width >= reserved + 4
         text_width = max(0, width - (reserved if show_badge else left))
+        badge_style = Style(foreground=theme.accent, background=blend(theme.surface, theme.accent, 0.14))
         for row, message in enumerate(self.messages):
             y = self.rect.y + row
             if y >= self.rect.y + self.rect.height:
                 return
-            canvas.draw_text(self.rect.x + INDENT, y, STEERING, Style(foreground=theme.accent))
+            canvas.draw_text(
+                self.rect.x + INDENT, y, STEERING, Style(foreground=theme.accent, background=theme.surface)
+            )
             canvas.draw_text(
                 self.rect.x + left,
                 y,
                 truncate(one_line(message), text_width),
-                Style(foreground=theme.text),
+                Style(foreground=theme.text, background=theme.surface),
                 max_width=text_width,
             )
             if show_badge:
-                canvas.draw_text(self.rect.x + width - badge, y, STEER_BADGE, Style(foreground=theme.muted))
+                canvas.draw_text(self.rect.x + width - badge - right_margin, y, badge_text, badge_style)
         note_y = self.rect.y + len(self.messages)
         if note_y < self.rect.y + self.rect.height:
             note_width = max(0, width - INDENT)

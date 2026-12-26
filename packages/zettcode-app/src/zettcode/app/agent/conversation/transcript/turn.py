@@ -202,7 +202,9 @@ class TurnMixin(EntryLog):
             if isinstance(entry, ToolEntry) and not entry.text:
                 entry.text = note
             entry.finish(EntryStatus.SKIPPED, self.clock())
-            self._touch(index)
+            if entry is self._open_thinking:
+                self._open_thinking = None
+            self._touch(index, in_place=True)
             self._note_foldable(entry)
             changed = True
         if changed:
@@ -261,7 +263,7 @@ class TurnMixin(EntryLog):
         self.frame = frame
         for index, entry in running:
             entry.tick(now)
-            self._touch(index)
+            self._touch(index, in_place=True)
         if running:
             self.version += 1
         return True

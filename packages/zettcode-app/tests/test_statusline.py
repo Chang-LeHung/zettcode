@@ -725,3 +725,38 @@ def test_the_command_is_listed_and_has_no_word_menu_to_make_it_look_unchanged(co
     app = build_app()
     command = next(command for command in app.commands if command.name == "/statusline")
     assert not command.subcommands
+
+
+def test_fitted_header_left_styles_parts_by_role_for_windows_paths_and_separator_titles(config_file):
+    from dataclasses import replace
+    from pathlib import Path
+
+    from zettcode.app.ui.bars import _fit_header_left_row, _style_shell_row
+    from zettcode.plugin_api.state import SessionState
+    from zettcode.presenters import labels
+    from zettcode.tui import DARK
+
+    base_ctx = build_app()._shell_context()
+
+    # Hidden session + Windows-style path must stay muted (workspace role), not text (session role).
+    win_row = labels.header_left(Path("C:\\work\\repo"), "New session")
+    win_ctx = replace(
+        base_ctx,
+        session=SessionState(id="s1", title=None, name="New session", workspace=Path("C:\\work\\repo"), handle=""),
+    )
+    fitted_row, eff_hidden = _fit_header_left_row(win_ctx, win_row, ("session",), 60)
+    styled = _style_shell_row(fitted_row, eff_hidden, win_ctx, DARK)
+    ws_span = next(span for span in styled.spans if "work" in span.text)
+    assert ws_span.style.foreground == DARK.muted
+
+    # Session title containing " · " or starting with "/" must stay theme.text as one session part.
+    title = "/fix alpha \u00b7 beta"
+    title_row = labels.header_left(Path("/tmp/repo"), title)
+    title_ctx = replace(
+        base_ctx,
+        session=SessionState(id="s2", title=title, name=title, workspace=Path("/tmp/repo"), handle=""),
+    )
+    fitted_title, eff_hidden2 = _fit_header_left_row(title_ctx, title_row, (), 100)
+    styled_title = _style_shell_row(fitted_title, eff_hidden2, title_ctx, DARK)
+    title_span = next(span for span in styled_title.spans if title in span.text)
+    assert title_span.style.foreground == DARK.text

@@ -579,3 +579,69 @@ def test_canvas_blit_row_clips_rows_beyond_isize_instead_of_overflowing():
     destination.blit_row(tall, 0, 0, 0, sys.maxsize + 1)
     destination.blit_row(tall, 0, 0, 0, sys.maxsize)
     assert destination.cells == Canvas(2, 1, _use_rust=False).cells
+
+
+@pytest.mark.skipif(not RUST_CORE_AVAILABLE, reason="Rust _tui_core extension is not compiled")
+def test_canvas_clear_copy_from_blit_rect_and_batched_draw_spans_match_python():
+    bg = Style(background="#1e1e2e")
+    spans = (
+        Span("def ", Style(foreground="#e58fa8", bold=True)),
+        Span("测试", Style(foreground="#7fb7d8")),
+        Span("(x):", Style(foreground="#a3ada6")),
+    )
+    py_src = Canvas(16, 4, _use_rust=False)
+    rs_src = Canvas(16, 4, _use_rust=True)
+    py_src.clear(bg)
+    rs_src.clear(bg)
+    py_src.draw_spans(1, 1, spans, max_width=12)
+    rs_src.draw_spans(1, 1, spans, max_width=12)
+    assert rs_src.cells == py_src.cells
+
+    py_copy = Canvas(16, 4, _use_rust=False)
+    rs_copy = Canvas(16, 4, _use_rust=True)
+    py_copy.copy_from(py_src)
+    rs_copy.copy_from(rs_src)
+    assert rs_copy.cells == py_copy.cells
+
+    # Self-copy must be a safe no-op on both backends (no PyO3 borrow error).
+    py_copy.copy_from(py_copy)
+    rs_copy.copy_from(rs_copy)
+    assert rs_copy.cells == py_copy.cells
+
+    py_dst = Canvas(20, 6, _use_rust=False)
+    rs_dst = Canvas(20, 6, _use_rust=True)
+    py_dst.blit_rect(py_src, 2, 1, 0, 0, 14, 3)
+    rs_dst.blit_rect(rs_src, 2, 1, 0, 0, 14, 3)
+    assert rs_dst.cells == py_dst.cells
+    _assert_wide_glyphs_intact(rs_dst)
+
+
+def test_tui_app_double_buffer_does_not_alias_returned_frames():
+    from zettcode.tui import Text, TuiApp
+
+    state = ["first"]
+    app = TuiApp(Text(lambda: state[0]), width=12, height=2)
+    app.mount()
+    frame1 = app.render()
+    snap1 = [list(row) for row in frame1.cells]
+
+    state[0] = "second"
+    app.invalidate()
+    frame2 = app.render()
+    assert frame1 is not frame2
+    assert frame1.cells == snap1
+    assert "".join(c.character for c in frame2.cells[0]).startswith("second")
+
+
+def test_code_highlighter_compiles_language_scanners_lazily():
+    import subprocess
+
+    script = (
+        "from zettcode.tui.render import code; "
+        "before = len(code._SPECS); "
+        "spans = code.highlight('def f(): pass', 'python'); "
+        "after = len(code._SPECS); "
+        "print(before, after, ''.join(s.text for s in spans))"
+    )
+    out = subprocess.check_output([sys.executable, "-c", script], text=True).strip()
+    assert out == "0 1 def f(): pass"

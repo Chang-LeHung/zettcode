@@ -180,7 +180,7 @@ def test_a_framed_overlay_is_opaque():
     rows = canvas_text(app).split("\n")
 
     assert panel.rect == Rect(5, 1, 10, 3)
-    assert rows[1][5] == "\u250c" and rows[1][14] == "\u2510"
+    assert rows[1][5] == "\u256d" and rows[1][14] == "\u256e"
     interior = "".join(row[6:14] for row in rows[2:4])
     assert "A" not in interior
 

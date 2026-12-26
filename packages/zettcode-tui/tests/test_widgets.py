@@ -158,11 +158,11 @@ def test_task_panel_frames_the_plan_and_keeps_a_row_above_it():
     rows = Harness(panel, width=40, height=panel.preferred_height()).render().text.splitlines()
 
     assert rows[0].strip() == ""  # a blank row separates it from the transcript
-    assert rows[1] == "\u250c Plan " + "\u2500" * 32 + "\u2510"
+    assert rows[1] == "\u256d Plan " + "\u2500" * 32 + "\u256e"
     assert rows[2].startswith("\u2502 \u25b8 preview widgets")
     assert rows[2].endswith("\u2502")
-    assert rows[4].startswith("\u2514")
-    assert rows[4].endswith("\u2518")
+    assert rows[4].startswith("\u2570")
+    assert rows[4].endswith("\u256f")
 
 
 def test_task_panel_drops_the_frame_when_it_is_too_narrow():
@@ -172,7 +172,7 @@ def test_task_panel_drops_the_frame_when_it_is_too_narrow():
 
     assert rows[0].strip() == ""
     assert rows[1].startswith("  \u00b7 a")
-    assert "\u250c" not in "".join(rows)
+    assert "\u256d" not in "".join(rows)
 
 
 def test_task_panel_strikes_out_a_completed_row():
@@ -394,7 +394,7 @@ def test_completion_popup_bands_the_selection_and_scrolls():
     assert row_text(canvas, 0).rstrip() == " /cmd0  about 0"
     assert popup.preferred_size().height == 3
     assert {cell.style.background for cell in canvas.cells[0]} == {DARK.selection}
-    assert canvas.cells[1][1].style.background is None
+    assert canvas.cells[1][1].style.background == DARK.surface
 
     popup.move(3)
 
@@ -402,6 +402,55 @@ def test_completion_popup_bands_the_selection_and_scrolls():
     popup.render(canvas)
     assert "/cmd3" in row_text(canvas, 2)
     assert popup.top == 1
+
+
+def test_completion_popup_renders_current_mark_and_light_theme_tools_stay_legible():
+    from zettcode.tui import LIGHT
+    from zettcode.tui.render import contrast
+
+    items = [CompletionItem("/model", description="choose model", current=True)]
+    popup = CompletionPopup(items, max_height=3)
+    popup.layout(Rect(0, 0, 32, 1))
+    canvas = Canvas(32, 1)
+    popup.render(canvas)
+    assert "\u2713" in row_text(canvas, 0)
+
+    # Light theme web_search and ask_user must maintain strong contrast on light surfaces.
+    assert contrast(LIGHT.tools.web_search, LIGHT.surface) >= 4.5
+    assert contrast(LIGHT.tools.ask_user, LIGHT.surface) >= 4.0
+    assert LIGHT.surface != "#ffffff" and LIGHT.surface_alt != LIGHT.surface
+
+
+def test_completion_popup_renders_immediately_when_scrolled_list_shrinks():
+    pop = CompletionPopup([CompletionItem(f"/cmd{i}", description=f"d{i}") for i in range(10)], max_height=3)
+    pop.layout(Rect(0, 0, 40, 3))
+    pop.move(9)
+    pop.render(Canvas(40, 3))
+    assert pop.top == 7
+
+    pop.set_items([CompletionItem("/a"), CompletionItem("/b")])
+    canvas = Canvas(40, 3)
+    pop.render(canvas)
+    assert pop.top == 0
+    assert "/a" in row_text(canvas, 0)
+    assert "/b" in row_text(canvas, 1)
+
+
+def test_completion_popup_budgets_and_renders_current_mark_at_preferred_size():
+    cases = [
+        ([CompletionItem("/a", current=True)], ("\u2713",)),
+        ([CompletionItem("/a", current=True, type="cmd")], ("\u2713", "[cmd]")),
+        ([CompletionItem("/a", current=True, description="hello")], ("hello", "\u2713")),
+    ]
+    for items, expected in cases:
+        pop = CompletionPopup(items)
+        size = pop.preferred_size()
+        pop.layout(Rect(0, 0, size.width, size.height))
+        canvas = Canvas(size.width, size.height)
+        pop.render(canvas)
+        rendered = row_text(canvas, 0)
+        for token in expected:
+            assert token in rendered, (items, size, rendered)
 
 
 def test_list_page_draws_a_subtitle_and_gives_it_a_row_of_its_own():
@@ -609,6 +658,40 @@ def test_toast_expires_on_the_clock_and_dismisses_its_screen():
 
     assert calls == ["expired"]
     assert len(app.screens) == 2
+
+
+def test_toast_respects_injected_clock_in_live_event_loop_and_cancels_timer_on_unmount():
+    import asyncio
+
+    async def scenario() -> None:
+        now = [0.0]
+        calls: list[str] = []
+        app = TuiApp(Label("base"), width=20, height=5, clock=lambda: now[0])
+        app.mount()
+        toast = Toast("saved", duration=0.02, clock=lambda: now[0], on_expire=lambda: calls.append("expired"))
+        app.push_screen(Screen(centered(toast, vertical="end"), modal=True))
+        await asyncio.sleep(0.06)
+        assert toast.expired is False
+        assert calls == []
+
+        wall = Toast("wall", duration=5.0, on_expire=lambda: calls.append("wall"))
+        app.push_screen(Screen(centered(wall, vertical="end"), modal=True))
+        assert wall._timer is not None
+        app.pop_screen()
+        assert wall._timer is None
+
+        # A toast that expires while covered by another screen must dismiss once uncovered.
+        covered = Toast("covered", duration=0.02, on_expire=None)
+        app.push_screen(Screen(centered(covered, vertical="end"), name="toast", modal=True))
+        app.push_screen(Screen(centered(Label("page"), vertical="end"), name="page", modal=True))
+        await asyncio.sleep(0.06)
+        assert covered.expired is True
+        assert covered._dismissed is False
+        app.pop_screen()
+        app.tick()
+        assert all(screen.name != "toast" for screen in app.screens)
+
+    asyncio.run(scenario())
 
 
 def test_dialog_moves_between_actions_and_cancels():

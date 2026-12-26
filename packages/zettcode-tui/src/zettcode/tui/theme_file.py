@@ -117,6 +117,10 @@ def theme_from_toml(text: str, *, base: Theme | None = None) -> Theme:
         {field.name for field in fields(ToolTheme)},
         hyphenated={"web-search": "web_search", "ask-user": "ask_user"},
     )
+    if "web_search" not in tools and "search" in tools:
+        tools["web_search"] = tools["search"]
+    if "ask_user" not in tools and "plan" in tools:
+        tools["ask_user"] = tools["plan"]
     code = _select(data.get("code", {}), {field.name for field in fields(CodeTheme)})
     return replace(palette, **ui, tools=replace(palette.tools, **tools), code=replace(palette.code, **code))
 

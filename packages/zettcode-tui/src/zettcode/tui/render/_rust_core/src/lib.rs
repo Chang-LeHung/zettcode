@@ -402,6 +402,87 @@ fn width_cache() -> &'static RwLock<HashMap<u32, i8>> {
     WIDTH_CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(2048)))
 }
 
+/// Intern a glyph string, checking the shared read lock before taking an exclusive write lock.
+#[inline]
+fn intern_glyph(s: &str) -> u32 {
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        if (0x20..=0x7e).contains(&b) {
+            return ascii_glyph_id(b);
+        }
+    } else if s.is_empty() {
+        return GLYPH_EMPTY;
+    }
+    {
+        let gtbl = glyphs().read().unwrap();
+        if let Some(&id) = gtbl.index.get(s) {
+            return id;
+        }
+    }
+    let mut gtbl = glyphs().write().unwrap();
+    gtbl.intern(s)
+}
+
+/// Intern one character glyph, checking the shared read lock before taking an exclusive write lock.
+#[inline]
+fn intern_glyph_char(c: char) -> u32 {
+    let code = c as u32;
+    if (0x20..=0x7e).contains(&code) {
+        return ascii_glyph_id(code as u8);
+    }
+    let mut buf = [0u8; 4];
+    let s = c.encode_utf8(&mut buf);
+    {
+        let gtbl = glyphs().read().unwrap();
+        if let Some(&id) = gtbl.index.get(s) {
+            return id;
+        }
+    }
+    let mut gtbl = glyphs().write().unwrap();
+    gtbl.intern_char(c)
+}
+
+/// Clip a vertical copy span in `i128` so every `isize` argument matches Python's `Canvas.blit_rect`.
+fn clip_vertical(
+    dst_height: usize,
+    src_height: usize,
+    dst_y: isize,
+    src_y: isize,
+    height: Option<isize>,
+) -> Option<(usize, usize, usize)> {
+    let dst_limit = dst_height as i128;
+    let src_limit = src_height as i128;
+    let mut count = match height {
+        Some(h) => h as i128,
+        None => src_limit - src_y as i128,
+    };
+    if count <= 0 {
+        return None;
+    }
+    let mut sy = src_y as i128;
+    let mut dy = dst_y as i128;
+    if sy < 0 {
+        let cut = (-sy).min(count);
+        dy += cut;
+        sy += cut;
+        count -= cut;
+    }
+    if dy < 0 {
+        let cut = (-dy).min(count);
+        sy += cut;
+        dy += cut;
+        count -= cut;
+    }
+    if count <= 0 || dy >= dst_limit || sy >= src_limit {
+        return None;
+    }
+    let rows = count.min(dst_limit - dy).min(src_limit - sy) as usize;
+    if rows == 0 {
+        return None;
+    }
+    Some((dy as usize, sy as usize, rows))
+}
+
 #[pyfunction]
 fn register_wcwidth(func: Py<PyAny>) {
     let _ = WCWIDTH_FN.set(func);
@@ -659,12 +740,12 @@ impl RustCanvas {
                 let idx = row_start + (x as usize) - 1;
                 let prev = self.cells[idx];
                 let prev_gid = cell_glyph_id(prev);
-                let new_gid = {
-                    let mut gtbl = glyphs().write().unwrap();
-                    let mut combined = gtbl.glyphs[prev_gid as usize].clone();
-                    combined.push(c);
-                    gtbl.intern(&combined)
+                let mut combined = {
+                    let gtbl = glyphs().read().unwrap();
+                    gtbl.glyphs[prev_gid as usize].clone()
                 };
+                combined.push(c);
+                let new_gid = intern_glyph(&combined);
                 self.cells[idx] = pack_cell(new_gid, cell_style_id(prev), cell_is_cont(prev));
             }
             return 0;
@@ -678,13 +759,7 @@ impl RustCanvas {
         let gid = if replaced {
             GLYPH_REPLACEMENT
         } else {
-            let code = c as u32;
-            if (0x20..=0x7e).contains(&code) {
-                ascii_glyph_id(code as u8)
-            } else {
-                let mut gtbl = glyphs().write().unwrap();
-                gtbl.intern_char(c)
-            }
+            intern_glyph_char(c)
         };
         self.clear_overlapping_glyphs(row_start, xu, width);
         self.cells[row_start + xu] = pack_cell(gid, resolved_sid, false);
@@ -733,11 +808,8 @@ impl RustCanvas {
         let glyph_width = fill_glyph_width(py, character);
         let gid = if character == " " {
             GLYPH_SPACE
-        } else if character.len() == 1 && (0x20..=0x7e).contains(&character.as_bytes()[0]) {
-            ascii_glyph_id(character.as_bytes()[0])
         } else {
-            let mut gtbl = glyphs().write().unwrap();
-            gtbl.intern(character)
+            intern_glyph(character)
         };
         let packed = pack_cell(gid, style_id, false);
         let blank = pack_cell(GLYPH_SPACE, style_id, false);
@@ -872,6 +944,77 @@ impl RustCanvas {
         }
     }
 
+    #[pyo3(signature = (style_id=0))]
+    fn clear(&mut self, style_id: u32) {
+        let packed = pack_cell(GLYPH_SPACE, style_id, false);
+        self.cells.fill(packed);
+    }
+
+    fn copy_from(&mut self, other: &RustCanvas) -> PyResult<()> {
+        if self.width != other.width || self.height != other.height {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "canvas size mismatch: {}x{} != {}x{}",
+                self.width, self.height, other.width, other.height
+            )));
+        }
+        self.cells.copy_from_slice(&other.cells);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (source, dst_x, dst_y, src_x=0, src_y=0, width=None, height=None))]
+    fn blit_rect(
+        &mut self,
+        source: &RustCanvas,
+        dst_x: isize,
+        dst_y: isize,
+        src_x: isize,
+        src_y: isize,
+        width: Option<isize>,
+        height: Option<isize>,
+    ) {
+        if let Some((dy, sy, rows)) =
+            clip_vertical(self.height, source.height, dst_y, src_y, height)
+        {
+            let sw = source.width;
+            for r in 0..rows {
+                let src_start = (sy + r) * sw;
+                let src_row = &source.cells[src_start..src_start + sw];
+                self.blit_span(src_row, dst_x, dy + r, src_x, width);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (dst_x, dst_y, src_x=0, src_y=0, width=None, height=None))]
+    fn blit_rect_self(
+        &mut self,
+        dst_x: isize,
+        dst_y: isize,
+        src_x: isize,
+        src_y: isize,
+        width: Option<isize>,
+        height: Option<isize>,
+    ) {
+        if let Some((dy, sy, rows)) = clip_vertical(self.height, self.height, dst_y, src_y, height)
+        {
+            let w = self.width;
+            if dy > sy {
+                for r in (0..rows).rev() {
+                    let src_start = (sy + r) * w;
+                    let src_row = self.cells[src_start..src_start + w].to_vec();
+                    self.blit_span(&src_row, dst_x, dy + r, src_x, width);
+                }
+            } else {
+                for r in 0..rows {
+                    let src_start = (sy + r) * w;
+                    let src_row = self.cells[src_start..src_start + w].to_vec();
+                    self.blit_span(&src_row, dst_x, dy + r, src_x, width);
+                }
+            }
+        }
+    }
+
     #[pyo3(signature = (source, x, y, source_x=0, source_y=0, width=None))]
     fn blit_row(
         &mut self,
@@ -961,10 +1104,7 @@ impl RustCanvas {
         let xu = x as usize;
         let existing_sid = cell_style_id(self.cells[row_start + xu]);
         let resolved_sid = keep_background(style_id, existing_sid);
-        let gid = {
-            let mut gtbl = glyphs().write().unwrap();
-            gtbl.intern(character)
-        };
+        let gid = intern_glyph(character);
         self.clear_overlapping_glyphs(row_start, xu, width);
         self.cells[row_start + xu] = pack_cell(gid, resolved_sid, false);
         if width > 1 {
@@ -1093,6 +1233,141 @@ impl RustCanvas {
         used
     }
 
+    #[pyo3(signature = (x, y, spans, max_width=None))]
+    fn draw_spans(
+        &mut self,
+        py: Python<'_>,
+        x: isize,
+        y: isize,
+        spans: &Bound<'_, PyAny>,
+        max_width: Option<isize>,
+    ) -> PyResult<usize> {
+        let mut limit = (self.width as isize) - x;
+        if let Some(mw) = max_width {
+            if mw < limit {
+                limit = mw;
+            }
+        }
+        if limit <= 0 {
+            return Ok(0);
+        }
+        let limit_u = limit as usize;
+        let on_visible_row = y >= 0 && (y as usize) < self.height;
+        let row_base = if on_visible_row {
+            (y as usize) * self.width
+        } else {
+            0
+        };
+        let mut used: usize = 0;
+        let mut stbl_guard: Option<std::sync::RwLockReadGuard<'_, StyleTable>> = None;
+
+        for item in spans.try_iter()? {
+            if used >= limit_u {
+                break;
+            }
+            let pair = item?;
+            let tuple = pair.downcast::<pyo3::types::PyTuple>()?;
+            let text_obj = tuple.get_item(0)?;
+            let text_str = text_obj.downcast::<pyo3::types::PyString>()?;
+            let text = text_str.to_str()?;
+            if text.is_empty() {
+                continue;
+            }
+            let style_id: u32 = tuple.get_item(1)?.extract()?;
+            let cur_x = x + (used as isize);
+            let rem = limit_u - used;
+
+            if on_visible_row && cur_x >= 0 && text.is_ascii() {
+                let bytes = text.as_bytes();
+                let mut simple = true;
+                let mut count = bytes.len().min(rem);
+                for (i, &b) in bytes.iter().take(rem).enumerate() {
+                    if b == b'\r' || b == b'\n' {
+                        count = i;
+                        break;
+                    }
+                    if !(0x20..=0x7e).contains(&b) {
+                        simple = false;
+                        break;
+                    }
+                }
+                if simple {
+                    if count == 0 {
+                        continue;
+                    }
+                    let xu = cur_x as usize;
+                    let left_cut = cell_is_cont(self.cells[row_base + xu]);
+                    let after = xu + count;
+                    let right_cut =
+                        after < self.width && cell_is_cont(self.cells[row_base + after]);
+                    if left_cut || right_cut {
+                        stbl_guard = None;
+                        if left_cut {
+                            self.clear_glyph_at(row_base, xu);
+                        }
+                        if right_cut {
+                            self.clear_glyph_at(row_base, after);
+                        }
+                    }
+                    if stbl_guard.is_none() {
+                        stbl_guard = Some(styles().read().unwrap());
+                    }
+                    let row_start = row_base + xu;
+                    let base_has_bg = stbl_guard.as_ref().unwrap().entries[style_id as usize]
+                        .key
+                        .bg
+                        .is_some();
+                    if base_has_bg {
+                        let style_bits = ((style_id as u64) & STYLE_MASK) << STYLE_SHIFT;
+                        for (i, &b) in bytes[..count].iter().enumerate() {
+                            self.cells[row_start + i] = style_bits | (ascii_glyph_id(b) as u64);
+                        }
+                    } else {
+                        let mut last_existing = u32::MAX;
+                        let mut last_resolved = style_id;
+                        for (i, &b) in bytes[..count].iter().enumerate() {
+                            let existing_sid = cell_style_id(self.cells[row_start + i]);
+                            let resolved = if existing_sid == last_existing {
+                                last_resolved
+                            } else if existing_sid == 0 {
+                                last_existing = 0;
+                                last_resolved = style_id;
+                                style_id
+                            } else {
+                                let cached = stbl_guard
+                                    .as_ref()
+                                    .unwrap()
+                                    .keep_bg
+                                    .get(&(style_id, existing_sid))
+                                    .copied();
+                                let r = match cached {
+                                    Some(id) => id,
+                                    None => {
+                                        drop(stbl_guard.take());
+                                        let computed = keep_background(style_id, existing_sid);
+                                        stbl_guard = Some(styles().read().unwrap());
+                                        computed
+                                    }
+                                };
+                                last_existing = existing_sid;
+                                last_resolved = r;
+                                r
+                            };
+                            self.cells[row_start + i] =
+                                pack_cell(ascii_glyph_id(b), resolved, false);
+                        }
+                    }
+                    used += count;
+                    continue;
+                }
+            }
+
+            stbl_guard = None;
+            used += self.draw_text(py, cur_x, y, text, style_id, Some(rem as isize), 4);
+        }
+        Ok(used)
+    }
+
     fn invert_range(&mut self, x: isize, y: isize, width: isize) {
         if y < 0 || (y as usize) >= self.height || width <= 0 {
             return;
@@ -1187,10 +1462,7 @@ impl RustCanvas {
         }
         let row_start = y * self.width;
         let idx = row_start + x;
-        let new_gid = {
-            let mut gtbl = glyphs().write().unwrap();
-            gtbl.intern(glyph)
-        };
+        let new_gid = intern_glyph(glyph);
         if continuation {
             if cell_is_cont(self.cells[idx]) {
                 self.cells[idx] = pack_cell(new_gid, style_id, true);
@@ -1370,4 +1642,70 @@ fn _tui_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(register_wcwidth, m)?)?;
     m.add_function(wrap_pyfunction!(render_diff, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_and_copy_from_work() {
+        let sid = register_style(
+            Some("#ffffff".to_string()),
+            Some("#112233".to_string()),
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        let mut src = RustCanvas::new(6, 3);
+        src.clear(sid);
+        let expected = pack_cell(GLYPH_SPACE, sid, false);
+        assert!(src.cells.iter().all(|&c| c == expected));
+
+        let mut dst = RustCanvas::new(6, 3);
+        dst.copy_from(&src).unwrap();
+        assert_eq!(dst.cells, src.cells);
+
+        let mut wrong = RustCanvas::new(5, 3);
+        assert!(wrong.copy_from(&src).is_err());
+    }
+
+    #[test]
+    fn intern_glyph_read_fast_path_reuses_ids() {
+        let a = intern_glyph("中");
+        let b = intern_glyph("中");
+        let c = intern_glyph_char('中');
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert_eq!(intern_glyph(" "), GLYPH_SPACE);
+        assert_eq!(intern_glyph(""), GLYPH_EMPTY);
+        assert_eq!(intern_glyph("A"), ascii_glyph_id(b'A'));
+    }
+
+    #[test]
+    fn blit_rect_and_self_preserve_cells_and_clip() {
+        let mut src = RustCanvas::new(4, 3);
+        let g_a = ascii_glyph_id(b'a');
+        let g_b = ascii_glyph_id(b'b');
+        let g_c = ascii_glyph_id(b'c');
+        for x in 0..4 {
+            src.cells[x] = pack_cell(g_a, 0, false);
+            src.cells[4 + x] = pack_cell(g_b, 0, false);
+            src.cells[8 + x] = pack_cell(g_c, 0, false);
+        }
+        let mut dst = RustCanvas::new(6, 4);
+        dst.blit_rect(&src, 1, 1, 0, 0, Some(3), Some(2));
+        assert_eq!(dst.row_text(0, 0, 6), "      ");
+        assert_eq!(dst.row_text(1, 0, 6), " aaa  ");
+        assert_eq!(dst.row_text(2, 0, 6), " bbb  ");
+        assert_eq!(dst.row_text(3, 0, 6), "      ");
+
+        // Overlapping self-blit downward must not clobber unread source rows.
+        dst.blit_rect_self(1, 2, 1, 1, Some(3), Some(2));
+        assert_eq!(dst.row_text(1, 0, 6), " aaa  ");
+        assert_eq!(dst.row_text(2, 0, 6), " aaa  ");
+        assert_eq!(dst.row_text(3, 0, 6), " bbb  ");
+    }
 }

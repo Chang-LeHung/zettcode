@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from ..core.geometry import Constraints, Size
 from ..core.widget import Widget
-from ..render import Canvas, Style, truncate
+from ..render import Canvas, Style, blend, truncate
 from ..render.text import display_width
 
 
@@ -135,15 +135,31 @@ class CompletionPopup(Widget):
         """Return the columns reserved for the command column."""
         return max((display_width(item.display) for item in self.items), default=0)
 
+    @staticmethod
+    def _right_width(item: CompletionItem) -> int:
+        """Return the display width of the right-aligned mark and category for ``item``."""
+        mark = 1 if item.current else 0
+        cat = display_width(f"[{item.type}]") if item.type else 0
+        if mark and cat:
+            return mark + 1 + cat
+        return mark + cat
+
     def preferred_size(self) -> Size:
-        """Size the popup to its two columns, capped at ``max_height`` rows.
+        """Size the popup to its columns, capped at ``max_height`` rows.
 
         The width is only a hint: a caller that hands the popup a wider slot,
         such as a full-width row above a composer, gets the whole span painted.
         """
-        widest = max((display_width(item.description) for item in self.items), default=0)
-        category = max((display_width(f"[{item.type}]") for item in self.items if item.type), default=0)
-        natural = 1 + self.name_width + 2 + widest + category + (2 if category else 1) if self.items else 0
+        if not self.items:
+            return Size(0, 0)
+        widest_desc = max((display_width(item.description) for item in self.items), default=0)
+        widest_right = max((self._right_width(item) for item in self.items), default=0)
+        if widest_desc:
+            natural = 1 + self.name_width + 2 + widest_desc + (2 + widest_right if widest_right else 1)
+        elif widest_right:
+            natural = 1 + self.name_width + 2 + widest_right + 1
+        else:
+            natural = 1 + self.name_width + 2 + 1
         return Size(natural, self.visible_height)
 
     def measure(self, constraints: Constraints) -> Size:
@@ -163,12 +179,12 @@ class CompletionPopup(Widget):
         """Return the column where descriptions begin, balancing long names against descriptions."""
         natural = 1 + self.name_width + 2
         widest_desc = max((display_width(item.description) for item in self.items if item.description), default=0)
-        widest_cat = max((display_width(f"[{item.type}]") + 2 for item in self.items if item.type), default=0)
-        if not widest_desc and not widest_cat:
+        widest_right = max((self._right_width(item) + 2 for item in self.items if self._right_width(item)), default=0)
+        if not widest_desc:
             return width
-        if natural + widest_desc + widest_cat <= width:
+        if natural + widest_desc + widest_right <= width:
             return natural
-        usable = width - widest_cat - 3
+        usable = width - widest_right - 3
         if width >= 28 and usable >= 16 and self.name_width > 0:
             min_desc = min(widest_desc, max(10, usable // 3))
             min_name = min(self.name_width, max(10, usable // 3))
@@ -181,34 +197,65 @@ class CompletionPopup(Widget):
         return natural
 
     def render(self, canvas: Canvas) -> None:
-        """Draw the visible candidates, banding the selected row full width."""
+        """Draw the visible candidates on a raised surface, banding the selected row full width."""
         if not self.items or self.rect.empty:
             return
         theme = self.theme
         width = self.rect.width
+        self._scroll_into_view()
+        visible = max(0, min(self.rect.height, len(self.items) - self.top))
+        if visible == 0:
+            return
+        canvas.fill(self.rect.x, self.rect.y, width, visible, Style(background=theme.surface), " ")
         # Every description starts at the same column, so the command column
         # stays aligned no matter which candidate is highlighted.
         description_column = self._description_column(width)
-        self._scroll_into_view()
-        for row in range(min(self.rect.height, len(self.items) - self.top)):
+        selected_quiet = blend(theme.subtle, theme.text, 0.5)
+        for row in range(visible):
             item = self.items[self.top + row]
             selected = self.top + row == self.selected
             base = (
                 Style(foreground=theme.text, background=theme.selection, bold=True)
                 if selected
-                else Style(foreground=theme.text)
+                else Style(foreground=theme.text, background=theme.surface)
             )
             if selected:
                 # A band across the whole row, not just behind the text: that is
                 # what makes the current choice readable at a glance.
                 canvas.fill(self.rect.x, self.rect.y + row, width, 1, base, " ")
-            category = f"[{item.type}]" if item.type else ""
-            category_width = display_width(category)
-            category_column = width - category_width - 1
-            show_category = bool(category) and category_column > description_column
-            room = (category_column - 1 if show_category else width) - description_column
-            has_right = (bool(item.description) and room > 3) or show_category
-            name_limit = max(0, description_column - 2) if has_right else width
+            quiet_fg = selected_quiet if selected else theme.muted
+            right_parts: list[tuple[str, Style]] = []
+            if item.current:
+                right_parts.append(
+                    (
+                        "\u2713",
+                        Style(
+                            foreground=theme.accent_bright if selected else theme.accent,
+                            background=base.background,
+                            bold=True,
+                        ),
+                    )
+                )
+            if item.type:
+                if right_parts:
+                    right_parts.append((" ", Style(background=base.background)))
+                right_parts.append((f"[{item.type}]", Style(foreground=quiet_fg, background=base.background)))
+            right_width = sum(display_width(text) for text, _ in right_parts)
+            right_column = width - right_width - 1
+            if item.description and description_column < width:
+                show_right = bool(right_parts) and right_column > description_column
+                room = (right_column - 1 if show_right else width) - description_column
+                show_desc = room > 3
+                if not show_desc and right_parts and right_column >= 4:
+                    show_right = True
+                name_limit = (
+                    max(0, description_column - 2) if show_desc else (max(0, right_column - 1) if show_right else width)
+                )
+            else:
+                show_desc = False
+                room = 0
+                show_right = bool(right_parts) and right_column >= 4
+                name_limit = max(0, right_column - 1) if show_right else width
             canvas.draw_text(
                 self.rect.x,
                 self.rect.y + row,
@@ -216,19 +263,17 @@ class CompletionPopup(Widget):
                 base,
                 max_width=name_limit,
             )
-            if item.description and room > 3:
+            if show_desc:
                 canvas.draw_text(
                     self.rect.x + description_column,
                     self.rect.y + row,
                     truncate(item.description, room),
-                    Style(foreground=theme.muted, background=base.background),
+                    Style(foreground=quiet_fg, background=base.background),
                     max_width=room,
                 )
-            if show_category:
-                canvas.draw_text(
-                    self.rect.x + category_column,
-                    self.rect.y + row,
-                    category,
-                    Style(foreground=theme.muted, background=base.background),
-                    max_width=category_width,
-                )
+            if show_right:
+                cursor_x = self.rect.x + right_column
+                for text, style in right_parts:
+                    cursor_x += canvas.draw_text(
+                        cursor_x, self.rect.y + row, text, style, max_width=display_width(text)
+                    )

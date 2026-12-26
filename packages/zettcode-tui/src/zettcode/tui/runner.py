@@ -84,6 +84,20 @@ def _is_urgent_input(event: AnyEvent) -> bool:
     return False
 
 
+class _WakeupEvent(asyncio.Event):
+    """An ``asyncio.Event`` that wakes a pending runner future directly without spawning a Task."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._waiter: asyncio.Future[None] | None = None
+
+    def set(self) -> None:
+        super().set()
+        waiter = self._waiter
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
+
 class TerminalRunner:
     """Drive one TuiApp from a real terminal, owning every resource it needs."""
 
@@ -101,7 +115,7 @@ class TerminalRunner:
             color_depth=self.terminal.capabilities.color_depth,
         )
         self.queue: asyncio.Queue[InputEvent] = asyncio.Queue()
-        self.wakeup = asyncio.Event()
+        self.wakeup: _WakeupEvent = _WakeupEvent()
         self.reader: AsyncInput | None = None
         self._input: asyncio.Task[InputEvent] | None = None
         self._title = ""
@@ -280,20 +294,35 @@ class TerminalRunner:
     async def wait_for_work(self) -> None:
         """Sleep until input arrives, a repaint is requested, or a frame is due."""
         delay = self.app.scheduler.delay(now=self.app.clock())
-        waker = asyncio.ensure_future(self.wakeup.wait())
         self.wakeup.clear()
+        if self._input is not None and self._input.done():
+            return
+        if delay is not None and delay <= 0:
+            await asyncio.sleep(0)
+            return
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        self.wakeup._waiter = waiter
+
+        def _wake(_fut: object = None) -> None:
+            if not waiter.done():
+                waiter.set_result(None)
+
+        if self._input is not None:
+            self._input.add_done_callback(_wake)
+        timer = loop.call_later(delay, _wake) if delay is not None else None
         self._in_cooldown = self.app.scheduler.pending and delay is not None and delay > 0
         try:
-            pending = {waker} if self._input is None else {self._input, waker}
-            await asyncio.wait(
-                pending,
-                timeout=delay,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            await waiter
         finally:
             self._in_cooldown = False
-            waker.cancel()
-            await asyncio.gather(waker, return_exceptions=True)
+            if self.wakeup._waiter is waiter:
+                self.wakeup._waiter = None
+            self.wakeup.clear()
+            if self._input is not None:
+                self._input.remove_done_callback(_wake)
+            if timer is not None:
+                timer.cancel()
 
     async def _shutdown(self) -> None:
         """Cancel the reader task and release the terminal and the widget tree."""

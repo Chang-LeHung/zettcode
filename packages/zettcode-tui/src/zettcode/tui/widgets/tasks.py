@@ -39,8 +39,8 @@ class TaskPanel(Widget):
     frame drops it and keeps the rows.
     """
 
-    #: Frame glyphs; the title rides in the top edge to save a row.
-    TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT = "\u250c", "\u2510", "\u2514", "\u2518"
+    #: Rounded frame glyphs; the title rides in the top edge to save a row.
+    TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT = "\u256d", "\u256e", "\u2570", "\u256f"
     HORIZONTAL, VERTICAL = RULE, "\u2502"
     #: Cells of frame around the rows, and the blank row above the frame.
     FRAME_COLUMNS = 4
