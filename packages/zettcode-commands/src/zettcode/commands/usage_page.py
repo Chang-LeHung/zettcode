@@ -1967,7 +1967,7 @@ class UsagePage(Widget):
             self._draw(canvas, x, head_y + row, line, room)
         footer_y = rect.bottom - 1
         bottom_rule_y = footer_y - 1
-        for _ in range(3):
+        while True:
             top, body_rows, detail_lines, has_bottom_rule, detail_top = self._body_viewport(head, room)
             self._body_rows = body_rows
             clamped = min(self.offset, max(0, len(body) - self._body_rows))
