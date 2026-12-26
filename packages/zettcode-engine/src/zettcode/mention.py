@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -72,6 +72,15 @@ class MentionProvider(Provider[Mention], ABC):
         the name of another session — is replaced, so the model is not left holding a word it must guess at.
         """
         return None
+
+    def warm(self, *, on_ready: Callable[[], None] | None = None) -> None:
+        """Pre-warm any cached listings off the UI thread; default is a no-op.
+
+        Args:
+            on_ready: Optional callback invoked on the event loop once a background
+                refresh finishes so an open completion menu can update its candidates.
+        """
+        del on_ready
 
 
 class MentionRegistry(Registry[Mention]):

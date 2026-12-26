@@ -23,6 +23,7 @@ import builtins
 import keyword
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from .style import Span, Style
@@ -65,7 +66,13 @@ class CodeTheme:
 
     def style_for(self, kind: str) -> Style:
         """Return the style for one token class."""
-        return Style(foreground=getattr(self, kind, self.text), italic=kind == "comment")
+        return _cached_theme_style(self, kind)
+
+
+@lru_cache(maxsize=256)
+def _cached_theme_style(theme: CodeTheme, kind: str) -> Style:
+    """Return a cached :class:`Style` for ``(theme, kind)``."""
+    return Style(foreground=getattr(theme, kind, theme.text), italic=kind == "comment")
 
 
 DEFAULT_CODE_THEME = CodeTheme()
@@ -576,6 +583,14 @@ def _attribute_line(text: str) -> bool:
     return position > 0
 
 
+@lru_cache(maxsize=8192)
+def _highlight_cached(line: str, canonical: str, theme: CodeTheme) -> tuple[Span, ...]:
+    """Highlight one code line into an immutable cached tuple of styled spans."""
+    if canonical in _MARKUP_LANGUAGES:
+        return tuple(_highlight_markup(line, canonical, theme))
+    return tuple(_highlight_code(line, canonical, theme))
+
+
 def highlight(line: str, language: str = GENERIC, theme: CodeTheme = DEFAULT_CODE_THEME) -> list[Span]:
     """Return styled spans for one line of code.
 
@@ -585,10 +600,7 @@ def highlight(line: str, language: str = GENERIC, theme: CodeTheme = DEFAULT_COD
             ``"generic"``; an unknown label falls back to the generic scanner.
         theme: Palette the token colours are read from.
     """
-    canonical = language_for(language)
-    if canonical in _MARKUP_LANGUAGES:
-        return _highlight_markup(line, canonical, theme)
-    return _highlight_code(line, canonical, theme)
+    return list(_highlight_cached(line, language_for(language), theme))
 
 
 def _highlight_markup(line: str, language: str, theme: CodeTheme) -> list[Span]:

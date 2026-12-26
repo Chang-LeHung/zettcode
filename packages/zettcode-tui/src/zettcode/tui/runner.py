@@ -59,7 +59,7 @@ import pyperclip
 
 from .clipboard import copy_route, osc52
 from .core.app import TuiApp
-from .core.events import ResizeEvent
+from .core.events import AnyEvent, KeyEvent, MouseAction, MouseEvent, PasteEvent, ResizeEvent, TextEvent
 from .core.theme import scheme_named, theme_named
 from .input import AsyncInput, EventType, InputEvent, translate
 from .render import DifferentialRenderer
@@ -68,6 +68,20 @@ from .terminal import Terminal, parse_background, title_sequence
 #: Most queued events applied before the next frame is drawn. Large enough that a burst of wheel notches
 #: or a held key is one frame, small enough that a flood of input still gets painted.
 MAX_BATCH = 256
+
+
+def _is_urgent_input(event: AnyEvent) -> bool:
+    """Return whether ``event`` is a direct user action that should bypass adaptive EMA cooldown.
+
+    Keyboard input, paste, terminal resizes, clicks, wheel scrolls, and active pointer drags
+    ask for immediate feedback; passive hover motion (``button == 3``) and window focus changes
+    stay on the normal adaptive budget so continuous hover traffic cannot disable CPU throttling.
+    """
+    if isinstance(event, (KeyEvent, TextEvent, PasteEvent, ResizeEvent)):
+        return True
+    if isinstance(event, MouseEvent):
+        return event.action is not MouseAction.MOVE or event.button != 3
+    return False
 
 
 class TerminalRunner:
@@ -245,16 +259,21 @@ class TerminalRunner:
             width, height = self.terminal.size
             self.renderer.reset()
             self.app.dispatch(ResizeEvent(width=width, height=height))
+            if self.app.scheduler.pending:
+                self.app.scheduler.request_repaint(urgent=True)
             return
         if event is not None:
-            self.app.dispatch(event)
+            consumed = self.app.dispatch(event)
+            if consumed and _is_urgent_input(event) and self.app.scheduler.pending:
+                self.app.scheduler.request_repaint(urgent=True)
 
     def _on_scheduler_request(self) -> None:
         """Wake the loop, suppressing redundant repaint wakeups during an active cooldown.
 
-        ``app.exit()`` clears ``app.running`` and always wakes the loop immediately.
+        ``app.exit()`` clears ``app.running`` and urgent user-input repaints always wake
+        the loop immediately.
         """
-        if self._in_cooldown and self.app.running:
+        if self._in_cooldown and self.app.running and not self.app.scheduler.urgent:
             return
         self.wakeup.set()
 

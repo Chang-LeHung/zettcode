@@ -81,13 +81,13 @@ def test_streaming_an_answer_never_re_renders_completed_entries(monkeypatch):
 
 def test_streaming_markdown_only_reparses_the_open_block(monkeypatch):
     parsed: list[str] = []
-    real = markdown_module.render_markdown
+    real = markdown_module._parse_markdown_blocks
 
-    def spy(text, width, theme=DARK):
+    def spy(text, theme=DARK):
         parsed.append(text)
-        return real(text, width, theme)
+        return real(text, theme)
 
-    monkeypatch.setattr(markdown_module, "render_markdown", spy)
+    monkeypatch.setattr(markdown_module, "_parse_markdown_blocks", spy)
     document = markdown_module.Markdown()
     document.append("first block\n\n")
     for index in range(20):
@@ -618,3 +618,175 @@ def test_sidebar_row_model_refreshes_as_the_clock_moves(tmp_path: Path, monkeypa
     assert [row.path for row in model.workspaces] == wb.ordered_workspaces(now=clock[0]) == [newer, older]
     assert model.scores[older] == 0.0
     assert [row.workspace for row in sidebar.build_rows() if row.kind == "workspace"] == [newer, older]
+
+
+def test_compact_mode_streaming_only_rebuilds_the_trailing_slot(monkeypatch):
+    from zettcode.plugin_api.presenters import ToolDisplayMode
+
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+    for index in range(15):
+        transcript.begin_turn(f"prompt {index}")
+        transcript.start_tool(f"c{index}a", "read", {"path": f"a_{index}.py"})
+        transcript.complete_tool(f"c{index}a", "content a")
+        transcript.start_tool(f"c{index}b", "read", {"path": f"b_{index}.py"})
+        transcript.complete_tool(f"c{index}b", "content b")
+        transcript.append_answer(f"answer {index}")
+    transcript.begin_turn("live prompt")
+    source = TranscriptSource(transcript, theme=DARK)
+    source.count(80)
+
+    calls = spy_on_entries(monkeypatch)
+    for index in range(25):
+        transcript.append_answer(f"tok{index} ")
+        source.count(80)
+
+    # Streaming answer tokens in compact mode must not re-render earlier entries.
+    assert calls == []
+    fresh = TranscriptSource(transcript, theme=DARK)
+    assert _all_lines(source, 80) == _all_lines(fresh, 80)
+
+
+def test_toggling_top_entry_in_detailed_mode_only_rerenders_that_entry(monkeypatch):
+    transcript = Transcript(clock=lambda: 0.0)
+    for index in range(30):
+        transcript.begin_turn(f"prompt {index}")
+        transcript.start_tool(f"c{index}", "read", {"path": f"file_{index}.py"})
+        transcript.complete_tool(f"c{index}", "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7")
+        transcript.append_answer(f"reply {index}")
+    source = TranscriptSource(transcript, theme=DARK)
+    source.count(80)
+
+    first_tool = next(entry for entry in transcript.entries if entry.kind == "tool")
+    calls = spy_on_entries(monkeypatch)
+    assert transcript.toggle(first_tool.id) is True
+    source.count(80)
+
+    assert set(calls) == {first_tool.id}
+    fresh = TranscriptSource(transcript, theme=DARK)
+    assert _all_lines(source, 80) == _all_lines(fresh, 80)
+
+
+def test_switching_transcripts_reuses_cached_transcript_source(monkeypatch):
+    from zettcode.app.ui.widgets.transcript import TranscriptView
+
+    first = _transcript_fixture()
+    second = _transcript_fixture()
+    view = TranscriptView(first, theme=DARK)
+    view.layout(view.rect.with_size(80, 20) if hasattr(view.rect, "with_size") else view.rect)
+    first_source = view.transcript_source
+    first_source.count(80)
+
+    view.set_transcript(second)
+    second_source = view.transcript_source
+    second_source.count(80)
+    assert second_source is not first_source
+
+    calls = spy_on_entries(monkeypatch)
+    view.set_transcript(first)
+    assert view.transcript_source is first_source
+    view.transcript_source.count(80)
+    assert calls == []
+
+
+def test_edit_diff_word_pairing_is_cached_across_width_changes(monkeypatch):
+    from zettcode.plugin_api.entries import EditEntry, EntryStatus
+    from zettcode.presenters import presenters as presenters_module
+
+    pair_calls = 0
+    real_paired = presenters_module.paired_rows
+
+    def spy_paired(rows):
+        nonlocal pair_calls
+        pair_calls += 1
+        return real_paired(rows)
+
+    monkeypatch.setattr(presenters_module, "paired_rows", spy_paired)
+    entry = EditEntry(
+        id=1,
+        tool="edit",
+        call_id="c1",
+        title="Edit app.py",
+        status=EntryStatus.COMPLETED,
+        started_at=0.0,
+        duration=0.1,
+        added=2,
+        removed=2,
+        diff=(("-", "alpha beta gamma"), ("+", "alpha delta gamma"), ("-", "one two"), ("+", "one three")),
+    )
+    DEFAULT_PRESENTERS.block(entry, 80, DARK, 0)
+    assert pair_calls == 1
+    DEFAULT_PRESENTERS.block(entry, 64, DARK, 0)
+    DEFAULT_PRESENTERS.block(entry, 96, DARK, 0)
+    assert pair_calls == 1, "word-level diff pairing is reused across width changes"
+
+
+def test_expand_group_interleaved_with_streaming_is_never_dropped():
+    from zettcode.plugin_api.presenters import ToolDisplayMode
+
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+    transcript.begin_turn("first")
+    transcript.start_tool("c1", "read", {"path": "a.py"})
+    transcript.complete_tool("c1", "alpha")
+    transcript.start_tool("c2", "read", {"path": "b.py"})
+    transcript.complete_tool("c2", "beta")
+    group_id = next(entry.id for entry in transcript.entries if entry.kind == "tool")
+    transcript.append_answer("done")
+    transcript.settle_wait("Processed for 1s")
+    transcript.begin_turn("second")
+    transcript.append_answer("streaming ")
+
+    source = TranscriptSource(transcript, theme=DARK)
+    source.count(80)
+
+    # Interleave a streaming token and an earlier group expansion before the next sync.
+    transcript.append_answer("more ")
+    assert transcript.expand_group(group_id) is True
+    fresh = TranscriptSource(transcript, theme=DARK)
+    assert _all_lines(source, 80) == _all_lines(fresh, 80)
+
+    # Subsequent streaming deltas preserve the expanded group.
+    transcript.append_answer("tokens")
+    assert _all_lines(source, 80) == _all_lines(TranscriptSource(transcript, theme=DARK), 80)
+
+
+def test_dropped_transcript_is_garbage_collected_after_switching_away():
+    import gc
+    import weakref
+
+    from zettcode.app.ui.widgets.transcript import TranscriptView
+
+    first = _transcript_fixture()
+    second = _transcript_fixture()
+    ref = weakref.ref(first)
+    view = TranscriptView(first, theme=DARK)
+    view.transcript_source.count(80)
+
+    view.set_transcript(second)
+    view.transcript_source.count(80)
+    del first
+    gc.collect()
+
+    assert ref() is None, "switching away must not leak the previous transcript via cached sources"
+
+
+def test_resolve_budget_clamps_anchor_offset_when_anchor_block_shrinks():
+    transcript = Transcript(clock=lambda: 0.0)
+    for index in range(40):
+        transcript.notice(f"row {index}: " + "word " * 25)
+    source = TranscriptSource(transcript, theme=DARK)
+    source.count(30)
+    source.lazy = True
+    source.count(120)
+    assert source.has_unresolved
+
+    # Position at the last estimated line of a middle entry that will shrink drastically at width 120.
+    anchor_pos = 20
+    anchor_entry = transcript.entries[anchor_pos]
+    anchor_line = source._starts[anchor_pos] + source._heights[anchor_pos] - 1
+    assert source.entry_at(anchor_line, 120) is anchor_entry
+
+    _more, delta = source.resolve_budget(120, budget_seconds=5.0, anchor_line=anchor_line, follow_tail=False)
+    adjusted = max(0, anchor_line + delta)
+    assert source.entry_at(adjusted, 120) is anchor_entry

@@ -59,7 +59,7 @@ class FoldMixin(EntryLog):
         for index, entry in enumerate(self.entries):
             if isinstance(entry, ThinkingEntry) and entry.expanded and entry.id != entry_id:
                 entry.expanded = False
-                self._touch(index)
+                self._touch(index, in_place=True)
                 changed = True
         if changed:
             self.version += 1
@@ -72,6 +72,8 @@ class FoldMixin(EntryLog):
         if group_id in self.expanded_groups:
             return False
         self.expanded_groups.add(group_id)
+        index = next((idx for idx, entry in enumerate(self.entries) if entry.id == group_id), 0)
+        self._touch(index)
         self.version += 1
         return True
 

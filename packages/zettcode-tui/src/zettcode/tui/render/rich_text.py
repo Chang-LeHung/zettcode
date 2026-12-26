@@ -61,6 +61,13 @@ def layout_rich_lines(
         return tuple(TextLine(truncate_spans(line.spans, width)) for line in lines)
     laid_out: list[TextLine] = []
     for line in lines:
+        if align == "left" and line.width <= width:
+            if not line.spans:
+                laid_out.append(TextLine())
+                continue
+            if all(span.text for span in line.spans):
+                laid_out.append(line if line.metadata is None else TextLine(line.spans))
+                continue
         indent = line.metadata if isinstance(line.metadata, int) and line.metadata > 0 else 0
         if wrap:
             rows = wrap_spans(line.spans, width)
