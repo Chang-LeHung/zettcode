@@ -77,6 +77,7 @@ __all__ = [
     "checks_from",
     "context_report_from",
     "ledger_from",
+    "session_usage_for",
     "stats_from",
     "translate",
     "usage_from",
@@ -435,6 +436,66 @@ def workspace_usage_for(usage: GlobalUsage, workspace: str) -> WorkspaceUsage | 
         days=entry.days,
         total=entry.tokens,
     )
+
+
+def session_usage_for(
+    usage: WorkspaceUsage,
+    session_id: str | None,
+    *,
+    fallback_usage: Usage | None = None,
+    model_name: str = "",
+    title: str = "",
+    today: date | None = None,
+) -> WorkspaceUsage:
+    """Build a single-session :class:`WorkspaceUsage` for ``session_id`` from a workspace ledger.
+
+    When the active session has not persisted any replies yet but ``fallback_usage`` carries live
+    in-memory counters, synthesizes a single-session view so ``/usage session`` stays responsive.
+    """
+    if session_id:
+        row = next((item for item in usage.sessions if item.id == session_id), None)
+        if row is not None:
+            models = _models_from_days(row.days)
+            if not models and row.models:
+                models = (ModelTotals(row.models[0], row.tokens),)
+            return WorkspaceUsage(
+                sessions=(row,),
+                models=models,
+                days=row.days,
+                total=row.tokens,
+            )
+    if fallback_usage is not None and fallback_usage.requests > 0:
+        from datetime import datetime, timezone
+
+        now_dt = datetime.now(timezone.utc)
+        day = today or date.today()
+        duration_ns = round(max(0.0, fallback_usage.seconds) * 1_000_000_000)
+        totals = Totals(
+            input_tokens=fallback_usage.input_tokens,
+            output_tokens=fallback_usage.output_tokens,
+            cache_read_tokens=fallback_usage.cache_read_tokens,
+            cache_write_tokens=fallback_usage.cache_write_tokens,
+            reasoning_tokens=fallback_usage.reasoning_tokens,
+            requests=fallback_usage.requests,
+            duration_ns=duration_ns,
+            timed_output_tokens=fallback_usage.output_tokens if duration_ns > 0 else 0,
+            timed_duration_ns=duration_ns,
+        )
+        name = model_name or "current"
+        model_totals = (ModelTotals(name, totals),)
+        day_totals = (DayTotals(day=day, tokens=totals, models=model_totals),)
+        session_row = SessionTotals(
+            id=session_id or "current",
+            title=title or None,
+            started=now_dt,
+            updated=now_dt,
+            tokens=totals,
+            models=(name,),
+            entries=fallback_usage.requests,
+            days=day_totals,
+        )
+        return WorkspaceUsage(sessions=(session_row,), models=model_totals, days=day_totals, total=totals)
+    return WorkspaceUsage(sessions=(), models=(), days=(), total=Totals())
 
 
 def _session_day_totals(usage: SessionUsage) -> tuple[DayTotals, ...]:
