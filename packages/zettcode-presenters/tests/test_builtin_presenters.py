@@ -607,3 +607,50 @@ def test_output_lines_keeps_the_preview_and_expanded_row_limits():
     entry.expanded = True
     expanded = ToolPresenter.output_lines(entry, 80, DARK, muted, language=None)
     assert len(expanded) == TOOL_EXPANDED_ROWS + 1
+
+
+def test_shell_command_wrap_keeps_argument_colour_across_wrapped_rows():
+    from zettcode.plugin_api.entries import EntryStatus, ShellEntry
+    from zettcode.presenters.presenters import ShellPresenter
+    from zettcode.tui import Style
+
+    command = (
+        'grep -rn "ImportPipeline" '
+        "packages/zettcode-engine/src/zettcode/engine/core.py "
+        "packages/zettcode-engine/src/zettcode/engine/pipeline.py | head -20"
+    )
+    entry = ShellEntry(
+        id=9,
+        call_id="c9",
+        tool="bash",
+        title="Check call sites",
+        description="Check call sites",
+        command=command,
+        text="1: match",
+        status=EntryStatus.COMPLETED,
+    )
+    muted = Style(foreground=DARK.muted)
+    lines = ShellPresenter().body_lines(entry, 96, DARK, muted)
+    # The command wraps onto row 2 right inside the second file path; that continuation must stay
+    # argument text colour rather than flipping to command/function colour at column 0.
+    assert len(lines) >= 2
+    row2_spans = [span for span in lines[1].spans[2:] if span.text.strip()]
+    first_wrapped = row2_spans[0]
+    assert first_wrapped.style.foreground == DARK.code.text
+    assert first_wrapped.style.foreground != DARK.code.function
+    # The command after the pipe on row 2 must still be highlighted as a shell command.
+    head_span = next(span for span in row2_spans if "head" in span.text)
+    assert head_span.style.foreground == DARK.code.function
+
+
+def test_detail_lines_wrap_keeps_string_colour_across_wrapped_rows():
+    from zettcode.presenters.presenters import ToolPresenter
+    from zettcode.tui import Style
+
+    code = 'message = "' + ("alpha_beta_" * 8) + '"'
+    muted = Style(foreground=DARK.muted)
+    lines = ToolPresenter.detail_lines(code, 50, DARK, muted, limit=10, language="python")
+    assert len(lines) >= 2
+    continuation_spans = [span for span in lines[1].spans[1:] if span.text.strip()]
+    assert continuation_spans
+    assert all(span.style.foreground == DARK.code.string for span in continuation_spans)

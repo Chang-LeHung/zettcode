@@ -73,7 +73,6 @@ from zettcode.tui.render import (
     SweepSpan,
     blend,
     display_width,
-    highlight,
     layout_rich_lines,
     sweep_spans,
     truncate,
@@ -87,6 +86,7 @@ from .text import (
     STOP_HINT,
     TOOL_EXPANDED_ROWS,
     TOOL_PREVIEW_ROWS,
+    bounded_highlighted_rows,
     bounded_rows,
     duration_text,
     elapsed_text,
@@ -703,16 +703,20 @@ class ToolPresenter(Presenter[T]):
         tone: str | None = None,
     ) -> list[TextLine]:
         """Draw a bounded group of detail rows below the heading, in ``tone`` when the caller has one."""
-        rows, omitted = bounded_rows(output, max(1, width - CONTENT_INDENT * 2), limit)
-        detail = Style(foreground=tone or theme.subtle)
+        inner = max(1, width - CONTENT_INDENT * 2)
         gutter = Style(foreground=theme.muted)
         lines: list[TextLine] = []
-        for index, row in enumerate(rows):
-            lead = _hook(index, len(rows), bool(omitted))
-            if language is None:
+        if language is None:
+            rows, omitted = bounded_rows(output, inner, limit)
+            detail = Style(foreground=tone or theme.subtle)
+            for index, row in enumerate(rows):
+                lead = _hook(index, len(rows), bool(omitted))
                 lines.append(TextLine((Span(lead, gutter), Span(row, detail))))
-            else:
-                lines.append(TextLine((Span(lead, gutter), *highlight(row, language, theme.code))))
+        else:
+            styled_rows, omitted = bounded_highlighted_rows(output, inner, limit, language, theme.code)
+            for index, spans in enumerate(styled_rows):
+                lead = _hook(index, len(styled_rows), bool(omitted))
+                lines.append(TextLine((Span(lead, gutter), *spans)))
         if omitted:
             lines.append(TextLine((Span(f"{' ' * CONTENT_INDENT}\u2514 {ELLIPSIS} {omitted} more rows", muted),)))
         return lines
@@ -956,10 +960,12 @@ class ShellPresenter(NamedToolPresenter[ToolEntry]):
             return super().body_lines(entry, width, theme, muted)
         inner = max(1, width - CONTENT_INDENT * 2)
         cmd_limit = TOOL_EXPANDED_ROWS if entry.expanded else 2
-        cmd_rows, cmd_omitted = bounded_rows(entry.command, max(1, inner - 2), cmd_limit)
+        cmd_rows, cmd_omitted = bounded_highlighted_rows(
+            entry.command, max(1, inner - 2), cmd_limit, "bash", theme.code
+        )
         has_output = entry.running or bool(entry.text)
         lines: list[TextLine] = []
-        for index, row in enumerate(cmd_rows):
+        for index, spans in enumerate(cmd_rows):
             lead = _hook(index, len(cmd_rows), bool(cmd_omitted) or has_output)
             prefix = "$ " if index == 0 else "  "
             lines.append(
@@ -967,7 +973,7 @@ class ShellPresenter(NamedToolPresenter[ToolEntry]):
                     (
                         Span(lead, muted),
                         Span(prefix, muted),
-                        *highlight(row, "bash", theme.code),
+                        *spans,
                     )
                 )
             )
