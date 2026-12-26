@@ -127,7 +127,7 @@ class _Layout:
     footer: int | None = None
 
 
-def _layout_for(height: int) -> _Layout:
+def _layout_for(height: int, *, detail_rows: int = 1) -> _Layout:
     """Return the rows a page ``height`` tall can give each part, without two parts sharing a row."""
     if height <= 0:
         return _Layout(0, 0)
@@ -136,7 +136,8 @@ def _layout_for(height: int) -> _Layout:
         list_top = LIST_TOP
         heading = 2 + BOX_ROWS
         footer = height - 1
-        description = height - 2 if height - 2 > list_top else None
+        extra = 1 if detail_rows >= 2 and height >= 16 else 0
+        description = height - 2 - extra if height - 2 - extra > list_top else None
         bottom_rule = description - 1 if description is not None and description - 1 > list_top else None
         end = bottom_rule if bottom_rule is not None else description if description is not None else footer
         return _Layout(
@@ -454,9 +455,9 @@ class PluginsPage(Widget):
                 self._move(self._where() - 1)
             case "down" | "tab":
                 self._move(self._where() + 1)
-            case "pageup":
+            case "pageup" | "page_up":
                 self._move(self._where() - max(1, self._view() - 1))
-            case "pagedown":
+            case "pagedown" | "page_down":
                 self._move(self._where() + max(1, self._view() - 1))
             case "home":
                 self._move(0)
@@ -513,9 +514,27 @@ class PluginsPage(Widget):
             self.mark = at
         return True
 
+    def _detail_lines(self, room: int) -> tuple[str, list[str]]:
+        """Return ``(head, wrapped_lines)`` for the marked plugin's bottom detail area."""
+        if not self.rows or not self._lines:
+            return "", []
+        row = self.rows[self.mark]
+        head = f"{row.name}:"
+        detail = self.note or self._description(row)
+        if not self.note and row.description and self._wide():
+            about_room = self.rect.right - 2 - EDGE - self._description_column()
+            if display_width(row.description) > about_room:
+                detail = f"{detail} \u2014 {row.description}"
+        return head, wrap_words(f"{head} {detail}", max(1, room))
+
     def _layout(self) -> _Layout:
         """Return where the parts of the page sit for the height it was given."""
-        return _layout_for(self.rect.height)
+        detail_rows = 1
+        if self.rect.height >= 16 and self.rect.width >= 20 and self.rows and self._lines:
+            _, wrapped = self._detail_lines(max(1, self.rect.width - 4))
+            if len(wrapped) > 1:
+                detail_rows = 2
+        return _layout_for(self.rect.height, detail_rows=detail_rows)
 
     def _in_search_box(self, event: MouseEvent, layout: _Layout) -> bool:
         """Return whether a pointer event falls on the search box drawn at ``layout.search``."""
@@ -635,49 +654,44 @@ class PluginsPage(Widget):
                 said = truncate(f"No plugin matches \u201c{self._query.strip()}\u201d", room)
                 canvas.draw_text(x, list_y, said, muted, max_width=room)
         if layout.description is not None and self.rows and self._lines:
-            row = self.rows[self.mark]
-            head = f"{row.name}:"
-            detail = self.note or self._description(row)
-            if not self.note and row.description and self._wide():
-                about_room = self.rect.right - 2 - EDGE - self._description_column()
-                if display_width(row.description) > about_room:
-                    detail = f"{detail} \u2014 {row.description}"
-            said = f"{head} {detail}"
+            head, wrapped_detail = self._detail_lines(room)
             line_style = Style(
                 foreground=theme.warning if self.note else theme.subtle,
                 background=surface,
             )
             description_y = self.rect.y + layout.description
-            wrapped_detail = wrap_words(said, max(1, room))
-            if (
-                len(wrapped_detail) > 1
-                and layout.bottom_rule is not None
-                and self.rect.height >= 16
-                and layout.view >= len(self._lines) + 1
-            ):
-                # When extra vertical room sits unused below the list, use two detail rows so nothing truncates.
-                draw_rule(canvas, theme, x, self.rect.y + layout.bottom_rule - 1, room, background=surface)
-                first_line = wrapped_detail[0]
-                second_line = wrapped_detail[1]
-                canvas.draw_text(x, description_y - 1, first_line, line_style, max_width=room)
-                canvas.draw_text(x, description_y - 1, head, bold, max_width=min(room, display_width(head)))
-                canvas.draw_text(x, description_y, truncate(second_line, room), line_style, max_width=room)
-                layout = _Layout(
-                    layout.list_top,
-                    layout.view,
-                    layout.title,
-                    layout.search,
-                    layout.heading,
-                    layout.rule,
-                    layout.description,
-                    None,
-                    layout.footer,
+            detail_rows = (layout.footer - layout.description) if layout.footer is not None else 1
+            if detail_rows >= 2 and len(wrapped_detail) > 1:
+                second_line = (
+                    truncate(" ".join(wrapped_detail[1:]), room) if len(wrapped_detail) > 2 else wrapped_detail[1]
                 )
-            else:
-                canvas.draw_text(x, description_y, truncate(said, room), line_style, max_width=room)
+                canvas.draw_text(x, description_y, wrapped_detail[0], line_style, max_width=room)
+                canvas.draw_text(x, description_y, head, bold, max_width=min(room, display_width(head)))
+                canvas.draw_text(x, description_y + 1, second_line, line_style, max_width=room)
+            elif wrapped_detail:
+                canvas.draw_text(
+                    x,
+                    description_y,
+                    truncate(" ".join(wrapped_detail), room),
+                    line_style,
+                    max_width=room,
+                )
                 canvas.draw_text(x, description_y, head, bold, max_width=min(room, display_width(head)))
         if layout.bottom_rule is not None:
-            draw_rule(canvas, theme, x, self.rect.y + layout.bottom_rule, room, background=surface)
+            rule_y = self.rect.y + layout.bottom_rule
+            draw_rule(canvas, theme, x, rule_y, room, background=surface)
+            if len(self._lines) > layout.view > 0:
+                shown_end = min(len(self._lines), self.top + layout.view)
+                pos_tag = f" {self.top + 1}-{shown_end}/{len(self._lines)} "
+                tag_w = display_width(pos_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        x + room - tag_w,
+                        rule_y,
+                        pos_tag,
+                        Style(foreground=theme.muted, background=surface),
+                        max_width=tag_w,
+                    )
         if layout.footer is not None:
             draw_key_footer(
                 canvas,

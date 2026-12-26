@@ -457,10 +457,31 @@ class SessionsPage(ListPage):
             if len(title_lines) + len(metric_lines) <= max_lines:
                 return [*title_lines, *metric_lines]
             kept_metrics = metric_lines[: max(1, max_lines - 1)]
-            kept_title = title_lines[: max(1, max_lines - len(kept_metrics))]
+            if len(metric_lines) > len(kept_metrics):
+                kept_metrics[-1] = truncate(" ".join(metric_lines[len(kept_metrics) - 1 :]), room, ellipsis=ELLIPSIS)
+            title_cap = max(1, max_lines - len(kept_metrics))
+            kept_title = title_lines[:title_cap]
+            if len(title_lines) > title_cap:
+                kept_title[-1] = truncate(" ".join(title_lines[title_cap - 1 :]), room, ellipsis=ELLIPSIS)
             return [*kept_title, *kept_metrics][:max_lines]
         text = f" {SEPARATOR} ".join([*parts, *metrics])
-        return wrap_words(text, room)[:max_lines]
+        wrapped = wrap_words(text, room)
+        if len(wrapped) > max_lines:
+            return [*wrapped[: max_lines - 1], truncate(" ".join(wrapped[max_lines - 1 :]), room, ellipsis=ELLIPSIS)]
+        return wrapped
+
+    def _list_geometry(self, rect: Rect) -> tuple[int, list[str], bool]:
+        """Return ``(list_rows, detail_lines, has_bottom_rule)`` consistently for both layout and render."""
+        room = max(0, rect.width - 4)
+        bottom = rect.bottom - 1
+        rule_y = rect.y + HEADER_ROWS - 1
+        has_bottom_rule = rect.height >= HEADER_ROWS + 4 and bottom - 1 > rule_y
+        detail_lines = self._detail_lines(room)
+        list_avail = (bottom - (1 if has_bottom_rule else 0)) - (rule_y + 1)
+        if detail_lines and list_avail <= len(detail_lines) + 1:
+            detail_lines = []
+        list_rows = max(0, list_avail - len(detail_lines))
+        return list_rows, detail_lines, has_bottom_rule
 
     @staticmethod
     def _room(width: int, columns: Sequence[_Column]) -> int:
@@ -482,9 +503,8 @@ class SessionsPage(ListPage):
             self.list.set_items(items)
             self.list.select(selected, notify=False)
         Widget.layout(self, rect)
-        bottom_chrome = 2 if rect.height >= HEADER_ROWS + 4 else 1
-        rows = max(0, rect.height - HEADER_ROWS - bottom_chrome)
-        self.list.layout(Rect(rect.x + 2, rect.y + HEADER_ROWS, max(0, rect.width - 4), rows))
+        list_rows, _, _ = self._list_geometry(rect)
+        self.list.layout(Rect(rect.x + 2, rect.y + HEADER_ROWS, max(0, rect.width - 4), list_rows))
 
     def render(self, canvas: Canvas) -> None:
         """Fill the page, then draw what fits of the title, count, box, heading, rule, rows, and keys."""
@@ -533,12 +553,7 @@ class SessionsPage(ListPage):
         rule_y = heading_y + 1
         if rule_y < bottom:
             draw_rule(canvas, theme, x, rule_y, room, background=surface)
-        has_bottom_rule = self.rect.height >= HEADER_ROWS + 4 and bottom - 1 > rule_y
-        detail_lines = self._detail_lines(room)
-        list_avail = (bottom - (1 if has_bottom_rule else 0)) - (rule_y + 1)
-        if detail_lines and list_avail <= len(detail_lines) + 1:
-            detail_lines = []
-        list_rows = max(0, list_avail - len(detail_lines))
+        list_rows, detail_lines, has_bottom_rule = self._list_geometry(self.rect)
         self.list.layout(Rect(x, rule_y + 1, room, list_rows))
         if self.list.items:
             self.list.render_rows(canvas, self.list.items, column=render_col)
@@ -551,6 +566,18 @@ class SessionsPage(ListPage):
                 canvas.draw_text(x, detail_y + idx, truncate(line, room), detail_style, max_width=room)
         if has_bottom_rule:
             draw_rule(canvas, theme, x, bottom - 1, room, background=surface)
+            if len(self.list.items) > list_rows > 0:
+                shown_end = min(len(self.list.items), self.list.top + list_rows)
+                pos_tag = f" {self.list.top + 1}-{shown_end}/{len(self.list.items)} "
+                tag_w = display_width(pos_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        x + room - tag_w,
+                        bottom - 1,
+                        pos_tag,
+                        Style(foreground=theme.muted, background=surface),
+                        max_width=tag_w,
+                    )
         draw_key_footer(
             canvas,
             theme,

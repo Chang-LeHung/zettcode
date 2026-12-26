@@ -345,6 +345,7 @@ class StatuslinePage(Widget):
         # CHROME reserves rect.bottom - 3 between the list and rect.bottom - 2; reuse it when the summary wraps.
         if len(desc_lines) > 1 and self.rect.bottom - 3 >= self.rect.y + LIST_TOP + self._view():
             top_y = self.rect.bottom - 3
+            second_line = truncate(" ".join(desc_lines[1:]), room) if len(desc_lines) > 2 else desc_lines[1]
             canvas.draw_text(
                 x, top_y, desc_lines[0], Style(foreground=theme.subtle, background=surface), max_width=room
             )
@@ -352,7 +353,7 @@ class StatuslinePage(Widget):
             canvas.draw_text(
                 x,
                 self.rect.bottom - 2,
-                truncate(desc_lines[1], room),
+                second_line,
                 Style(foreground=theme.subtle, background=surface),
                 max_width=room,
             )
@@ -386,7 +387,7 @@ class StatuslinePage(Widget):
             return
         # The right side keeps its width and the left gives way, as the real bar does.
         content_left = left + 1
-        content_width = max(0, width - 1)
+        content_width = max(0, width - (1 if lengths[1] else 3))
         right_at = max(content_left, content_left + content_width - lengths[1])
         room = max(0, right_at - content_left - (display_width(GAP) if lengths[1] else 0))
         self._draw_runs(canvas, runs[0], content_left, y, min(room, content_width), strip)

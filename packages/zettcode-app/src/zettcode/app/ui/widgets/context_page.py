@@ -229,10 +229,37 @@ class ContextPage(Widget):
         if self.cache_hit_rate is not None:
             digits = max(digits, len(f"{self.cache_read_tokens:,}"))
         share_w = charts.SHARE
-        # On wide screens lay metrics out in two neat columns to use width and keep sources visible without scroll.
-        if width >= 96 and len(metric_rows) >= 3:
+
+        def format_compact(item: tuple[str, str, int, str, str]) -> charts.Line:
+            glyph, label, tokens, pct_text, colour = item
+            val_role = "value" if label == "Used" else "text"
+            pct_role = colour if label in ("Used", "Cache hit") else "subtle"
+            return [
+                (glyph, colour),
+                (label + " ", "subtle"),
+                (f"{tokens:,}", val_role),
+                (f"  {pct_text}", pct_role),
+            ]
+
+        # On wide terminals fit all window metrics onto one evenly spaced horizontal row to avoid blank canyons.
+        compact_cells = [format_compact(item) for item in metric_rows]
+        compact_widths = [sum(display_width(t) for t, _ in cell) for cell in compact_cells]
+        min_row_gap = 4
+        if (
+            width >= 120
+            and len(metric_rows) >= 3
+            and sum(compact_widths) + min_row_gap * (len(metric_rows) - 1) <= width
+        ):
+            gap = min(8, (width - sum(compact_widths)) // (len(metric_rows) - 1))
+            row_line: charts.Line = []
+            for idx, cell in enumerate(compact_cells):
+                if idx > 0:
+                    row_line.append((" " * gap, "text"))
+                row_line.extend(cell)
+            lines.append(row_line)
+        elif width >= 96 and len(metric_rows) >= 3:
             col_gap = 6
-            col_w = (width - col_gap) // 2
+            col_w = min((width - col_gap) // 2, 48)
             names = max(8, min(18, col_w - 2 - digits - 2 - share_w - 1))
 
             def format_cell(item: tuple[str, str, int, str, str]) -> charts.Line:
@@ -306,11 +333,13 @@ class ContextPage(Widget):
             name for name in SOURCES if name in counted or (report.partial and name in charts.FROM_THE_REQUEST)
         ]
         natural_name = max((display_width(name) for name in visible_names), default=charts.NAME)
-        tokens_w = max(charts.TOKENS, *(len(f"{tokens[n]:,}") for n in tokens), 0)
+        pending_w = len("pending") if report.partial else 0
+        tokens_w = max(len("Tokens"), pending_w, *(len(f"{tokens[n]:,}") for n in tokens), 0)
         share_w = charts.SHARE
-        items_w = charts.ITEMS
-        items_shown = width >= 44
-        others = 2 + 2 + tokens_w + 2 + share_w + (2 + items_w if items_shown else 0)
+        items_w = max(charts.ITEMS, *(len(str(share.items)) for share in report.shares), 0)
+        base_others = 2 + 2 + tokens_w + 2 + share_w
+        items_shown = width >= base_others + min(natural_name, 12) + 2 + items_w
+        others = base_others + (2 + items_w if items_shown else 0)
         name_width = max(8, min(max(charts.NAME, natural_name), width - others))
         track = width - (others + name_width + 2)
         track = track if track >= 6 else 0

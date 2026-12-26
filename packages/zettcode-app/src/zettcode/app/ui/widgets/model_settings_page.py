@@ -177,13 +177,27 @@ class _TextRow(_Row):
         self.area.layout(Rect(start, rect.y, max(0, rect.right - MARGIN - start), 1))
 
     def render(self, canvas: Canvas) -> None:
-        """Draw the label, the band, and the editor."""
+        """Draw the label, the band, and the editor (from the start when unfocused and wider than the box)."""
         if self.rect.empty:
             return
         self.draw_label(canvas)
         theme = self.theme
         band = Style(background=theme.surface)
         canvas.fill(self.area.rect.x - 1, self.area.rect.y, self.area.rect.width + 2, 1, band)
+        if (
+            not self.here
+            and self.setting.kind != "secret"
+            and self.area.rect.width > 0
+            and display_width(self.area.text) > self.area.rect.width
+        ):
+            canvas.draw_text(
+                self.area.rect.x,
+                self.area.rect.y,
+                truncate(self.area.text, self.area.rect.width),
+                Style(foreground=theme.text, background=theme.surface),
+                max_width=self.area.rect.width,
+            )
+            return
         self.area.render(canvas)
 
     def handle(self, event: AnyEvent, host: Host) -> bool:
@@ -626,11 +640,40 @@ class ModelSettingsPage(Widget):
         explanation = self._explanation()
         wrapped_exp = wrap_words(explanation, max(1, room)) if explanation else []
         spare_rows = max(0, self._view() - len(self._slots))
-        if len(wrapped_exp) > 1 and spare_rows >= 1:
-            canvas.draw_text(x, self.rect.bottom - 3, wrapped_exp[0], muted, max_width=room)
-            canvas.draw_text(x, self.rect.bottom - 2, truncate(wrapped_exp[1], room), muted, max_width=room)
-        elif wrapped_exp:
-            canvas.draw_text(x, self.rect.bottom - 2, truncate(explanation, room), muted, max_width=room)
+        bottom_lines: list[tuple[str, Style]] = []
+        focused_key = self.focus_key()
+        focused_row = self._rows.get(focused_key) if focused_key is not None else None
+        if (
+            isinstance(focused_row, _TextRow)
+            and focused_row.setting.kind != "secret"
+            and focused_row.area.rect.width > 0
+            and display_width(focused_row.area.text) > focused_row.area.rect.width
+            and spare_rows >= 1
+        ):
+            full_text = f"Value: {focused_row.area.text}"
+            val_lines = wrap_words(full_text, max(1, room))
+            val_budget = min(len(val_lines), max(1, spare_rows - (1 if len(wrapped_exp) > 1 else 0)))
+            val_style = Style(foreground=theme.subtle, background=surface)
+            for idx in range(val_budget):
+                text = (
+                    truncate(" ".join(val_lines[idx:]), room)
+                    if idx == val_budget - 1 and len(val_lines) > val_budget
+                    else val_lines[idx]
+                )
+                bottom_lines.append((text, val_style))
+        exp_budget = max(1, 1 + spare_rows - len(bottom_lines))
+        if wrapped_exp:
+            shown_exp = min(len(wrapped_exp), min(2, exp_budget))
+            for idx in range(shown_exp):
+                text = (
+                    truncate(" ".join(wrapped_exp[idx:]), room)
+                    if idx == shown_exp - 1 and len(wrapped_exp) > shown_exp
+                    else wrapped_exp[idx]
+                )
+                bottom_lines.append((text, muted))
+        start_y = self.rect.bottom - 1 - len(bottom_lines)
+        for idx, (text, style) in enumerate(bottom_lines):
+            canvas.draw_text(x, start_y + idx, text, style, max_width=room)
         draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, self._FOOTER_CANDIDATES, background=surface)
 
     def _explanation(self) -> str:

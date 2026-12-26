@@ -23,7 +23,7 @@ from zettcode.budget import SOURCES
 from zettcode.commands.handlers import EFFORT_NOTES
 from zettcode.presenters.statusline import Part
 from zettcode.sdk.types import ContextReport, ContextShare, ModelInfo, SessionInfo, SessionStatsInfo
-from zettcode.tui import DARK
+from zettcode.tui import DARK, KeyEvent, Rect, TextEvent
 from zettcode.tui.render import display_width
 from zettcode.tui.testing import Harness
 
@@ -291,3 +291,164 @@ def test_self_compact_effort_send_kind_and_update_pages_wrap_details_cleanly(wid
         assert display_width(line.rstrip()) <= width
     # The complete upgrade command is always readable, even on a 40-column terminal.
     assert "https://pypi.org/simple" in up_snap.text
+
+
+# -- Second-pass refinements: /context 1-row metrics & 40w names, ModelSettings prefix, Statusline, Plugins, Keybinds --
+
+
+def test_context_page_wide_metrics_single_row_and_40w_full_sources() -> None:
+    page = _context_page()
+    snap200 = Harness(page, width=200, height=22, theme=DARK).render()
+    metric_line = next(line for line in snap200.text.splitlines() if "Until compaction" in line)
+    assert "Used" in metric_line and "Free in window" in metric_line and "Cache hit" in metric_line
+    assert " " * 20 not in metric_line
+
+    snap40 = Harness(page, width=40, height=26, theme=DARK).render()
+    for line in snap40.text.splitlines():
+        assert display_width(line.rstrip()) <= 40, line
+    assert "System prompt" in snap40.text
+    assert "Environment notes" in snap40.text
+    assert "Assistant messages" in snap40.text
+
+
+def test_model_settings_unfocused_long_text_shows_prefix_and_focused_shows_value() -> None:
+    settings = (
+        Setting("token", "Token", "secret", initial="sk-secret-value-1234567890"),
+        Setting(
+            "address",
+            "Address",
+            "text",
+            initial="https://api.enterprise.internal.example.com/v1/anthropic",
+            hint="Base endpoint URL.",
+        ),
+        Setting(
+            "model",
+            "Model id",
+            "text",
+            initial="claude-opus-4-5-20251101-extended-thinking",
+            required=True,
+            hint="Provider model id.",
+        ),
+    )
+    page = ModelSettingsPage(
+        "Claude Opus 4.5 (current)",
+        settings,
+        (Action("use", "Use this model", "save changes and switch now", saves=True),),
+        on_save=lambda _: None,
+        on_action=lambda a, v: None,
+        on_cancel=lambda: None,
+    )
+    harness = Harness(page, width=60, height=14, theme=DARK)
+    harness.app.focus(page.editor("token"))
+    snap = harness.render()
+    assert "https://api.enterprise" in snap.text
+    assert "claude-opus-4-5" in snap.text
+    assert "e.com/v1/anthropic" not in snap.text
+
+    # Focusing the overflowing text row surfaces the full value in spare rows below the list.
+    harness.app.focus(page.editor("address"))
+    focused_snap = harness.render()
+    assert "Value:" in focused_snap.text
+    assert "https://api.enterprise.internal.example.com/v1/anthropic" in focused_snap.text
+
+
+def test_statusline_request_line_preview_keeps_right_margin() -> None:
+    page = StatuslinePage((), on_apply=lambda _: None, on_cancel=lambda: None)
+    snap = Harness(page, width=60, height=16, theme=DARK).render()
+    lines = snap.text.splitlines()
+    # Row 5 is the Request line preview; it must keep the same right margin as Header and Status line.
+    assert display_width(lines[5].rstrip()) <= 58
+
+
+def test_plugins_page_20_rows_shows_two_line_detail_and_scroll_tag() -> None:
+    rows = [
+        PluginRow(
+            f"plugin-name-{i:02d}",
+            f"zettcode-plugin-{i:02d}",
+            enabled=True,
+            setting=f"plugin{i}.enabled" if i % 2 == 0 else "",
+            description=(
+                f"Very detailed description for plugin {i} explaining everything it adds "
+                "to ZettCode in one long sentence that overflows medium widths"
+            ),
+        )
+        for i in range(20)
+    ]
+    page = PluginsPage(rows, on_apply=lambda _: None, on_cancel=lambda: None)
+    harness = Harness(page, width=120, height=24, theme=DARK)
+    snap = harness.render()
+    joined = " ".join(snap.text.split())
+    assert "1-13/20" in snap.text
+    assert "overflows medium widths" in joined
+
+    # Page Down / Page Up move cleanly across the scrolling list.
+    harness.app.dispatch(KeyEvent(key="page_down"))
+    assert page.mark > 0
+    harness.app.dispatch(KeyEvent(key="home"))
+    assert page.mark == 0
+
+
+def test_keybinds_page_wraps_full_capture_and_error_notes_and_supports_paging() -> None:
+    page = KeybindsPage(
+        {"toggle_sidebar": "ctrl+alt+shift+s"},
+        on_change=lambda a, k: None,
+        on_reset_all=lambda: None,
+        on_cancel=lambda: None,
+    )
+    harness = Harness(page, width=60, height=20, theme=DARK)
+    harness.render()
+    # Enter capture mode: full prompt including "Esc to cancel" is visible, and action labels stay untruncated.
+    harness.app.dispatch(KeyEvent(key="enter"))
+    cap_snap = harness.render()
+    assert "Esc to cancel" in " ".join(cap_snap.text.split())
+    assert "Focus sidebar / composer" in cap_snap.text
+
+    # Sending non-ASCII Option-composed text surfaces the complete recovery command.
+    harness.app.dispatch(TextEvent(text="\u00df"))
+    err_snap = harness.render()
+    assert "`/keybinds toggle_sidebar <keys>`." in " ".join(err_snap.text.split())
+
+    # Cancel capture and verify page_down / home / end navigation.
+    harness.app.dispatch(KeyEvent(key="escape"))
+    harness.app.dispatch(KeyEvent(key="page_down"))
+    assert page._selected > 0
+    harness.app.dispatch(KeyEvent(key="end"))
+    assert page._selected == len(page._specs) - 1
+    harness.app.dispatch(KeyEvent(key="home"))
+    assert page._selected == 0
+
+
+def test_sessions_and_model_pages_show_scroll_tags_and_unified_layout() -> None:
+    sessions = [
+        SessionInfo(f"{i:02x}a1010f-1234", f"Session {i} with a concise title", NOW, NOW - timedelta(minutes=i))
+        for i in range(16)
+    ]
+    sp = SessionsPage(sessions, on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
+    sp.layout(Rect(0, 0, 100, 16))
+    pre_sp_h = sp.list.rect.height
+    assert pre_sp_h > 0
+    sp_snap = Harness(sp, width=100, height=16, theme=DARK).render()
+    assert sp.list.rect.height == pre_sp_h
+    assert "/16" in sp_snap.text
+
+    models = tuple(
+        ModelInfo(
+            name=f"Model {i:02d}",
+            model=f"model-{i:02d}",
+            api="anthropic",
+            provider=None,
+            token_env=None,
+            multimodal=True,
+            active=i == 0,
+            context_window=128_000,
+            efforts=("low", "medium", "high"),
+        )
+        for i in range(16)
+    )
+    mp = ModelPage(SimpleNamespace(models=models), on_select=lambda _: None, on_cancel=lambda: None)  # type: ignore[arg-type]
+    mp.layout(Rect(0, 0, 100, 14))
+    pre_mp_h = mp.list.rect.height
+    assert pre_mp_h > 0
+    mp_snap = Harness(mp, width=100, height=14, theme=DARK).render()
+    assert mp.list.rect.height == pre_mp_h
+    assert "/16" in mp_snap.text
