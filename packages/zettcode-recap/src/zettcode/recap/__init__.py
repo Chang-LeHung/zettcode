@@ -167,13 +167,14 @@ class RecapPlugin(TuiPlugin):
         self.cache_ttl_seconds = _number(given, "cache_ttl_seconds", least=0)
         self.min_messages = int(_number(given, "min_messages", least=1))
         self.min_since_recap = int(_number(given, "min_since_recap", least=1))
-        # Cancel any armed wait so raised delays take effect immediately, and re-arm if this idle session is due.
-        if self._timer is not None and not self._timer.done():
-            self._timer.cancel()
-            self._timer = None
-        if self._session and self._asking is None and self.due():
-            with suppress(RuntimeError):
-                self._schedule()
+        # Cancel any sleeping idle wait (never an in-flight model call where _timer is _asking) and re-arm if due.
+        if self._asking is None or self._asking.done():
+            if self._timer is not None and not self._timer.done():
+                self._timer.cancel()
+                self._timer = None
+            if self._session and self.due():
+                with suppress(RuntimeError):
+                    self._schedule()
         return True
 
     # -- the delay ---------------------------------------------------------------------------------

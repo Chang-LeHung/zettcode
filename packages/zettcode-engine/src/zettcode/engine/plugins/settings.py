@@ -169,13 +169,22 @@ class PluginSettings:
         if aliases:
             if not cleaned_choices:
                 raise ValueError(f"{self._where(key)} aliases require declared choices")
+            lowered_choices = {choice.lower() for choice in cleaned_choices}
+            seen_aliases: set[str] = set()
             pairs: list[tuple[str, str]] = []
             for alias, target in aliases.items():
                 if not isinstance(alias, str) or not alias.strip():
                     raise ValueError(f"{self._where(key)} alias names must be non-empty strings")
+                cleaned_alias = alias.strip()
+                lowered_alias = cleaned_alias.lower()
+                if lowered_alias in lowered_choices:
+                    raise ValueError(f"{self._where(key)} alias {alias!r} collides with a declared choice")
+                if lowered_alias in seen_aliases:
+                    raise ValueError(f"{self._where(key)} duplicate alias {alias!r}")
                 if target not in cleaned_choices:
                     raise ValueError(f"{self._where(key)} alias {alias!r} maps to unknown choice {target!r}")
-                pairs.append((alias.strip(), target))
+                seen_aliases.add(lowered_alias)
+                pairs.append((cleaned_alias, target))
             cleaned_aliases = tuple(pairs)
         if minimum is not None or maximum is not None:
             if isinstance(default, bool) or not isinstance(default, (int, float)):
@@ -220,7 +229,9 @@ class PluginSettings:
         """Register an optional callback invoked when a configuration UI updates this plugin's settings.
 
         Returning ``False`` signals that at least one changed setting still requires restarting ZettCode to take
-        full effect; returning ``True`` or ``None`` indicates the change applied live.
+        full effect; returning ``True`` or ``None`` indicates the change applied live. Put refusal checks in
+        :meth:`validate` rather than raising here: if multiple callbacks are registered, an error in a later
+        callback cannot roll back side effects already performed by an earlier one.
         """
         self._on_change.append(callback)
 

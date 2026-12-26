@@ -867,6 +867,15 @@ class ConfigMixin(ShellState):
         except (OSError, ConfigEditError) as error:
             return "", f"Could not save {plugin_name} settings: {error}"
 
+        applied_live = False
+        try:
+            applied_live = schema.apply(parsed)
+        except Exception as error:  # noqa: BLE001 - keep running config aligned with live plugin state on hook failure
+            self._config_end(
+                f"saved {plugin_name} settings to disk, but live reload failed ({error}); restart ZettCode to apply"
+            )
+            return None
+
         merged_plugins: dict[str, dict[str, object]] = {
             name: dict(values) for name, values in self.agent.runtime.config.plugin_settings.items()
         }
@@ -874,15 +883,6 @@ class ConfigMixin(ShellState):
         for key, value in changed:
             plugin_table[key] = value
         self.agent.runtime.config = dataclass_replace(self.agent.runtime.config, plugin_settings=merged_plugins)
-
-        applied_live = False
-        try:
-            applied_live = schema.apply(parsed)
-        except Exception as error:  # noqa: BLE001 - report failed live reload honestly after saving to disk
-            self._config_end(
-                f"saved {plugin_name} settings to disk, but live reload failed ({error}); restart ZettCode to apply"
-            )
-            return None
 
         suffix = "applied immediately" if applied_live else "restart ZettCode to apply"
         self._config_end(f"saved {plugin_name} settings ({suffix})")
