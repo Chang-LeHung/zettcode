@@ -10,6 +10,7 @@ from typing import Any
 
 from wcwidth import wcwidth
 
+from .image import CanvasImage
 from .style import BLANK_CELL, DEFAULT_STYLE, Cell, Span, Style
 from .text import cell_glyph, display_width
 
@@ -174,7 +175,7 @@ def _glyph_span(row: list[Cell], column: int) -> tuple[int, int] | None:
 class Canvas:
     """Clipped two-dimensional cell buffer."""
 
-    __slots__ = ("width", "height", "_rust", "_cells")
+    __slots__ = ("width", "height", "_rust", "_cells", "_images")
 
     def __init__(self, width: int, height: int, *, _use_rust: bool | None = None) -> None:
         """Allocate the full grid of blank cells."""
@@ -187,7 +188,29 @@ class Canvas:
         else:
             self._rust = None
             self._cells = [[BLANK_CELL] * width for _ in range(height)]
+        self._images: list[CanvasImage] = []
         self.__post_init__()
+
+    @property
+    def images(self) -> tuple[CanvasImage, ...]:
+        """Return native terminal image placements scheduled for this frame."""
+        return tuple(self._images)
+
+    def add_image(self, image: CanvasImage) -> None:
+        """Register one native terminal image placement on this frame."""
+        if (
+            image.cols > 0
+            and image.rows > 0
+            and 0 <= image.x
+            and 0 <= image.y
+            and image.x + image.cols <= self.width
+            and image.y + image.rows <= self.height
+        ):
+            self._images.append(image)
+
+    def clear_images(self) -> None:
+        """Drop all scheduled native terminal image placements on this frame."""
+        self._images.clear()
 
     def __post_init__(self) -> None:
         """Hook preserved for subclasses and tests that override dataclass initialisation."""
@@ -348,6 +371,7 @@ class Canvas:
 
     def clear(self, style: Style = DEFAULT_STYLE) -> None:
         """Reset every cell in this canvas to a blank space in ``style``."""
+        self._images.clear()
         if self._rust is not None:
             self._cells = None
             self._rust.clear(_style_id(style))
@@ -364,6 +388,7 @@ class Canvas:
             raise ValueError(f"canvas size mismatch: {self.width}x{self.height} != {source.width}x{source.height}")
         if source is self:
             return
+        self._images = list(source._images)
         if self._rust is not None and source._rust is not None:
             self._cells = None
             self._rust.copy_from(source._rust)

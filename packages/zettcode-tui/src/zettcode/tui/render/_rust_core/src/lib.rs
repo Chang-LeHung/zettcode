@@ -1648,6 +1648,14 @@ fn _tui_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         image_render::render_image_file_halfblocks,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        image_render::prepare_terminal_image_png,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        image_render::prepare_terminal_image_file_png,
+        m
+    )?)?;
     Ok(())
 }
 

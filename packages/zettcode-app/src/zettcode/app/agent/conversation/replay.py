@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 from zett_agent.messages import (
@@ -133,6 +134,7 @@ def replay(
     presenters: Presenters = DEFAULT_PRESENTERS,
     frame: int = 0,
     max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES,
+    workspace: Path | None = None,
 ) -> Replayed:
     """Rebuild a session's active branch into entries, totals, and messages.
 
@@ -158,6 +160,7 @@ def replay(
         presenters=presenters,
         frame=frame,
         max_entries=max_entries,
+        workspace=workspace,
     )
     return Replayed(transcript=transcript, usage=session_usage(lines), lines=lines)
 
@@ -170,6 +173,7 @@ def replay_window(
     presenters: Presenters = DEFAULT_PRESENTERS,
     frame: int = 0,
     max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES,
+    workspace: Path | None = None,
 ) -> Transcript:
     """Rebuild a transcript from the lines one replay window holds.
 
@@ -187,7 +191,7 @@ def replay_window(
         max_entries: How many entries the transcript keeps; the oldest overflow
             is dropped as the rows are added.
     """
-    transcript = Transcript(renderers=renderers, presenters=presenters, max_entries=max_entries)
+    transcript = Transcript(renderers=renderers, presenters=presenters, max_entries=max_entries, workspace=workspace)
     transcript.frame = frame
     by_parent: dict[str, list[Any]] = {}
     for compaction in sorted(compactions, key=lambda item: item.version):

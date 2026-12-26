@@ -1,15 +1,19 @@
-"""Terminal image rendering via the Rust ``_tui_core`` half-block encoder.
+"""Terminal image rendering via Rust ``_tui_core`` with native graphics & 2x2 Quadrant fallback.
 
-Images are decoded and downscaled in Rust under strict byte and pixel limits, sized
-adaptively for the current terminal viewport, alpha-composited over the active theme
-background, and returned as cached :class:`TextLine` objects using truecolor half-blocks
-(``▀`` and ``█``). When the native Rust extension is absent or an image exceeds the
-safety bounds, helpers return ``None`` or a clean metadata caption instead of failing.
+Supports two complementary rendering tiers:
+1. **Native pixel-perfect protocols** (Kitty Graphics Protocol on Ghostty / Kitty / WezTerm /
+   Konsole / Warp; iTerm2 OSC 1337 on iTerm2 / VS Code / Tabby / Hyper / mintty) using
+   Retina-scaled PNGs prepared in Rust and placed cleanly by :class:`DifferentialRenderer`.
+2. **Chafa-style 2x2 Unicode Quadrants** (``▘▝▀▖▌▞▛▗▚▐▜▄▙▟█``) with perceptual 2-color
+   fitting and Lanczos3 resampling for plain terminals, tmux, SSH, partial scroll, overlays,
+   and deterministic tests/SVGs.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,16 +32,84 @@ _CACHE_LIMIT = 64
 
 
 @dataclass(frozen=True, slots=True)
+class ImagePlacement:
+    """Native pixel payload and grid footprint attached to a rendered image block."""
+
+    image_id: int
+    cols: int
+    rows: int
+    png_bytes: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class CanvasImage:
+    """One native terminal image placement anchored at screen coordinates ``(x, y)``."""
+
+    image_id: int
+    x: int
+    y: int
+    cols: int
+    rows: int
+    png_bytes: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class RenderedImage:
-    """One terminal-ready half-block image preview with its original pixel dimensions."""
+    """One terminal-ready image preview with its original pixel dimensions."""
 
     orig_width: int
     orig_height: int
     lines: tuple[TextLine, ...]
     byte_size: int = 0
+    placement: ImagePlacement | None = None
 
 
 _IMAGE_CACHE: OrderedDict[tuple[object, ...], RenderedImage] = OrderedDict()
+
+_KITTY_TERM_PROGRAMS = frozenset({"ghostty", "wezterm", "warpterminal", "kitty", "konsole"})
+_ITERM_TERM_PROGRAMS = frozenset({"iterm.app", "vscode", "tabby", "hyper", "mintty"})
+
+
+def detect_graphics_protocol(output: object | None = None) -> str:
+    """Detect whether the active terminal supports ``"kitty"``, ``"iterm2"``, or ``"none"``.
+
+    Honors ``ZETTCODE_IMAGE_PROTOCOL`` (``kitty``, ``iterm2``, ``unicode``/``none``, ``auto``).
+    Non-TTY streams (tests, pipes, SVG renders) and multiplexers (``TMUX`` / ``STY``) default
+    to ``"none"`` so escape sequences never leak into unsupported environments.
+    """
+    override = os.environ.get("ZETTCODE_IMAGE_PROTOCOL", "").strip().lower()
+    if override in ("none", "unicode", "off", "0", "false"):
+        return "none"
+    if override in ("kitty", "iterm2"):
+        return override
+
+    stream = sys.stdout if output is None else output
+    isatty = getattr(stream, "isatty", None)
+    if not callable(isatty):
+        return "none"
+    try:
+        if not isatty():
+            return "none"
+    except OSError:
+        return "none"
+
+    # Inside tmux / GNU screen, raw graphics sequences require explicit passthrough setup.
+    if os.environ.get("TMUX") or os.environ.get("STY"):
+        return "none"
+
+    if os.environ.get("KITTY_WINDOW_ID") or os.environ.get("GHOSTTY_RESOURCES_DIR"):
+        return "kitty"
+    term = os.environ.get("TERM", "").lower()
+    if "kitty" in term or "ghostty" in term:
+        return "kitty"
+    term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
+    if term_program in _KITTY_TERM_PROGRAMS:
+        return "kitty"
+    if term_program in _ITERM_TERM_PROGRAMS or os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
+        return "iterm2"
+    if os.environ.get("KONSOLE_VERSION"):
+        return "kitty"
+    return "none"
 
 
 def image_rendering_available() -> bool:
@@ -60,19 +132,19 @@ def fit_image_box(
     usable = max(8, available_cols)
     if usable < 44:
         max_cols = usable
-        base_rows = 12 if expanded else 7
+        base_rows = 14 if expanded else 8
     elif usable < 88:
-        max_cols = min(usable, 64 if expanded else 48)
-        base_rows = 20 if expanded else 11
+        max_cols = min(usable, 72 if expanded else 56)
+        base_rows = 22 if expanded else 13
     elif usable < 130:
-        max_cols = min(usable, 84 if expanded else 58)
-        base_rows = 26 if expanded else 13
+        max_cols = min(usable, 96 if expanded else 68)
+        base_rows = 28 if expanded else 16
     else:
-        max_cols = min(usable, 104 if expanded else 68)
-        base_rows = 30 if expanded else 15
+        max_cols = min(usable, 116 if expanded else 76)
+        base_rows = 34 if expanded else 18
 
-    # Respect terminal height too: cap at ~60% when expanded and ~35% when compact preview.
-    height_cap = max(6, int(max(12, terminal_height) * (0.60 if expanded else 0.35)))
+    # Respect terminal height too: cap at ~65% when expanded and ~40% when compact preview.
+    height_cap = max(6, int(max(12, terminal_height) * (0.65 if expanded else 0.40)))
     max_rows = min(base_rows, height_cap)
     return max_cols, max_rows
 
@@ -85,6 +157,12 @@ def _to_text_lines(
         spans = tuple(Span(text, Style(foreground=fg, background=bg)) for text, fg, bg in row)
         lines.append(TextLine(spans))
     return tuple(lines)
+
+
+def _stable_image_id(seed: bytes) -> int:
+    """Return a positive 31-bit non-zero image id suitable for Kitty graphics protocol."""
+    val = int.from_bytes(hashlib.blake2b(seed, digest_size=4).digest(), "big") & 0x7FFF_FFFF
+    return val if val != 0 else 1
 
 
 def _cache_get(key: tuple[object, ...]) -> RenderedImage | None:
@@ -107,25 +185,39 @@ def render_image_bytes(
     max_cols: int,
     max_rows: int,
     background: str | None = None,
+    include_native: bool | None = None,
 ) -> RenderedImage | None:
-    """Decode ``data`` (PNG/JPEG/GIF/WebP) in Rust and return cached half-block lines, or ``None``."""
+    """Decode ``data`` (PNG/JPEG/GIF/WebP) in Rust and return cached preview lines (+ optional native PNG)."""
     if not image_rendering_available() or not data or len(data) > MAX_IMAGE_BYTES:
         return None
     cols = max(1, int(max_cols))
     rows = max(1, int(max_rows))
+    want_native = (detect_graphics_protocol() != "none") if include_native is None else bool(include_native)
     digest = hashlib.blake2b(data, digest_size=16).digest()
-    key = ("bytes", digest, len(data), cols, rows, background)
+    key = ("bytes", digest, len(data), cols, rows, background, want_native)
     if (cached := _cache_get(key)) is not None:
         return cached
     try:
         orig_w, orig_h, raw_rows = _rust_core.render_image_halfblocks(data, cols, rows, background)
-    except (ValueError, RuntimeError):
+        placement: ImagePlacement | None = None
+        if want_native and hasattr(_rust_core, "prepare_terminal_image_png"):
+            _, _, cell_cols, cell_rows, png_bytes = _rust_core.prepare_terminal_image_png(data, cols, rows)
+            placement = ImagePlacement(
+                image_id=_stable_image_id(digest + f":{cell_cols}x{cell_rows}".encode()),
+                cols=int(cell_cols),
+                rows=int(cell_rows),
+                png_bytes=bytes(png_bytes),
+            )
+    except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
         return None
     result = RenderedImage(
         orig_width=int(orig_w),
         orig_height=int(orig_h),
         lines=_to_text_lines(raw_rows),
         byte_size=len(data),
+        placement=placement,
     )
     _cache_put(key, result)
     return result
@@ -137,8 +229,9 @@ def render_image_file(
     max_cols: int,
     max_rows: int,
     background: str | None = None,
+    include_native: bool | None = None,
 ) -> RenderedImage | None:
-    """Read an image file in Rust (capped at 10 MiB) and return cached half-block lines, or ``None``."""
+    """Read an image file in Rust (capped at 10 MiB) and return cached preview lines (+ optional native PNG)."""
     if not image_rendering_available():
         return None
     try:
@@ -150,18 +243,34 @@ def render_image_file(
         return None
     cols = max(1, int(max_cols))
     rows = max(1, int(max_rows))
-    key = ("file", str(resolved), stat.st_mtime_ns, stat.st_size, cols, rows, background)
+    want_native = (detect_graphics_protocol() != "none") if include_native is None else bool(include_native)
+    key = ("file", str(resolved), stat.st_mtime_ns, stat.st_size, cols, rows, background, want_native)
     if (cached := _cache_get(key)) is not None:
         return cached
     try:
         orig_w, orig_h, raw_rows = _rust_core.render_image_file_halfblocks(str(resolved), cols, rows, background)
-    except (ValueError, RuntimeError, OSError):
+        placement: ImagePlacement | None = None
+        if want_native and hasattr(_rust_core, "prepare_terminal_image_file_png"):
+            _, _, cell_cols, cell_rows, png_bytes = _rust_core.prepare_terminal_image_file_png(
+                str(resolved), cols, rows
+            )
+            seed = f"{resolved}:{stat.st_mtime_ns}:{stat.st_size}:{cell_cols}x{cell_rows}".encode()
+            placement = ImagePlacement(
+                image_id=_stable_image_id(seed),
+                cols=int(cell_cols),
+                rows=int(cell_rows),
+                png_bytes=bytes(png_bytes),
+            )
+    except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
         return None
     result = RenderedImage(
         orig_width=int(orig_w),
         orig_height=int(orig_h),
         lines=_to_text_lines(raw_rows),
         byte_size=stat.st_size,
+        placement=placement,
     )
     _cache_put(key, result)
     return result
