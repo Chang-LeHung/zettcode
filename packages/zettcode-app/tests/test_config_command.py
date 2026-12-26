@@ -2049,7 +2049,18 @@ async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
         tabs = fx.page(ConfigTabsPage)
         assert tabs is not None and tabs.active_key == "models"
 
-        # Tab from Models switches to Display tab.
+        # Tab cycles cleanly through ALL 4 tabs and Shift+Tab cycles back.
+        fx.harness.press("tab")
+        assert tabs.active_key == "display"
+        fx.harness.press("tab")
+        assert tabs.active_key == "agent"
+        fx.harness.press("tab")
+        assert tabs.active_key == "features"
+        fx.harness.press("tab")
+        assert tabs.active_key == "models"
+        fx.harness.press("backtab")
+        assert tabs.active_key == "features"
+        fx.harness.press("tab")
         fx.harness.press("tab")
         assert tabs.active_key == "display"
         assert fx.panel is not None
@@ -2074,6 +2085,49 @@ async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
         assert fx.app.transcript.max_entries == 256
         assert fx.app.view.wheel_speed == 3.0
         assert fx.app.agent.runtime.config.inline_images is False
+        assert fx.app.app.refreshed is True
+    finally:
+        set_inline_images_enabled(True)
+
+
+async def test_config_panel_display_syncs_inactive_workbench_secondary_transcripts(shell):
+    """Saving Display settings also updates & invalidates inactive secondary workbench transcripts."""
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.plugin_api.presenters import ToolDisplayMode
+    from zettcode.tui.render import set_inline_images_enabled
+
+    fx = shell()
+    secondary_transcript = Transcript(presenters=fx.app.agent.presenters, max_entries=1024)
+    initial_version = secondary_transcript.version
+    if fx.app._workbench is None:
+        fx.app._workbench = WorkbenchState(fx.app.client.workspace)
+    fx.app._workbench.add_session(
+        TuiSessionState(
+            key="secondary-1",
+            workspace=fx.app.client.workspace,
+            session_id="secondary-1",
+            title="Secondary",
+            transcript=secondary_transcript,
+        )
+    )
+    try:
+        await fx.command("/config")
+        tabs = fx.page(ConfigTabsPage)
+        assert tabs is not None
+        fx.harness.press("tab")
+        assert tabs.active_key == "display"
+        fx.go("inline_images")
+        fx.harness.press("left")
+        fx.pick("tool_display", "compact")
+        fx.edit("transcript_max_entries", "128")
+        fx.act("save")
+
+        assert fx.errors() == []
+        assert secondary_transcript.max_entries == 128
+        assert secondary_transcript.presenters.tool_display is ToolDisplayMode.COMPACT
+        assert secondary_transcript.version > initial_version
     finally:
         set_inline_images_enabled(True)
 

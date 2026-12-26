@@ -464,9 +464,11 @@ def set_string(text: str, table: str, key: str, value: str, *, where: Path, comm
 
 
 def set_number(text: str, table: str, key: str, value: int | float, *, where: Path, command: str) -> str:
-    """Return ``text`` with ``[table] key`` set to a finite integer or float, touching nothing else."""
+    """Return ``text`` with ``[table] key`` set to a finite TOML number, touching nothing else."""
     if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
         raise ConfigEditError(f"cannot write {value!r} for numeric setting {table}.{key}")
+    if isinstance(value, int) and not -(1 << 63) <= value <= (1 << 63) - 1:
+        raise ConfigEditError(f"integer value {value} out of TOML 64-bit range for {table}.{key}")
     return _set_key(text, table, key, repr(value), value, where=where, command=command)
 
 

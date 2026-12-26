@@ -28,7 +28,7 @@ TAB_MARGIN = 2
 #: Rows occupied by the tab strip and its hairline divider above the active page.
 TAB_BAR_ROWS = 2
 #: Total panel height for the tabbed ``/config`` overlay.
-CONFIG_PANEL_ROWS = 18
+CONFIG_PANEL_ROWS = 24
 
 
 class ConfigTabsPage(Widget):
@@ -162,7 +162,7 @@ class ConfigTabsPage(Widget):
         right_limit = self.rect.right - TAB_MARGIN
         self._tab_hits = []
 
-        hint = "[ / ] or click tab"
+        hint = "Tab / Shift+Tab · click tab"
         hint_w = display_width(hint)
         tabs_limit = right_limit - hint_w - 2 if right_limit - x > hint_w + 36 else right_limit
 
@@ -220,20 +220,20 @@ class ConfigTabsPage(Widget):
         if key is None:
             return False
 
-        # Alt/Ctrl + Left/Right switch tabs from anywhere, even while editing a text input.
-        if key in ("alt+right", "ctrl+right"):
+        # Tab / Shift+Tab and Alt/Ctrl + Left/Right always switch tabs across every tab.
+        if key in ("tab", "alt+right", "ctrl+right"):
             self.select_tab(self._active + 1, host)
             return True
-        if key in ("alt+left", "ctrl+left"):
+        if key in ("backtab", "alt+left", "ctrl+left"):
             self.select_tab(self._active - 1, host)
             return True
 
-        # On the Models list tab, Tab / Shift+Tab / Left / Right also switch tabs smoothly.
+        # On the Models list tab, Left / Right also switch tabs smoothly.
         if isinstance(self.active_page, ListPage):
-            if key in ("tab", "right"):
+            if key == "right":
                 self.select_tab(self._active + 1, host)
                 return True
-            if key in ("backtab", "left"):
+            if key == "left":
                 self.select_tab(self._active - 1, host)
                 return True
 
