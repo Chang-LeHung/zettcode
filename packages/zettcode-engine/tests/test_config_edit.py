@@ -628,13 +628,20 @@ def test_set_plugin_setting_creates_updates_and_preserves_siblings():
     updated = set_plugin_setting(updated, "recap", "enabled_flag", False, where=WHERE)
     updated = set_plugin_setting(updated, "git-status", "refresh_seconds", 3.5, where=WHERE)
     updated = set_plugin_setting(updated, "git-status", "icon", "git", where=WHERE)
+    updated = set_plugin_setting(updated, "git-status", "branch_width", 32, where=WHERE)
     parsed = tomllib.loads(updated)
     assert parsed["plugins"] == {
         "disable": ["noisy"],
-        "git-status": {"branch_width": 20, "refresh_seconds": 3.5, "icon": "git"},
+        "git-status": {"branch_width": 32, "refresh_seconds": 3.5, "icon": "git"},
         "recap": {"after_seconds": 60, "enabled_flag": False},
     }
+    assert "branch_width = 32  # keep comment" in updated
     assert updated.count("[plugins.recap]") == 1
+
+    # `#` inside a string value is not mistaken for a trailing comment.
+    colored = '[plugins.demo]\ncolor = "#ff0000"  # accent\n'
+    recolored = set_plugin_setting(colored, "demo", "color", "#00ff00", where=WHERE)
+    assert recolored == '[plugins.demo]\ncolor = "#00ff00"  # accent\n'
 
 
 def test_set_plugin_setting_supports_quoted_names_and_empty_file():

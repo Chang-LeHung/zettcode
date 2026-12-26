@@ -26,6 +26,7 @@ from zettcode.config_edit import (
     set_number,
     set_plugin_setting,
     set_string,
+    toml_key_segment,
     write_text_atomically,
 )
 from zettcode.plugin_api import PluginSettings, PluginSettingSpec
@@ -689,21 +690,25 @@ class ConfigMixin(ShellState):
         specs = schema.specs()
         current_values: dict[str, _PluginValue] = {}
         settings: list[Setting] = []
+        table_display = f"[plugins.{toml_key_segment(plugin_name)}]"
         for spec in specs:
             raw_current = file_table[spec.key] if spec.key in file_table else schema.get(spec.key)
             current = self._coerce_plugin_value(raw_current, spec)
+            if spec.choices and isinstance(current, str):
+                canonical = spec.canonical_choice(current)
+                if canonical is not None:
+                    current = canonical
             current_values[spec.key] = current
             label = spec.label or spec.key.replace("_", " ").capitalize()
-            default_word = (
-                ("on" if spec.default else "off")
-                if isinstance(spec.default, bool)
-                else (
-                    str(whole_if_whole(spec.default))
-                    if isinstance(spec.default, float)
-                    else (spec.default if spec.default != "" else "empty")
-                )
-            )
-            key_path = f"[plugins.{plugin_name}] {spec.key}"
+            if spec.secret:
+                default_word = "set" if spec.default else "empty"
+            elif isinstance(spec.default, bool):
+                default_word = "on" if spec.default else "off"
+            elif isinstance(spec.default, float):
+                default_word = str(whole_if_whole(spec.default))
+            else:
+                default_word = str(spec.default) if spec.default != "" else "empty"
+            key_path = f"{table_display} {toml_key_segment(spec.key)}"
             hint = f"{spec.hint} ({key_path})" if spec.hint else f"{key_path} (default: {default_word})."
             if isinstance(spec.default, bool):
                 settings.append(
@@ -718,11 +723,7 @@ class ConfigMixin(ShellState):
                 )
             elif spec.choices:
                 current_text = str(current)
-                if current_text in spec.choices:
-                    choice_index = spec.choices.index(current_text)
-                else:
-                    lowered = [word.lower() for word in spec.choices]
-                    choice_index = lowered.index(current_text.lower()) if current_text.lower() in lowered else 0
+                choice_index = spec.choices.index(current_text) if current_text in spec.choices else 0
                 settings.append(
                     Setting(
                         spec.key,
@@ -770,7 +771,7 @@ class ConfigMixin(ShellState):
             Action(
                 "save",
                 f"Save {plugin_name} settings",
-                f"write [plugins.{plugin_name}] to config.toml",
+                f"write {table_display} to config.toml",
                 saves=True,
             ),
         )
@@ -877,8 +878,10 @@ class ConfigMixin(ShellState):
         applied_live = False
         try:
             applied_live = schema.apply(parsed)
-        except ValueError as error:
-            self._config_end(f"saved {plugin_name} settings (restart ZettCode to apply: {error})")
+        except Exception as error:  # noqa: BLE001 - report failed live reload honestly after saving to disk
+            self._config_end(
+                f"saved {plugin_name} settings to disk, but live reload failed ({error}); restart ZettCode to apply"
+            )
             return None
 
         suffix = "applied immediately" if applied_live else "restart ZettCode to apply"

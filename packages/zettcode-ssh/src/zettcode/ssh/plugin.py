@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from zett_agent.agent import AgentRunContext
@@ -220,15 +221,19 @@ class SSHPlugin(Plugin[PluginContext]):
         ctx.settings.describe(
             "path",
             label="Remote path",
-            hint="Workspace directory on the remote host (must be paired with SSH host).",
+            hint="Absolute workspace path on the remote host (starts with /; paired with SSH host).",
         )
-        ctx.settings.validate(
-            lambda values: (
-                "host and path must be supplied together"
-                if bool(str(values.get("host", ""))) != bool(str(values.get("path", "")))
-                else None
-            )
-        )
+
+        def _validate_ssh(values: Mapping[str, object]) -> str | None:
+            raw_host = str(values.get("host", ""))
+            raw_path = str(values.get("path", ""))
+            if bool(raw_host) != bool(raw_path):
+                return "host and path must be supplied together"
+            if raw_host and raw_path:
+                Target(raw_host, raw_path)
+            return None
+
+        ctx.settings.validate(_validate_ssh)
         if set(ctx.config.plugin_settings.get(ctx.settings.plugin, {})) - set(settings):
             raise ValueError("[plugins.ssh] accepts only host and path")
         host, path = settings["host"], settings["path"]

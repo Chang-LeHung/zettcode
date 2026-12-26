@@ -294,6 +294,26 @@ def test_chafa_sextants_and_symbol_detection(monkeypatch) -> None:
     monkeypatch.setenv("WT_SESSION", "1")
     assert supports_unicode_sextants() is False
     monkeypatch.delenv("WT_SESSION", raising=False)
+    # Explicit TERM_PROGRAM takes precedence over inherited parent terminal env vars (e.g. VS Code launched from Kitty/Ghostty).
+    from zettcode.tui.render import detect_graphics_protocol
+
+    class _FakeTTY:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setenv("KITTY_WINDOW_ID", "1")
+    monkeypatch.setenv("GHOSTTY_RESOURCES_DIR", "/Applications/Ghostty.app/Contents/Resources")
+    monkeypatch.setenv("TERM_PROGRAM", "vscode")
+    assert supports_unicode_sextants() is False
+    assert detect_graphics_protocol(_FakeTTY()) == "iterm2"
+    monkeypatch.setenv("TERM_PROGRAM", "Alacritty")
+    assert supports_unicode_sextants() is False
+    assert detect_graphics_protocol(_FakeTTY()) == "none"
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    assert supports_unicode_sextants() is True
+    assert detect_graphics_protocol(_FakeTTY()) == "kitty"
+    monkeypatch.delenv("KITTY_WINDOW_ID", raising=False)
+    monkeypatch.delenv("GHOSTTY_RESOURCES_DIR", raising=False)
     monkeypatch.setenv("ZETTCODE_IMAGE_SYMBOLS", "sextants")
     assert supports_unicode_sextants() is True
     monkeypatch.setenv("ZETTCODE_IMAGE_SYMBOLS", "quadrants")

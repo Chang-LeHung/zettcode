@@ -168,9 +168,22 @@ class ConfigTabsPage(Widget):
         tabs_total = sum(display_width(pill) for pill in pills) + max(0, len(pills) - 1)
         available = right_limit - x
         if tabs_total > available:
-            # Compact pills drop outer padding on narrow terminals so every tab remains reachable.
+            # Compact pills drop outer padding on narrow terminals so every tab remains visible and clickable.
             pills = [f"{index + 1} {label}" for index, (_, label, _) in enumerate(self._tabs)]
             tabs_total = sum(display_width(pill) for pill in pills) + max(0, len(pills) - 1)
+        if tabs_total > available and self._tabs:
+            # Ultra-compact tier for very narrow panes (<=50 cols): budget equal columns per tab down to digit pills.
+            gaps = max(0, len(self._tabs) - 1)
+            per_tab = max(1, (available - gaps) // len(self._tabs))
+            pills = []
+            for index, (_, label, _) in enumerate(self._tabs):
+                digit = str(index + 1)
+                if per_tab <= len(digit) + 1:
+                    pills.append(digit[:per_tab])
+                else:
+                    room = per_tab - len(digit) - 1
+                    pills.append(f"{digit} {label[:room]}")
+            tabs_total = sum(display_width(pill) for pill in pills) + gaps
         show_hint = available >= tabs_total + hint_w + 2
         tabs_limit = right_limit - hint_w - 2 if show_hint else right_limit
 

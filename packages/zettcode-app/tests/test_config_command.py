@@ -2049,10 +2049,10 @@ async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
         tabs = fx.page(ConfigTabsPage)
         assert tabs is not None and tabs.active_key == "models"
 
-        # All 5 tabs remain visible and clickable across narrow widths (52..100 cols) without hint crowding.
+        # All 5 tabs remain visible and clickable across narrow widths (36..100 cols) without hint crowding.
         from zettcode.tui import Canvas, Rect
 
-        for width in (52, 60, 67, 72, 78, 100):
+        for width in (36, 48, 50, 52, 60, 67, 72, 78, 100):
             tabs.layout(Rect(0, 0, width, 20))
             probe = Canvas(width, 20)
             tabs.render(probe)
@@ -2323,3 +2323,37 @@ async def test_config_panel_plugins_tab_empty_state_when_no_plugin_declares_sett
     fx.harness.write("5")
     assert tabs.active_key == "plugins"
     assert "No loaded plugins declare settings" in fx.screen()
+
+
+async def test_config_panel_plugins_tab_preserves_aliases_masks_secret_defaults_and_quotes_names(shell, monkeypatch):
+    """Verify choice aliases (e.g. statusline -> status) are not clobbered, secret defaults never leak, and dotted names quote."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    fx = shell(BASE + '\n[plugins."my.plugin"]\nposition = "statusline"\nicon = "old"\n')
+    schema = PluginSettings("my.plugin", {"position": "statusline", "icon": "old"})
+    schema.declare(position="header", icon="x", secret_key="top-secret-default")
+    schema.describe("position", choices=("header", "status"), aliases={"statusline": "status"})
+    schema.describe("secret_key", secret=True)
+
+    bundle = dataclass_replace(fx.app.agent.runtime.plugins, plugin_settings={"my.plugin": schema})
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    fx.harness.write("5")
+    fx.choose("my.plugin")
+    # Secret default must NEVER appear in the explanation hint, and dotted name must be TOML-quoted.
+    fx.go("secret_key")
+    screen = fx.screen()
+    assert "top-secret-default" not in screen
+    assert '[plugins."my.plugin"]' in screen
+
+    # Editing only `icon` must NOT overwrite `position = "statusline"` with `"header"`.
+    fx.edit("icon", "new")
+    fx.act("save")
+
+    assert fx.errors() == []
+    parsed = tomllib.loads(fx.text)
+    assert parsed["plugins"]["my.plugin"]["icon"] == "new"
+    assert parsed["plugins"]["my.plugin"]["position"] == "statusline"
