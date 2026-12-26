@@ -660,7 +660,7 @@ def test_sidebar_click_and_scroll_reanchor_the_row_under_the_pointer(tmp_path: P
     h.dispatch(MouseEvent(x=3, y=s0_y + 2, action=MouseAction.UP, button=0))
     assert widget._selected == ("session", repo, "s3")
     wb.add_session(TuiSessionState("s-newest", repo, status="idle", last_activity_at=now + 20.0))
-    assert [s.key for s in wb.visible_sessions(repo)[0]][:6] == ["s-newest", "s-new", "s0", "s1", "s3", "s2"]
+    assert [s.key for s in wb.visible_sessions(repo)[0]] == ["s-newest", "s-new", "s0", "s1", "s3"]
 
 
 async def test_sidebar_open_before_discovery_freezes_the_discovered_order(tmp_path: Path, monkeypatch):
@@ -3862,18 +3862,17 @@ def test_sidebar_scrollbar_hit_test_reduced_motion_glyph_header_rollup_and_selec
 
     # An action on a hidden selection reveals it first without changing that row.
     h.dispatch(KeyEvent(key="enter"))
-    assert "repo" in h.render().lines[1]
+    repo_y = sidebar.row_screen_y(("workspace", repo.resolve(), None))
+    assert repo_y is not None
+    assert "repo" in h.render().lines[repo_y]
     assert not activated
 
     # Pressing anywhere in the thumb does not jump; dragging it to the bottom reaches the end.
-    repo_idx = next(
-        idx for idx, row in enumerate(sidebar.build_rows()) if row.identity == ("workspace", repo.resolve(), None)
-    )
-    assert sidebar._scroll_top == repo_idx
-    h.dispatch(MouseEvent(x=29, y=2, action=MouseAction.DOWN, button=0))
-    assert sidebar._scroll_top == repo_idx
-    h.dispatch(MouseEvent(x=29, y=7, action=MouseAction.MOVE, button=0))
-    h.dispatch(MouseEvent(x=29, y=7, action=MouseAction.UP, button=0))
+    assert sidebar._scroll_top == 0
+    h.dispatch(MouseEvent(x=29, y=repo_y, action=MouseAction.DOWN, button=0))
+    assert sidebar._scroll_top == 0
+    h.dispatch(MouseEvent(x=29, y=repo_y + 3, action=MouseAction.MOVE, button=0))
+    h.dispatch(MouseEvent(x=29, y=repo_y + 3, action=MouseAction.UP, button=0))
     assert "+ Add workspace" in h.render().text
 
     # Keyboard navigation re-engages selection follow and keeps >= 4.5 contrast on DARK selection.

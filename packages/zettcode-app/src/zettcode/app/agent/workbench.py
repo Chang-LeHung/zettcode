@@ -60,6 +60,16 @@ MIN_RIGHT_PANEL_WIDTH = 22
 MAX_RIGHT_PANEL_WIDTH = 64
 MIN_MAIN_PANE_WIDTH = 44
 
+#: Persisted vertical split bounds for the BOTS vs WORKSPACES accordion panes in the left sidebar.
+MIN_SECTION_SPLIT_RATIO = 0.10
+MAX_SECTION_SPLIT_RATIO = 0.88
+DEFAULT_BOTS_SPLIT_RATIO = 0.35
+
+
+def clamp_section_split_ratio(ratio: float) -> float:
+    """Clamp the persisted horizontal split ratio between the BOTS and WORKSPACES panes."""
+    return max(MIN_SECTION_SPLIT_RATIO, min(MAX_SECTION_SPLIT_RATIO, float(ratio)))
+
 
 def clamp_sidebar_width(width: int, terminal_width: int = 120) -> int:
     """Clamp requested sidebar width within readable bounds (reserving 1 column for its divider)."""
@@ -847,6 +857,7 @@ class WorkbenchState:
         self._active_session_key: str | None = None
         self._bots_section_collapsed = False
         self._workspaces_section_collapsed = False
+        self._bots_section_ratio: float | None = None
         #: True while the background disk scan is in flight; an anchor requested then is not applied to the
         #: empty pre-scan scores — ``finish_discovery`` re-anchors the held row once the real scores are in.
         self._discovery_pending = False
@@ -1005,6 +1016,18 @@ class WorkbenchState:
         value = bool(value)
         if value != self._workspaces_section_collapsed:
             self._workspaces_section_collapsed = value
+            self._bump()
+
+    @property
+    def bots_section_ratio(self) -> float | None:
+        """Persisted vertical share (0..1) of the left sidebar body allocated to BOTS, or None for auto-fit."""
+        return self._bots_section_ratio
+
+    @bots_section_ratio.setter
+    def bots_section_ratio(self, value: float | None) -> None:
+        clamped = None if value is None else round(clamp_section_split_ratio(value), 4)
+        if clamped != self._bots_section_ratio:
+            self._bots_section_ratio = clamped
             self._bump()
 
     @property
@@ -1437,7 +1460,13 @@ class WorkbenchState:
         cap: int,
         session_anchor: str | None,
     ) -> tuple[list[TuiSessionState], int]:
-        """Enforce the paginated Tier 4 display limit on already-ordered sessions."""
+        """Enforce the paginated Tier 4 display limit on already-ordered sessions.
+
+        Focusing or hovering a Tier 4 session never increases the visible count past
+        ``limit``. If an anchored Tier 4 session would otherwise fall past ``limit``
+        (for example when a newer session arrives while the reader holds it), it
+        replaces the oldest visible non-active Tier 4 row instead of expanding the list.
+        """
         if entry is not None and entry.show_all_history:
             return list(ordered), 0
         limit = max(cap, entry.history_limit) if entry is not None else cap
@@ -1445,14 +1474,23 @@ class WorkbenchState:
         visible: list[TuiSessionState] = []
         tier4_seen = 0
         hidden = 0
+        anchored_outside: TuiSessionState | None = None
         for session in ordered:
-            if session_priority_tier(session) < 4 or session.key == active_key or session.key == session_anchor:
+            if session_priority_tier(session) < 4 or session.key == active_key:
                 visible.append(session)
             elif tier4_seen < limit:
                 visible.append(session)
                 tier4_seen += 1
             else:
+                if session.key == session_anchor:
+                    anchored_outside = session
                 hidden += 1
+        if anchored_outside is not None and limit > 0:
+            for idx in range(len(visible) - 1, -1, -1):
+                candidate = visible[idx]
+                if session_priority_tier(candidate) >= 4 and candidate.key != active_key:
+                    visible[idx] = anchored_outside
+                    break
         return visible, hidden
 
     def visible_sessions(
@@ -1757,6 +1795,9 @@ def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
         workbench.bots_section_collapsed = raw["bots_section_collapsed"]
     if isinstance(raw.get("workspaces_section_collapsed"), bool):
         workbench.workspaces_section_collapsed = raw["workspaces_section_collapsed"]
+    raw_split = raw.get("bots_section_ratio")
+    if isinstance(raw_split, (int, float)) and not isinstance(raw_split, bool) and math.isfinite(raw_split):
+        workbench.bots_section_ratio = float(raw_split)
     hidden = raw.get("hidden_keys")
     if isinstance(hidden, list):
         workbench.hidden_keys.update(item for item in hidden if isinstance(item, str))
@@ -1822,6 +1863,7 @@ def save_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
         "right_panel_width": workbench.right_panel_width,
         "bots_section_collapsed": workbench.bots_section_collapsed,
         "workspaces_section_collapsed": workbench.workspaces_section_collapsed,
+        "bots_section_ratio": workbench.bots_section_ratio,
         "hidden_keys": sorted(workbench.hidden_keys)[-500:],
         "pinned_sessions": sorted(pinned)[-200:],
         "pinned_bots": sorted(pinned_bots)[-200:],

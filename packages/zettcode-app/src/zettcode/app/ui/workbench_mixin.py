@@ -875,6 +875,7 @@ class WorkbenchMixin(ShellState):
                 on_delete_bot=self._on_delete_bot_callback,
                 on_toggle_section=self._workbench_toggle_section,
                 on_toggle_pin_bot=self._workbench_toggle_pin_bot,
+                on_section_split_end=self._save_workbench,
                 shortcut_hints=getattr(self, "_sidebar_shortcut_hints", None),
                 shortcut_index=lambda: getattr(getattr(self, "root", None), "shortcut_index", 0),
             )

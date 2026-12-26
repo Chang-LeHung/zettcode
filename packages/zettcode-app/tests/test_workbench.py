@@ -681,19 +681,40 @@ def test_anchored_tier4_session_stays_visible_when_the_display_cap_overflows(tmp
     assert [s.key for s in visible] == ["s4", "s3", "s2", "s1", "s0"]
     assert hidden == 0
 
-    # Anchor the oldest row at the bottom of the cap; a newer session overflows the cap, but the held row
-    # must not vanish from the list.
+    # Anchor the oldest row at the bottom of the cap; a newer session overflows the cap, so the held row
+    # stays visible by displacing the oldest unanchored Tier 4 row without expanding past the cap.
     wb.set_sort_anchor(repo, "s0")
     wb.add_session(TuiSessionState("s-new", repo, status="idle", last_activity_at=99.0))
     visible, hidden = wb.visible_sessions(repo)
-    assert [s.key for s in visible] == ["s-new", "s4", "s3", "s2", "s0", "s1"]
-    assert hidden == 0
+    assert [s.key for s in visible] == ["s-new", "s4", "s3", "s2", "s0"]
+    assert hidden == 1
 
     # Once released, the same overflow hides the oldest row again.
     wb.clear_sort_anchor()
     visible, hidden = wb.visible_sessions(repo)
     assert [s.key for s in visible] == ["s-new", "s4", "s3", "s2", "s1"]
     assert hidden == 1
+
+
+def test_anchoring_visible_tier4_session_never_expands_displayed_count(tmp_path: Path):
+    repo = tmp_path / "repo"
+    wb = WorkbenchState(repo)
+    for idx in range(TIER4_DISPLAY_CAP + 3):
+        wb.add_session(TuiSessionState(f"s{idx}", repo, status="idle", last_activity_at=float(idx)))
+    before_visible, before_hidden = wb.visible_sessions(repo)
+    assert len(before_visible) == TIER4_DISPLAY_CAP
+    assert before_hidden == 3
+
+    # Focusing/hovering a visible Tier 4 session must not auto-reveal a 6th session; users expand via Show more.
+    wb.set_sort_anchor(repo, before_visible[0].key)
+    after_visible, after_hidden = wb.visible_sessions(repo)
+    assert [s.key for s in after_visible] == [s.key for s in before_visible]
+    assert after_hidden == before_hidden
+
+    wb.expand_workspace_history(repo)
+    expanded_visible, expanded_hidden = wb.visible_sessions(repo)
+    assert len(expanded_visible) == TIER4_DISPLAY_CAP + 3
+    assert expanded_hidden == 0
 
 
 def test_sort_anchor_clears_when_the_anchored_workspace_is_removed(tmp_path: Path):
