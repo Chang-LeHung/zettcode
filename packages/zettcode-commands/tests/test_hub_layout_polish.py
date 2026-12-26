@@ -23,7 +23,7 @@ from zettcode.commands.hub_edit import DaemonEditPage, DaemonEditTarget, DaemonP
 from zettcode.commands.hub_graph import Link, Node
 from zettcode.tui import Canvas, Rect
 from zettcode.tui.render import display_width
-from zettcode.wire import BranchCache
+from zettcode.wire import HARNESS_CLAUDE_CODE, BranchCache
 
 NOW = 1_700_000_000.0
 
@@ -349,3 +349,102 @@ def test_daemon_edit_page_expands_on_wide_screens_and_wraps_pills_on_narrow_scre
     perm_hits = {h.value for h in page._option_hits if h.key == "permission"}
     assert effort_hits == {"low", "medium", "high", "ultra"}
     assert perm_hits == {"deny", "ask", "safe", "full"}
+
+
+def test_wide_200_keeps_compaction_hint_alongside_flexed_workspace() -> None:
+    page = HubPage(_rich_data(), on_close=lambda: None)
+    page._show(DAEMONS)
+
+    rows = _render_lines(page, 200, 24)
+    view = page._column_view()
+    assert view.first == 0 and view.last == len(page.table.widths)
+    assert "27.1% (270.9k) → 80%" in rows[5]
+    assert "…/demo/agy-tui-hub" in rows[5]
+    assert "51.2% (512.0k) → 75%" in rows[6]
+    assert "…/zettcode-core" in rows[6]
+
+
+def test_widening_after_horizontal_scroll_backfills_left_columns() -> None:
+    page = HubPage(_rich_data(), on_close=lambda: None)
+    page._show(DAEMONS)
+    page._columns[DAEMONS] = len(page.table.widths) - 1  # scrolled to WORKSPACE on narrow screen
+
+    _render_lines(page, 40, 24)
+    assert page._column_view().first == len(page.table.widths) - 1
+
+    rows = _render_lines(page, 160, 24)
+    view = page._column_view()
+    visible = [page.table.titles[i + 1] for i in range(view.first, view.last)]
+    assert view.last == len(page.table.widths)
+    assert {"MODEL", "TITLE", "HARNESS", "WORKSPACE"} <= set(visible)
+    assert "WORKSPACE" in rows[3] and "TITLE" in rows[3]
+
+
+def test_trailing_title_flexes_on_history_120_and_scrolled_daemons_100() -> None:
+    page = HubPage(_rich_data(), on_close=lambda: None)
+    page._show(HISTORY)
+    hist_rows = _render_lines(page, 120, 24)
+    assert "TITLE" in hist_rows[3] and "▸ +2" in hist_rows[3]
+    assert "Optimize /hu" in hist_rows[5]
+
+    page._show(DAEMONS)
+    page._columns[DAEMONS] = 3  # UPTIME, LAST, MODEL + flexed TITLE
+    scrolled_rows = _render_lines(page, 100, 24)
+    assert "TITLE" in scrolled_rows[3] and "▸ +2" in scrolled_rows[3]
+    assert "Optimize /hub" in scrolled_rows[5]
+
+
+def test_daemon_edit_narrow_model_picker_and_locked_multiline_role() -> None:
+    models = (
+        ModelChoice(
+            "gemini-3-pro-preview-very-long-model-name",
+            "g3-pro",
+            ("low", "medium", "high", "ultra"),
+            "medium",
+            1_000_000,
+        ),
+        ModelChoice("claude-sonnet-4-6-20260101", "cs46", ("low", "high"), "high", 200_000),
+        ModelChoice("gpt-5.3-codex-turbo", "g53", ("minimal", "low", "medium", "high", "max"), "medium", 400_000),
+    )
+
+    async def _noop(_patch: DaemonPatch) -> None:
+        return None
+
+    # Narrow 40-col model picker omits metadata instead of chopping model names to 8 chars.
+    picker = DaemonEditPage(
+        DaemonEditTarget("0199d1", "agent", "idle", model="gemini-3-pro-preview-very-long-model-name"),
+        models=models,
+        on_save=_noop,
+        on_close=lambda: None,
+    )
+    picker._open_model_picker()
+    picker_text = "\n".join(_render_lines(picker, 40, 12))
+    assert "claude-sonnet-4-6-20260101" in picker_text
+    assert "gpt-5.3-codex-turbo" in picker_text
+    assert "Filter configured models" in picker_text
+
+    # Locked external daemon keeps full "Claude Code fixed" badge and wraps multiline Role across allocated rows.
+    locked = DaemonEditPage(
+        DaemonEditTarget(
+            session_id="0199c1",
+            label="claude-reviewer",
+            status="idle",
+            harness=HARNESS_CLAUDE_CODE,
+            harness_title="Claude Code",
+            name="claude-reviewer",
+            title="Reviewing PR #521",
+            model="claude-opus-4-1",
+            effort="high",
+            permission="deny",
+            system_prompt="Locked line one.\nLocked line two.\nLocked line three.",
+        ),
+        models=models,
+        on_save=_noop,
+        on_close=lambda: None,
+    )
+    locked_text = "\n".join(_render_lines(locked, 100, 24))
+    assert "Claude Code fixed" in locked_text
+    assert "Claude Code fix…" not in locked_text
+    assert "Locked line one." in locked_text
+    assert "Locked line two." in locked_text
+    assert "Locked line three." in locked_text
