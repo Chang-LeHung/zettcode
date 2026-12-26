@@ -83,22 +83,24 @@ _INLINE_IMAGES_ENABLED: bool = True
 
 _KITTY_TERM_PROGRAMS = frozenset({"ghostty", "wezterm", "warpterminal", "kitty", "konsole"})
 _ITERM_TERM_PROGRAMS = frozenset({"iterm.app", "vscode", "tabby", "hyper", "mintty"})
+# Only terminals that BOTH procedurally render Unicode 13.0 Symbols for Legacy Computing
+# (U+1FB00..U+1FB67) edge-to-edge AND never distort them with contrast-ratio rewriting.
+# Notably, xterm.js-based terminals (VS Code, Cursor, Tabby, Hyper) apply
+# `minimumContrastRatio` (4.5 by default in VS Code) to U+1FB00..U+1FB67 while exempting
+# standard Block Elements (U+2580..U+259F); Alacritty/Warp/Terminal.app rely on fonts
+# that often lack or misalign U+1FB00..U+1FB67. Those stay on universal 2x2 Quadrants.
 _SEXTANT_TERM_PROGRAMS = frozenset(
     {
         "ghostty",
         "iterm.app",
         "wezterm",
         "kitty",
-        "alacritty",
-        "vscode",
-        "warpterminal",
         "konsole",
-        "tabby",
         "rio",
         "foot",
     }
 )
-_SEXTANT_TERM_MARKERS = ("kitty", "ghostty", "wezterm", "alacritty", "foot")
+_SEXTANT_TERM_MARKERS = ("kitty", "ghostty", "wezterm", "foot")
 
 
 def inline_images_enabled() -> bool:
@@ -161,9 +163,11 @@ def supports_unicode_sextants() -> bool:
     """Return whether Unicode 13.0 Sextants & Smooth Diagonals should be emitted in symbol mode.
 
     Honors ``ZETTCODE_IMAGE_SYMBOLS`` (``sextants``/``chafa`` vs ``quadrants``/``blocks``).
-    Uses an explicit allowlist of modern GPU terminals that render ``U+1FB00..U+1FB6B``
-    edge-to-edge; unknown terminals, xterm, Apple Terminal.app, tmux, and non-TTY streams
-    safely fall back to universal Block Elements.
+    Uses a strict allowlist of modern GPU terminals that procedurally draw ``U+1FB00..U+1FB6B``
+    edge-to-edge without contrast-ratio distortion. xterm.js terminals (VS Code, Cursor, Tabby,
+    Hyper), Alacritty, Warp, Windows Terminal, Apple Terminal.app, tmux, and non-TTY streams
+    safely use universal Block Elements (``U+2580..U+259F``), which xterm.js exempts from
+    ``minimumContrastRatio`` and every monospace font supports.
     """
     override = os.environ.get("ZETTCODE_IMAGE_SYMBOLS", "").strip().lower()
     if override in ("quadrants", "blocks", "basic", "off", "0", "false"):
@@ -176,7 +180,6 @@ def supports_unicode_sextants() -> bool:
         os.environ.get("KITTY_WINDOW_ID")
         or os.environ.get("GHOSTTY_RESOURCES_DIR")
         or os.environ.get("KONSOLE_VERSION")
-        or os.environ.get("WT_SESSION")
     ):
         return True
     term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
