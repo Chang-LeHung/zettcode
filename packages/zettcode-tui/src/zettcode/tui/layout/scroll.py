@@ -11,7 +11,7 @@ from ..core.events import KeyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, Cell, TextLine
+from ..render import Canvas, CanvasImage, Cell, ImagePlacement, TextLine
 from ..render.text import display_width, slice_columns
 
 #: Rows one wheel event scrolls. One event is one row however fast they come, which is how Codex does it:
@@ -182,6 +182,8 @@ class ScrollView(Widget):
         use_cache = self.cache_rows and not canvas.uses_rust and self.rect.width > 0 and canvas._cells is not None
         if use_cache and len(self._row_cache) > 512:
             self._row_cache.clear()
+        # Track native image placements across visible rows; only emit when every row of the image is unclipped.
+        image_tracks: dict[int, tuple[ImagePlacement, int, int, set[int]]] = {}
         for row in range(self.rect.height):
             index = self.top + row
             if index >= count:
@@ -213,6 +215,37 @@ class ScrollView(Widget):
             else:
                 canvas.draw_spans(self.rect.x, y, line.spans, max_width=self.rect.width)
             self._paint_selection(canvas, row, index, line, selection)
+            meta = line.metadata.get("image_placement") if isinstance(line.metadata, dict) else None
+            if (
+                isinstance(meta, tuple)
+                and len(meta) == 3
+                and isinstance(meta[0], ImagePlacement)
+                and (selection is None or not (selection[0][0] <= index <= selection[1][0]))
+            ):
+                placement, row_idx, x_offset = meta
+                track_key = id(placement)
+                if track_key not in image_tracks:
+                    image_tracks[track_key] = (placement, self.rect.x + x_offset, y - row_idx, {row_idx})
+                else:
+                    image_tracks[track_key][3].add(row_idx)
+        for placement, img_x, img_y, seen_rows in image_tracks.values():
+            if (
+                len(seen_rows) == placement.rows
+                and img_y >= self.rect.y
+                and img_y + placement.rows <= self.rect.bottom
+                and img_x >= self.rect.x
+                and img_x + placement.cols <= self.rect.right
+            ):
+                canvas.add_image(
+                    CanvasImage(
+                        image_id=placement.image_id,
+                        x=img_x,
+                        y=img_y,
+                        cols=placement.cols,
+                        rows=placement.rows,
+                        png_bytes=placement.png_bytes,
+                    )
+                )
 
     def handle(self, event, host: Host) -> bool:
         """Scroll with the wheel or keys, running selection when enabled."""

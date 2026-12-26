@@ -9,11 +9,13 @@ why this builds on :class:`~.turn.TurnMixin` rather than on the log alone.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
 from zettcode.plugin_api.entries import (
     EntryKind,
     EntryStatus,
     MarkdownEntry,
+    ReadEntry,
     ShellEntry,
     TaskEntry,
     TextEntry,
@@ -177,7 +179,13 @@ class StreamMixin(TurnMixin):
         self.complete_thinking()
         # The tool's own handler decides which entry the call is, so what a row carries is its
         # tool's business and this opens every one the same way.
-        self._add(self.renderers.open_tool(name, arguments, id=self._next_id, call_id=call_id, started_at=self.clock()))
+        entry = self.renderers.open_tool(name, arguments, id=self._next_id, call_id=call_id, started_at=self.clock())
+        workspace = getattr(self, "workspace", None)
+        if isinstance(entry, ReadEntry) and entry.path and workspace is not None:
+            raw_path = Path(entry.path).expanduser()
+            if not raw_path.is_absolute():
+                entry.path = str(workspace / raw_path)
+        self._add(entry)
 
     def update_task_activity(self, call_id: str, activity: str) -> None:
         """Update one live native task, never a settled, external, or unrelated tool row."""

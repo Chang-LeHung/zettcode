@@ -30,6 +30,7 @@ and the presenters the view draws with.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from time import monotonic
 
 from zettcode.config import DEFAULT_TRANSCRIPT_MAX_ENTRIES
@@ -57,6 +58,7 @@ class Transcript(OneOffMixin, FoldMixin, StreamMixin, EntryLog, CommandTranscrip
         renderers: Renderers = DEFAULT_RENDERERS,
         presenters: Presenters = DEFAULT_PRESENTERS,
         max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES,
+        workspace: Path | None = None,
     ) -> None:
         """Start an empty transcript whose elapsed times come from ``clock``.
 
@@ -74,6 +76,7 @@ class Transcript(OneOffMixin, FoldMixin, StreamMixin, EntryLog, CommandTranscrip
         self.clock = clock
         self.renderers = renderers.with_aliases(presenters.tool_rendering_alias)
         self.presenters = presenters
+        self.workspace: Path | None = workspace
         self.frame = 0
         #: Where the tips under the waiting row come from; ``None`` shows none.
         self.tip_deck: TipDeck | None = None

@@ -75,3 +75,75 @@ def test_render_image_bytes_and_file_via_rust_core(tmp_path: Path) -> None:
     from_file = render_image_file(img_path, max_cols=40, max_rows=20, background="#232a2e")
     assert from_file is not None
     assert (from_file.orig_width, from_file.orig_height) == (8, 4)
+
+    # Non-ASCII background string never panics in Rust and falls back safely.
+    non_ascii = render_image_bytes(png, max_cols=40, max_rows=20, background="中文")
+    assert non_ascii is not None and len(non_ascii.lines) == 2
+
+    # Native PNG placement attaches when include_native=True.
+    native = render_image_bytes(png, max_cols=40, max_rows=20, background="#232a2e", include_native=True)
+    assert native is not None and native.placement is not None
+    assert native.placement.cols == 8 and native.placement.rows == 2
+    assert native.placement.png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch) -> None:
+    from io import StringIO
+
+    from zettcode.tui.render import Canvas, CanvasImage, DifferentialRenderer, detect_graphics_protocol
+
+    class _FakeTty(StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    for var in (
+        "ZETTCODE_IMAGE_PROTOCOL",
+        "TMUX",
+        "STY",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "TERM_PROGRAM",
+        "LC_TERMINAL",
+        "KONSOLE_VERSION",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    assert detect_graphics_protocol(StringIO()) == "none"
+    assert detect_graphics_protocol(_FakeTty()) == "none"
+
+    monkeypatch.setenv("TERM_PROGRAM", "ghostty")
+    assert detect_graphics_protocol(_FakeTty()) == "kitty"
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+    assert detect_graphics_protocol(_FakeTty()) == "none"
+    monkeypatch.delenv("TMUX", raising=False)
+
+    monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
+    assert detect_graphics_protocol(_FakeTty()) == "iterm2"
+    monkeypatch.setenv("ZETTCODE_IMAGE_PROTOCOL", "unicode")
+    assert detect_graphics_protocol(_FakeTty()) == "none"
+    monkeypatch.delenv("ZETTCODE_IMAGE_PROTOCOL", raising=False)
+
+    # Verify Kitty upload + place + delete on DifferentialRenderer.
+    png = _make_png(2, 2, [bytes([255, 0, 0, 255] * 2)] * 2)
+    kitty_out = StringIO()
+    kitty_renderer = DifferentialRenderer(kitty_out, image_protocol="kitty")
+    c1 = Canvas(20, 10)
+    c1.add_image(CanvasImage(image_id=42, x=2, y=1, cols=4, rows=2, png_bytes=png))
+    kitty_renderer.render(c1)
+    first_frame = kitty_out.getvalue()
+    assert "\x1b_Ga=t,f=100,i=42,q=2;" in first_frame
+    assert "\x1b[2;3H\x1b_Ga=p,i=42,p=1,c=4,r=2,C=1,q=2\x1b\\" in first_frame
+
+    # Clearing the image on the next frame emits Kitty placement delete.
+    kitty_out.truncate(0)
+    kitty_out.seek(0)
+    c2 = Canvas(20, 10)
+    kitty_renderer.render(c2)
+    assert "\x1b_Ga=d,d=i,i=42,p=1,q=2\x1b\\" in kitty_out.getvalue()
+
+    # Verify iTerm2 OSC 1337 emission.
+    iterm_out = StringIO()
+    iterm_renderer = DifferentialRenderer(iterm_out, image_protocol="iterm2")
+    iterm_renderer.render(c1)
+    assert "\x1b[2;3H\x1b]1337;File=inline=1;width=4;height=2;" in iterm_out.getvalue()

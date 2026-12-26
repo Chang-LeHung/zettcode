@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
+from collections import OrderedDict
 from io import StringIO
 from typing import TextIO
 
 from .canvas import Canvas, _rust_core
 from .color import ColorDepth, encode_style
+from .image import CanvasImage, detect_graphics_protocol
 from .style import Cell, Style
 
 #: Synchronized output (DEC private mode 2026). A terminal that knows it holds back the screen from the first byte
@@ -25,6 +28,36 @@ _UNKNOWN = object()
 
 _SGR_CACHE: dict[tuple[Style, ColorDepth], str] = {}
 _SGR_CACHE_LIMIT = 16384
+#: Maximum Kitty uploaded image IDs kept in terminal GPU memory before evicting oldest.
+_KITTY_UPLOAD_LIMIT = 32
+#: Base64 payload chunk size for Kitty Graphics Protocol transfers.
+_KITTY_CHUNK_SIZE = 4096
+
+
+def _encode_kitty_upload(image_id: int, png_bytes: bytes) -> str:
+    """Encode a Kitty Graphics Protocol chunked PNG upload (transmit-only, quiet mode)."""
+    encoded = b64encode(png_bytes).decode("ascii")
+    if len(encoded) <= _KITTY_CHUNK_SIZE:
+        return f"\x1b_Ga=t,f=100,i={image_id},q=2;{encoded}\x1b\\"
+    parts: list[str] = []
+    for offset in range(0, len(encoded), _KITTY_CHUNK_SIZE):
+        chunk = encoded[offset : offset + _KITTY_CHUNK_SIZE]
+        more = 1 if offset + _KITTY_CHUNK_SIZE < len(encoded) else 0
+        if offset == 0:
+            parts.append(f"\x1b_Ga=t,f=100,i={image_id},q=2,m={more};{chunk}\x1b\\")
+        else:
+            parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    return "".join(parts)
+
+
+def _encode_iterm2_image(img: CanvasImage) -> str:
+    """Encode an iTerm2 / VS Code OSC 1337 inline PNG placement at ``(img.x, img.y)``."""
+    encoded = b64encode(img.png_bytes).decode("ascii")
+    return (
+        f"\x1b[{img.y + 1};{img.x + 1}H"
+        f"\x1b]1337;File=inline=1;width={img.cols};height={img.rows};"
+        f"preserveAspectRatio=1;size={len(img.png_bytes)}:{encoded}\x07"
+    )
 
 
 def _cached_encode_style(style: Style, depth: ColorDepth) -> str:
@@ -54,13 +87,21 @@ class DifferentialRenderer:
     running across the cells as they are written.
     """
 
-    def __init__(self, output: TextIO, *, color_depth: ColorDepth = ColorDepth.TRUECOLOR) -> None:
+    def __init__(
+        self,
+        output: TextIO,
+        *,
+        color_depth: ColorDepth = ColorDepth.TRUECOLOR,
+        image_protocol: str | None = None,
+    ) -> None:
         """Write frames to ``output`` at the given colour depth.
 
         Args:
             output: Text stream to write ANSI to; a real terminal or a StringIO
                 in tests.
             color_depth: How precisely colours may be encoded.
+            image_protocol: Native graphics protocol override (``"kitty"``, ``"iterm2"``,
+                ``"none"``), or ``None`` to auto-detect on real TTY streams.
         """
         self.output = output
         self.color_depth = color_depth
@@ -68,9 +109,23 @@ class DifferentialRenderer:
         #: Where the cursor was left by the last frame (``None`` is hidden), or ``_UNKNOWN`` before any frame: a
         #: frame that changes no cell and wants the cursor where it already is has nothing to say.
         self._cursor: tuple[int, int] | None | object = _UNKNOWN
+        self._image_protocol: str = detect_graphics_protocol(output) if image_protocol is None else image_protocol
+        self._kitty_uploaded: OrderedDict[int, int] = OrderedDict()
+        self._kitty_placed: dict[tuple[int, int, int, int, int], int] = {}
+        self._kitty_next_pid: int = 1
+        self._iterm_placed: tuple[tuple[int, int, int, int, int], ...] = ()
 
     def reset(self) -> None:
         """Forget the previous frame so the next render repaints everything."""
+        if self._image_protocol == "kitty" and (self._kitty_placed or self._kitty_uploaded):
+            try:
+                self.output.write("\x1b_Ga=d,d=a,q=2\x1b\\")
+                self.output.flush()
+            except OSError:
+                pass
+        self._kitty_uploaded.clear()
+        self._kitty_placed.clear()
+        self._iterm_placed = ()
         self.previous = None
         self._cursor = _UNKNOWN
 
@@ -121,6 +176,56 @@ class DifferentialRenderer:
             stream.write("\x1b[0m")
         self._finish_frame(stream.getvalue(), painted, canvas, cursor)
 
+    def _emit_images(self, canvas: Canvas, *, painted: bool) -> str:
+        """Return native terminal graphics escape sequences for ``canvas.images``."""
+        proto = self._image_protocol
+        if proto not in ("kitty", "iterm2"):
+            return ""
+        images = canvas.images
+        if proto == "kitty":
+            desired: dict[tuple[int, int, int, int, int], CanvasImage] = {
+                (img.image_id, img.x, img.y, img.cols, img.rows): img for img in images
+            }
+            out: list[str] = []
+            # Remove placements that scrolled, moved, or disappeared.
+            for key in list(self._kitty_placed):
+                if key not in desired:
+                    pid = self._kitty_placed.pop(key)
+                    out.append(f"\x1b_Ga=d,d=i,i={key[0]},p={pid},q=2\x1b\\")
+            # Upload new image payloads and create any new placements.
+            for key, img in desired.items():
+                if key in self._kitty_placed and not painted:
+                    continue
+                if img.image_id not in self._kitty_uploaded:
+                    out.append(_encode_kitty_upload(img.image_id, img.png_bytes))
+                    self._kitty_uploaded[img.image_id] = len(img.png_bytes)
+                    self._kitty_uploaded.move_to_end(img.image_id)
+                    while len(self._kitty_uploaded) > _KITTY_UPLOAD_LIMIT:
+                        evicted_id, _ = self._kitty_uploaded.popitem(last=False)
+                        if all(k[0] != evicted_id for k in desired):
+                            out.append(f"\x1b_Ga=d,d=I,i={evicted_id},q=2\x1b\\")
+                else:
+                    self._kitty_uploaded.move_to_end(img.image_id)
+                existing_pid = self._kitty_placed.get(key)
+                if existing_pid is None:
+                    pid = self._kitty_next_pid
+                    self._kitty_next_pid = (self._kitty_next_pid % 0x7FFF_FFFF) + 1
+                    self._kitty_placed[key] = pid
+                else:
+                    pid = existing_pid
+                out.append(
+                    f"\x1b[{img.y + 1};{img.x + 1}H"
+                    f"\x1b_Ga=p,i={img.image_id},p={pid},c={img.cols},r={img.rows},C=1,q=2\x1b\\"
+                )
+            return "".join(out)
+
+        # iTerm2 / VS Code OSC 1337: emit when placement geometry changes or cells repainted.
+        desired_keys = tuple((img.image_id, img.x, img.y, img.cols, img.rows) for img in images)
+        if not painted and desired_keys == self._iterm_placed:
+            return ""
+        self._iterm_placed = desired_keys
+        return "".join(_encode_iterm2_image(img) for img in images)
+
     def _finish_frame(
         self,
         body: str,
@@ -128,7 +233,11 @@ class DifferentialRenderer:
         canvas: Canvas,
         cursor: tuple[int, int] | None,
     ) -> None:
-        """Append cursor positioning, wrap in synchronized output, and flush."""
+        """Append native image overlays, cursor positioning, wrap in synchronized output, and flush."""
+        image_ops = self._emit_images(canvas, painted=painted)
+        if image_ops:
+            body = f"{body}{image_ops}"
+            painted = True
         tail = ""
         if cursor is None:
             # DECTCEM hide: no widget asked for the cursor this frame. A frame that painted hid it before the first

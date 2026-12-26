@@ -493,6 +493,11 @@ class TuiApp(Host):
             with use_icons(self._icons):
                 for screen in self.screens:
                     screen.widget.render(canvas)
+            if len(self.screens) > 1 and any(
+                screen.interactive for screen in self.screens if screen is not self.screens.base
+            ):
+                # Never let native terminal graphics bleed over an open modal/panel screen.
+                canvas.clear_images()
             self._frame = canvas
             self._paint_selection(canvas)
             return canvas

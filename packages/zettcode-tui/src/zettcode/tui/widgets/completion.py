@@ -93,6 +93,7 @@ class CompletionPopup(Widget):
         self.items: tuple[CompletionItem, ...] = ()
         self.selected = 0
         self.top = 0
+        self.footer: str = ""
         self.set_items(items, selected=selected)
 
     def set_items(self, items: Sequence[CompletionItem], *, selected: int | None = None) -> None:
@@ -122,8 +123,10 @@ class CompletionPopup(Widget):
 
     @property
     def visible_height(self) -> int:
-        """Return how many candidate rows the popup shows at most."""
-        return min(len(self.items), self.max_height)
+        """Return how many candidate rows the popup shows at most (plus optional footer hint)."""
+        if not self.items:
+            return 0
+        return min(len(self.items), self.max_height) + (1 if self.footer else 0)
 
     @property
     def visible(self) -> bool:
@@ -160,6 +163,8 @@ class CompletionPopup(Widget):
             natural = 1 + self.name_width + 2 + widest_right + 1
         else:
             natural = 1 + self.name_width + 2 + 1
+        if self.footer:
+            natural = max(natural, 1 + display_width(self.footer) + 1)
         return Size(natural, self.visible_height)
 
     def measure(self, constraints: Constraints) -> Size:
@@ -168,7 +173,8 @@ class CompletionPopup(Widget):
 
     def _scroll_into_view(self) -> None:
         """Keep the highlighted candidate inside the visible window."""
-        rows = min(self.rect.height, len(self.items))
+        footer_rows = 1 if self.footer and self.rect.height > 1 else 0
+        rows = min(max(1, self.rect.height - footer_rows), len(self.items))
         self.top = min(self.top, max(0, len(self.items) - rows))
         if self.selected < self.top:
             self.top = self.selected
@@ -202,11 +208,14 @@ class CompletionPopup(Widget):
             return
         theme = self.theme
         width = self.rect.width
+        show_footer = bool(self.footer) and self.rect.height > 1
+        list_rows = self.rect.height - (1 if show_footer else 0)
         self._scroll_into_view()
-        visible = max(0, min(self.rect.height, len(self.items) - self.top))
+        visible = max(0, min(list_rows, len(self.items) - self.top))
         if visible == 0:
             return
-        canvas.fill(self.rect.x, self.rect.y, width, visible, Style(background=theme.surface), " ")
+        total_rows = visible + (1 if show_footer else 0)
+        canvas.fill(self.rect.x, self.rect.y, width, total_rows, Style(background=theme.surface), " ")
         # Every description starts at the same column, so the command column
         # stays aligned no matter which candidate is highlighted.
         description_column = self._description_column(width)
@@ -277,3 +286,12 @@ class CompletionPopup(Widget):
                     cursor_x += canvas.draw_text(
                         cursor_x, self.rect.y + row, text, style, max_width=display_width(text)
                     )
+        if show_footer:
+            footer_style = Style(foreground=theme.muted, background=theme.surface, italic=True)
+            canvas.draw_text(
+                self.rect.x,
+                self.rect.y + visible,
+                truncate(f" {self.footer}", width),
+                footer_style,
+                max_width=width,
+            )
