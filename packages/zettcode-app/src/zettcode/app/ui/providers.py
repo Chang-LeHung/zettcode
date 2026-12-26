@@ -465,7 +465,7 @@ class ConfigMixin(ShellState):
         primary = getattr(self, "_primary_transcript", None)
         if primary is not None:
             transcripts.append(primary)
-        workbench = getattr(self, "workbench", None)
+        workbench = getattr(self, "_workbench", None)
         if workbench is not None:
             for session_state in workbench.sessions.values():
                 if session_state.transcript is not None:
