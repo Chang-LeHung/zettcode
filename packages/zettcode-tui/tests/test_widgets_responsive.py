@@ -29,9 +29,11 @@ from zettcode.tui import (
     RichText,
     Screen,
     Size,
+    Span,
     Style,
     Table,
     Text,
+    TextLine,
     Toast,
     TuiApp,
     centered,
@@ -304,6 +306,13 @@ def test_completion_popup_balances_long_command_against_description_and_type():
     row1 = "".join(cell.character for cell in canvas.cells[1] if not cell.continuation)
     assert "[plugin]" in row0 and "Configure advanced" in row0
     assert "[core]" in row1 and "Show available commands" in row1
+
+
+def test_rich_text_word_wrap_keeps_hanging_indent_and_word_breaks():
+    rt = RichText([TextLine((Span("prefix alpha beta gamma delta"),), metadata=4)], word_wrap=True)
+    lines = [row for row in Harness(rt, width=14, height=4).render().text.splitlines() if row.strip()]
+    assert [row.strip() for row in lines] == ["prefix alpha", "beta gamma", "delta"]
+    assert lines[1].startswith("    ") and lines[2].startswith("    ")
 
 
 def test_misc_shared_widget_polish_cjk_narrow_and_large_diff_numbers():
