@@ -1623,3 +1623,80 @@ async def test_round8_tui_submit_blocks_mode_restricted_commands_and_filters_dae
 
     await app._stop_workbench()
     await coord.aclose()
+
+
+def test_left_sidebar_vscode_split_panes_drag_scroll_and_persistence(tmp_path: Path):
+    from zettcode.app.agent.workbench import load_workbench_prefs, save_workbench_prefs
+
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    wb = WorkbenchState(repo, now=100.0)
+    for idx in range(6):
+        wb.upsert_bot(BotEntry(bot_id=f"b{idx}", name=f"Bot {idx}", workspace=repo))
+    for idx in range(6):
+        wb.add_session(
+            TuiSessionState(
+                f"native:s{idx}",
+                repo,
+                session_id=f"s{idx}",
+                title=f"Session {idx}",
+                last_activity_at=100.0 - idx,
+            )
+        )
+    wb.workspaces[repo].show_all_history = True
+
+    saved_calls: list[int] = []
+    sidebar = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _k: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _k: None,
+        on_close_session=lambda _k: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+        on_new_bot=lambda: None,
+        on_section_split_end=lambda: saved_calls.append(1),
+    )
+    h = Harness(sidebar, width=30, height=20)
+    h.focus(sidebar)
+    snap = h.render()
+
+    assert sidebar._splitter_y is not None
+    initial_splitter = sidebar._splitter_y
+    assert "─" * 10 in snap.lines[initial_splitter]
+    # Both panes have independent scrollbars when their contents overflow their split height.
+    assert sidebar._bots_scrollbar_visible is True
+    assert sidebar._scrollbar_visible is True
+
+    # Scrolling inside the BOTS pane moves only _bots_scroll_top, leaving WORKSPACES untouched.
+    h.dispatch(MouseEvent(x=4, y=initial_splitter - 1, action=MouseAction.SCROLL_DOWN, button=0))
+    assert sidebar._bots_scroll_top > 0
+    assert sidebar._scroll_top == 0
+
+    # Hovering and dragging the horizontal splitter sets ns-resize, moves the split, and persists on release.
+    h.dispatch(MouseEvent(x=4, y=initial_splitter, action=MouseAction.MOVE, button=3))
+    assert sidebar._cursor_shape == "ns-resize"
+    h.dispatch(MouseEvent(x=4, y=initial_splitter, action=MouseAction.DOWN, button=0))
+    h.dispatch(MouseEvent(x=4, y=initial_splitter + 3, action=MouseAction.MOVE, button=0))
+    h.dispatch(MouseEvent(x=4, y=initial_splitter + 3, action=MouseAction.UP, button=0))
+    h.render()
+    assert sidebar._splitter_y == initial_splitter + 3
+    assert wb.bots_section_ratio is not None
+    assert len(saved_calls) == 1
+
+    # Persisted split position reloads identically in a fresh WorkbenchState.
+    prefs_file = tmp_path / "workspaces.json"
+    save_workbench_prefs(wb, prefs_file)
+    reloaded = WorkbenchState(repo, now=100.0)
+    load_workbench_prefs(reloaded, prefs_file)
+    assert reloaded.bots_section_ratio == wb.bots_section_ratio
+
+    # Collapsing WORKSPACES pins its header to the bottom of the list area (VS Code accordion behavior).
+    wb.workspaces_section_collapsed = True
+    collapsed_snap = h.render()
+    list_y, list_height = sidebar._list_bounds()
+    assert "WORKSPACES" in collapsed_snap.lines[list_y + list_height - 1]
+    assert sidebar._splitter_y is None
