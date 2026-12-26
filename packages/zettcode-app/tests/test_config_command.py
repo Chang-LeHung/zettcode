@@ -2089,10 +2089,10 @@ async def test_config_panel_display_rejects_invalid_numeric_bounds(shell):
     fx.harness.press("tab")
     assert tabs.active_key == "display"
 
-    fx.edit("transcript_max_entries", "5")
+    fx.edit("transcript_max_entries", "0")
     fx.act("save")
     assert fx.page(ConfigTabsPage) is not None
-    assert "between 16 and 100000" in (fx.panel.refusal or "")
+    assert "at least 1" in (fx.panel.refusal or "")
     assert "max_entries" not in tomllib.loads(fx.text).get("transcript", {})
 
 

@@ -14,8 +14,9 @@ _MOUSE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 
 #: An operating-system command, which is how a terminal answers a query.
 _OSC = b"\x1b]"
-#: An application program command (e.g. Kitty graphics protocol replies ``ESC _ G ... ESC \``).
-_APC = b"\x1b_"
+#: A Kitty graphics protocol APC reply (``ESC _ G ... ESC \``).
+_KITTY_APC = b"\x1b_G"
+_APC_PREFIX = b"\x1b_"
 
 #: Focus reporting, asked for with DECSET 1004: ``CSI I`` means the window gained focus, ``CSI O`` that it lost it.
 _FOCUS_IN = b"\x1b[I"
@@ -114,11 +115,12 @@ class InputDecoder:
             if data == _OSC:
                 return InputEvent(EventType.KEY, key="]", alt=True)
             return None
-        # An incomplete APC reply (e.g. Kitty graphics response) dropped on timeout so it never types into a draft.
-        if data.startswith(_APC):
-            if data == _APC:
-                return InputEvent(EventType.KEY, key="_", alt=True)
+        # An incomplete Kitty graphics APC reply dropped on timeout so it never types into a draft;
+        # a bare ESC _ is Alt-_ as sent by terminals without the kitty keyboard protocol.
+        if data.startswith(_KITTY_APC):
             return None
+        if data == _APC_PREFIX:
+            return InputEvent(EventType.KEY, key="_", alt=True)
         # "ESC <printable>" is how a terminal spells Alt-<key>; anything else
         # left over is the Escape key on its own.
         if len(data) >= 2 and 0x20 <= data[1] < 0x7F:
@@ -155,13 +157,18 @@ class InputDecoder:
                 end, length = terminator, 2
             return InputEvent(EventType.REPLY, text=data[2:end].decode("utf-8", "replace")), end + length, False
 
-        # Application program command reply (e.g. Kitty graphics protocol ``ESC _ G ... ESC \``):
-        # swallow completely so terminal acknowledgments like ``Gi=0;OK`` never leak into the draft.
-        if data.startswith(_APC):
-            terminator = data.find(b"\x1b\\", 2)
-            if terminator < 0:
+        # Kitty graphics protocol APC reply (``ESC _ G ... ESC \``): swallow completely so
+        # acknowledgments like ``Gi=0;OK`` never leak into the draft, while preserving ``Alt+_``
+        # (``ESC _`` followed by any byte other than ``G``) and subsequent keystrokes.
+        if data.startswith(_APC_PREFIX):
+            if len(data) == 2:
                 return None, 0, True
-            return None, terminator + 2, False
+            if data.startswith(_KITTY_APC):
+                terminator = data.find(b"\x1b\\", 3)
+                if terminator < 0:
+                    return None, 0, True
+                return None, terminator + 2, False
+            return InputEvent(EventType.KEY, key="_", alt=True), 2, False
 
         # Focus reporting arrives as bare ``CSI I`` / ``CSI O``, which the general control-sequence table has no name
         # for; read before it, so the window losing focus is an event and not silence.
