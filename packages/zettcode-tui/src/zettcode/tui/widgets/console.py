@@ -19,7 +19,7 @@ from ..core.widget import Widget
 from ..glyphs import SEPARATOR
 from ..render import Canvas, Span, Style
 from ..render.ansi import AnsiBuffer
-from ..render.text import display_width
+from ..render.text import display_width, truncate
 from .chrome import KeyHint, accent_ink, draw_key_footer, draw_rule, tail_text
 from .completion import Completer
 from .textarea import TextArea
@@ -478,7 +478,8 @@ class ConsolePanel(Widget):
                 if index == current
                 else replace(page, foreground=kind, bold=bold)
             )
-            used += canvas.draw_text(left + used, row, f" {label} ", style, max_width=room - used)
+            shown = truncate(f" {label} ", room - used) if width > room - used else f" {label} "
+            used += canvas.draw_text(left + used, row, shown, style, max_width=room - used)
 
     def cursor(self) -> Point | None:
         """Show the cursor where the line has it."""

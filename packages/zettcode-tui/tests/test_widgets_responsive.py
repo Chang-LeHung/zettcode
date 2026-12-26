@@ -305,3 +305,73 @@ def test_misc_shared_widget_polish_cjk_narrow_and_large_diff_numbers():
     draw_key_footer(fcanvas, DARK, 0, 0, 8, [(("Enter", "confirm"),)])
     frow = "".join(cell.character for cell in fcanvas.cells[0] if not cell.continuation).rstrip()
     assert frow.endswith("…") and display_width(frow) <= 8
+
+
+def test_table_keeps_tiny_columns_compact_on_220_and_tight_at_40_and_scrolls_overflow():
+    columns = [
+        Column("ID"),
+        Column("Session"),
+        Column("Harness"),
+        Column("Model"),
+        Column("Workspace"),
+        Column("Cost", align="right"),
+    ]
+    rows = [
+        [
+            "01",
+            "worker-alpha",
+            "claude",
+            "claude-opus-4-6",
+            "/Users/dev/projects/zettcode/packages/zettcode-tui",
+            "$1.42",
+        ],
+        ["02", "中文代理-02", "codex", "gpt-5.4-codex-max", "/Users/测试/工作区/核心模块", "$0.18"],
+    ]
+    table = Table(columns, rows)
+    # On ultra-wide 220 cols, tiny 2-char ID column does not bloat into empty space while total uses 220/220.
+    widths_220, _gap_220, _dropped_220 = table.column_widths(220)
+    assert widths_220[0] <= 5
+    wide_lines = Harness(table, width=220, height=10).render().text.splitlines()
+    assert max(display_width(line.rstrip()) for line in wide_lines) == 220
+
+    # At 40 cols, ID tightens to 2 cols so Session, Harness, and Model headers stay intact.
+    narrow_header = Harness(table, width=40, height=12).render().text.splitlines()[0]
+    assert "ID" in narrow_header and "Session" in narrow_header and "Harness" in narrow_header
+
+    # Vertically overflowing table pins header, shows overflow line count, and scrolls on wheel.
+    many = Table([Column("Idx"), Column("Task")], [[str(i), f"Task {i:02d}"] for i in range(20)])
+    drv = Harness(many, width=40, height=10)
+    before = drv.render().text
+    assert "Idx" in before.splitlines()[0]
+    assert "20 rows" in before.splitlines()[-1]
+    assert drv.scroll(4, 4, up=False)
+    after = drv.render().text
+    assert "Idx" in after.splitlines()[0]
+    assert many.scroll_offset > 0 and "Task 04" in after
+
+
+def test_draw_tab_bar_compact_mode_keeps_short_title_count_and_tab_position():
+    from zettcode.tui import Span
+    from zettcode.tui.widgets.chrome import TabItem, draw_tab_bar
+
+    tabs = (TabItem("Overview", 12), TabItem("Sessions", 48), TabItem("Daemons", 6), TabItem("History", 100))
+    for width in (32, 24):
+        canvas = Canvas(width, 1)
+        hits: list[tuple[int, int, int]] = []
+        full = draw_tab_bar(
+            canvas,
+            DARK,
+            0,
+            0,
+            width,
+            title="Workspace Hub",
+            short_title="Hub",
+            tabs=tabs,
+            active=2,
+            right_spans=(Span("live", Style(foreground=DARK.muted)),),
+            hitboxes=hits,
+        )
+        row = "".join(cell.character for cell in canvas.cells[0] if not cell.continuation).rstrip()
+        assert full is False
+        assert len(hits) == 1
+        assert "Hub" in row and "Daemons 6" in row and "3/4" in row

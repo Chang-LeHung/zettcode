@@ -345,3 +345,78 @@ def test_inbox_page_renders_balanced_columns_wrapped_warnings_and_request_ids(wi
 
     row = _receipt_row(inbox.receipts[0])
     assert "Request: req-id-0000" in row.description
+
+
+def test_form_page_windows_many_fields_so_focused_field_and_keys_stay_visible():
+    fields = [Field(f"f{i}", f"Field {i} Label", initial=f"value-{i}", hint=f"Hint {i}") for i in range(8)]
+    form = FormPage("Configure provider", fields, on_submit=lambda _: None, on_cancel=lambda: None)
+    harness = Harness(form, width=40, height=10)
+    harness.render()
+    for _ in range(7):
+        harness.press("tab")
+    text = harness.render().text
+    _assert_wide_cells_clean(harness.app.render())
+
+    assert form.focus_key() == "f7"
+    assert "value-7" in text
+    assert "8/8" in text
+    assert "esc back" in text
+
+
+def test_ask_user_page_preserves_wrapped_question_and_compact_keys_on_short_narrow_screens():
+    question = QuestionAsked(
+        session_id="s1",
+        call_id="c1",
+        question="Which component should we optimize first?",
+        options=tuple(f"Option {i:02d}: Detailed explanation of trade-offs for item {i:02d}" for i in range(12)),
+        allow_multiple=True,
+    )
+    page = AskUserPage(question, on_answer=lambda _: None, on_cancel=lambda: None)
+    harness = Harness(page, width=40, height=12)
+    text = harness.render().text
+    _assert_wide_cells_clean(harness.app.render())
+
+    assert "optimize" in text and "first?" in text
+    assert "esc" in text.splitlines()[-1]
+
+
+def test_live_question_page_previews_full_highlighted_option_when_truncated():
+    long_opt = "Blue-green deployment with full schema validation and automated rollback on latency regression"
+    page = LiveQuestionPage(
+        "Choose a deployment strategy",
+        (long_opt, "Canary rollout"),
+        on_option=lambda _: None,
+        on_answer=lambda _: None,
+        on_cancel=lambda: None,
+    )
+    for width in (80, 60, 40):
+        harness = Harness(page.panel(), width=width, height=16)
+        text = harness.render().text
+        _assert_wide_cells_clean(harness.app.render())
+        assert "rollback" in text and "regression" in text
+
+
+def test_short_approval_document_and_inbox_empty_loading_states():
+    # Very short ApprovalPage still shows the command and options.
+    ap = ApprovalPage("rm -rf build && make dist", on_choice=lambda _: None, work_dir="/Users/dev/project")
+    ap_text = Harness(ap, width=60, height=11).render().text
+    assert "rm -rf build" in ap_text and "Yes, proceed (y)" in ap_text
+
+    # Very short DocumentPage keeps body lines visible with word wrapping.
+    doc = DocumentPage("Line one with words that wrap cleanly.\nLine two.\nLine three.", title="Notes", plain=True)
+    doc_text = Harness(doc, width=40, height=5).render().text
+    assert "Line one with words" in doc_text and "1–3/" in doc_text
+
+    # Empty Inbox drops Enter open from footer; loading History suppresses contradictory empty message.
+    inbox = _InboxPage(lambda sid: (f"Session: {sid}",), lambda _: None, lambda: None, lambda: None)
+    inbox.show((), "")
+    empty_text = Harness(inbox, width=60, height=10).render().text
+    assert "Nothing pending right now." in empty_text
+    assert "Enter open" not in empty_text
+
+    inbox.history_active = True
+    inbox.history_status = "Loading approval history…"
+    inbox.show((), "")
+    loading_text = Harness(inbox, width=60, height=10).render().text
+    assert "Loading approval history…" in loading_text
+    assert "No approval receipts" not in loading_text

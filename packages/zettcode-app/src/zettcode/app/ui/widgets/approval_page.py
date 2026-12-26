@@ -292,6 +292,10 @@ class ApprovalPage(Widget):
         self._command_offset = updated
         return True
 
+    def _compact_layout(self, work_dir_count: int) -> bool:
+        """Tighten blank separator rows only when normal spacing would leave zero rows for the command."""
+        return self.rect.height < len(self.options) + self.FIXED_ROWS + work_dir_count + 1
+
     def _handle_mouse(self, event: MouseEvent) -> bool:
         """Commit a clicked option row, or scroll the command preview with the wheel."""
         if not self.rect.contains(event.x, event.y):
@@ -302,7 +306,10 @@ class ApprovalPage(Widget):
             return False
         room = max(0, self.rect.width - 4)
         work_dir_rows = self._work_dir_rows(room)
-        top = self.rect.y + 6 + len(self._command_rows(room, work_dir_count=len(work_dir_rows))) + len(work_dir_rows)
+        compact = self._compact_layout(len(work_dir_rows))
+        rows = self._command_rows(room, work_dir_count=len(work_dir_rows), compact=compact)
+        cmd_y = self.rect.y + (2 if compact else 5)
+        top = cmd_y + len(rows) + (0 if compact else 1) + len(work_dir_rows)
         index = event.y - top
         if not 0 <= index < len(self.options):
             return False
@@ -355,22 +362,29 @@ class ApprovalPage(Widget):
         heading = Style(foreground=theme.text, bold=True)
         hint = Style(foreground=theme.muted)
         question = self.QUESTION if display_width(self.QUESTION) <= room else truncate("Run this command?", room)
-        canvas.draw_text(x, self.rect.y + 1, question, heading, max_width=room)
         meta = f"Environment: {self.environment} {SEPARATOR} Permission: {self.permission}"
         if display_width(meta) > room:
             meta = truncate(f"Env: {self.environment} {SEPARATOR} Perm: {self.permission}", room)
-        canvas.draw_text(x, self.rect.y + 3, meta, hint, max_width=room)
         work_dir_rows = self._work_dir_rows(room)
-        rows = self._command_rows(room, work_dir_count=len(work_dir_rows))
+        compact = self._compact_layout(len(work_dir_rows))
+        if compact:
+            canvas.draw_text(x, self.rect.y, question, heading, max_width=room)
+            canvas.draw_text(x, self.rect.y + 1, meta, hint, max_width=room)
+            cmd_y = self.rect.y + 2
+        else:
+            canvas.draw_text(x, self.rect.y + 1, question, heading, max_width=room)
+            canvas.draw_text(x, self.rect.y + 3, meta, hint, max_width=room)
+            cmd_y = self.rect.y + 5
+        rows = self._command_rows(room, work_dir_count=len(work_dir_rows), compact=compact)
         for offset, spans in enumerate(rows):
-            canvas.draw_spans(x, self.rect.y + 5 + offset, spans, max_width=room)
-        top = self.rect.y + 6 + len(rows)
+            canvas.draw_spans(x, cmd_y + offset, spans, max_width=room)
+        top = cmd_y + len(rows) + (0 if compact else 1)
         for line in work_dir_rows:
             canvas.draw_text(x, top, line, hint, max_width=room)
             top += 1
         tier = self._row_tier(room)
         for index, option in enumerate(self.options):
-            self._render_option(canvas, top + index, index, option, tier=tier)
+            self._render_option(canvas, top + index, index, option, tier=tier, compact=compact)
 
     def _row_tier(self, room: int) -> int:
         """Return the widest wording every row fits in.
@@ -393,7 +407,9 @@ class ApprovalPage(Widget):
         """Return the key hint drawn after one row's label."""
         return f" ({_KEY_HINTS.get(option.key, option.key)})"
 
-    def _command_rows(self, width: int, *, work_dir_count: int | None = None) -> list[tuple[Span, ...]]:
+    def _command_rows(
+        self, width: int, *, work_dir_count: int | None = None, compact: bool = False
+    ) -> list[tuple[Span, ...]]:
         """Return the highlighted command, wrapped and scrollable when longer than the panel.
 
         The first row carries a ``$`` prompt and continuation rows are indented,
@@ -409,7 +425,8 @@ class ApprovalPage(Widget):
             for chunk in wrap_spans(highlight(line, SHELL, code), max(1, width - 2)):
                 rows.append((prompt if not rows else indent, *chunk))
         dir_rows = (1 if self.work_dir else 0) if work_dir_count is None else work_dir_count
-        budget = max(0, self.rect.height - len(self.options) - self.FIXED_ROWS - dir_rows)
+        chrome = 2 if compact else self.FIXED_ROWS
+        budget = max(0, self.rect.height - len(self.options) - chrome - dir_rows)
         self._command_total = len(rows)
         if len(rows) <= budget:
             self._command_visible = len(rows)
@@ -429,7 +446,9 @@ class ApprovalPage(Widget):
             status = truncate(f"{ELLIPSIS} {start}\u2013{end}/{len(rows)}", max(1, width - 2))
         return [*window, (indent, Span(status, Style(foreground=self.theme.muted)))]
 
-    def _render_option(self, canvas: Canvas, y: int, index: int, option: ApprovalOption, *, tier: int = 0) -> None:
+    def _render_option(
+        self, canvas: Canvas, y: int, index: int, option: ApprovalOption, *, tier: int = 0, compact: bool = False
+    ) -> None:
         """Draw one numbered row, banding the highlighted one.
 
         Args:
@@ -440,8 +459,9 @@ class ApprovalPage(Widget):
             tier: Which of the option's three wordings to use, chosen for the
                 whole set by :meth:`_row_tier`. The key hint is paid for first
                 either way: it is how the row is answered.
+            compact: Allow options to use the bottom row on very short terminals.
         """
-        if y >= self.rect.bottom - 1:
+        if y >= (self.rect.bottom if compact else self.rect.bottom - 1):
             return
         theme = self.theme
         selected = index == self.selected

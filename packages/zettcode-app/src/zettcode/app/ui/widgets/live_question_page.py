@@ -139,10 +139,12 @@ class LiveQuestionPage(Widget):
         self.checked: set[int] = set()
         self.on_multiple = on_multiple
         self.prompt = _QuestionText(prompt)
-        self.options = ListView(self._rows(), on_select=select, band=True)
+        self._prompt_plain = prompt
+        self.options = ListView(self._rows(), on_select=select, on_highlight=lambda _: self._refresh(), band=True)
         self.answer = TextArea(prompt="Answer › ", max_height=3, expand_tabs=False, on_change=self._edited)
         self.on_answer = on_answer
         self.on_cancel = on_cancel
+        self._preview_rect = Rect(0, 0, 0, 0)
         self._hint_rect = Rect(0, 0, 0, 0)
 
     def panel(self) -> Overlay:
@@ -203,19 +205,38 @@ class LiveQuestionPage(Widget):
             hint = f"{read}{keys} · {cancel}"
         return layout_rich_lines((TextLine((Span(hint, style),)),), width)[:HINT_ROWS]
 
+    def _selected_preview_lines(self, width: int) -> tuple[str, ...]:
+        """Return wrapped full text of the highlighted option when ListView truncated it and the prompt lacks it."""
+        if self.expired or not self.labels or width < 8:
+            return ()
+        selected = self.options.selected
+        if not 0 <= selected < len(self.labels):
+            return ()
+        item = self.options.current
+        if item is None:
+            return ()
+        if display_width(item.label) + self.options.MARKER_WIDTH <= width:
+            return ()
+        label = self.labels[selected]
+        if label in self._prompt_plain:
+            return ()
+        wrapped = wrap_words(label, max(1, width - 2))
+        return tuple(wrapped[:3])
+
     def _caps(self, available: int | None) -> tuple[int, int]:
         """Scale prompt and option caps on tall terminals while keeping compact budgets on short screens."""
         if available is None or available <= 24:
             return PROMPT_ROWS, OPTION_ROWS
         return max(PROMPT_ROWS, (available * 2) // 5), max(OPTION_ROWS, available // 3)
 
-    def _preferred_rows(self, width: int, *, available: int | None = None) -> tuple[int, int, int, int]:
+    def _preferred_rows(self, width: int, *, available: int | None = None) -> tuple[int, int, int, int, int]:
         prompt_cap, option_cap = self._caps(available)
         prompt = min(prompt_cap, self.prompt.line_count(width))
         option_count = len(self.labels) + (1 if self.on_multiple is not None and self.labels else 0)
         options = min(option_cap, option_count) if not self.expired else 0
+        preview = len(self._selected_preview_lines(width))
         answer = self.answer.preferred_height(width) if not self.expired and self.on_answer is not None else 0
-        return prompt, options, answer, len(self._hint_lines(width, prompt))
+        return prompt, options, preview, answer, len(self._hint_lines(width, prompt))
 
     def measure(self, constraints: Constraints) -> Size:
         width = constraints.max_width or 80
@@ -234,7 +255,7 @@ class LiveQuestionPage(Widget):
             self._viewport = viewport
         super().layout(rect)
         available_h = self.parent.rect.height if self.parent is not None and not self.parent.rect.empty else rect.height
-        prompt, options, answer, hint = self._preferred_rows(rect.width, available=available_h)
+        prompt, options, preview, answer, hint = self._preferred_rows(rect.width, available=available_h)
         # Reserve a row for each control and the prompt before allocating extra
         # rows. A long title, list, or draft must not push another control out.
         room = rect.height
@@ -252,14 +273,19 @@ class LiveQuestionPage(Widget):
         prompt_rows += take(min(4, prompt) - prompt_rows)
         answer_rows += take(answer - answer_rows)
         option_rows += take(options - option_rows)
+        preview_rows = take(preview)
         prompt_rows += take(prompt - prompt_rows)
         hint = len(self._hint_lines(rect.width, prompt_rows))
         hint_rows += take(hint - hint_rows)
         y = rect.y
-        for widget, rows in ((self.prompt, prompt_rows), (self.options, option_rows), (self.answer, answer_rows)):
-            region = Rect(rect.x, y, rect.width, rows)
-            widget.layout(region)
-            y += rows
+        self.prompt.layout(Rect(rect.x, y, rect.width, prompt_rows))
+        y += prompt_rows
+        self.options.layout(Rect(rect.x, y, rect.width, option_rows))
+        y += option_rows
+        self._preview_rect = Rect(rect.x, y, rect.width, preview_rows)
+        y += preview_rows
+        self.answer.layout(Rect(rect.x, y, rect.width, answer_rows))
+        y += answer_rows
         self._hint_rect = Rect(rect.x, y, rect.width, hint_rows)
 
     def render(self, canvas: Canvas) -> None:
@@ -270,6 +296,18 @@ class LiveQuestionPage(Widget):
         self.prompt.render(canvas)
         if not self.expired:
             self.options.render(canvas)
+            if not self._preview_rect.empty:
+                preview_lines = self._selected_preview_lines(rect.width)
+                lead_style = Style(foreground=self.theme.accent, background=self.theme.surface_alt)
+                body_style = Style(foreground=self.theme.subtle, background=self.theme.surface_alt)
+                for idx, preview_text in enumerate(preview_lines[: self._preview_rect.height]):
+                    prefix = "  " if idx else "› "
+                    canvas.draw_spans(
+                        self._preview_rect.x,
+                        self._preview_rect.y + idx,
+                        (Span(prefix, lead_style), Span(preview_text, body_style)),
+                        max_width=self._preview_rect.width,
+                    )
             if not self.answer.rect.empty:
                 self.answer.render(canvas)
         hints = self._hint_lines(rect.width, self.prompt.rect.height)

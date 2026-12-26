@@ -451,6 +451,8 @@ class FormPage(VBox):
             max(display_width(self.label_of(field)) for field in self.fields) + MARKER_WIDTH + LABEL_GAP
         )
         self.column = self._natural_column
+        self._field_top = 0
+        self._field_visible = len(self.fields)
         self._heading = RichText(self._heading_lines, word_wrap=True)
         self._hint = RichText(self._hint_line, wrap=True, word_wrap=True)
         self._save_label = save_label
@@ -459,11 +461,14 @@ class FormPage(VBox):
         rows: list[Slot] = [
             Slot(self._heading, size=lambda width: self._heading.measure(Constraints(max_width=width)).height)
         ]
+        field_widgets: list[Widget] = []
         for field in self.fields:
-            widget = (
+            widget: Widget = (
                 self.switches[field.key] if field.switch is not None else FieldBox(self, field, self.areas[field.key])
             )
+            field_widgets.append(widget)
             rows.append(Slot(widget, size=lambda width: self.line_rows))
+        self._field_widgets: tuple[Widget, ...] = tuple(field_widgets)
         rows += [Slot(self._hint, size=2), Slot(self._keys, size=1)]
         super().__init__(rows)
 
@@ -485,14 +490,64 @@ class FormPage(VBox):
         return BOXED_ROWS if self.boxed else BARE_ROWS
 
     def layout(self, rect: Rect) -> None:
-        """Choose boxes when the panel is tall enough for all of them, and lay the lines out."""
+        """Choose boxes when the panel is tall enough, or window bare lines so the focused field stays visible."""
         self.boxed = rect.height >= form_rows(len(self.fields), note=bool(self.note))
         if rect.width > 0:
             max_col = max(10, rect.width // 2) if rect.width >= 20 else max(4, rect.width // 2)
             self.column = min(self._natural_column, max_col)
         else:
             self.column = self._natural_column
-        super().layout(rect)
+
+        heading_h = self._heading.measure(Constraints(max_width=max(1, rect.width))).height
+        bare_needed = heading_h + len(self.fields) + 3
+        if self.boxed or rect.empty or bare_needed <= rect.height:
+            self._field_top = 0
+            self._field_visible = len(self.fields)
+            super().layout(rect)
+            return
+
+        # Short terminal: even one row per field overflows. Keep heading, keys, optional hint,
+        # and a scrolling window of bare fields centered around the currently focused field.
+        Widget.layout(self, rect)
+        head_cap = 2 if (self.refusal or self.note) else 1
+        head_h = min(heading_h, head_cap, rect.height)
+        keys_h = 1 if rect.height - head_h >= 2 else 0
+        remaining = max(0, rect.height - head_h - keys_h)
+        has_hint = bool(self._hint_line().text)
+        hint_h = 1 if has_hint and remaining >= 3 else 0
+        field_rows = max(0, remaining - hint_h)
+        self._field_visible = min(len(self.fields), field_rows)
+
+        focused_idx = self._focused_index()
+        if self._field_visible > 0:
+            if focused_idx < self._field_top:
+                self._field_top = focused_idx
+            elif focused_idx >= self._field_top + self._field_visible:
+                self._field_top = focused_idx - self._field_visible + 1
+            self._field_top = max(0, min(self._field_top, len(self.fields) - self._field_visible))
+        else:
+            self._field_top = 0
+
+        y = rect.y
+        self._heading.layout(Rect(rect.x, y, rect.width, head_h))
+        y += head_h
+        visible_end = self._field_top + self._field_visible
+        for idx, widget in enumerate(self._field_widgets):
+            if self._field_top <= idx < visible_end:
+                widget.layout(Rect(rect.x, y, rect.width, 1))
+                y += 1
+            else:
+                widget.layout(Rect(rect.x, rect.y, 0, 0))
+        self._hint.layout(Rect(rect.x, y, rect.width, hint_h))
+        y += hint_h
+        self._keys.layout(Rect(rect.x, y, rect.width, keys_h))
+
+    def _focused_index(self) -> int:
+        """Return the zero-based index of the currently focused field, defaulting to 0."""
+        for idx, field in enumerate(self.fields):
+            if self.controls[field.key].focused:
+                return idx
+        return 0
 
     @staticmethod
     def label_of(field: Field) -> str:
@@ -510,6 +565,17 @@ class FormPage(VBox):
             self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=self.theme.surface_alt)
         )
         super().render(canvas)
+        if 0 < self._field_visible < len(self.fields) and self._heading.rect.height > 0:
+            tag = f"{self._focused_index() + 1}/{len(self.fields)}"
+            tag_w = display_width(tag)
+            if self.rect.width >= tag_w + 8:
+                canvas.draw_text(
+                    self.rect.right - tag_w,
+                    self._heading.rect.y,
+                    tag,
+                    Style(foreground=self.theme.muted, background=self.theme.surface_alt),
+                    max_width=tag_w,
+                )
 
     def _heading_lines(self) -> tuple[TextLine, ...]:
         """Return the title, how to use the form if it says, and the reason the last save was refused (a blank row if none)."""
@@ -556,6 +622,7 @@ class FormPage(VBox):
         control = self.controls.get(key)
         if control is not None:
             host.focus(control)
+        host.request_layout()
 
     def _submit(self, host: Host) -> None:
         """Save, unless a required line is empty or the owner refuses; never clears a line."""
@@ -574,6 +641,8 @@ class FormPage(VBox):
         here = self.focus_key()
         index = (keys.index(here) + step) % len(keys) if here in keys else 0
         host.focus(self.controls[keys[index]])
+        if self._field_visible < len(self.fields):
+            host.request_layout()
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         """Take Escape, Enter and the keys that move between lines before the editor can.
@@ -581,6 +650,10 @@ class FormPage(VBox):
         Up and Down move between lines as Tab and Shift-Tab do: in a one-line editor they have nothing else to do
         (the history of what was typed elsewhere is not wanted here).
         """
+        if isinstance(event, MouseEvent) and event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+            if self.rect.contains(event.x, event.y) and len(self.fields) > 1:
+                self._move(host, -1 if event.action is MouseAction.SCROLL_UP else 1)
+                return True
         key = event_key(event)
         if key == "escape":
             self.on_cancel()
