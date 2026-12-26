@@ -104,10 +104,10 @@ class SessionCommands(TuiPlugin):
     def activate(self, ctx: PluginContext) -> None:
         """Register the session commands."""
         tui = require_tui(ctx)
-        tui.register_command("resume", "resume a session: /resume [id]", self.resume)
+        tui.register_command("resume", "resume a session: /resume opens a panel, or /resume <id>", self.resume)
         tui.register_command("continue", "carry on a request that was cut short", self.continue_)
         tui.register_command("fork", "carry this conversation into a new session", self.fork)
-        tui.register_command("rewind", "pick a historical message to branch or edit: /rewind", self.rewind)
+        tui.register_command("rewind", "branch or edit a past message: /rewind opens a panel", self.rewind)
         tui.register_command("title", "name this session: /title <name>", self.title, when_busy="now")
 
     async def resume(self, context: CommandContext) -> CommandResult:
@@ -278,9 +278,18 @@ class ModelCommands(TuiPlugin):
         # A container built by hand has no link to follow; the menus then offer no words, and the commands still run.
         link = ctx.find(HOST_LINK, HostLink) or HostLink()
         tui.register_command(
-            "model", "choose a model", self.model, when_busy="now", subcommands=lambda: model_words(link.host)
+            "model",
+            "choose a model: /model opens a panel, or /model <name>",
+            self.model,
+            when_busy="now",
+            subcommands=lambda: model_words(link.host),
         )
-        tui.register_command("effort", "how much the model reasons: /effort high", self.effort, when_busy="now")
+        tui.register_command(
+            "effort",
+            "how much the model reasons: /effort opens a panel, or /effort <level>",
+            self.effort,
+            when_busy="now",
+        )
         tui.register_command(
             "permission",
             "how much of the shell may run unasked: /permission safe",
@@ -429,7 +438,12 @@ class BashCommand(TuiPlugin):
     def activate(self, ctx: PluginContext) -> None:
         """Register ``/bash``; it neither reads nor writes the session, so it may open beside a request."""
         tui = require_tui(ctx)
-        tui.register_command("bash", "run commands in a full-screen shell: /bash [command]", self.bash, when_busy="now")
+        tui.register_command(
+            "bash",
+            "run commands in a full-screen shell: /bash opens a panel, or /bash <command>",
+            self.bash,
+            when_busy="now",
+        )
 
     async def bash(self, context: CommandContext) -> CommandResult:
         """Open the panel in the workspace, with the history of the reader's shells for Up and Tab."""
@@ -465,7 +479,7 @@ class PluginCommand(TuiPlugin):
 
         tui.register_command(
             "plugins",
-            "switch the plugins on or off for the next start: /plugins [disable|enable] <name>",
+            "switch plugins on or off: /plugins opens a panel, or /plugins [disable|enable] <name>",
             handler,
             when_busy="now",
         )

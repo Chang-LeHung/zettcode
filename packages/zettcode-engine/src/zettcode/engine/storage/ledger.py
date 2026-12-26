@@ -109,7 +109,7 @@ LEGACY_INDEX_VERSION = 4
 
 #: The per-session totals the sessions panel reads, beside the index, and the version of its shape.
 SUMMARY_FILE = "sessions.json"
-SUMMARY_VERSION = 2
+SUMMARY_VERSION = 3
 
 #: The root-level cache of every workspace's aggregated usage, beside the workspace folders.
 GLOBAL_INDEX_FILE = "global_usage.json"
@@ -299,6 +299,15 @@ class SessionStats:
     reasoning_tokens: int = 0
     #: Whether every reply it was charged for reported its cache reads.
     cache_reported: bool = True
+    timed_output_tokens: int = 0
+    timed_duration_ns: int = 0
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        """Return decode output throughput in tokens/sec across timed replies."""
+        if self.timed_duration_ns <= 0 or self.timed_output_tokens <= 0:
+            return None
+        return self.timed_output_tokens / (self.timed_duration_ns / 1_000_000_000)
 
     @property
     def total(self) -> int:
@@ -1398,14 +1407,14 @@ class LedgerReader:
             return {}
         found: dict[str, tuple[tuple[int, int], SessionStats]] = {}
         for session_id, item in sessions.items():
-            if not isinstance(session_id, str) or not isinstance(item, list) or len(item) != 9:
+            if not isinstance(session_id, str) or not isinstance(item, list) or len(item) not in (9, 11):
                 continue
             if not all(_whole(number) and number >= 0 for number in item):
                 continue
-            size, mtime_ns, *counters = item
-            entries, requests, sent, received, cache, reasoning, reported = counters
+            size, mtime_ns, entries, requests, sent, received, cache, reasoning, reported, *timed = item
             if reported not in (0, 1):
                 continue
+            timed_out, timed_dur = (timed[0], timed[1]) if len(timed) == 2 else (0, 0)
             found[session_id] = (
                 (size, mtime_ns),
                 SessionStats(
@@ -1417,6 +1426,8 @@ class LedgerReader:
                     cache_read_tokens=cache,
                     reasoning_tokens=reasoning,
                     cache_reported=bool(reported),
+                    timed_output_tokens=timed_out,
+                    timed_duration_ns=timed_dur,
                 ),
             )
         return found
@@ -1436,6 +1447,8 @@ class LedgerReader:
                     stats.cache_read_tokens,
                     stats.reasoning_tokens,
                     int(stats.cache_reported),
+                    stats.timed_output_tokens,
+                    stats.timed_duration_ns,
                 ]
                 for session_id, (stamp, stats) in fresh.items()
             },
@@ -1698,6 +1711,8 @@ def _stats_of(row: SessionUsage) -> SessionStats:
         tally.cache_read_tokens,
         tally.reasoning_tokens,
         tally.cache_reported,
+        tally.timed_output_tokens,
+        tally.timed_duration_ns,
     )
 
 

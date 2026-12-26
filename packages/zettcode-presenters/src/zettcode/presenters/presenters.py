@@ -81,6 +81,8 @@ from zettcode.tui.render import (
     sweep_spans,
     truncate,
     truncate_spans,
+    wrap_columns,
+    wrap_words,
 )
 from zettcode.tui.widgets.markdown import MarkdownSource
 
@@ -301,7 +303,7 @@ class UserPresenter(Presenter[TextEntry]):
         if entry.images:
             img_bg = theme.background or theme.surface
             img_cols, img_rows = fit_image_box(max(8, width - CONTENT_INDENT * 2), expanded=False)
-            img_rows = min(img_rows, 10)
+            img_rows = min(img_rows, 14)
             for idx, (raw_bytes, _media) in enumerate(entry.images[:4], start=1):
                 rendered = render_image_bytes(raw_bytes, max_cols=img_cols, max_rows=img_rows, background=img_bg)
                 if rendered is None:
@@ -314,7 +316,14 @@ class UserPresenter(Presenter[TextEntry]):
                 lines.append(TextLine((Span(truncate(cap, width), Style(foreground=theme.tools.image)),)))
                 for row_idx, img_line in enumerate(rendered.lines):
                     img_lead = _hook(row_idx, len(rendered.lines), False)
-                    lines.append(TextLine((Span(img_lead, Style(foreground=theme.muted)), *img_line.spans)))
+                    meta = (
+                        {"image_placement": (rendered.placement, row_idx, display_width(img_lead))}
+                        if rendered.placement is not None
+                        else {}
+                    )
+                    lines.append(
+                        TextLine((Span(img_lead, Style(foreground=theme.muted)), *img_line.spans), metadata=meta)
+                    )
         return lines
 
 
@@ -508,11 +517,15 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
             return lines
         if entry.running and entry.text:
             inner = max(1, width - CONTENT_INDENT * 2 - 2)
+            wrap_w = max(1, inner - 1)
+            # Keep a bounded suffix of the newest lines so a single very long line always shows its newest tail.
+            char_budget = max(256, wrap_w * LIVE_THINKING_ROWS * 4)
+            tail_source = entry.text[-char_budget:] if len(entry.text) > char_budget else entry.text
             wrapped: list[str] = []
-            for raw in terminal_safe(entry.text).splitlines():
+            for raw in terminal_safe(tail_source).splitlines():
                 stripped = raw.rstrip()
                 if stripped:
-                    wrapped.extend(bounded_rows(stripped, inner, LIVE_THINKING_ROWS * 2)[0])
+                    wrapped.extend(wrap_words(stripped, wrap_w))
             tail = wrapped[-LIVE_THINKING_ROWS:]
             total = len(tail)
             for idx, row_text in enumerate(tail):
@@ -961,7 +974,12 @@ class ReadPresenter(NamedToolPresenter[ReadEntry]):
                 lines: list[TextLine] = []
                 for idx, img_line in enumerate(rendered.lines):
                     lead = _hook(idx, len(rendered.lines), True)
-                    lines.append(TextLine((Span(lead, muted), *img_line.spans)))
+                    meta = (
+                        {"image_placement": (rendered.placement, idx, display_width(lead))}
+                        if rendered.placement is not None
+                        else {}
+                    )
+                    lines.append(TextLine((Span(lead, muted), *img_line.spans), metadata=meta))
                 hint = "click to shrink" if entry.expanded else "click to enlarge"
                 caption = (
                     f"{' ' * CONTENT_INDENT}\u2514 {rendered.orig_width}\u00d7{rendered.orig_height} "
@@ -1127,9 +1145,11 @@ class ShellPresenter(NamedToolPresenter[ToolEntry]):
         if entry.live_output:
             cleaned = terminal_safe(entry.live_output)
             all_raw = [line for line in cleaned.splitlines() if line.strip()]
+            char_budget = max(256, max(1, inner - 2) * LIVE_SHELL_ROWS * 4)
             wrapped: list[str] = []
             for raw in all_raw[-LIVE_SHELL_ROWS * 3 :]:
-                wrapped.extend(bounded_rows(raw, max(1, inner - 2), LIVE_SHELL_ROWS * 2)[0])
+                snippet = raw[-char_budget:] if len(raw) > char_budget else raw
+                wrapped.extend(wrap_columns(snippet, max(1, inner - 2)))
             tail = wrapped[-LIVE_SHELL_ROWS:]
             total = len(tail)
             for idx, row_text in enumerate(tail):

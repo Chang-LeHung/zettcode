@@ -305,9 +305,9 @@ class WorkbenchMixin(ShellState):
         configured = getattr(getattr(self.agent.runtime, "config", None), "store", None)
         return configured if isinstance(configured, Path) else DEFAULT_STORE
 
-    def _new_secondary_transcript(self) -> Transcript:
+    def _new_secondary_transcript(self, workspace: Path | None = None) -> Transcript:
         max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
-        kwargs: dict[str, Any] = {"presenters": self._primary_transcript.presenters}
+        kwargs: dict[str, Any] = {"presenters": self._primary_transcript.presenters, "workspace": workspace}
         if isinstance(max_entries, int) and max_entries > 0:
             kwargs["max_entries"] = max_entries
         return Transcript(**kwargs)
@@ -3500,7 +3500,11 @@ class WorkbenchMixin(ShellState):
                 from zettcode.sdk.harnesses import external_backends
 
                 harness = session.harness_id or ""
-                catalog = getattr(self, "_foreground_inputs", {}).get(harness)
+                key_fn = getattr(self, "_foreground_input_key", None)
+                cache_key = key_fn(harness, session.workspace) if callable(key_fn) and harness else harness
+                catalog = getattr(self, "_foreground_inputs", {}).get(cache_key) or getattr(
+                    self, "_foreground_inputs", {}
+                ).get(harness)
                 found = external_backends().get(harness)
                 offered = {c.name for c in (catalog.commands if catalog is not None else ())}
                 if found is not None:
@@ -3660,14 +3664,22 @@ class WorkbenchMixin(ShellState):
                 self._drain_secondary_after_work(session)
 
     async def _workbench_reset_bot_context(self, session: TuiSessionState) -> None:
-        """Reset a secondary Bot session's context in place without changing its session ID."""
+        """Reset a secondary native Bot session's context in place without changing its session ID."""
         from zettcode.sdk.types import Usage
 
         from .secondary_host import SecondaryCommandHost
         from .widgets.welcome import WELCOME
 
+        if session.runtime_kind == "external":
+            title = session.harness_id or "external harness"
+            self.flash(
+                f"Cannot reset an external {title} Bot session in place while keeping its session ID.",
+                level="error",
+            )
+            return
+
         try:
-            if session.session_id and session.runtime_kind == "native":
+            if session.session_id:
                 host = SecondaryCommandHost(self, session)
                 try:
                     await host.client.session.rewind(None)

@@ -61,8 +61,8 @@ MAX_RIGHT_PANEL_WIDTH = 64
 MIN_MAIN_PANE_WIDTH = 44
 
 #: Persisted vertical split bounds for the BOTS vs WORKSPACES accordion panes in the left sidebar.
-MIN_SECTION_SPLIT_RATIO = 0.10
-MAX_SECTION_SPLIT_RATIO = 0.88
+MIN_SECTION_SPLIT_RATIO = 0.01
+MAX_SECTION_SPLIT_RATIO = 0.99
 DEFAULT_BOTS_SPLIT_RATIO = 0.35
 
 
@@ -346,12 +346,20 @@ class TuiSessionState:
     compact_requests: dict[str, int] = field(default_factory=dict)
     compact_seq: int = 0
 
+    def __post_init__(self) -> None:
+        if getattr(self.transcript, "workspace", None) is None:
+            self.transcript.workspace = self.workspace
+
     def __setattr__(self, name: str, value: object) -> None:
         if name == "workspace":
             previous = self.__dict__.get("workspace")
             object.__setattr__(self, name, value)
+            if isinstance(value, Path) and hasattr(self, "transcript"):
+                self.transcript.workspace = value
             _notify_workspace_change(self, previous)
             return
+        if name == "transcript" and getattr(value, "workspace", None) is None and "workspace" in self.__dict__:
+            value.workspace = self.workspace  # type: ignore[attr-defined]
         object.__setattr__(self, name, value)
         if name in _SESSION_ROW_FIELDS:
             _notify_row_change(self)
@@ -1028,7 +1036,6 @@ class WorkbenchState:
         clamped = None if value is None else round(clamp_section_split_ratio(value), 4)
         if clamped != self._bots_section_ratio:
             self._bots_section_ratio = clamped
-            self._bump()
 
     @property
     def discovery_pending(self) -> bool:
@@ -1488,7 +1495,7 @@ class WorkbenchState:
         if anchored_outside is not None and limit > 0:
             for idx in range(len(visible) - 1, -1, -1):
                 candidate = visible[idx]
-                if session_priority_tier(candidate) >= 4 and candidate.key != active_key:
+                if session_priority_tier(candidate) >= 4 and candidate.key != active_key and not candidate.pinned:
                     visible[idx] = anchored_outside
                     break
         return visible, hidden
@@ -2615,6 +2622,21 @@ def _native_window_lines(window: bytes) -> list[MessageLine] | None:
     return lines
 
 
+def _file_has_compaction(data_path: Path) -> bool:
+    """Return whether a native JSONL conversation file contains any compaction checkpoint line."""
+    try:
+        with data_path.open("rb") as handle:
+            overlap = b""
+            while chunk := handle.read(65536):
+                buf = overlap + chunk
+                if b'"kind":"compaction"' in buf or b'"kind": "compaction"' in buf:
+                    return True
+                overlap = buf[-32:]
+    except OSError:
+        return True
+    return False
+
+
 def _fast_native_session_snapshot(
     session_core: Any,
     data_path: Path,
@@ -2622,15 +2644,17 @@ def _fast_native_session_snapshot(
     session_id: str,
     max_entries: int,
     presenters: Any,
+    workspace: Path | None = None,
 ) -> NativeSessionSnapshot | None:
     """Build one native session snapshot from the Rust window, or return None for the Python reader.
 
     The extension returns only the active branch's window lines and the usage of the whole branch;
     Python validates those lines, replays them through the same :func:`replay_window` the full path
     uses, and reads the same metadata. Every failure — the extension absent, the file below the size
-    threshold or changing while read, a window line or usage block with an unexpected shape, or
-    anything raised while building the rows — returns None, so :func:`load_native_session_snapshot`
-    runs its Python path and keeps its exact behavior and errors.
+    threshold or changing while read, a compaction checkpoint that needs full Python replay, a window
+    line or usage block with an unexpected shape, or anything raised while building the rows — returns
+    None, so :func:`load_native_session_snapshot` runs its Python path and keeps its exact behavior
+    and errors.
     """
     from zettcode.engine.storage.metadata import effective_updated_at, read_session_metadata
     from zettcode.sdk.translation import usage_from
@@ -2638,6 +2662,8 @@ def _fast_native_session_snapshot(
     from .conversation.replay import WINDOW_SLACK, replay_window
 
     try:
+        if _file_has_compaction(data_path):
+            return None
         found = session_core.load_session_window(data_path, max_entries=max_entries, window_slack=WINDOW_SLACK)
         if not isinstance(found, tuple) or len(found) != 2:
             return None
@@ -2648,7 +2674,7 @@ def _fast_native_session_snapshot(
         usage = _native_usage(raw_usage)
         if window is None or usage is None:
             return None
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {"workspace": workspace}
         if presenters is not None:
             kwargs["presenters"] = presenters
         transcript = replay_window(window, max_entries=max_entries, **kwargs)
@@ -2685,7 +2711,8 @@ def load_native_session_snapshot(
 
     from .conversation.replay import replay
 
-    session_store = SessionStore(store, normalize_workspace(workspace))
+    norm_ws = normalize_workspace(workspace)
+    session_store = SessionStore(store, norm_ws)
     data_path = session_store.session_path(session_id)
     meta_path = session_store.session_dir(session_id) / SESSION_METADATA_FILE
     effective_entries = DEFAULT_TRANSCRIPT_MAX_ENTRIES if max_entries is None else max_entries
@@ -2693,12 +2720,12 @@ def load_native_session_snapshot(
         from zettcode.engine.storage import session_core
 
         fast = _fast_native_session_snapshot(
-            session_core, data_path, meta_path, session_id, effective_entries, presenters
+            session_core, data_path, meta_path, session_id, effective_entries, presenters, workspace=norm_ws
         )
         if fast is not None:
             return fast
     stored = session_store.read(session_id)
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {"workspace": norm_ws}
     if presenters is not None:
         kwargs["presenters"] = presenters
     if max_entries is not None:

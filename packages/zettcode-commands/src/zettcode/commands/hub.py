@@ -2795,7 +2795,7 @@ class HubCommand(TuiPlugin):
             return
         ctx.tui.register_command(
             "hub",
-            "who is here, the daemons and who talked to whom",
+            "sessions, daemons and message graph: /hub opens a panel",
             self.hub,
             when_busy="now",
         )
@@ -3374,10 +3374,10 @@ class HubCommand(TuiPlugin):
         offline_ids = [info.id for info in listed if info.id not in accounted]
         offline_stats: dict[str, Any] = {}
         stats_fn = getattr(client, "session_stats", None)
-        if offline_ids and callable(stats_fn):
+        if history and offline_ids and callable(stats_fn):
             try:
-                fetched = await stats_fn(offline_ids)
-                offline_stats = {row.session_id: row for row in fetched}
+                fetched = await stats_fn(offline_ids[:SAVED_USAGE_LIMIT])
+                offline_stats = {row.id: row for row in fetched if getattr(row, "id", None)}
             except Exception:  # noqa: BLE001 - optional ledger stats must not block Hub loading
                 offline_stats = {}
         offline = tuple(
@@ -3393,7 +3393,7 @@ class HubCommand(TuiPlugin):
                 activity=moments.get(info.id, 0.0),
                 input_tokens=stat.input_tokens if (stat := offline_stats.get(info.id)) is not None else None,
                 output_tokens=stat.output_tokens if stat is not None else None,
-                output_rate=stat.tokens_per_second if stat is not None else None,
+                output_rate=getattr(stat, "tokens_per_second", None) if stat is not None else None,
                 requests=stat.requests if stat is not None else None,
             )
             for info in listed

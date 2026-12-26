@@ -21,6 +21,7 @@ from zettcode.presenters.groups import (
     StripLeadingBlank,
     ToolGroup,
     WithTrailingHint,
+    is_hidden_in_compact,
     project_compact_entries,
     tool_group_block,
 )
@@ -760,12 +761,10 @@ class TranscriptSource(LineSource):
         entry_starts: list[int] = []
         meta: list[tuple[bool, bool, bool]] = []
         items: list[Entry | ToolGroup] = []
-        cursor = 0
         prev_was_compact_tool = False
         for idx, slot in enumerate(projected):
             target = slot.target
-            entry_starts.append(cursor)
-            cursor += len(target.entries) if isinstance(target, ToolGroup) else 1
+            entry_starts.append(slot.source_start)
             show_hint = idx == last_hint_index
             is_compact_tool = _is_compact_tool_slot(slot)
             leading_gap = not (is_compact_tool and prev_was_compact_tool)
@@ -810,8 +809,10 @@ class TranscriptSource(LineSource):
         1–2 slots instead of re-projecting and rebuilding the entire conversation.
         """
         safe_entry = min(dirty, self._entry_count, len(entries))
-        # Walk back across any contiguous tool run that could regroup with ``safe_entry``.
-        while safe_entry > 0 and isinstance(entries[safe_entry - 1], ToolEntry):
+        # Walk back across any contiguous tool run (including hidden settled thinking rows) that could regroup.
+        while safe_entry > 0 and (
+            isinstance(entries[safe_entry - 1], ToolEntry) or is_hidden_in_compact(entries[safe_entry - 1])
+        ):
             safe_entry -= 1
         if safe_entry == 0 or not self._compact_entry_starts:
             self._sync_compact_full(entries, width, frame, prev_heights=self._heights, prev_items=self._items)
@@ -886,15 +887,13 @@ class TranscriptSource(LineSource):
                     min_changed = min(min_changed, new_hint_slot)
         self._last_hint_slot = new_hint_slot
 
-        cursor = cut_entry
         for offset, slot in enumerate(suffix_projected):
             target = slot.target
             slot_idx = cut_slot + offset
             show_hint = slot_idx == new_hint_slot
             is_compact_tool = _is_compact_tool_slot(slot)
             leading_gap = not (is_compact_tool and prev_was_compact_tool)
-            self._compact_entry_starts.append(cursor)
-            cursor += len(target.entries) if isinstance(target, ToolGroup) else 1
+            self._compact_entry_starts.append(cut_entry + slot.source_start)
             self._compact_meta.append((slot.in_expanded_group, leading_gap, show_hint))
             self._items.append(target)
             block = self._build_block(slot_idx, width, frame)

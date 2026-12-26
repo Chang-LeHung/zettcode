@@ -541,6 +541,8 @@ def stats_from(stats: SessionStats) -> SessionStatsInfo:
         cache_read_tokens=stats.cache_read_tokens,
         reasoning_tokens=stats.reasoning_tokens,
         cache_reported=stats.cache_reported,
+        timed_output_tokens=stats.timed_output_tokens,
+        timed_duration_ns=stats.timed_duration_ns,
     )
 
 

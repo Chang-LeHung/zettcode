@@ -1701,3 +1701,201 @@ def test_left_sidebar_vscode_split_panes_drag_scroll_and_persistence(tmp_path: P
     list_y, list_height = sidebar._list_bounds()
     assert "WORKSPACES" in collapsed_snap.lines[list_y + list_height - 1]
     assert sidebar._splitter_y is None
+
+
+def test_sidebar_splitter_drags_freely_to_single_bot_row_without_revision_churn(tmp_path: Path):
+    """Splitter allows dragging BOTS down to 1 body row (zero wasted empty space) without rebuilding row model."""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    wb = WorkbenchState(ws)
+    wb.upsert_bot(BotEntry(bot_id="b1", name="zettcode-manager", workspace=ws, role="orchestrator"))
+    for i in range(6):
+        wb.add_session(TuiSessionState(key=f"s-{i}", workspace=ws, session_id=f"s-{i}", title=f"Sess {i}"))
+
+    sidebar = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _k: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _k: None,
+        on_close_session=lambda _k: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+    )
+    h = Harness(sidebar, width=32, height=50)
+    h.render()
+    assert sidebar._splitter_y is not None
+    list_y, list_height = sidebar._list_bounds()
+    bots_body_y = list_y + 1
+    rev_before = wb.revision
+
+    # Drag splitter right up below the single bot (bots_body_h == 1 -> splitter_y == bots_body_y + 1).
+    start_y = sidebar._splitter_y
+    h.dispatch(MouseEvent(x=5, y=start_y, action=MouseAction.DOWN, button=0))
+    h.dispatch(MouseEvent(x=5, y=bots_body_y + 1, action=MouseAction.MOVE, button=0))
+    h.dispatch(MouseEvent(x=5, y=bots_body_y + 1, action=MouseAction.UP, button=0))
+    h.render()
+
+    assert sidebar._splitter_y == bots_body_y + 1
+    assert wb.revision == rev_before, "dragging the splitter must not churn workbench row revision"
+
+
+def test_pinned_tier4_session_is_not_displaced_by_unpinned_anchor(tmp_path: Path):
+    """An unpinned anchored Tier 4 session never hides a pinned session or exceeds the Tier 4 cap."""
+    from zettcode.app.agent.workbench import normalize_workspace
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    wb = WorkbenchState(ws)
+    wb.workspaces[normalize_workspace(ws)].history_limit = 2
+    pinned_a = TuiSessionState(key="p1", workspace=ws, session_id="p1", title="Pin 1", pinned=True, last_activity_at=10)
+    pinned_b = TuiSessionState(key="p2", workspace=ws, session_id="p2", title="Pin 2", pinned=True, last_activity_at=9)
+    unpinned_new1 = TuiSessionState(key="u3", workspace=ws, session_id="u3", title="New 1", last_activity_at=8)
+    unpinned_new2 = TuiSessionState(key="u2", workspace=ws, session_id="u2", title="New 2", last_activity_at=7)
+    unpinned_old = TuiSessionState(key="u1", workspace=ws, session_id="u1", title="Old", last_activity_at=1)
+    for s in (pinned_a, pinned_b, unpinned_new1, unpinned_new2, unpinned_old):
+        wb.add_session(s)
+    wb.set_sort_anchor("u1")
+    visible, hidden = wb.visible_sessions(ws, cap=2)
+    keys = [s.key for s in visible]
+    assert "p1" in keys and "p2" in keys
+    assert len(keys) == 4  # 2 pinned (Tier 3) + 2 Tier 4 (cap preserved!)
+    assert hidden == 1
+
+
+def test_model_page_ctrl_u_clears_query_and_bound_picker_ignores_typing(tmp_path: Path):
+    """Ctrl+U clears ModelPage search query; bound single-harness pickers do not capture hidden queries."""
+    from types import SimpleNamespace
+
+    from zettcode.app.ui.foreground import ForegroundChoice
+    from zettcode.app.ui.widgets.model_page import ModelPage
+    from zettcode.sdk.types import ModelInfo
+    from zettcode.tui import KeyEvent, TextEvent
+
+    models = (
+        ModelInfo(
+            name="DeepSeek-Flash",
+            model="deepseek-flash",
+            api="chat",
+            provider="deepseek",
+            context_window=128_000,
+            multimodal=False,
+            efforts=("low", "medium", "high"),
+            active=True,
+        ),
+        ModelInfo(
+            name="Claude-Opus",
+            model="claude-opus",
+            api="anthropic",
+            provider="anthropic",
+            context_window=200_000,
+            multimodal=True,
+            efforts=("low", "medium", "high"),
+            active=False,
+        ),
+    )
+    client = SimpleNamespace(models=models)
+
+    page = ModelPage(client, on_select=lambda _: None, on_cancel=lambda: None)
+    h = Harness(page, width=80, height=16)
+    h.render()
+    h.dispatch(TextEvent(text="opus"))
+    assert page.query == "opus" and len(page.list.items) == 1
+    h.dispatch(KeyEvent(key="ctrl_u"))
+    assert page.query == "" and len(page.list.items) == 2
+
+    choice = ForegroundChoice("codex", "Codex", "codex:gpt-5", "GPT-5")
+    bound_page = ModelPage(
+        client,
+        external=(choice,),
+        current=choice,
+        bound=True,
+        on_select=lambda _: None,
+        on_cancel=lambda: None,
+    )
+    hb = Harness(bound_page, width=80, height=16)
+    hb.render()
+    hb.dispatch(TextEvent(text="xyz"))
+    assert bound_page.query == "" and len(bound_page.list.items) == 1
+
+
+def test_panel_command_descriptions_and_subcommand_completion_footer(tmp_path: Path):
+    """Panel-opening commands advertise opening a panel and hint Enter in their subcommand popup."""
+    from zettcode.tui.testing import Harness
+
+    app = build_app()
+    by_name = {cmd.name: cmd for cmd in app.commands}
+    for name in ("/model", "/effort", "/config", "/resume", "/plugins", "/usage", "/context", "/hub", "/keybinds"):
+        assert name in by_name and "opens a panel" in by_name[name].description, name
+
+    h = Harness(app.root, width=100, height=28)
+    app.app.mount()
+    app.composer.set_text("/model ")
+    app._refresh_completions()
+    assert "Enter runs /model (opens panel)" in app.completions.footer
+    assert "Enter runs /model (opens panel)" in h.render().text
+
+
+async def test_fast_native_session_snapshot_preserves_compaction_rows(tmp_path: Path):
+    """Loading a native session with compaction checkpoints restores them even when _session_core is present."""
+    from zett_agent.extensions.compaction import CompactedMessage
+    from zett_agent.messages import AssistantMessage, UserMessage
+
+    from zettcode.app.agent.workbench import load_native_session_snapshot
+    from zettcode.engine.storage.store import SessionStore
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store_root = tmp_path / "sessions"
+    store = SessionStore(store_root, ws)
+    sid = "sess-compact-fast"
+    await store.append(sid, "r1", UserMessage(content="turn 1"))
+    a1 = await store.append(sid, "r1", AssistantMessage(content="answer 1"))
+    await store.checkpoint(sid, CompactedMessage(content="Compacted summary text"), a1, 0)
+    await store.append(sid, "r2", UserMessage(content="turn 2"))
+    await store.append(sid, "r2", AssistantMessage(content="answer 2"))
+
+    snap = load_native_session_snapshot(ws, sid, store=store_root)
+    assert any(getattr(e, "title", "") == "Compacting" for e in snap.transcript.entries)
+    assert any("Context compacted" in getattr(e, "text", "") for e in snap.transcript.entries)
+
+
+async def test_secondary_external_allows_shell_global_and_refuses_inplace_external_bot_new(tmp_path: Path, monkeypatch):
+    """Secondary external sessions keep shell-global commands and never fake an in-place reset on external Bots."""
+    from zettcode.session_mode import MODE_BOT
+
+    ws = tmp_path / "other"
+    ws.mkdir()
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(100, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    assert wb is not None
+
+    ext = TuiSessionState(
+        key="ext:codex:b-ext",
+        workspace=ws,
+        runtime_kind="external",
+        harness_id="codex",
+        session_id="b-ext",
+        mode=MODE_BOT,
+        bot_id="bot-1",
+        title="Ext Bot",
+        status="idle",
+    )
+    ext.transcript.user_message("keep me")
+    wb.add_session(ext)
+    app._switch_active_view(ext)
+
+    # Shell-global commands like /sidebar must still execute on secondary external sessions (P1-2).
+    assert app.submit("/sidebar left") is True
+
+    # In-place Bot /new on an external harness must refuse cleanly without clearing local transcript (P1-3).
+    assert app.submit("/new") is True
+    await asyncio.sleep(0.05)
+    assert any("keep me" in getattr(e, "text", "") for e in ext.transcript.entries)
+    assert app._flash is not None and "Cannot reset an external" in app._flash[0]
+    await app._stop_workbench()

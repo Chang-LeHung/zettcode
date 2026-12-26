@@ -315,10 +315,10 @@ def _build_parser(
 
     history = commands.add_parser(
         "history",
-        help="show a daemon's conversation history, including compactions",
+        help="show a daemon's conversation history (including compaction summaries for native sessions)",
         description=(
             "Print the stored conversation history of a daemon (native or external), including "
-            "compaction summaries and tool calls."
+            "compaction summaries for native sessions and tool calls."
         ),
     )
     history.add_argument("session", metavar="SESSION", help="the session id `daemon list` shows")
@@ -932,9 +932,10 @@ def _log(session: str, lines: int) -> int:
 
 
 def _history(session: str, limit: int, as_json: bool) -> int:
-    """Print a daemon's stored conversation history, including compaction checkpoints."""
+    """Print a daemon's stored conversation history, including native compaction checkpoints."""
     import asyncio
 
+    from zettcode.config import load_config
     from zettcode.engine.storage.store import SessionPersistenceMixin
     from zettcode.sdk.daemons import daemon_history_page
     from zettcode.sdk.errors import SessionNotFoundError
@@ -948,8 +949,14 @@ def _history(session: str, limit: int, as_json: bool) -> int:
         sys.stderr.write(f"no daemon with that session: {session}\n")
         return EXIT_FAILED
     state = record.state
+    effective_limit = max(1, limit)
     if state.harness == HARNESS_ZETTCODE:
-        store = SessionPersistenceMixin(workspace=state.workspace, move=False)
+        store_root = None
+        try:
+            store_root = load_config(state.workspace, require_models=False).store
+        except Exception:  # noqa: BLE001 - fall back to default store root when config is unreadable
+            store_root = None
+        store = SessionPersistenceMixin(workspace=state.workspace, root=store_root, move=False)
         try:
             stored = store.read(record.session_id)
         except (OSError, ValueError) as error:
@@ -958,7 +965,7 @@ def _history(session: str, limit: int, as_json: bool) -> int:
         if stored.header is None:
             print("(no history)")
             return EXIT_OK
-        messages = messages_of(stored, full=True)[-limit:]
+        messages = messages_of(stored, full=True)[-effective_limit:]
         if as_json:
             print(
                 json.dumps(
@@ -991,23 +998,44 @@ def _history(session: str, limit: int, as_json: bool) -> int:
                 print(f"[tool:{status}] {preview}")
         return EXIT_OK
 
+    from zettcode.sdk.external_history import HistoryEvent
+
+    async def _collect_external() -> tuple[list[HistoryEvent], bool]:
+        max_cap = min(effective_limit, 1000)
+        collected: list[HistoryEvent] = []
+        cursor: int | None = None
+        has_more = False
+        while len(collected) < max_cap:
+            batch = min(200, max_cap - len(collected))
+            page = await daemon_history_page(
+                state.workspace, record.session_id, state.harness, before=cursor, limit=batch
+            )
+            if not page.events:
+                break
+            collected = [*page.events, *collected]
+            cursor = page.older
+            has_more = cursor is not None
+            if cursor is None:
+                break
+        return collected[-max_cap:], (has_more or effective_limit > 1000)
+
     try:
-        page = asyncio.run(
-            daemon_history_page(state.workspace, record.session_id, state.harness, limit=min(limit, 200))
-        )
+        events, truncated = asyncio.run(_collect_external())
     except SessionNotFoundError as error:
         sys.stderr.write(f"zettcode daemon: {error}\n")
         return EXIT_FAILED
     if as_json:
         print(
             json.dumps(
-                [{"turn": ev.turn, "kind": ev.kind, "payload": ev.payload} for ev in page.events],
+                [{"turn": ev.turn, "kind": ev.kind, "payload": ev.payload} for ev in events],
                 indent=2,
                 ensure_ascii=False,
             )
         )
         return EXIT_OK
-    for ev in page.events:
+    if truncated:
+        print(f"(showing newest {len(events)} external journal events; older events exist)")
+    for ev in events:
         if ev.kind == "compaction":
             print(f"[compaction]\n{ev.payload.get('text', '')}\n")
         elif ev.kind in ("user", "assistant", "reasoning"):
@@ -1017,6 +1045,19 @@ def _history(session: str, limit: int, as_json: bool) -> int:
         elif ev.kind == "tool_result":
             first_lines = str(ev.payload.get("text") or "").splitlines()[:1]
             print(f"[tool_result] {first_lines[0] if first_lines else ''}")
+        elif ev.kind == "tool":
+            name = ev.payload.get("name", "")
+            summary = str(ev.payload.get("summary") or ev.payload.get("text") or "").splitlines()[:1]
+            print(f"[tool] {name}{(' · ' + summary[0]) if summary else ''}")
+        elif ev.kind == "plan":
+            steps = ev.payload.get("steps")
+            step_count = len(steps) if isinstance(steps, (list, tuple)) else 0
+            print(f"[plan] {step_count} steps")
+        elif ev.kind == "end":
+            turn_status = str(ev.payload.get("status") or "completed")
+            print(f"[turn:{turn_status}]")
+        else:
+            print(f"[{ev.kind}] {ev.payload.get('text', '')}")
     return EXIT_OK
 
 

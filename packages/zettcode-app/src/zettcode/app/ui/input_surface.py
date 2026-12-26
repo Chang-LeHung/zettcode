@@ -17,7 +17,23 @@ HOST_SESSION_COMMANDS = frozenset({"/model", "/new", "/resume"})
 
 #: Terminal shell commands owned by ZettCode across all harnesses.
 HOST_SHELL_COMMANDS = frozenset(
-    {"/codex", "/effort", "/help", "/hub", "/inbox", "/tree", "/theme", "/pet", "/statusline", "/quit", "/exit"}
+    {
+        "/codex",
+        "/config",
+        "/effort",
+        "/help",
+        "/hub",
+        "/inbox",
+        "/keybinds",
+        "/pet",
+        "/plugins",
+        "/quit",
+        "/exit",
+        "/sidebar",
+        "/statusline",
+        "/theme",
+        "/tree",
+    }
 )
 
 #: All slash commands reserved by the ZettCode host regardless of active harness.
