@@ -187,7 +187,22 @@ class ModelPage(ListPage):
         max_lines = min(4, (2 if truncated else 0) + free_rows) if self.rect.height >= 12 else 1
         if max_lines <= 0:
             return []
-        return wrap_words(text, room)[:max_lines]
+        wrapped = wrap_words(text, room)
+        if len(wrapped) > max_lines:
+            return [*wrapped[: max_lines - 1], truncate(" ".join(wrapped[max_lines - 1 :]), room)]
+        return wrapped
+
+    def _list_geometry(self, rect: Rect) -> tuple[int, list[str], bool]:
+        """Return ``(list_rows, detail_lines, has_bottom_rule)`` consistently for both layout and render."""
+        room = max(0, rect.width - 4)
+        footer_y = rect.bottom - 1
+        has_bottom_rule = rect.height >= 6 and footer_y - 1 > rect.y + 2
+        detail_lines = self._detail_lines(room)
+        detail_space = (footer_y - (1 if has_bottom_rule else 0)) - (rect.y + 3)
+        if detail_lines and detail_space <= len(detail_lines):
+            detail_lines = []
+        list_rows = max(0, detail_space - len(detail_lines))
+        return list_rows, detail_lines, has_bottom_rule
 
     def _rendered_label_width(self, item: ListItem) -> int:
         if item.label_parts is not None:
@@ -209,15 +224,9 @@ class ModelPage(ListPage):
     def layout(self, rect: Rect) -> None:
         """Reserve top title + rule and bottom detail + rule + key footer around the scrollable list."""
         super(ListPage, self).layout(rect)
-        top = rect.y + 3
         room = max(0, rect.width - 4)
-        detail_count = len(self._detail_lines(room))
-        bottom_chrome = (2 if rect.height >= 6 else 1) + detail_count
-        if rect.height - 3 - bottom_chrome < 1:
-            detail_count = 0
-            bottom_chrome = 2 if rect.height >= 6 else 1
-        bottom = rect.bottom - bottom_chrome
-        self.list.layout(Rect(rect.x + 2, top, room, max(0, bottom - top)))
+        list_rows, _, _ = self._list_geometry(rect)
+        self.list.layout(Rect(rect.x + 2, rect.y + 3, room, list_rows))
 
     def render(self, canvas: Canvas) -> None:
         """Paint the unified panel chrome around the model list."""
@@ -258,13 +267,8 @@ class ModelPage(ListPage):
             draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
 
         footer_y = self.rect.bottom - 1
-        detail_lines = self._detail_lines(room)
-        has_bottom_rule = self.rect.height >= 6 and footer_y - 1 > self.rect.y + 2
-        detail_space = (footer_y - (1 if has_bottom_rule else 0)) - (self.rect.y + 3)
-        if detail_lines and detail_space <= len(detail_lines):
-            detail_lines = []
-        list_bottom = footer_y - (1 if has_bottom_rule else 0) - len(detail_lines)
-        self.list.layout(Rect(x, self.rect.y + 3, room, max(0, list_bottom - (self.rect.y + 3))))
+        list_rows, detail_lines, has_bottom_rule = self._list_geometry(self.rect)
+        self.list.layout(Rect(x, self.rect.y + 3, room, list_rows))
         col = self._balanced_column(room)
         self.list.render_rows(canvas, self.list.items, column=col)
 
@@ -275,6 +279,18 @@ class ModelPage(ListPage):
                 canvas.draw_text(x, detail_y + idx, truncate(line, room), detail_style, max_width=room)
         if has_bottom_rule:
             draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
+            if len(self.list.items) > list_rows > 0:
+                shown_end = min(len(self.list.items), self.list.top + list_rows)
+                pos_tag = f" {self.list.top + 1}-{shown_end}/{len(self.list.items)} "
+                tag_w = display_width(pos_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        x + room - tag_w,
+                        footer_y - 1,
+                        pos_tag,
+                        Style(foreground=theme.muted, background=surface),
+                        max_width=tag_w,
+                    )
         draw_key_footer(canvas, theme, x, footer_y, room, _FOOTER_CANDIDATES, background=surface)
 
 

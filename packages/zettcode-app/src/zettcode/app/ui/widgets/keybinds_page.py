@@ -196,16 +196,11 @@ class KeybindsPage(Widget):
         avail = max(1, room - 2)
         wanted_label = natural_label + 2
         wanted_key = natural_key + 2
-        if avail >= wanted_label + wanted_key + 14:
+        if avail >= wanted_label + wanted_key + 18:
             return wanted_label, wanted_key, avail - wanted_label - wanted_key
-        if avail >= 36:
-            key_col = min(wanted_key, max(12, avail * 34 // 100))
-            label_col = min(wanted_label, max(16, avail * 42 // 100))
-            desc_budget = max(0, avail - label_col - key_col)
-            if desc_budget < 10:
-                label_col = min(wanted_label, max(14, avail - key_col))
-                desc_budget = max(0, avail - label_col - key_col)
-            return label_col, key_col, desc_budget
+        if avail >= wanted_label + wanted_key:
+            # Show full Action and Shortcut untruncated rather than squeezing a cramped description stub.
+            return wanted_label, avail - wanted_label, 0
         key_col = min(wanted_key, max(10, avail * 42 // 100))
         label_col = max(8, avail - key_col)
         return label_col, key_col, 0
@@ -215,6 +210,8 @@ class KeybindsPage(Widget):
         theme = self.theme
         spec = self._specs[self._selected]
         if self._capturing:
+            if self._note:
+                return self._note, theme.warning
             return (
                 f"Listening for '{spec.action}' \u2014 press any shortcut (Ctrl/Option/Cmd/Shift combos, F1-F12), "
                 "Backspace to unbind, Esc to cancel",
@@ -234,8 +231,19 @@ class KeybindsPage(Widget):
         footer_rows = 1
         show_bottom_rule = height >= 9
         show_tip = height >= 11
-        max_note = 2 if height >= 13 else 1 if height >= 7 else 0
-        note_lines = wrap_words(note_text, max(1, room))[:max_note] if max_note else []
+        urgent = self._capturing or bool(self._note)
+        if urgent:
+            max_note = 4 if height >= 16 else 3 if height >= 12 else 2 if height >= 9 else 1 if height >= 7 else 0
+        else:
+            max_note = 2 if height >= 13 else 1 if height >= 7 else 0
+        all_lines = wrap_words(note_text, max(1, room)) if max_note else []
+        if max_note and len(all_lines) > max_note:
+            note_lines = [
+                *all_lines[: max_note - 1],
+                truncate(" ".join(all_lines[max_note - 1 :]), room, ellipsis=ELLIPSIS),
+            ]
+        else:
+            note_lines = all_lines[:max_note]
         if not note_lines and max_note:
             note_lines = [""]
         bottom_rows = footer_rows + (1 if show_bottom_rule else 0) + len(note_lines) + (1 if show_tip else 0)
@@ -314,7 +322,7 @@ class KeybindsPage(Widget):
                 Span(label, Style(foreground=theme.text, background=bg, bold=is_sel)),
                 Span(key_cell, Style(foreground=key_fg, background=bg, bold=is_custom or (is_sel and self._capturing))),
             ]
-            if desc_budget >= 10:
+            if desc_budget >= 14:
                 desc = truncate(payload.description, desc_budget, ellipsis=ELLIPSIS)
                 spans.append(Span(desc, Style(foreground=theme.muted, background=bg)))
             canvas.draw_spans(x + 2, ry, tuple(spans), max_width=room)
@@ -490,6 +498,28 @@ class KeybindsPage(Widget):
             return True
         if key in ("down", "j"):
             self._selected = (self._selected + 1) % len(self._specs)
+            self._note = ""
+            host.invalidate()
+            return True
+        if key in ("page_up", "pageup"):
+            list_height, _, _, _ = self._bottom_geometry(max(1, self.rect.width - 4), max(1, self.rect.height))
+            self._selected = max(0, self._selected - max(1, list_height - 2))
+            self._note = ""
+            host.invalidate()
+            return True
+        if key in ("page_down", "pagedown"):
+            list_height, _, _, _ = self._bottom_geometry(max(1, self.rect.width - 4), max(1, self.rect.height))
+            self._selected = min(len(self._specs) - 1, self._selected + max(1, list_height - 2))
+            self._note = ""
+            host.invalidate()
+            return True
+        if key == "home":
+            self._selected = 0
+            self._note = ""
+            host.invalidate()
+            return True
+        if key == "end":
+            self._selected = len(self._specs) - 1
             self._note = ""
             host.invalidate()
             return True
