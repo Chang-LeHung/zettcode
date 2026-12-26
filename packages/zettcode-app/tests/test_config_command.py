@@ -2049,6 +2049,16 @@ async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
         tabs = fx.page(ConfigTabsPage)
         assert tabs is not None and tabs.active_key == "models"
 
+        # All 4 tabs remain visible and clickable across narrow widths (52..100 cols) without hint crowding.
+        from zettcode.tui import Canvas, Rect
+
+        for width in (52, 67, 68, 72, 77, 78, 100):
+            tabs.layout(Rect(0, 0, width, 20))
+            probe = Canvas(width, 20)
+            tabs.render(probe)
+            assert len(tabs._tab_hits) == 4, f"width={width} hid a tab"
+        fx.app.app.layout()
+
         # Tab cycles cleanly through ALL 4 tabs and Shift+Tab cycles back.
         fx.harness.press("tab")
         assert tabs.active_key == "display"

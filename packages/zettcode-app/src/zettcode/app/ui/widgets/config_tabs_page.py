@@ -164,11 +164,13 @@ class ConfigTabsPage(Widget):
 
         hint = "Tab / Shift+Tab · click tab"
         hint_w = display_width(hint)
-        tabs_limit = right_limit - hint_w - 2 if right_limit - x > hint_w + 36 else right_limit
+        pills = [f" {index + 1} {label} " for index, (_, label, _) in enumerate(self._tabs)]
+        tabs_total = sum(display_width(pill) for pill in pills) + max(0, len(pills) - 1)
+        show_hint = right_limit - x >= tabs_total + hint_w + 2
+        tabs_limit = right_limit - hint_w - 2 if show_hint else right_limit
 
-        for index, (_, label, _) in enumerate(self._tabs):
+        for index, pill in enumerate(pills):
             active = index == self._active
-            pill = f" {index + 1} {label} "
             width = display_width(pill)
             if x + width > tabs_limit:
                 break
@@ -180,7 +182,7 @@ class ConfigTabsPage(Widget):
             self._tab_hits.append((x, x + width, index))
             x += width + 1
 
-        if right_limit - x >= hint_w + 1:
+        if show_hint and right_limit - x >= hint_w + 1:
             canvas.draw_text(
                 right_limit - hint_w,
                 y,
