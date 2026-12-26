@@ -1295,6 +1295,8 @@ class Client:
         session = self.session
         started = getattr(self, "_work_started_at", None)
         model = self.active_model
+        usage = self.usage
+        has_usage = usage.requests > 0 or usage.input_tokens > 0 or usage.output_tokens > 0
         messenger.describe(
             session.id,
             session.title,
@@ -1306,6 +1308,10 @@ class Client:
             cache_hit_rate=self.last_cache_hit_rate,
             session_cache=self.session_cache,
             branch_cache=self.branch_cache,
+            input_tokens=usage.input_tokens if has_usage else None,
+            output_tokens=usage.output_tokens if has_usage else None,
+            output_rate=usage.output_rate if has_usage else None,
+            requests=usage.requests if has_usage else None,
         )
 
     def _handle(self, session_id: str) -> Session:

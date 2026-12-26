@@ -3544,23 +3544,46 @@ def test_daemon_row_details_show_a_measured_speed_like_the_turn_stats_row(tab, r
 
 
 @pytest.mark.parametrize("tab", [SESSIONS, HISTORY])
-def test_session_and_history_row_details_have_no_usage_lines(tab):
-    """The broker and stored history report no token totals, speed or call count, so neither tab grows a line."""
+def test_session_and_history_row_details_show_usage_and_speed(tab):
+    """Sessions and History row details expose token totals, decode speed, and model calls."""
     from zettcode.tui.testing import Harness
 
-    peer = Peer("marked", "t", "idle", "/work", session_id="marked", model="m")
-    stored = Daemon("marked", "old", "offline", model="m", workspace="/work", title="t", input_tokens=10, requests=2)
+    peer = Peer(
+        "marked",
+        "t",
+        "idle",
+        "/work",
+        session_id="marked",
+        model="m",
+        input_tokens=8_400,
+        output_tokens=2_100,
+        output_rate=48.0,
+        requests=5,
+    )
+    stored = Daemon(
+        "marked",
+        "old",
+        "offline",
+        model="m",
+        workspace="/work",
+        title="t",
+        input_tokens=8_400,
+        output_tokens=2_100,
+        output_rate=48.0,
+        requests=5,
+    )
     opened = HubPage(data(peers=(peer,), stored=(stored,)), on_close=lambda: None)
     opened._show(tab)
-    drive = Harness(opened, width=80, height=24)
+    drive = Harness(opened, width=80, height=30)
 
     assert drive.write("i")
     rows = [line.split() for line in drive.text().splitlines()]
-    assert not any(row[:1] in (["Tokens"], ["Speed"]) for row in rows)
-    assert not any(row[:2] == ["Model", "calls"] for row in rows)
+    assert ["Tokens", "8.4k", "in", "\u00b7", "2.1k", "out"] in rows
+    assert ["Speed", "48", "tok/s"] in rows
+    assert ["Model", "calls", "5"] in rows
 
 
-def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it():
+def test_graph_node_details_show_usage_and_speed_for_daemons_and_stored_rows():
     from zettcode.tui.testing import Harness
 
     daemon = Daemon(
@@ -3575,7 +3598,15 @@ def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it()
         requests=7,
     )
     stored = Daemon(
-        "s-old", "archived", "offline", workspace="/work", title="Old run", input_tokens=120, output_tokens=45
+        "s-old",
+        "archived",
+        "offline",
+        workspace="/work",
+        title="Old run",
+        input_tokens=120,
+        output_tokens=45,
+        output_rate=24.0,
+        requests=3,
     )
     opened = HubPage(
         data(
@@ -3599,8 +3630,32 @@ def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it()
     opened.selected = "s-old"
     assert drive.write("i")
     stored_rows = [line.split() for line in drive.text().splitlines()]
-    assert not any(row[:1] in (["Tokens"], ["Speed"]) for row in stored_rows)
-    assert not any(row[:2] == ["Model", "calls"] for row in stored_rows)
+    assert ["Tokens", "120", "in", "\u00b7", "45", "out"] in stored_rows
+    assert ["Speed", "24", "tok/s"] in stored_rows
+    assert ["Model", "calls", "3"] in stored_rows
+
+
+def test_history_view_renders_compaction_summary_as_collapsible_row():
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.commands.external_history import _native
+    from zettcode.plugin_api.entries import EntryKind, ThinkingEntry
+    from zettcode.sdk.types import Message
+
+    transcript = Transcript()
+    _native(
+        transcript,
+        [
+            Message("user", "first prompt"),
+            Message("summary", "Summarized earlier context"),
+            Message("assistant", "continuing work"),
+        ],
+    )
+    assert any(
+        e.kind is EntryKind.ANNOUNCEMENT and "Context compacted" in getattr(e, "text", "") for e in transcript.entries
+    )
+    compactions = [e for e in transcript.entries if isinstance(e, ThinkingEntry) and e.title == "Compacting"]
+    assert len(compactions) == 1
+    assert compactions[0].text == "Summarized earlier context"
 
 
 @pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])

@@ -32,6 +32,10 @@ class SessionInfo:
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
     branch_cache: BranchCache | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    output_rate: float | None = None
+    requests: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

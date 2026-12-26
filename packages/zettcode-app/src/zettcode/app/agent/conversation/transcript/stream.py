@@ -16,6 +16,7 @@ from zettcode.plugin_api.entries import (
     MarkdownEntry,
     ShellEntry,
     TaskEntry,
+    TextEntry,
     ThinkingEntry,
     ToolEntry,
 )
@@ -73,6 +74,18 @@ class StreamMixin(TurnMixin):
             return
         entry.finish(EntryStatus.COMPLETED, self.clock())
         self._changed(entry)
+
+    def restore_compaction(self, text: str) -> ThinkingEntry:
+        """Append a restored compaction boundary and its collapsible summary from stored history."""
+        self._add(TextEntry(id=self._next_id, kind=EntryKind.ANNOUNCEMENT, text="Context compacted"))
+        return self._add(
+            ThinkingEntry(
+                id=self._next_id,
+                title=COMPACTING_LABEL,
+                text=text,
+                status=EntryStatus.COMPLETED,
+            )
+        )
 
     # -- compaction -----------------------------------------------------------
     def start_compaction(self) -> ThinkingEntry:

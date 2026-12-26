@@ -51,7 +51,7 @@ def _native(transcript: Transcript, messages: Sequence[Message]) -> None:
             status = EntryStatus.COMPLETED if message.ok else EntryStatus.FAILED
             transcript.complete_tool(message.tool_call_id, text, status=status, wait=False)
         elif message.role == "summary":
-            transcript.notice(f"Compaction summary: {text}")
+            transcript.restore_compaction(text)
 
 
 class HistoryView(Widget):

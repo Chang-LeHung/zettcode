@@ -152,6 +152,10 @@ class Messenger:
         session_cache: SessionCache | None = None,
         branch_cache: BranchCache | None = None,
         harness: str = HARNESS_ZETTCODE,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        output_rate: float | None = None,
+        requests: int | None = None,
     ) -> None:
         """Say what this session is now. Cheap when nothing changed, so callers need not check.
 
@@ -174,6 +178,10 @@ class Messenger:
             session_cache=session_cache,
             branch_cache=branch_cache,
             harness=harness,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            output_rate=output_rate,
+            requests=requests,
         )
         current = self.client.session
         if (
@@ -192,6 +200,8 @@ class Messenger:
             and current.session_cache == session_cache
             and current.branch_cache == branch_cache
             and current.harness == harness
+            and (current.input_tokens, current.output_tokens, current.output_rate, current.requests)
+            == (input_tokens, output_tokens, output_rate, requests)
         ):
             return
         self.client.set_session(info)
