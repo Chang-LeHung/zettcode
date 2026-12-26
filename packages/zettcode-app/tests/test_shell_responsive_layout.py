@@ -256,6 +256,7 @@ def _rich_app():
 
 def test_header_expands_long_title_on_wide_screens_and_avoids_workspace_stub_on_medium():
     app = _rich_app()
+    workspace = str(app.agent.workspace)
 
     # Wide screens show the complete title without artificial 36-char truncation.
     for width in (200, 160):
@@ -264,14 +265,14 @@ def test_header_expands_long_title_on_wide_screens_and_avoids_workspace_stub_on_
         canvas = app.app.render()
         header = "".join(cell.character for cell in canvas.cells[0])
         assert app._session_title in header
-        assert "/tmp/workspace" in header
+        assert workspace in header
 
     # At 100 columns, header avoids leaving an ugly `· …` stub for workspace.
     app.app.resize(100, 24)
     canvas = app.app.render()
     header_100 = "".join(cell.character for cell in canvas.cells[0])
     assert "· …" not in header_100
-    assert "/tmp/workspace" in header_100
+    assert workspace in header_100
 
     # At 40 columns with pending inbox badge, header keeps badge + model without mid-word effort clipping.
     app.app.resize(40, 24)
@@ -294,6 +295,27 @@ def test_narrow_status_bar_preserves_state_and_context_beside_compact_shortcut()
     assert "ctx 100.0%" in status
     assert "rea…" not in status
     assert display_width(status) == 40
+
+
+@pytest.mark.parametrize("width", (30, 34, 36, 38, 40, 50, 59))
+def test_narrow_status_bar_keeps_the_context_share_unclipped_for_shortcut_room(width: int):
+    app = _rich_app()
+    app._usage = Usage(
+        input_tokens=22_000,
+        output_tokens=600,
+        cache_read_tokens=17_000,
+        seconds=6.0,
+        requests=2,
+        context_tokens=64_000,
+    )
+    app.app.resize(width, 24)
+    app.app.mount()
+    status = "".join(cell.character for cell in app.app.render().cells[-1])
+
+    assert "● ready" in status
+    assert "ctx 50.0%" in status
+    assert "…" not in status
+    assert display_width(status) == width
 
 
 def test_header_left_static_cache_invalidates_when_right_badge_changes():
@@ -362,12 +384,13 @@ def test_session_tree_outlier_title_does_not_starve_model_and_workspace_on_wide_
 def test_header_with_handle_avoids_dangling_stubs_across_medium_and_narrow_widths():
     app = _rich_app()
     app.messenger = type("Messenger", (), {"handle": "coord-main"})()
+    workspace = str(app.agent.workspace)
 
     app.app.resize(120, 24)
     app.app.mount()
     hdr_120 = "".join(cell.character for cell in app.app.render().cells[0])
     assert "@coord-main" in hdr_120
-    assert "/tmp/workspace" in hdr_120
+    assert workspace in hdr_120
 
     app.app.resize(100, 24)
     hdr_100 = "".join(cell.character for cell in app.app.render().cells[0])

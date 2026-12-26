@@ -685,7 +685,7 @@ class BarsMixin(ShellState):
             # so a long shortcut hint does not truncate the activity indicator or context share.
             if 30 <= shortcut_width < 60:
                 min_left = self._side("status", "left", spare=SPARED_FIRST, short_context=True).width
-                shortcut_width = min(shortcut_width, max(15, shortcut_width - min_left - STATUS_GAP))
+                shortcut_width = max(0, shortcut_width - min_left - STATUS_GAP)
             shortcut = shortcut_slot(self._status_shortcuts(), shortcut_width, self.root.shortcut_index)
         return self._side("status", "right", shortcut=shortcut)
 
