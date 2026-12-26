@@ -33,6 +33,7 @@ from zettcode.tui.render import (
     truncate_spans,
     wrap_columns,
     wrap_spans,
+    wrap_styled_words,
 )
 from zettcode.tui.render.renderer import _changed_bounds
 
@@ -212,6 +213,31 @@ def test_wrap_spans_breaks_rows_without_splitting_styles():
         ("cd", False, True),
     ]
     assert wrap_spans((), 10) == [()]
+
+
+def test_wrap_styled_words_honors_continuation_width_without_splitting_tokens():
+    def texts(rows: list[tuple[Span, ...]]) -> list[str]:
+        return ["".join(span.text for span in row) for row in rows]
+
+    # By default every row wraps at the same budget.
+    assert texts(wrap_styled_words((Span("alpha beta gamma delta"),), 12)) == ["alpha beta", "gamma delta"]
+    # Continuation rows take the narrower hanging-indent budget and keep word breaks.
+    assert texts(wrap_styled_words((Span("prefix alpha beta gamma delta"),), 14, continuation_width=10)) == [
+        "prefix alpha",
+        "beta gamma",
+        "delta",
+    ]
+    # An overlong token is hard-wrapped without gaining a space at the break.
+    assert texts(wrap_styled_words((Span("x 0123456789abcdef"),), 14, continuation_width=10)) == [
+        "x",
+        "0123456789",
+        "abcdef",
+    ]
+    # A token starting the first row claims the wider first-row budget only.
+    assert texts(wrap_styled_words((Span("0123456789abcdefghij"),), 14, continuation_width=10)) == [
+        "0123456789abcd",
+        "efghij",
+    ]
 
 
 def test_canvas_tracks_wide_glyph_continuation_cells():

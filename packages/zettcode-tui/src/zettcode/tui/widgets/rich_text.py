@@ -15,18 +15,6 @@ RichContent: TypeAlias = str | Span | TextLine | Sequence[Span] | Sequence[TextL
 RichValue: TypeAlias = RichContent | Callable[[], RichContent]
 
 
-def _join_word_wrapped_rows(rows: Sequence[tuple[Span, ...]]) -> tuple[Span, ...]:
-    """Re-join word-wrapped rows, restoring the word breaks the wrapper dropped."""
-    joined: list[Span] = []
-    for row in rows:
-        if not row:
-            continue
-        if joined:
-            joined.append(Span(" ", row[0].style))
-        joined.extend(row)
-    return tuple(joined)
-
-
 def _layout_word_wrapped(lines: Sequence[TextLine], width: int, *, align: Alignment) -> tuple[TextLine, ...]:
     """Wrap styled lines at word boundaries while preserving hanging indent metadata and alignment."""
     if width <= 0:
@@ -34,14 +22,12 @@ def _layout_word_wrapped(lines: Sequence[TextLine], width: int, *, align: Alignm
     laid_out: list[TextLine] = []
     for line in lines:
         indent = line.metadata if isinstance(line.metadata, int) and line.metadata > 0 else 0
-        rows = wrap_styled_words(line.spans, width)
-        if len(rows) > 1 and indent:
-            remainder = _join_word_wrapped_rows(rows[1:])
-            rows = [rows[0], *wrap_styled_words(remainder, max(1, width - min(indent, width - 1)))]
+        inset = min(indent, width - 1) if indent else 0
+        rows = wrap_styled_words(line.spans, width, continuation_width=width - inset)
         for position, spans in enumerate(rows):
             row = TextLine(tuple(spans))
-            if position and indent:
-                row = inset_line(row, min(indent, width - 1))
+            if position and inset:
+                row = inset_line(row, inset)
             used = row.width
             if used > width:
                 row = TextLine(truncate_spans(row.spans, width))
