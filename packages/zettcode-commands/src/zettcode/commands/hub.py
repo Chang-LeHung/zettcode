@@ -1928,15 +1928,11 @@ class HubPage(ListPage):
                 if row_spans:
                     row_spans.append((sep, muted))
                     used += sep_w
-                if chunk_w <= room:
-                    row_spans.append((f"{lbl} ", label_style))
-                    row_spans.append((val, value_style))
-                    used += chunk_w
-                else:
-                    avail = max(1, room - display_width(lbl) - 1)
-                    row_spans.append((f"{lbl} ", label_style))
-                    row_spans.append((truncate(val, avail), value_style))
-                    used = room
+                row_spans.append((f"{lbl} ", label_style))
+                row_spans.append((val, value_style))
+                # A value wider than the row is cut by the row renderer, which drops its own ellipsis on a clipped
+                # tail so the single tail marker beneath stays the only one.
+                used = used + chunk_w if chunk_w <= room else room
             if row_spans:
                 lines.append(row_spans)
             packed.clear()
