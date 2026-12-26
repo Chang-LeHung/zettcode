@@ -146,6 +146,8 @@ class TextEntry(Entry):
     level: NoticeLevel = NoticeLevel.INFO
     #: Side question: an answer that never joined the conversation.
     side: bool = False
+    #: Attached images ``(raw_bytes, media_type)`` displayed inline below a user message.
+    images: tuple[tuple[bytes, str], ...] = ()
 
     def validate(self) -> None:
         """Keep the kind to the plain-text ones, and the level to a known one."""
@@ -277,6 +279,8 @@ class ReadEntry(ToolEntry):
     language: str | None = None
     lines: int | None = None
     picture: bool = False
+    #: Resolved or relative path read by the tool, used to render inline terminal image previews.
+    path: str = ""
 
 
 @dataclass(slots=True, kw_only=True)

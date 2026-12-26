@@ -24,6 +24,15 @@ from .color import (
     rgb_to_ansi16,
     rgb_to_ansi256,
 )
+from .image import (
+    MAX_IMAGE_BYTES,
+    RenderedImage,
+    fit_image_box,
+    format_image_size,
+    image_rendering_available,
+    render_image_bytes,
+    render_image_file,
+)
 from .renderer import DifferentialRenderer
 from .rich_text import Alignment, inset_line, layout_rich_lines
 from .style import DEFAULT_STYLE, Cell, Span, Style, TextLine
@@ -62,6 +71,8 @@ __all__ = [
     "ColorDepth",
     "CodeTheme",
     "DifferentialRenderer",
+    "MAX_IMAGE_BYTES",
+    "RenderedImage",
     "Span",
     "Style",
     "SweepSpan",
@@ -75,9 +86,14 @@ __all__ = [
     "encode_style",
     "expand_span_tabs",
     "expand_tabs",
+    "fit_image_box",
+    "format_image_size",
     "highlight",
+    "image_rendering_available",
     "inset_line",
     "layout_rich_lines",
+    "render_image_bytes",
+    "render_image_file",
     "language_for",
     "language_for_path",
     "languages",

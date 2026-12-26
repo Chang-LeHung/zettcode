@@ -654,3 +654,45 @@ def test_detail_lines_wrap_keeps_string_colour_across_wrapped_rows():
     continuation_spans = [span for span in lines[1].spans[1:] if span.text.strip()]
     assert continuation_spans
     assert all(span.style.foreground == DARK.code.string for span in continuation_spans)
+
+
+def test_read_and_user_presenters_render_inline_terminal_images(tmp_path):
+    import struct
+    import zlib
+
+    from zettcode.plugin_api.entries import EntryKind, EntryStatus, ReadEntry, TextEntry
+    from zettcode.presenters.presenters import ReadPresenter, UserPresenter
+    from zettcode.tui import Style
+    from zettcode.tui.render import image_rendering_available
+
+    if not image_rendering_available():
+        return
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 6, 4, 8, 6, 0, 0, 0)
+    raw = b"".join(b"\x00" + bytes([20, 140, 220, 255] * 6) for _ in range(4))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    img_path = tmp_path / "screen.png"
+    img_path.write_bytes(png)
+
+    read_entry = ReadEntry(
+        id=11,
+        call_id="c11",
+        tool="read",
+        title="Read screen.png",
+        picture=True,
+        path=str(img_path),
+        text="Image screen.png: image/png",
+        status=EntryStatus.COMPLETED,
+    )
+    read_lines = ReadPresenter().body_lines(read_entry, 80, DARK, Style(foreground=DARK.muted))
+    assert any("6×4" in line.text for line in read_lines)
+    assert any("█" in line.text or "▀" in line.text for line in read_lines)
+
+    user_entry = TextEntry(id=12, kind=EntryKind.USER, text="See attached", images=((png, "image/png"),))
+    user_lines = UserPresenter().lines(user_entry, 80, DARK, 0)
+    assert any("image #1" in line.text and "6×4" in line.text for line in user_lines)
+    assert any("█" in line.text or "▀" in line.text for line in user_lines)
