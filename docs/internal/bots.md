@@ -165,10 +165,14 @@ when it is omitted; `note=""` clears the note.
 - **Panel.** `BotTasksPanel` groups rows by stored status (`Running`, `Completed`, `Failed`, `Cancelled`), newest
   first within a group, with collapsible sections and a details overlay carrying the task record, overview and log
   tabs, live daemon state, and the last worker reply. List keys: `Enter`/`i`/space open details, `o`/`L` open details
-  on the log tab, `x`/`c` stop a running task, `s` open the worker session, `d` twice to delete, `r` refresh, `e` edit
-  the Bot, `←`/`→` (or `h`/`l`) fold or expand sections (`→`/`l` on a task opens details). Detail keys:
-  `Tab`/`←`/`→` (or `h`/`l`) switch tabs (`1` overview, `2`/`o`/`L` log), `s` open the worker, `x`/`c` stop a
-  running task, `d` twice to delete, `r` refresh, `Esc` close. There is no review verdict control.
+  on the log tab, `↑`/`↓` (or `j`/`k`) move the selection, `PgUp`/`PgDn` and `Home`/`End` (`g`/`G`) jump by a page or
+  to either end, the wheel scrolls independently of the selection, `x`/`c` stop a running task, `s` open the worker
+  session, `d` twice to delete, `r` refresh, `e` edit the Bot, `←`/`→` (or `h`/`l`) fold or expand sections
+  (`→`/`l` on a task opens details), and `Esc` cancels a pending delete. Detail keys: `Tab`/`←`/`→` (or `h`/`l`)
+  switch tabs (`1` overview, `2`/`o`/`L` log), `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` (or `b`/space) and `Home`/`End`
+  (`g`/`G`) scroll (the wheel and the scrollbar drag too), `s` open the worker, `x`/`c` stop a running task, `d` twice
+  to delete, `r` refresh, and `Esc` cancels a pending delete before closing the overlay. There is no review verdict
+  control.
 - **Commands.** `/bot [list | new | tasks | dispatch | cancel | delete]` on any host, with the terminal's interactive
   `/bot` adding `edit` and `open`; `/tasks`, `/dispatch`, and `/cancel` are the mode-gated shortcuts for bot sessions
   (the TUI registers all three; a headless host registers `/tasks` and `/cancel`). The sidebar's `BOTS` section

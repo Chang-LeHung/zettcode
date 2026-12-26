@@ -332,10 +332,6 @@ class _TaskRow:
     section: _SectionId | None = None
     task: BotTask | None = None
 
-    @property
-    def height(self) -> int:
-        return 2 if self.kind == "task" else 1
-
 
 @dataclass(frozen=True, slots=True)
 class _DetailLine:
@@ -787,14 +783,13 @@ class BotTaskDetailWidget(Widget):
     def _layout_kv_block(block: Sequence[_DetailLine], inner_w: int) -> list[_RenderLine]:
         """Lay out a contiguous KV metadata block with a unified vertical divider across paired rows."""
         if inner_w < 52:
-            out: list[_RenderLine] = []
+            wrapped: list[_RenderLine] = []
             for entry in block:
-                out.extend(BotTaskDetailWidget._layout_kv(entry, inner_w))
-            return out
+                wrapped.extend(BotTaskDetailWidget._layout_kv(entry, inner_w))
+            return wrapped
 
         # First decide which consecutive pairable entries fit side-by-side and measure their widths.
-        items: list[tuple[int, int] | int] = []
-        pair_widths: list[tuple[int, int]] = []
+        candidates: list[tuple[int, int, int, int]] = []
         i = 0
         n = len(block)
         while i < n:
@@ -808,45 +803,50 @@ class BotTaskDetailWidget(Widget):
                     expand_tabs(nxt.value, tab_size=4) if nxt.value else "—"
                 )
                 if l_w + 3 + r_w <= inner_w:
-                    items.append((i, i + 1))
-                    pair_widths.append((l_w, r_w))
+                    candidates.append((i, i + 1, l_w, r_w))
                     i += 2
                     continue
-            items.append(i)
             i += 1
 
-        half = (inner_w - 3) // 2
-        unified_sep: int | None = None
-        if pair_widths:
-            max_left = max(lw for lw, _ in pair_widths)
-            max_right = max(rw for _, rw in pair_widths)
+        # Every paired row shares one divider column, so a pair wider than the rest would push it out of reach
+        # and leave the block crooked. Drop the widest pairs until one column fits them all; those rows fall
+        # back to full-width wrapped lines instead of drifting dividers or clipped values.
+        kept = list(candidates)
+        while kept:
+            max_left = max(l_w for _, _, l_w, _ in kept)
+            max_right = max(r_w for _, _, _, r_w in kept)
+            if max_left + 3 + max_right <= inner_w:
+                break
+            widest = max(range(len(kept)), key=lambda index: kept[index][2] + kept[index][3])
+            kept.pop(widest)
+
+        sep_col: int | None = None
+        if kept:
+            max_left = max(l_w for _, _, l_w, _ in kept)
+            max_right = max(r_w for _, _, _, r_w in kept)
+            half = (inner_w - 3) // 2
             # Hug the actual left-column content (with a modest minimum for visual balance) instead of drifting
             # 100 columns away on ultra-wide monitors, while keeping every paired divider laser-aligned.
             target = max(max_left + 2, min(36, half))
-            if target + 3 + max_right <= inner_w:
-                unified_sep = min(target, inner_w - 3 - max_right)
-            elif max_left + 1 + 3 + max_right <= inner_w:
-                unified_sep = max_left + 1
+            sep_col = max(max_left, min(target, inner_w - 3 - max_right))
 
-        out = []
-        for item in items:
-            if isinstance(item, int):
-                out.extend(BotTaskDetailWidget._layout_kv(block[item], inner_w))
+        paired_right = {left_idx: right_idx for left_idx, right_idx, _l_w, _r_w in kept}
+        rendered: list[_RenderLine] = []
+        idx = 0
+        while idx < n:
+            ri = paired_right.get(idx)
+            if ri is None:
+                rendered.extend(BotTaskDetailWidget._layout_kv(block[idx], inner_w))
+                idx += 1
                 continue
-            li, ri = item
-            left = block[li]
+            left = block[idx]
             right = block[ri]
             l_lbl = f"{left.label}: "
             l_val = expand_tabs(left.value, tab_size=4) if left.value else "—"
             r_lbl = f"{right.label}: "
             r_val = expand_tabs(right.value, tab_size=4) if right.value else "—"
-            l_w = display_width(l_lbl) + display_width(l_val)
-            r_w = display_width(r_lbl) + display_width(r_val)
-            if unified_sep is not None:
-                sep_col = unified_sep
-            else:
-                sep_col = half if (l_w <= half and r_w <= inner_w - 3 - half) else (l_w + 1)
-            out.append(
+            assert sep_col is not None
+            rendered.append(
                 _RenderLine(
                     "kv_pair",
                     label=l_lbl,
@@ -858,7 +858,8 @@ class BotTaskDetailWidget(Widget):
                     right_col=sep_col,
                 )
             )
-        return out
+            idx = ri + 1
+        return rendered
 
     @staticmethod
     def _layout_lines(lines: Sequence[_DetailLine], inner_w: int) -> list[_RenderLine]:
@@ -1362,10 +1363,14 @@ class BotTaskDetailWidget(Widget):
 
         if isinstance(event, (KeyEvent, TextEvent)):
             key = event_key(event)
+            was_confirm_delete = self._confirm_delete
             if self._confirm_delete and key != "d":
                 self._confirm_delete = False
                 host.invalidate()
             if key == "escape":
+                if was_confirm_delete:
+                    # First Esc cancels the pending delete (as the banner's hint promises) without closing.
+                    return True
                 self._cancel_load()
                 self._on_close()
                 return True
@@ -2671,9 +2676,13 @@ class BotTasksWidget(Widget):
 
         if isinstance(event, (KeyEvent, TextEvent)):
             key = event_key(event)
-            if self._pending_delete_id is not None and key != "d":
+            was_pending_delete = self._pending_delete_id is not None
+            if was_pending_delete and key != "d":
                 self._pending_delete_id = None
                 host.invalidate()
+            if key == "escape" and was_pending_delete:
+                # First Esc cancels the pending delete (as the banner's hint promises) without leaving the panel.
+                return True
             rows, _, _ = self._rows()
             interactive = self._interactive_rows(rows)
             sel_row = self._selected_row(rows)
@@ -2819,10 +2828,6 @@ class BotTasksWidget(Widget):
                 self._pending_delete_id = None
                 self._refresh_snapshot()
                 self._context.request_refresh()
-                host.invalidate()
-                return True
-            if key == "escape" and self._pending_delete_id is not None:
-                self._pending_delete_id = None
                 host.invalidate()
                 return True
         return False
