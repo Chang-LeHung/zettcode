@@ -21,7 +21,7 @@ from zettcode.providers import ProvidedModel, Provider
 from zettcode.session_mode import BotRole
 
 from ..provided import model_from
-from .commands import CommandGroups
+from .commands import CommandGroups, PlainCommand, PlainHandler
 from .groups import AgentGroups
 from .services import (
     PLUGIN_AGENT,
@@ -420,3 +420,30 @@ class PluginContext:
             raise ValueError(f"Bot role already registered: {role.name}")
         self._bot_roles.append(role)
         return role
+
+    def register_bot_command(
+        self,
+        name: str,
+        summary: str,
+        handler: PlainHandler,
+        *,
+        when_busy: str = "refuse",
+        subcommands: tuple[object, ...] = (),
+        external_visible: bool = False,
+    ) -> PlainCommand:
+        """Convenience shortcut to register a plain slash command scoped to ``mode="bot"`` sessions.
+
+        Works across both terminal and headless front ends. Hidden from external harnesses unless
+        ``external_visible=True`` is passed explicitly.
+        """
+        cleaned = name.strip()
+        if cleaned and not cleaned.startswith("/"):
+            cleaned = f"/{cleaned}"
+        return self.commands.register_bot_command(
+            cleaned,
+            summary,
+            handler,
+            when_busy=when_busy,
+            subcommands=subcommands,
+            external_visible=external_visible,
+        )

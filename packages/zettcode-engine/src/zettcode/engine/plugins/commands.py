@@ -167,6 +167,8 @@ class PlainCommand:
     when_busy: str = "refuse"
     subcommands: tuple[object, ...] = ()
     modes: tuple[str, ...] = ()
+    #: Whether this command is also exposed when an external harness is active (default False).
+    external_visible: bool = False
 
     def matches_mode(self, mode: str) -> bool:
         """Return whether this command is available in ``mode``."""
@@ -193,6 +195,7 @@ class CommandGroups:
         when_busy: str = "refuse",
         subcommands: tuple[object, ...] = (),
         modes: Sequence[str] = (),
+        external_visible: bool = False,
     ) -> PlainCommand:
         """Add one command that any front end can run.
 
@@ -203,6 +206,7 @@ class CommandGroups:
             when_busy: What a front end does when it is typed while a request is in flight.
             subcommands: The words it takes first, offered by a menu that has one.
             modes: Optional session modes (e.g. ``("bot",)``) in which this command is offered.
+            external_visible: Whether to also expose this command inside external harness sessions (default False).
 
         Raises:
             ValueError: When the name or the summary is blank, or the name is already taken.
@@ -215,7 +219,15 @@ class CommandGroups:
         if command in self._commands:
             raise ValueError(f"Command already registered: {command}")
         norm_modes = tuple(normalize_session_mode(m) for m in modes) if modes else ()
-        registered = PlainCommand(command, summary.strip(), handler, when_busy, tuple(subcommands), norm_modes)
+        registered = PlainCommand(
+            command,
+            summary.strip(),
+            handler,
+            when_busy,
+            tuple(subcommands),
+            norm_modes,
+            external_visible=bool(external_visible),
+        )
         self._commands[command] = registered
         return registered
 
@@ -227,6 +239,7 @@ class CommandGroups:
         *,
         when_busy: str = "refuse",
         subcommands: tuple[object, ...] = (),
+        external_visible: bool = False,
     ) -> PlainCommand:
         """Register a plain slash command scoped exclusively to ``mode="bot"`` sessions."""
         return self.register(
@@ -236,4 +249,5 @@ class CommandGroups:
             when_busy=when_busy,
             subcommands=subcommands,
             modes=(MODE_BOT,),
+            external_visible=external_visible,
         )

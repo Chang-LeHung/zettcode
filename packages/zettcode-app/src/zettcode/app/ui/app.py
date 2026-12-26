@@ -92,6 +92,7 @@ from zettcode.sdk.events import (
 from zettcode.sdk.harnesses import external_backends, sanitize_commands
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
+from zettcode.session_mode import MODE_BOT
 from zettcode.wording import UNTITLED_SESSION
 
 if TYPE_CHECKING:
@@ -258,7 +259,7 @@ class ZettCodeApp(
     @property
     def commands(self) -> tuple[Command, ...]:
         """Return the slash commands available on the active input surface."""
-        if self._foreground_choice is not None:
+        if hasattr(self, "_native_surface"):
             return self._input_surface().help_commands()
         return self._commands
 
@@ -1596,14 +1597,26 @@ class ZettCodeApp(
     def _input_surface(self) -> InputSurface:
         """Return the slash-command and ``@``-mention surface for the active harness."""
         active = self._workbench.active_session() if self._workbench is not None else None
+        harness_id: str | None = None
+        harness_title = ""
+        session_mode = self._active_session_mode()
         if active is not None and not active.is_primary_local:
-            return self._native_surface
-        choice = self._foreground_choice
-        if choice is None:
-            return self._native_surface
-        catalog = self._foreground_inputs.get(choice.harness)
+            if active.runtime_kind == "external" and active.harness_id:
+                harness_id = active.harness_id
+                backend = external_backends().get(harness_id)
+                harness_title = backend.title if backend is not None else harness_id
+            else:
+                return self._native_surface
+        else:
+            choice = self._foreground_choice
+            if choice is None:
+                return self._native_surface
+            harness_id = choice.harness
+            harness_title = choice.title
+        assert harness_id is not None
+        catalog = self._foreground_inputs.get(harness_id)
         if catalog is None:
-            backend = external_backends().get(choice.harness)
+            backend = external_backends().get(harness_id)
             catalog = (
                 HarnessInputCatalog(commands=backend.descriptor.commands)
                 if backend is not None
@@ -1617,14 +1630,19 @@ class ZettCodeApp(
             ),
             None,
         )
+
+        def _discover() -> None:
+            self._start_input_discovery(harness_id)
+
         return ExternalInputSurface(
-            choice.harness,
-            choice.title,
+            harness_id,
+            harness_title,
             self._commands,
             catalog,
             file_mentions=file_mentions,
             subcommand_items=self._subcommand_items,
-            on_discover=lambda: self._start_input_discovery(choice.harness),
+            on_discover=_discover,
+            session_mode=session_mode,
         )
 
     def _start_input_discovery(self, harness_id: str) -> None:
@@ -2803,7 +2821,12 @@ class ZettCodeApp(
                     result = await self._finish_command(result, transcript=target_transcript)
                     if name == "/clear" or self.client.session.id != previous_session:
                         await self._stop_primary_side_answer()
-                    if name == "/new" and self.client.session.id != previous_session:
+                    bot_context_reset = (
+                        name == "/new"
+                        and self.client.session.id == previous_session
+                        and self.client.session.mode == MODE_BOT
+                    )
+                    if name == "/new" and (self.client.session.id != previous_session or bot_context_reset):
                         self._reset_foreground_draft()
                         target_transcript.clear()
                         target_transcript.welcome(WELCOME)

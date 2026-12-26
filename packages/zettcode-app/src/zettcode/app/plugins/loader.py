@@ -116,6 +116,7 @@ def plain_commands(context: PluginContext) -> list[Command]:
                 subcommands=plain.subcommands,  # type: ignore[arg-type]
                 build_prompt=_prompt_builder(plain) if plain.when_busy == "prompt" else None,
                 modes=plain.modes,
+                external_visible=plain.external_visible,
             )
         )
     return adapted

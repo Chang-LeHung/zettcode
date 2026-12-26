@@ -61,6 +61,7 @@ class TuiGroup(ABC):
         subcommands: Any = (),
         background: bool = False,
         modes: Any = (),
+        external_visible: bool = False,
     ) -> Any:
         """Add a command that may open a page, ask the shell to act, or wait for a request to end.
 
@@ -68,6 +69,7 @@ class TuiGroup(ABC):
         :class:`~zettcode.plugin_api.CommandResult`. A command whose whole answer is text belongs on
         ``ctx.commands`` instead, where a process without a screen can run it too. Pass ``modes=("bot",)``
         (or use :meth:`register_bot_command`) to restrict visibility and execution to specific session modes.
+        Set ``external_visible=True`` only if the command should also be exposed inside external harnesses.
         """
 
     def register_bot_command(
@@ -79,6 +81,7 @@ class TuiGroup(ABC):
         when_busy: Any = "refuse",
         subcommands: Any = (),
         background: bool = False,
+        external_visible: bool = False,
     ) -> Any:
         """Register a slash command visible and executable only inside ``mode="bot"`` sessions."""
         from zettcode.session_mode import MODE_BOT
@@ -91,6 +94,7 @@ class TuiGroup(ABC):
             subcommands=subcommands,
             background=background,
             modes=(MODE_BOT,),
+            external_visible=external_visible,
         )
 
     def register_help(self, command: str, text: str) -> None:
