@@ -291,7 +291,6 @@ class DaemonEditPage(Widget):
             surface=False,
         )
         self.title_editor.set_text(self._initial_title)
-        self.title_editor.position = 0
         self.title_editor.parent = self
 
         self.role_editor = TextArea(
@@ -302,7 +301,6 @@ class DaemonEditPage(Widget):
             surface=False,
         )
         self.role_editor.set_text(self._initial_role)
-        self.role_editor.position = 0
         self.role_editor.parent = self
 
         # Choice state for model, effort, permission.
@@ -559,15 +557,24 @@ class DaemonEditPage(Widget):
         if not cap:
             return 0
         if key in ("name", "title", "system_prompt"):
-            # Align the right edges of text inputs while reserving only what their badges actually need.
-            text_keys: tuple[_FieldKey, ...] = ("name", "title", "system_prompt")
-            text_badges = [
-                display_width(self._badge_for(k, self.can_edit(k), self._field_dirty(k, patch))[0]) for k in text_keys
-            ]
-            needed = max(text_badges, default=0)
+            # Align the right edges of text inputs, reserving what each badge needs once its field becomes dirty too
+            # so the editors do not jump in width when the first edit appears.
+            badges: list[str] = []
+            for text_key in ("name", "title", "system_prompt"):
+                editable = self.can_edit(text_key)
+                changed = self._field_dirty(text_key, patch)
+                badges.append(self._badge_for(text_key, editable, changed)[0])
+                if editable:
+                    badges.append(self._badge_for(text_key, True, not changed)[0])
+            needed = max((display_width(text) for text in badges), default=0)
             return min(cap, needed)
-        badge_text, _, _ = self._badge_for(key, self.can_edit(key), self._field_dirty(key, patch))
-        return min(cap, display_width(badge_text)) if badge_text else 0
+        editable = self.can_edit(key)
+        changed = self._field_dirty(key, patch)
+        badge = self._badge_for(key, editable, changed)[0]
+        if editable and key in ("effort", "permission"):
+            # Wrapped pill rows must keep their height when the dirty badge appears.
+            badge = max((badge, self._badge_for(key, True, not changed)[0]), key=display_width)
+        return min(cap, display_width(badge)) if badge else 0
 
     def _field_val_bounds(self, key: _FieldKey, left: int, width: int, patch: DaemonPatch) -> tuple[int, int, int]:
         label_w = self._label_width(width)
@@ -1337,6 +1344,18 @@ class DaemonEditPage(Widget):
                 left + width - 1, body_bottom - 1, ARROW_DOWN, Style(foreground=theme.muted, background=bg), max_width=1
             )
 
+    def _render_editor(self, canvas: Canvas, editor: TextArea) -> None:
+        """Draw an editor; while unfocused, show the start of its draft instead of the caret's tail."""
+        if editor.focused:
+            editor.render(canvas)
+            return
+        position = editor.position
+        editor.position = 0
+        try:
+            editor.render(canvas)
+        finally:
+            editor.position = position
+
     def _render_field_row(
         self,
         canvas: Canvas,
@@ -1409,7 +1428,7 @@ class DaemonEditPage(Widget):
                         editor.rect.height,
                         Style(background=theme.surface),
                     )
-                    editor.render(canvas)
+                    self._render_editor(canvas, editor)
             else:
                 raw = (
                     self._initial_title
@@ -1425,7 +1444,7 @@ class DaemonEditPage(Widget):
                     clipped = len(wrapped) > height
                     for row_idx, line in enumerate(wrapped[:height]):
                         if clipped and row_idx == height - 1 and text_w > 1:
-                            line = truncate(line, text_w - 1) + "\u2026"
+                            line = truncate(line + "\u2026", text_w)
                         canvas.draw_text(
                             val_x + 2,
                             y + row_idx,
