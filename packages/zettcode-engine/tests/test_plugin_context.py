@@ -135,6 +135,8 @@ def test_plugin_settings_rejects_non_finite_out_of_bounds_default_and_callback_r
     s.describe("pos", choices=("header", "status"), aliases={"statusline": "status"})
     assert s.specs()[1].canonical_choice("statusline") == "status"
     assert s.specs()[1].canonical_choice("STATUS") == "status"
+    with pytest.raises(ValueError, match="collides with a declared choice"):
+        s.describe("pos", choices=("header", "status"), aliases={"Header": "status"})
 
     # Non-ValueError exception in validator turns into an inline refusal string.
     s.validate(lambda _vals: (_ for _ in ()).throw(RuntimeError("boom")))

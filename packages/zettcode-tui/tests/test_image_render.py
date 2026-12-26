@@ -309,7 +309,16 @@ def test_chafa_sextants_and_symbol_detection(monkeypatch) -> None:
     monkeypatch.setenv("TERM_PROGRAM", "Alacritty")
     assert supports_unicode_sextants() is False
     assert detect_graphics_protocol(_FakeTTY()) == "none"
+    # Even without TERM_PROGRAM (real Alacritty / GNOME Terminal VTE / WT), inherited KITTY_WINDOW_ID is ignored.
     monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    monkeypatch.setenv("TERM", "alacritty")
+    assert supports_unicode_sextants() is False
+    assert detect_graphics_protocol(_FakeTTY()) == "none"
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("VTE_VERSION", "7600")
+    assert supports_unicode_sextants() is False
+    assert detect_graphics_protocol(_FakeTTY()) == "none"
+    monkeypatch.delenv("VTE_VERSION", raising=False)
     assert supports_unicode_sextants() is True
     assert detect_graphics_protocol(_FakeTTY()) == "kitty"
     monkeypatch.delenv("KITTY_WINDOW_ID", raising=False)

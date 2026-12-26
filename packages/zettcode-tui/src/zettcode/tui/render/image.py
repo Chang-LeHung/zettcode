@@ -155,15 +155,22 @@ def detect_graphics_protocol(output: object | None = None) -> str:
             return "iterm2"
         return "none"
 
+    # When TERM_PROGRAM is unset, check explicit TERM / terminal-family markers before inherited
+    # parent variables (e.g. Alacritty, GNOME Terminal/VTE, or Windows Terminal launched from Kitty/Ghostty).
+    term = os.environ.get("TERM", "").lower()
+    if "alacritty" in term or "foot" in term or term in ("linux", "dumb"):
+        return "none"
+    if "kitty" in term or "ghostty" in term:
+        return "kitty"
+    if os.environ.get("VTE_VERSION") or os.environ.get("WT_SESSION"):
+        return "none"
+
     if os.environ.get("KITTY_WINDOW_ID") or os.environ.get("GHOSTTY_RESOURCES_DIR"):
         return "kitty"
     if os.environ.get("KONSOLE_VERSION"):
         return "kitty"
     if os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
         return "iterm2"
-    term = os.environ.get("TERM", "").lower()
-    if "kitty" in term or "ghostty" in term:
-        return "kitty"
     return "none"
 
 
@@ -189,16 +196,23 @@ def supports_unicode_sextants() -> bool:
     term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
     if term_program:
         return term_program in _SEXTANT_TERM_PROGRAMS
+    # When TERM_PROGRAM is unset, corroborate against explicit TERM / VTE / Windows Terminal markers
+    # so terminals that don't set TERM_PROGRAM (Alacritty, GNOME Terminal, xterm, WT) aren't fooled by
+    # inherited parent env vars like KITTY_WINDOW_ID or GHOSTTY_RESOURCES_DIR.
+    term = os.environ.get("TERM", "").lower()
+    if "alacritty" in term or term in ("linux", "dumb"):
+        return False
+    if any(marker in term for marker in _SEXTANT_TERM_MARKERS):
+        return True
+    if os.environ.get("VTE_VERSION") or os.environ.get("WT_SESSION"):
+        return False
     if (
         os.environ.get("KITTY_WINDOW_ID")
         or os.environ.get("GHOSTTY_RESOURCES_DIR")
         or os.environ.get("KONSOLE_VERSION")
     ):
         return True
-    if os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
-        return True
-    term = os.environ.get("TERM", "").lower()
-    return any(marker in term for marker in _SEXTANT_TERM_MARKERS)
+    return os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2"
 
 
 def image_rendering_available() -> bool:
