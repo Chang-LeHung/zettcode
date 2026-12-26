@@ -604,10 +604,22 @@ def _fitted_workspace(path: str, budget: int) -> str:
     except (OSError, RuntimeError):
         home = ""
     if home:
-        for separator in ("/", "\\"):
-            if short == home or short.startswith(home + separator):
-                short = "~" + short[len(home) :]
-                break
+        is_windows = (
+            (os.name == "nt" and not home.startswith("/")) or "\\" in home or (len(home) >= 2 and home[1] == ":")
+        )
+        if is_windows:
+            norm_home = home.rstrip("/\\")
+            if norm_home and len(short) >= len(norm_home):
+                at_boundary = len(short) == len(norm_home) or short[len(norm_home)] in ("/", "\\")
+                if (
+                    at_boundary
+                    and short[: len(norm_home)].replace("\\", "/").casefold() == norm_home.replace("\\", "/").casefold()
+                ):
+                    short = "~" + short[len(norm_home) :]
+        else:
+            norm_home = home.rstrip("/")
+            if norm_home and (short == norm_home or short.startswith(norm_home + "/")):
+                short = "~" + short[len(norm_home) :]
         if display_width(short) <= budget:
             return short
     separator = "/" if "/" in short else "\\" if "\\" in short else ""
@@ -1808,11 +1820,19 @@ class HubPage(ListPage):
                     return True
         return False
 
+    _MIN_INSPECTOR_WIDTH = 8
+
     def _sync_list_height(self, view: _TableView) -> int:
         """Reserve a steady bottom inspector strip when columns are hidden or truncated and height permits."""
         body_h = max(0, self.rect.height - 6)
+        room = max(0, self.rect.width - 4)
         inspector_h = 0
-        if self.rect.height >= 14 and self._view_has_overflow(view):
+        if (
+            self.rect.height >= 14
+            and room >= self._MIN_INSPECTOR_WIDTH
+            and self._view_has_overflow(view)
+            and self._selected_overflow_fields(view)
+        ):
             desired = 5 if self.rect.height >= 34 else (4 if self.rect.height >= 22 else 3)
             inspector_h = min(desired, max(0, body_h - 5))
         target_list_h = max(0, body_h - inspector_h)
@@ -1888,7 +1908,7 @@ class HubPage(ListPage):
         height: int,
     ) -> None:
         """Render the bottom selected-row inspector showing hidden/truncated fields wrapped across full width."""
-        if height < 2 or room < 8:
+        if height < 2 or room < self._MIN_INSPECTOR_WIDTH:
             return
         bg = theme.surface_alt
         muted = Style(foreground=theme.muted, background=bg)
