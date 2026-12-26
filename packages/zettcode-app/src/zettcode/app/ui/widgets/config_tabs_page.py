@@ -92,6 +92,17 @@ class ConfigTabsPage(Widget):
         for _, _, page in self._tabs:
             page.unmount()
 
+    def on_tick(self) -> bool:
+        """Tick inactive tabs too so any in-flight rail animation settles and releases its token."""
+        changed = False
+        for index, (_, _, page) in enumerate(self._tabs):
+            if index == self._active:
+                continue
+            for widget in walk(page):
+                if widget.on_tick() is not False:
+                    changed = True
+        return changed
+
     def select_tab(self, index: int, host: Host | None = None) -> bool:
         """Switch to tab ``index`` (wrapped), laying it out and focusing its first control."""
         target = index % len(self._tabs)

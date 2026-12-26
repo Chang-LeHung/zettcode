@@ -386,6 +386,12 @@ def test_inline_images_runtime_toggle_and_apc_decoder_swallowing() -> None:
     # Truncated APC times out cleanly without leaking characters.
     assert decoder.feed(b"\x1b_Gi=0;OK") == []
     assert decoder.flush_escape() is None
+    # Alt+_ (ESC _) followed by text or another Alt+_ must still decode normally!
+    alt_a = decoder.feed(b"\x1b_a")
+    assert len(alt_a) == 2 and (alt_a[0].key, alt_a[0].alt) == ("_", True) and alt_a[1].text == "a"
+    assert decoder.feed(b"\x1b_") == []
+    alt_only = decoder.flush_escape()
+    assert alt_only is not None and (alt_only.key, alt_only.alt) == ("_", True)
 
     if not image_rendering_available():
         pytest.skip("Rust _tui_core extension is not built in this test environment")

@@ -189,7 +189,7 @@ class ConfigMixin(ShellState):
                 "Max entries",
                 initial=str(cfg.transcript_max_entries),
                 placeholder="1024",
-                hint="Maximum conversation entries kept on screen (16 to 100000; applies immediately).",
+                hint="Maximum conversation entries kept on screen (positive integer; applies immediately).",
                 required=True,
             ),
             Setting(
@@ -197,7 +197,7 @@ class ConfigMixin(ShellState):
                 "Scroll speed",
                 initial=str(whole_if_whole(cfg.mouse_scroll_speed)),
                 placeholder="1",
-                hint=f"Rows scrolled per mouse-wheel notch (0.1 to {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}).",
+                hint=f"Rows scrolled per mouse-wheel notch (greater than 0, up to {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}).",
                 required=True,
             ),
             Setting(
@@ -234,7 +234,7 @@ class ConfigMixin(ShellState):
                 "Subagent turns",
                 initial=str(cfg.subagent_max_iterations),
                 placeholder="512",
-                hint="Maximum model calls one child subagent may make per task (1 to 10000).",
+                hint="Maximum model calls one child subagent may make per task (positive integer).",
                 required=True,
             ),
             Setting(
@@ -400,9 +400,9 @@ class ConfigMixin(ShellState):
         try:
             max_entries = int(raw_max)
         except ValueError:
-            return "transcript_max_entries", "max entries must be a whole number (16 to 100000)"
-        if not 16 <= max_entries <= 100_000:
-            return "transcript_max_entries", "max entries must be between 16 and 100000"
+            return "transcript_max_entries", "max entries must be a positive whole number"
+        if max_entries < 1:
+            return "transcript_max_entries", "max entries must be at least 1"
 
         raw_speed = str(answers.get("mouse_scroll_speed", "")).strip()
         try:
@@ -410,12 +410,12 @@ class ConfigMixin(ShellState):
         except ValueError:
             return (
                 "mouse_scroll_speed",
-                f"scroll speed must be a number (0.1 to {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)})",
+                f"scroll speed must be a number up to {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}",
             )
-        if not 0.1 <= scroll_speed <= MAX_MOUSE_SCROLL_SPEED:
+        if not 0.0 < scroll_speed <= MAX_MOUSE_SCROLL_SPEED:
             return (
                 "mouse_scroll_speed",
-                f"scroll speed must be between 0.1 and {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}",
+                f"scroll speed must be greater than 0 and at most {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}",
             )
         if scroll_speed.is_integer():
             scroll_speed = float(int(scroll_speed))
@@ -459,17 +459,30 @@ class ConfigMixin(ShellState):
         set_inline_images_enabled(inline_images)
         self.app.icons = icons_named(icons)
         mode = ToolDisplayMode(tool_display)
-        self.transcript.set_tool_display(mode)
-        self.transcript.set_max_entries(max_entries)
-        self.transcript.tip_deck = TipDeck(self.agent.plugin_tips) if tips else None
+        # Apply live display updates across active, primary, and every loaded workbench transcript
+        # so switching sessions never exposes stale settings or cached image previews.
+        transcripts = [self.transcript]
         primary = getattr(self, "_primary_transcript", None)
-        if primary is not None and primary is not self.transcript:
-            primary.set_tool_display(mode)
-            primary.set_max_entries(max_entries)
-            primary.tip_deck = TipDeck(self.agent.plugin_tips) if tips else None
-            primary.invalidate_all()
-        self.transcript.invalidate_all()
+        if primary is not None:
+            transcripts.append(primary)
+        workbench = getattr(self, "workbench", None)
+        if workbench is not None:
+            for session_state in workbench.sessions.values():
+                if session_state.transcript is not None:
+                    transcripts.append(session_state.transcript)
+        seen_ids: set[int] = set()
+        for transcript in transcripts:
+            tid = id(transcript)
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            transcript.set_tool_display(mode)
+            transcript.set_max_entries(max_entries)
+            transcript.tip_deck = TipDeck(self.agent.plugin_tips) if tips else None
+            transcript.invalidate_all()
         self.view.wheel_speed = scroll_speed
+        if inline_images != previous.inline_images:
+            self.app.refreshed = True
         self._config_end("saved Display settings (applied immediately)")
         return None
 
@@ -479,9 +492,9 @@ class ConfigMixin(ShellState):
         try:
             subagent_max = int(raw_iter)
         except ValueError:
-            return "subagent_max_iterations", "subagent turns must be a whole number (1 to 10000)"
-        if not 1 <= subagent_max <= 10_000:
-            return "subagent_max_iterations", "subagent turns must be between 1 and 10000"
+            return "subagent_max_iterations", "subagent turns must be a positive whole number"
+        if subagent_max < 1:
+            return "subagent_max_iterations", "subagent turns must be at least 1"
 
         subagent_enabled = bool(answers.get("subagent_enabled", True))
         subagent_messaging = bool(answers.get("subagent_messaging", False))
