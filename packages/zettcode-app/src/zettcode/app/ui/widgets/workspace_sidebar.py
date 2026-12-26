@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -124,6 +125,8 @@ _HANDLED_KEYS = frozenset(
         "shift_down",
         "ctrl_up",
         "ctrl_down",
+        "alt_up",
+        "alt_down",
         "escape",
         "tab",
         "backtab",
@@ -399,6 +402,7 @@ class WorkspaceSidebar(Widget):
         self._hint_urgent_hints: tuple[_FlowHint, ...] = ()
         self._hint_drawn_frame: tuple[_FlowHint, int, int, bool] | None = None
         self._hint_urgent_active = False
+        self._hint_focus_kind: str | None = None
         self._pointer_cursor_active = False
         self._cursor_shape: str | None = None
         #: Row model cached against ``workbench.revision``; rebuilt only when a mutation moved it
@@ -1233,10 +1237,12 @@ class WorkspaceSidebar(Widget):
         return start_y, footer_rows, -1
 
     def _footer_flow_y(self) -> int | None:
-        """Return the y-coordinate of the clickable flow row when unfocused with 2+ content rows."""
+        """Return the y-coordinate of the clickable rotating flow row when 2+ content rows are visible."""
         content_y, content_rows, _ = self._footer_bounds()
-        if content_rows < 2 or self._focused or self.is_renaming:
+        if content_rows < 2 or self.is_renaming:
             return None
+        if self._focused:
+            return content_y + 1
         pinned, _, _ = self._inactive_hint_groups()
         fixed, _ = self._fit_fixed_pairs(pinned, self.rect.width)
         return content_y + 1 if fixed else content_y
@@ -1259,8 +1265,8 @@ class WorkspaceSidebar(Widget):
         return py == row_y and self.rect.x <= px < self.rect.right
 
     def _pointer_over_clickable_footer(self) -> bool:
-        """Whether the pointer is over a clickable footer affordance (unfocused pinned or flow row)."""
-        return not self._focused and not self.is_renaming and self._footer_hovered()
+        """Whether the pointer is over a clickable footer affordance (pinned or rotating flow row)."""
+        return not self.is_renaming and self._footer_hovered()
 
     def _hint_pair_styles(
         self,
@@ -1602,7 +1608,7 @@ class WorkspaceSidebar(Widget):
 
     def _slides_hints(self) -> bool:
         """Whether the lower-left flow row should animate smoothly rather than stepping discretely."""
-        return not self._focused and not self.is_renaming and not self._reduced_motion()
+        return not self.is_renaming and not self._reduced_motion()
 
     def _flow_hint_spans(
         self,
@@ -2053,6 +2059,7 @@ class WorkspaceSidebar(Widget):
         self._hint_urgent_hints = ()
         self._hint_drawn_frame = None
         self._hint_urgent_active = False
+        self._hint_focus_kind = None
 
     def _release_hint_animation(self) -> None:
         self._cancel_hint_timer()
@@ -2062,12 +2069,11 @@ class WorkspaceSidebar(Widget):
                 self.app.scheduler.animate(self._hint_token, active=False)
 
     def _hint_slide_ready(self) -> bool:
-        """Whether a running shell should keep animating the flow hint footer."""
+        """Whether a running shell should keep animating the rotating hint footer."""
         return (
             self.app is not None
             and not self.app.reduced_motion
             and self._footer_on_screen()
-            and not self._focused
             and not self.is_renaming
             and self.rect.width > 0
             and self._footer_rows(self.rect.height) >= 2
@@ -2161,40 +2167,47 @@ class WorkspaceSidebar(Widget):
                 rescued.append(fitted.pair)
         return tuple(dict.fromkeys((*rescued, *flow)))
 
+    @staticmethod
+    def _split_hint() -> _HintPair:
+        """Return the platform-appropriate key label for adjusting the Bots/Workspaces split."""
+        return ("⌥/⇧↑↓", "split") if sys.platform == "darwin" else ("Alt/⇧↑↓", "split")
+
     def _focused_footer_pairs(
         self, selected_row: SidebarRow | None
     ) -> tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]:
-        """Build context-aware shortcuts for the focused sidebar based on the selected row."""
+        """Build ``(pinned_row, rotating_flow_hints)`` for the focused sidebar based on the selected row."""
         focus_hint: tuple[_HintPair, ...] = ((self._hint_focus, ""),) if self._hint_focus else ()
+        split_hint = self._split_hint()
+        tail_flow: tuple[_HintPair, ...] = (split_hint, ("[ ]", "size"), ("Drag", "bar"), ("Esc", "back"))
         if selected_row is not None and selected_row.kind == "section":
             is_bots = selected_row.session_key == "bots"
-            top: tuple[_HintPair, ...] = (
-                (("Enter", "fold"), ("↑↓", "move")) if is_bots else (("Enter", "fold"), ("↑↓", "move"), ("a", "all"))
-            )
+            pinned: tuple[_HintPair, ...] = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
             new_hint: tuple[_HintPair, ...] = (("n", "new"),) if (not is_bots or self._on_new_bot is not None) else ()
-            bottom: tuple[_HintPair, ...] = (*new_hint, ("Esc", "back"), *focus_hint)
+            all_hint: tuple[_HintPair, ...] = () if is_bots else (("a", "all"),)
+            flow: tuple[_HintPair, ...] = (*new_hint, *all_hint, *tail_flow)
         elif selected_row is not None and selected_row.kind == "bot":
-            top_items: list[_HintPair] = []
-            if self._on_edit_bot is not None:
-                top_items.append(("e", "edit"))
-            top_items.append(("p", "pin"))
-            if self._on_delete_bot is not None:
-                top_items.append(("d", "del"))
-            top_items.append(("↑↓", ""))
-            top = tuple(top_items)
             new_bot_hint: tuple[_HintPair, ...] = (("n", "new"),) if self._on_new_bot is not None else ()
-            bottom = (("Enter", "open"), *new_bot_hint, ("c", "fold"), *focus_hint)
+            pinned = (("Enter", "open"), *new_bot_hint, *focus_hint)
+            flow_items: list[_HintPair] = []
+            if self._on_edit_bot is not None:
+                flow_items.append(("e", "edit"))
+            flow_items.append(("p", "pin"))
+            if self._on_delete_bot is not None:
+                flow_items.append(("d", "del"))
+            flow_items.append(("c", "fold"))
+            flow_items.extend(tail_flow)
+            flow = tuple(flow_items)
         elif selected_row is not None and selected_row.kind == "workspace":
-            top = (("c", "fold"), ("p", "pin"), ("a", "all"), ("[ ]", "size"), ("↑↓", ""))
-            bottom = (("Enter", "fold"), ("n", "new"), *focus_hint)
+            pinned = (("Enter", "fold"), ("n", "new"), *focus_hint)
+            flow = (("c", "fold"), ("p", "pin"), ("a", "all"), *tail_flow)
         elif selected_row is not None and selected_row.kind in ("more", "less", "add", "add_bot"):
-            top = (("↑↓", "move"), ("Enter", "open"), ("Esc", "back"))
-            bottom = (("c", "fold"), ("p", "pin"), *focus_hint)
+            pinned = (("Enter", "open"), ("↑↓", "move"), *focus_hint)
+            flow = (("c", "fold"), ("p", "pin"), *tail_flow)
         else:
             del_hint: tuple[_HintPair, ...] = (("d", "del"),) if self._on_delete_session is not None else ()
-            top = (("c", "fold"), ("p", "pin"), ("i", "rename"), *del_hint, ("x", "detach"), ("↑↓", ""))
-            bottom = (("Enter", "open"), ("n", "new"), *focus_hint)
-        return top, bottom
+            pinned = (("Enter", "open"), ("n", "new"), *focus_hint)
+            flow = (("c", "fold"), ("p", "pin"), ("i", "rename"), *del_hint, ("x", "detach"), *tail_flow)
+        return pinned, flow
 
     def _paint_footer(self, canvas: Canvas, footer_rows: int, *, selected_row: SidebarRow | None = None) -> None:
         theme = self.theme
@@ -2214,10 +2227,9 @@ class WorkspaceSidebar(Widget):
             return
         # Always paint the full footer dock background so empty rows never leave an unstyled strip.
         canvas.fill(x, start_y, width, content_rows, Style(background=footer_bg))
-        if self.is_renaming or self._focused:
+        if self.is_renaming:
             self._release_hint_animation()
             self._reset_hint_scroll()
-        if self.is_renaming:
             if content_rows >= 2:
                 canvas.draw_spans(
                     x,
@@ -2250,48 +2262,30 @@ class WorkspaceSidebar(Widget):
                     background=footer_bg,
                 )
             return
-        if self._focused:
-            top_pairs, bottom_pairs = self._focused_footer_pairs(selected_row)
-            if content_rows >= 2:
-                self._paint_hint_line(
-                    canvas,
-                    x,
-                    start_y,
-                    width,
-                    self._fit_focused_pairs(top_pairs, width),
-                    emphasis="focused",
-                    background=footer_bg,
-                )
-                self._paint_hint_line(
-                    canvas,
-                    x,
-                    start_y + 1,
-                    width,
-                    self._fit_focused_pairs(bottom_pairs, width, preserve_last=bool(self._hint_focus)),
-                    emphasis="focused",
-                    background=footer_bg,
-                )
-            else:
-                focus_hint = ((self._hint_focus, ""),) if self._hint_focus else ()
-                self._paint_hint_line(
-                    canvas,
-                    x,
-                    start_y,
-                    width,
-                    self._fit_focused_pairs(
-                        (("↑↓", ""), ("p", "pin"), *focus_hint), width, preserve_last=bool(self._hint_focus)
-                    ),
-                    emphasis="focused",
-                    background=footer_bg,
-                )
-            return
-        pinned, urgent, sliding = self._inactive_hint_groups()
-        fixed, kept_count = self._fit_fixed_pairs(pinned, width)
-        flow_hints = self._rescue_dropped_pinned(pinned, kept_count, sliding, width)
         if not self._footer_on_screen() and self._footer_hovered():
             self._pointer = None
             self._hovered = False
             self._clear_pointer_cursor()
+        if self._focused:
+            row_kind = (
+                f"{selected_row.kind}:{selected_row.session_key}"
+                if selected_row is not None and selected_row.kind == "section"
+                else (selected_row.kind if selected_row is not None else None)
+            )
+            if self._hint_focus_kind is not None and row_kind != self._hint_focus_kind:
+                self._reset_hint_scroll()
+            self._hint_focus_kind = row_kind
+            pinned, flow_hints = self._focused_footer_pairs(selected_row)
+            fixed = self._fit_focused_pairs(pinned, width, preserve_last=bool(self._hint_focus))
+            kept_count = len(fixed)
+            urgent: tuple[_HintPair, ...] = ()
+            fixed_emphasis: Literal["focused", "pinned"] = "focused"
+        else:
+            self._hint_focus_kind = None
+            pinned, urgent, sliding = self._inactive_hint_groups()
+            fixed, kept_count = self._fit_fixed_pairs(pinned, width)
+            flow_hints = self._rescue_dropped_pinned(pinned, kept_count, sliding, width)
+            fixed_emphasis = "pinned"
         if content_rows >= 2:
             flow_y = start_y + 1 if fixed else start_y
             if fixed:
@@ -2303,7 +2297,7 @@ class WorkspaceSidebar(Widget):
                     start_y,
                     width,
                     fixed,
-                    emphasis="pinned",
+                    emphasis=fixed_emphasis,
                     background=row1_bg,
                     hovered=row1_hovered,
                 )
@@ -2414,7 +2408,7 @@ class WorkspaceSidebar(Widget):
                 start_y,
                 width,
                 pairs,
-                emphasis="pinned",
+                emphasis=fixed_emphasis,
                 background=row_bg,
                 tones=tones,
                 hovered=row_hovered,
@@ -3289,7 +3283,7 @@ class WorkspaceSidebar(Widget):
             rel_y = event.y - list_y
             if rel_y < 0 or rel_y >= list_height:
                 flow_y = self._footer_flow_y()
-                if not self._focused and not self.is_renaming and flow_y is not None and event.y == flow_y:
+                if not self.is_renaming and flow_y is not None and event.y == flow_y:
                     if self._advance_hint_now():
                         host.invalidate()
                     return True
@@ -3365,8 +3359,8 @@ class WorkspaceSidebar(Widget):
             # Unhandled keys bubble (PageUp/PageDown scroll the transcript through the shell's
             # bindings); returning before ``build_rows`` keeps that dispatch off the row path.
             return False
-        if key in ("shift_up", "ctrl_up", "shift_down", "ctrl_down"):
-            delta = -1 if key in ("shift_up", "ctrl_up") else 1
+        if key in ("shift_up", "ctrl_up", "alt_up", "shift_down", "ctrl_down", "alt_down"):
+            delta = -1 if key in ("shift_up", "ctrl_up", "alt_up") else 1
             if self._adjust_split_rows(delta):
                 if self._on_section_split_end is not None:
                     self._on_section_split_end()

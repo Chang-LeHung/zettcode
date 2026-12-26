@@ -979,23 +979,30 @@ def test_sidebar_delete_and_edit_shortcuts_and_focused_bot_session_footers(tmp_p
     h = Harness(sidebar, width=28, height=16)
     h.focus(sidebar)
 
-    # Select Bot row: footer clearly displays Bot shortcuts (edit, pin, del, Enter, new) at 28 cols.
+    # Select Bot row: Row 1 keeps primary actions fixed and Row 2 rotates through Bot shortcuts (edit, pin, del, split...).
     sidebar._selected = ("bot", repo, "b1")
     bot_frame = h.text()
-    assert "e edit" in bot_frame and "p pin" in bot_frame and "d del" in bot_frame and "n new" in bot_frame
+    assert "Enter" in bot_frame and "n new" in bot_frame and "e edit" in bot_frame
+    bot_pinned, bot_flow = sidebar._focused_footer_pairs(sidebar.build_rows()[1])
+    assert ("n", "new") in bot_pinned
+    assert ("e", "edit") in bot_flow and ("p", "pin") in bot_flow and ("d", "del") in bot_flow
+    assert any(label == "split" for _, label in bot_flow)
 
     h.press("e")
     h.press("d")
     h.press("delete")
     assert events == [("edit_bot", "b1"), ("delete_bot", "b1"), ("delete_bot", "b1")]
 
-    # Select Session row: at wider sidebar widths footer includes `d del`, and `d`/`Backspace` trigger on_delete_session.
+    # Select Session row: Row 2 rotates through session actions (`c fold`, `i rename`, `d del`, split), and `d`/`Backspace` delete.
     events.clear()
     h_wide = Harness(sidebar, width=36, height=16)
     h_wide.focus(sidebar)
     sidebar._selected = ("session", repo, "native:gen-1")
     sess_frame = h_wide.text()
-    assert "c fold" in sess_frame and "i rename" in sess_frame and "d del" in sess_frame
+    assert "Enter" in sess_frame and "n new" in sess_frame and "c fold" in sess_frame
+    session_row = next(row for row in sidebar.build_rows() if row.kind == "session")
+    _, sess_flow = sidebar._focused_footer_pairs(session_row)
+    assert ("c", "fold") in sess_flow and ("i", "rename") in sess_flow and ("d", "del") in sess_flow
     h_wide.press("d")
     h_wide.press("backspace")
     assert events == [("delete_session", "native:gen-1"), ("delete_session", "native:gen-1")]

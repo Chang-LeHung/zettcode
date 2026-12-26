@@ -179,7 +179,8 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
     assert "Fix parser" in text
     assert "cx" in text and "[cx]" not in text
     assert "+ Add workspace" in text
-    assert "c fold" in text and "p pin" in text and "Shift+Tab" in text
+    assert "Enter" in text and "n new" in text and "Shift+Tab" in text
+    assert "c fold" in text and "1/" in text and "›" in text
 
     # Switching the app to the Unicode fallback swaps every sidebar glyph cleanly without rebuilding the widget.
     harness.app.icons = UNICODE_ICONS
@@ -4980,15 +4981,39 @@ def test_sidebar_footer_keeps_focus_and_session_keys_fixed_while_the_rest_slides
     assert "Shift+Tab focus" in pinned_wide and "Ctrl+Shift+←/→ prev/next" in pinned_wide
     assert sidebar.rect.width > width
 
-    # Focusing the sidebar itself brings back context-aware sidebar keys, including `i rename` at 28 cols.
+    # Focusing the sidebar keeps the primary action row fixed and rotates context-aware sidebar keys on Row 2.
     app._workbench.sidebar_width = 28
     app.app.resize(120, 30)
     app.app.dispatch(KeyEvent(key="backtab"))
     assert app.app.focused_widget() is app._sidebar
     focused_top, focused_bottom = _sidebar_footer(app)
-    assert "c fold" in focused_top and "p pin" in focused_top and "i rename" in focused_top
-    assert "Enter" in focused_bottom and "n new" in focused_bottom and "Shift+Tab" in focused_bottom
-    assert sidebar._hint_animating is False
+    assert "Enter" in focused_top and "n new" in focused_top and "Shift+Tab" in focused_top
+    assert "c fold" in focused_bottom and "1/" in focused_bottom and "›" in focused_bottom
+    now[0] += _HINT_CYCLE_SECONDS + 0.05
+    _, focused_next = _sidebar_footer(app)
+    assert "2/" in focused_next and "p pin" in focused_next
+    # Clicking Row 2 while focused steps through the rotating sidebar shortcuts without losing focus.
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=sidebar.rect.bottom - 1, button=0))
+    assert app.app.focused_widget() is app._sidebar
+    _, focused_step3 = _sidebar_footer(app)
+    assert "3/" in focused_step3 and "i rename" in focused_step3
+    # Option+Up/Down (alt+up/down) adjusts the Bots/Workspaces split when both sections are visible and focused.
+    from zettcode.app.agent.workbench import BotEntry
+
+    app._workbench.upsert_bot(BotEntry(bot_id="b-split", name="SplitBot", workspace=app.client.workspace))
+    _sidebar_footer(app)
+    app.app.dispatch(KeyEvent(key="down", alt=True))
+    ratio_after_down = app._workbench.bots_section_ratio
+    assert ratio_after_down is not None
+    app.app.dispatch(KeyEvent(key="up", alt=True))
+    assert app._workbench.bots_section_ratio is not None
+    assert app._workbench.bots_section_ratio < ratio_after_down
+
+    # A short terminal (1-row footer) while focused renders cleanly without error.
+    app.app.resize(120, 8)
+    short_focused = _canvas_text(app).splitlines()[-2].split("┃", 1)[0]
+    assert "Enter" in short_focused
+    app.app.resize(120, 30)
 
     # Hiding the sidebar hands the rotating hint slot back to the status line.
     app.root.shortcut_index = 0
@@ -5217,23 +5242,21 @@ async def test_sidebar_slide_animation_runs_only_while_the_footer_is_unfocused_a
     app.app.resize(120, 30)
     _canvas_text(app)
 
-    # Focusing the sidebar releases the animation token and cancels any pending hold timer.
-    app.app.dispatch(KeyEvent(key="backtab"))
-    assert token not in app.app.scheduler.animations
-    assert sidebar._hint_timer is None
-
-    # Hiding the sidebar stops animation and timer immediately.
+    # Focusing the sidebar resets and starts its own calm hold timer for context-aware rotating hints.
     app.app.dispatch(KeyEvent(key="backtab"))
     _canvas_text(app)
+    assert token not in app.app.scheduler.animations
+    assert sidebar._hint_timer is not None
     now[0] += _HINT_HOLD_SECONDS + 0.04
     _canvas_text(app)
     assert token in app.app.scheduler.animations
+
+    # Hiding the sidebar stops animation and timer immediately.
     app.app.dispatch(KeyEvent(key="ctrl_backslash"))
     assert token not in app.app.scheduler.animations
     assert sidebar._hint_timer is None
 
     app.app.dispatch(KeyEvent(key="backtab"))  # open and focus
-    app.app.dispatch(KeyEvent(key="backtab"))  # blur again
     _canvas_text(app)
     assert sidebar._hint_timer is not None
 
