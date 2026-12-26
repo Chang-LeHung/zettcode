@@ -563,19 +563,44 @@ def test_locked_role_clipping_ends_with_a_single_ellipsis() -> None:
     async def _noop(_patch: DaemonPatch) -> None:
         return None
 
-    locked = DaemonEditPage(
-        DaemonEditTarget(
-            session_id="0199c5",
-            label="claude-worker",
-            status="idle",
-            harness=HARNESS_CLAUDE_CODE,
-            harness_title="Claude Code",
-            system_prompt=" ".join(["word"] * 60),
-        ),
-        models=(),
-        on_save=_noop,
-        on_close=lambda: None,
+    # An unbroken token wraps to lines exactly as wide as the preview, where the old cut added its own ellipsis
+    # after the truncated line already ended in one.
+    for prompt in (" ".join(["word"] * 60), "x" * 200):
+        locked = DaemonEditPage(
+            DaemonEditTarget(
+                session_id="0199c5",
+                label="claude-worker",
+                status="idle",
+                harness=HARNESS_CLAUDE_CODE,
+                harness_title="Claude Code",
+                system_prompt=prompt,
+            ),
+            models=(),
+            on_save=_noop,
+            on_close=lambda: None,
+        )
+        text = "\n".join(_render_lines(locked, 40, 24))
+        assert "…" in text
+        assert "……" not in text
+
+
+def test_narrow_cjk_packed_inspector_row_clips_with_a_single_ellipsis() -> None:
+    daemon = Daemon(
+        session_id="0199d400-1111-2222-3333-777777777777",
+        label="中文",
+        name="中文",
+        title="中文标题名称",
+        status="idle",
+        model="o3",
+        workspace="/Users/huchang/workspace/very-long-organization-name/zettcode-core",
+        activity=NOW - 5,
     )
-    text = "\n".join(_render_lines(locked, 40, 24))
-    assert "…" in text
-    assert "……" not in text
+    page = HubPage(HubData(daemons=(daemon,), now=NOW), on_close=lambda: None)
+    page._show(DAEMONS)
+    rows = _render_lines(page, 20, 14)
+    joined = "\n".join(rows)
+    assert "Selected" in joined
+    assert "Title 中文标题…" in joined
+    assert "……" not in joined
+    for row in rows:
+        assert display_width(row) <= 20
