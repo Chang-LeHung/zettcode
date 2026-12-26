@@ -604,3 +604,45 @@ def test_narrow_cjk_packed_inspector_row_clips_with_a_single_ellipsis() -> None:
     assert "……" not in joined
     for row in rows:
         assert display_width(row) <= 20
+
+
+def test_notice_only_history_tab_does_not_reserve_blank_inspector_strip() -> None:
+    page = HubPage(HubData(stored=(), offline_cut=True, now=NOW), on_close=lambda: None)
+    page._show(HISTORY)
+    assert page.list.selected == -1
+    assert len(page.list.items) == 1 and page.list.items[0].disabled
+
+    rows = _render_lines(page, 40, 24)
+    assert page.list.rect.height == 18
+    assert not any("Selected" in row for row in rows)
+
+
+def test_ultra_narrow_width_does_not_reserve_unrendered_inspector_strip() -> None:
+    page = HubPage(_rich_data(), on_close=lambda: None)
+    page._show(DAEMONS)
+
+    for width in (10, 11):
+        rows = _render_lines(page, width, 24)
+        assert page.list.rect.height == 18, f"width={width} (room={width - 4} < 8) must not reserve an empty inspector"
+        assert not any("Selected" in row for row in rows)
+
+    rows_12 = _render_lines(page, 12, 24)
+    assert page.list.rect.height == 14, "width=12 (room=8) renders the inspector cleanly"
+    assert any("─" in row for row in rows_12[19:23])
+
+
+def test_fitted_workspace_collapses_windows_home_case_insensitively_and_preserves_posix_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pathlib import Path
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: "C:\\Users\\Alice"))
+    assert _fitted_workspace("c:\\Users\\Alice\\repo", 12) == "~\\repo"
+    assert _fitted_workspace("c:/users/alice/repo", 12) == "~/repo"
+    assert _fitted_workspace("c:\\Users\\Alice", 8) == "~"
+    # Adjacent prefix must not collapse to ~2.
+    assert not _fitted_workspace("c:\\Users\\Alice2\\repo", 12).startswith("~")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: "/home/Alice"))
+    assert _fitted_workspace("/home/Alice/repo", 12) == "~/repo"
+    assert not _fitted_workspace("/home/alice/repo", 12).startswith("~")
