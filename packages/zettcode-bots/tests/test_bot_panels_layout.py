@@ -121,7 +121,10 @@ def test_task_detail_overview_and_log_render_cleanly_across_all_sizes(tmp_path: 
         assert "Base: origin/main" in overview
         assert "48210/200000 ctx (24%)" in overview
         assert "(+2m 15s)" in overview
-        assert "2 msgs · s worker" in overview
+        # The Last reply heading can sit below the fold on a 100x24 screen; G scrolls it into view.
+        if "2 msgs · s worker" not in overview:
+            harness.press("G")
+        assert "2 msgs · s worker" in harness.text()
         assert "Tab/←→ tab" in lines[-1] and "Esc close" in lines[-1]
 
     # Preformatted JSON line in prompt preserves leading spaces when visible.
@@ -424,6 +427,75 @@ def test_task_detail_sanitizes_ansi_and_cr_logs_aligns_kv_grid_and_shows_delete_
     confirm_text = wide_h.text()
     assert "confirm delete" in confirm_text
     assert f"Delete {task.task_id}?" in confirm_text
+
+
+def test_task_detail_metadata_dividers_stay_in_one_column_without_clipping_values(tmp_path: Path):
+    task, daemon, transcript = _rich_task(tmp_path)
+    for width in (96, 100, 104, 112, 120, 124, 128, 140, 160, 220):
+        detail = BotTaskDetailWidget(
+            task,
+            on_close=lambda: None,
+            transcript_loader=lambda _t: transcript,
+            daemon_loader=lambda _t: daemon,
+        )
+        h = Harness(detail, width=width, height=40)
+        h.focus(detail)
+        frame = h.text()
+        # Every paired metadata row shares one divider column at every width; no crooked fallback columns.
+        divider_cols = {line.index("│") for line in h.render().lines[2:] if "│" in line}
+        assert len(divider_cols) <= 1, f"width {width}: diverging divider columns {sorted(divider_cols)}"
+        # Values that no longer fit beside a partner wrap onto their own full-width row instead of clipping.
+        assert "feat/tui-bot-task-panels-adaptive-layout-optimization" in frame
+        assert "Worker: working · pid 48291 · gemini-3.5-pro-preview · high" in frame
+        assert "Base: origin/main" in frame
+        assert "Permission: full" in frame
+
+
+def test_escape_cancels_pending_delete_before_closing_detail_or_leaving_list(tmp_path: Path):
+    task, daemon, transcript = _rich_task(tmp_path)
+    closed: list[bool] = []
+    deleted: list[BotTask] = []
+    detail = BotTaskDetailWidget(
+        task,
+        on_close=lambda: closed.append(True),
+        on_delete_task=deleted.append,
+        transcript_loader=lambda _t: transcript,
+        daemon_loader=lambda _t: daemon,
+    )
+    h = Harness(detail, width=80, height=20)
+    h.focus(detail)
+    h.press("d")
+    assert f"Delete {task.task_id}?" in h.text()
+    # Esc is advertised as the way out of the confirmation, so it cancels the delete and keeps the detail open.
+    assert h.dispatch(KeyEvent(key="escape")) is True
+    assert closed == [] and deleted == []
+    assert f"Delete {task.task_id}?" not in h.text()
+    h.press("escape")
+    assert closed == [True] and deleted == []
+
+
+async def test_bot_tasks_widget_escape_consumes_pending_delete_without_leaving_panel(tmp_path: Path):
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel")
+    coordinator.tasks.create_task(bot.bot_id, "Task one", "Prompt", task_id="t-01", daemon_session_id="d-01")
+    panel = BotTasksPanel(coordinator_provider=lambda: coordinator)
+    widget = panel.build(_context(repo, bot.bot_id))
+    assert isinstance(widget, BotTasksWidget)
+    h = Harness(widget, width=40, height=16)
+    h.focus(widget)
+    assert await _eventually(lambda: "Task one" in h.text())
+
+    h.press("d")
+    assert "Delete t-01?" in h.text()
+    # Esc cancels the pending delete and is consumed so the shell does not also leave/unfocus the panel.
+    assert h.dispatch(KeyEvent(key="escape")) is True
+    assert widget._pending_delete_id is None
+    assert "Delete t-01?" not in h.text()
+    # With nothing pending, Esc falls through to the shell again.
+    assert h.dispatch(KeyEvent(key="escape")) is False
+    panel.on_unmount(widget)
 
 
 async def test_bot_tasks_widget_shift_l_paging_cjk_clamping_and_delete_banner(tmp_path: Path):
