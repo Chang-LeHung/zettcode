@@ -51,6 +51,28 @@ _EXTRA_SPARED = ("self-compact", "mode")
 _ULTRA_WORD = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
 
 
+def _build_header_left(
+    session: SessionState,
+    hidden: tuple[str, ...],
+    *,
+    title_limit: int,
+    workspace_limit: int | None,
+    extra_hidden: tuple[str, ...] = (),
+) -> str:
+    """Build the builtin header-left row with explicit title/workspace column limits."""
+    rebuilt = Row(lead="  ")
+    brand = f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
+    rebuilt.add("app", "", brand).gap()
+    rebuilt.add("session", "", labels._fit(session.name, title_limit) if session.name else "")
+    rebuilt.add("handle", "", f"@{session.handle}" if session.handle else "")
+    rebuilt.add(
+        "workspace",
+        "",
+        "" if workspace_limit == 0 else labels.compact_path(session.workspace, limit=workspace_limit),
+    )
+    return rebuilt.text((*hidden, *extra_hidden))
+
+
 def _fit_header_left_row(context: ShellContext, row: Row, hidden: tuple[str, ...], room: int | None) -> str:
     """Adapt the builtin header-left row to ``room``: expand title/workspace when wide, avoid tiny stubs when tight."""
     default_text = row.text(hidden)
@@ -59,6 +81,7 @@ def _fit_header_left_row(context: ShellContext, row: Row, hidden: tuple[str, ...
     default_w = display_width(default_text)
     session = context.session
     title_shown = "session" not in hidden and bool(session.name)
+    handle_shown = "handle" not in hidden and bool(session.handle)
     workspace_shown = "workspace" not in hidden
 
     if room > default_w:
@@ -74,64 +97,89 @@ def _fit_header_left_row(context: ShellContext, row: Row, hidden: tuple[str, ...
         title_grow = min(spare, title_need)
         spare -= title_grow
         ws_grow = min(spare, ws_need)
-        expanded = Row(lead="  ")
-        brand = f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
-        expanded.add("app", "", brand).gap()
-        expanded.add(
-            "session", "", labels._fit(session.name, labels.TITLE_COLUMNS + title_grow) if session.name else ""
+        return _build_header_left(
+            session,
+            hidden,
+            title_limit=labels.TITLE_COLUMNS + title_grow,
+            workspace_limit=ws_default_w + ws_grow,
         )
-        expanded.add("handle", "", f"@{session.handle}" if session.handle else "")
-        expanded.add("workspace", "", labels.compact_path(session.workspace, limit=ws_default_w + ws_grow))
-        return expanded.text(hidden)
 
     if room < default_w:
         if room < 3:
             return ""
         if room <= 4 and "app" not in hidden:
             return f"  {HEADER}"
-    if room < default_w and workspace_shown:
-        # Tight terminal: prevent a dangling `· …` workspace stub when only a few columns remain after the title.
-        without_ws = row.text((*hidden, "workspace"))
-        ws_glue = 3 if without_ws else 0  # " · "
-        ws_room = room - display_width(without_ws) - ws_glue
-        if 0 <= ws_room < 6:
-            ws_default = labels.compact_path(session.workspace)
-            ws_default_w = display_width(ws_default)
-            # If the title is wide enough to share a few columns so workspace fits cleanly, balance both.
-            if title_shown:
-                title_w = display_width(labels._fit(session.name, labels.TITLE_COLUMNS))
-                without_both = row.text((*hidden, "session", "workspace"))
-                prefix_w = display_width(without_both)
-                # Room for session + " · " + workspace (or "  " if only app precedes session).
-                lead_glue = 2 if without_both.strip() else 0
-                target_ws = min(ws_default_w, 16)
-                rebalanced_title = room - prefix_w - lead_glue - 3 - target_ws
-                if rebalanced_title >= 18 and title_w > rebalanced_title:
-                    balanced = Row(lead="  ")
-                    brand = (
-                        f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
+        app_only = row.text((*hidden, "session", "handle", "workspace"))
+        app_w = display_width(app_only)
+        # Avoid cutting right inside the gap after the brand (`◈ zettcode …`) when no title chars fit.
+        if app_only and app_w < room <= app_w + 3:
+            return app_only
+
+        # Balance a long session title beside @handle and/or workspace to prevent dangling `· …` or `/tmp/w…` stubs.
+        if title_shown and display_width(session.name) > 18:
+            ws_default_w = display_width(labels.compact_path(session.workspace)) if workspace_shown else 0
+            # Try keeping title + handle + workspace (rebalancing a wide title down to >= 18 cols).
+            if workspace_shown:
+                without_ws = row.text((*hidden, "workspace"))
+                ws_room = room - display_width(without_ws) - (3 if without_ws else 0)
+                if ws_room < min(ws_default_w, 14):
+                    target_ws = min(ws_default_w, 16)
+                    overhead = (
+                        display_width(_build_header_left(session, hidden, title_limit=1, workspace_limit=target_ws)) - 1
                     )
-                    balanced.add("app", "", brand).gap()
-                    balanced.add("session", "", labels._fit(session.name, rebalanced_title))
-                    balanced.add("handle", "", f"@{session.handle}" if session.handle else "")
-                    balanced.add("workspace", "", labels.compact_path(session.workspace, limit=target_ws))
-                    fitted = balanced.text(hidden)
-                    if display_width(fitted) <= room:
-                        return fitted
-            # Otherwise drop the tiny workspace stub cleanly and let any freed columns expand the title.
-            if title_shown:
-                free_for_title = room - display_width(without_ws)
-                if free_for_title > 0 and display_width(session.name) > labels.TITLE_COLUMNS:
-                    expanded = Row(lead="  ")
-                    brand = (
-                        f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
+                    rebalanced_title = room - overhead
+                    if rebalanced_title >= 18 and rebalanced_title < labels.TITLE_COLUMNS:
+                        fitted = _build_header_left(
+                            session, hidden, title_limit=rebalanced_title, workspace_limit=target_ws
+                        )
+                        if display_width(fitted) <= room:
+                            return fitted
+            # Next, drop workspace and keep title + @handle if both fit cleanly.
+            if handle_shown:
+                without_ws_handle = row.text((*hidden, "handle", "workspace"))
+                handle_room = room - display_width(without_ws_handle) - (3 if without_ws_handle else 0)
+                if handle_room < display_width(f"@{session.handle}"):
+                    overhead = (
+                        display_width(
+                            _build_header_left(
+                                session, hidden, title_limit=1, workspace_limit=0, extra_hidden=("workspace",)
+                            )
+                        )
+                        - 1
                     )
-                    expanded.add("app", "", brand).gap()
-                    expanded.add("session", "", labels._fit(session.name, labels.TITLE_COLUMNS + free_for_title))
-                    expanded.add("handle", "", f"@{session.handle}" if session.handle else "")
-                    expanded.add("workspace", "", "")
-                    return expanded.text(hidden)
-            return without_ws
+                    rebalanced_title = room - overhead
+                    if rebalanced_title >= 18:
+                        fitted = _build_header_left(
+                            session,
+                            hidden,
+                            title_limit=rebalanced_title,
+                            workspace_limit=0,
+                            extra_hidden=("workspace",),
+                        )
+                        if display_width(fitted) <= room:
+                            return fitted
+
+        # Finally, drop any trailing tiny stub (< 6 cols remaining for workspace or handle) cleanly.
+        if workspace_shown:
+            without_ws = row.text((*hidden, "workspace"))
+            ws_room = room - display_width(without_ws) - (3 if without_ws else 0)
+            if 0 <= ws_room < 6:
+                if title_shown:
+                    free_for_title = room - display_width(without_ws)
+                    if free_for_title > 0 and display_width(session.name) > labels.TITLE_COLUMNS:
+                        return _build_header_left(
+                            session,
+                            hidden,
+                            title_limit=labels.TITLE_COLUMNS + free_for_title,
+                            workspace_limit=0,
+                            extra_hidden=("workspace",),
+                        )
+                return without_ws
+        if handle_shown:
+            without_hw = row.text((*hidden, "handle", "workspace"))
+            handle_room = room - display_width(without_hw) - (3 if without_hw else 0)
+            if 0 <= handle_room < 6:
+                return without_hw
 
     return default_text
 

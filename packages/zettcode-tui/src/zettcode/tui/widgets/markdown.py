@@ -56,7 +56,7 @@ _MATH_SIGNAL = re.compile(r"\\[A-Za-z]|(?<!\\)[^\\\w\s.*?()\[\]|]|[^\x00-\x7f]")
 _INLINE_QUOTES = re.compile(r"(?<![\w\\])'(?:[^'\n])*'|(?<!\\)\"(?:[^\"\\\n]|\\.)*\"")
 _DOLLAR_CLOSE = re.compile(r"(?<![\s$\\])\$(?![\d$])")
 _ESCAPED_DOLLAR = re.compile(r"(?<!\\)(\\+)\$")
-_HEADING = re.compile(r"^(#{1,3})\s+(.+)$")
+_HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
 _BULLET = re.compile(r"^(\s*)[-+*]\s+(.+)$")
 _ORDERED = re.compile(r"^(\s*)(\d{1,3})[.)]\s+(.+)$")
 _QUOTE = re.compile(r"^\s*>\s?(.*)$")
@@ -224,6 +224,23 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
             logical.extend(quote_lines(quote.group(1), width, theme))
             index += 1
             continue
+        heading = _HEADING.match(line)
+        if heading:
+            base = Style(foreground=theme.text, bold=True)
+            spans = inline_markdown(heading.group(2), base=base, theme=theme)
+            logical.extend(TextLine(row) for row in wrap_styled_words(spans, width))
+            index += 1
+            continue
+        bullet = _BULLET.match(line)
+        if bullet:
+            logical.extend(list_lines(f"{bullet.group(1)}{SEPARATOR} ", bullet.group(2), width, theme))
+            index += 1
+            continue
+        ordered = _ORDERED.match(line)
+        if ordered:
+            logical.extend(list_lines(f"{ordered.group(1)}{ordered.group(2)}. ", ordered.group(3), width, theme))
+            index += 1
+            continue
         rendered = markdown_line(line, theme=theme)
         if rendered is not None:
             logical.append(rendered)
@@ -291,6 +308,21 @@ def list_item(marker: str, body: str, *, theme: Theme) -> TextLine:
     prefix = " " * LIST_INDENT + marker
     spans = (Span(prefix, Style(foreground=theme.text)), *inline_markdown(body, theme=theme))
     return TextLine(spans, metadata=display_width(prefix))
+
+
+def list_lines(marker: str, body: str, width: int, theme: Theme) -> list[TextLine]:
+    """Return one list item wrapped between words while keeping its hanging indent."""
+    prefix = " " * LIST_INDENT + marker
+    prefix_width = display_width(prefix)
+    if width <= prefix_width:
+        return [list_item(marker, body, theme=theme)]
+    indent = " " * prefix_width
+    room = max(1, width - prefix_width)
+    rows = wrap_styled_words(inline_markdown(body, theme=theme), room)
+    prefix_style = Style(foreground=theme.text)
+    return [
+        TextLine((Span(prefix if row_index == 0 else indent, prefix_style), *row)) for row_index, row in enumerate(rows)
+    ]
 
 
 def _mask_math(value: str, atoms: list[tuple[str, Style | None]]) -> str:
@@ -781,8 +813,15 @@ def table_row(
     height = max((len(cell) for cell in cells), default=1)
     lines: list[TextLine] = []
     for index in range(height):
+        last_nonempty = -1
+        for column in range(len(widths) - 1, -1, -1):
+            if index < len(cells[column]) and any(span.text for span in cells[column][index]):
+                last_nonempty = column
+                break
         spans: list[Span] = []
         for column, width in enumerate(widths):
+            if last_nonempty >= 0 and column > last_nonempty:
+                break
             if column:
                 spans.append(Span(" " * gap, base))
             part = cells[column][index] if index < len(cells[column]) else ()
@@ -797,7 +836,7 @@ def table_row(
             if left:
                 spans.append(Span(" " * left, base))
             spans.extend(part)
-            if right and column < len(widths) - 1:
+            if right and column < last_nonempty:
                 spans.append(Span(" " * right, base))
         lines.append(TextLine(tuple(spans)))
     return lines
