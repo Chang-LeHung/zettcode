@@ -1377,6 +1377,11 @@ class Session:
             if stored is None:
                 return False
             client._agent.install_session(stored)
+            if message_id is None:
+                from zettcode.engine.extensions.usage import UsageSnapshot
+
+                client._agent.runtime.usage.seed(self.id, UsageSnapshot())
+                client._agent.runtime.usage.seed_context(self.id, client._agent.runtime.active_model, None)
             return True
         except SessionLocked as error:
             raise SessionLockedError(str(error)) from error

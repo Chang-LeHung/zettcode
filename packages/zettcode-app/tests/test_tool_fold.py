@@ -753,3 +753,212 @@ def test_boot_frame_respects_compact_tool_display_config(tmp_path: Path):
     app.mount()
     bottom = "".join(cell.character for cell in app.render().cells[-1])
     assert "Ctrl+O expand tools" in bottom
+
+
+def test_compact_mode_hides_settled_thinking_and_streams_running_thinking_and_bash():
+    transcript = Transcript()
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+
+    # Running thinking shows a rolling live tail even in compact mode.
+    transcript.start_thinking()
+    transcript.append_thinking("\n".join(f"thought step {i}" for i in range(8)))
+    running_think = _source_lines(transcript, width=80)
+    assert any("┆" in row and "thought step 7" in row for row in running_think)
+    assert not any("thought step 0" in row for row in running_think)
+
+    # Once thinking settles in compact mode, it collapses out of sight cleanly.
+    transcript.complete_thinking()
+    settled_think = _source_lines(transcript, width=80)
+    assert not any("Thinking" in row for row in settled_think)
+
+    # Switching back to detailed mode brings the collapsible Thinking row back.
+    transcript.set_tool_display(ToolDisplayMode.DETAILED)
+    assert any("Thinking" in row for row in _source_lines(transcript, width=80))
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+
+    # Running bash streams live output tail in compact mode and folds cleanly once completed.
+    transcript.start_tool("b1", "bash", {"command": "pytest -q", "description": "Run tests"})
+    transcript.update_tool_progress("b1", "\n".join(f"test_{i} PASSED" for i in range(10)))
+    running_bash = _source_lines(transcript, width=80)
+    assert any("$ pytest -q" in row for row in running_bash)
+    assert any("test_9 PASSED" in row for row in running_bash)
+    assert any("live" in row for row in running_bash)
+
+    transcript.complete_tool("b1", "10 passed", wait=False)
+    settled_bash = _source_lines(transcript, width=80)
+    assert not any("live" in row for row in settled_bash)
+    assert not any("test_9 PASSED" in row for row in settled_bash)
+
+
+def test_expanded_tool_scrolls_in_place_on_wheel_and_bubbles_at_edges():
+    from zettcode.app.ui.widgets.transcript import TranscriptView
+    from zettcode.tui import MouseAction, MouseEvent
+    from zettcode.tui.testing import Harness
+
+    transcript = Transcript()
+    transcript.user_message("check output")
+    transcript.start_tool("b1", "bash", {"command": "seq 1 80", "description": "Print numbers"})
+    transcript.complete_tool("b1", "\n".join(f"out-line-{i:02d}" for i in range(80)), wait=False)
+    tool = next(e for e in transcript.entries if isinstance(e, ToolEntry))
+    assert transcript.toggle(tool.id) is True
+
+    view = TranscriptView(transcript, theme=DARK)
+    harness = Harness(view, width=80, height=34)
+    snap = harness.render()
+    assert "out-line-00" in snap.text
+    assert "scroll wheel" in snap.text
+    assert tool.scroll_offset == 0
+
+    body_y = next(i for i, line in enumerate(snap.lines) if "out-line-05" in line)
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert tool.scroll_offset == 3
+    assert "out-line-03" in harness.render().text
+
+    # Scroll to the very bottom of the tool's output so the final line is visible.
+    for _ in range(30):
+        harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    bottom_snap = harness.render()
+    assert "out-line-79" in bottom_snap.text
+    assert "At bottom" in bottom_snap.text
+    assert tool.scroll_edge == "bottom"
+
+
+def test_expanded_tool_edge_highlight_detent_and_intentional_passthrough():
+    from zettcode.app.ui.widgets.transcript import (
+        TOOL_EDGE_GESTURE_GAP,
+        TranscriptView,
+    )
+    from zettcode.tui import MouseAction, MouseEvent
+    from zettcode.tui.testing import Harness
+
+    transcript = Transcript()
+    for idx in range(12):
+        transcript.user_message(f"above-msg-{idx}")
+    transcript.start_tool("b1", "bash", {"command": "seq 1 40", "description": "Print lines"})
+    transcript.complete_tool("b1", "\n".join(f"line-{i:02d}" for i in range(40)), wait=False)
+    for idx in range(12):
+        transcript.user_message(f"below-msg-{idx}")
+    tool = next(e for e in transcript.entries if isinstance(e, ToolEntry))
+    assert transcript.toggle(tool.id) is True
+
+    now = [10.0]
+    view = TranscriptView(transcript, theme=DARK)
+    view._clock = lambda: now[0]
+    harness = Harness(view, width=80, height=30)
+    harness.render()
+
+    # Position the expanded tool in view with scrollable conversation both above and below it.
+    tool_line = next(
+        i
+        for i in range(view.transcript_source.count(view.line_width))
+        if "line-00" in view.transcript_source.line(i, view.line_width).text
+    )
+    view.scroll_to(max(0, tool_line - 2))
+    snap = harness.render()
+    body_y = next(i for i, line in enumerate(snap.lines) if "line-05" in line)
+    initial_outer_top = view.top
+    assert initial_outer_top > 0
+
+    # Bumping the top edge immediately highlights "At top" and holds the outer transcript steady.
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_UP, button=0))
+    top_snap = harness.render()
+    assert tool.scroll_edge == "top"
+    assert view.top == initial_outer_top
+    assert "At top" in top_snap.text
+    assert "\u25b2" in top_snap.text
+
+    # Rapid momentum ticks within the detent window stay blocked (outer transcript does not fly away).
+    for _ in range(3):
+        now[0] += 0.03
+        harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_UP, button=0))
+    assert view.top == initial_outer_top
+    assert tool.scroll_edge == "top"
+
+    # Reversing direction scrolls inside the tool and immediately clears the top edge highlight.
+    now[0] += 0.05
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert tool.scroll_offset == 3
+    assert tool.scroll_edge is None
+
+    # Scrolling down to the bottom highlights "At bottom" and holds momentum ticks.
+    for _ in range(15):
+        now[0] += 0.02
+        harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    bottom_snap = harness.render()
+    assert tool.scroll_edge == "bottom"
+    assert view.top == initial_outer_top
+    assert "line-39" in bottom_snap.text
+    assert "At bottom" in bottom_snap.text
+    assert "\u25bc" in bottom_snap.text
+
+    # After a brief deliberate pause, scrolling down again clears the highlight and scrolls the outer transcript.
+    now[0] += TOOL_EDGE_GESTURE_GAP + 0.05
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert tool.scroll_edge is None
+    assert view.top > initial_outer_top
+
+    # Collapsing the tool also resets any active edge highlight.
+    assert transcript.set_tool_scroll_edge(tool.id, "bottom") is True
+    assert transcript.toggle(tool.id) is True
+    assert tool.scroll_offset == 0
+    assert tool.scroll_edge is None
+
+
+def test_compact_mode_folds_consecutive_tools_separated_by_hidden_settled_thinking():
+    """Hidden settled Thinking rows between tools must not break consecutive ToolGroup folding."""
+    transcript = Transcript()
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+
+    transcript.start_thinking()
+    transcript.append_thinking("checking file a")
+    transcript.complete_thinking()
+    transcript.start_tool("r1", "read_file", {"file_path": "a.py"})
+    transcript.complete_tool("r1", "x = 1\n", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("now checking file b")
+    transcript.complete_thinking()
+    transcript.start_tool("r2", "read_file", {"file_path": "b.py"})
+    transcript.complete_tool("r2", "y = 2\n", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("searching references")
+    transcript.complete_thinking()
+    transcript.start_tool("g1", "grep", {"pattern": "foo", "path": "src"})
+    transcript.complete_tool("g1", "src/a.py:1: foo", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("running tests")
+    transcript.complete_thinking()
+    transcript.start_tool("s1", "bash", {"command": "pytest -q", "description": "Run tests"})
+    transcript.complete_tool("s1", "ok", wait=False)
+
+    transcript.start_thinking()
+    transcript.append_thinking("running lint")
+    transcript.complete_thinking()
+    transcript.start_tool("s2", "bash", {"command": "ruff check .", "description": "Lint"})
+    transcript.complete_tool("s2", "ok", wait=False)
+
+    rows = _source_lines(transcript, width=120)
+    assert len(rows) == 3  # leading gap + 1 Explored group + 1 Ran commands group (no phantom gaps!)
+    assert rows[0] == ""
+    assert "Explored 2 files, 1 search" in rows[1]
+    assert "Ran 2 commands" in rows[2]
+
+
+def test_live_rolling_tail_shows_newest_characters_of_single_long_line():
+    """A single very long line with no newlines must stream its newest end, not the start."""
+    transcript = Transcript()
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+    long_chunk = ("alpha-" * 200) + "NEWEST_END_MARKER"
+
+    transcript.start_thinking()
+    transcript.append_thinking(long_chunk)
+    think_text = "\n".join(_source_lines(transcript, width=60))
+    assert "NEWEST_END_MARKER" in think_text
+
+    transcript.complete_thinking()
+    transcript.start_tool("b1", "bash", {"command": "long", "description": "Long stream"})
+    transcript.update_tool_progress("b1", long_chunk)
+    bash_text = "\n".join(_source_lines(transcript, width=60))
+    assert "NEWEST_END_MARKER" in bash_text

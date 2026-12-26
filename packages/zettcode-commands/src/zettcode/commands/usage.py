@@ -12,7 +12,7 @@ from zettcode.engine.storage.ledger import GlobalLedgerReader, LedgerReader
 from zettcode.plugin_api.commands import CommandContext, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.presenters import labels
-from zettcode.sdk.translation import global_ledger_from, ledger_from
+from zettcode.sdk.translation import global_ledger_from, ledger_from, session_usage_for
 from zettcode.sdk.types import GlobalUsage, WorkspaceUsage
 
 from .usage_page import UsagePage
@@ -88,12 +88,37 @@ class UsageCommand(TuiPlugin):
                 active_workspace = config.workspace
 
             active_path = Path(active_workspace).expanduser().resolve()
+            client = getattr(host, "client", None) if host is not None else None
+            session_obj = getattr(client, "session", None) if client is not None else None
+            session_id = getattr(session_obj, "id", None)
+            session_title = getattr(session_obj, "title", None) or ""
+            live_usage = getattr(host, "usage", None) if host is not None else None
+            if live_usage is None and client is not None:
+                live_usage = getattr(client, "usage", None)
+            active_model = getattr(client, "model", None) if client is not None else None
+            model_name = getattr(active_model, "name", "") if active_model is not None else ""
+            current_session_usage = (
+                session_usage_for(
+                    usage,
+                    session_id,
+                    fallback_usage=live_usage,
+                    model_name=model_name,
+                    title=session_title,
+                )
+                if session_id
+                else None
+            )
+            session_label = session_title or (session_id[:8] if isinstance(session_id, str) and session_id else "")
+
             arg = context.argument.strip().lower()
             scope = "workspace"
             tab = "Models"
             window = "all"
             preloaded_global: GlobalUsage | None = None
             if arg in ("", "models"):
+                tab = "Models"
+            elif arg in ("session", "current"):
+                scope = "session"
                 tab = "Models"
             elif arg == "sessions":
                 tab = "Sessions"
@@ -109,13 +134,17 @@ class UsageCommand(TuiPlugin):
                 tab = "Workspaces"
                 preloaded_global = await load_page_global(host)
             else:
-                return CommandResult(message="Usage: /usage [models|sessions|calendar|all|workspaces|today|7d|30d]")
+                return CommandResult(
+                    message="Usage: /usage [session|models|sessions|calendar|all|workspaces|today|7d|30d]"
+                )
 
             return CommandResult(
                 widget=UsagePage(
                     usage,
                     workspace=labels.compact_path(active_path, limit=None),
                     workspace_path=str(active_path),
+                    session_ledger=current_session_usage,
+                    session_label=session_label,
                     global_ledger=preloaded_global,
                     load_global=lambda: load_page_global(host),
                     scope=scope,
@@ -126,7 +155,7 @@ class UsageCommand(TuiPlugin):
 
         tui.register_command(
             "usage",
-            "Token use by model, by session, by day and across workspaces",
+            "token use by model, session and day: /usage opens a panel, or /usage [session|global]",
             show,
             when_busy="now",
         )

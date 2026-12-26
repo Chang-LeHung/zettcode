@@ -473,11 +473,17 @@ def test_tool_rows_are_painted_by_what_the_tool_did():
     assert DARK.tools.read != DARK.tools.search, "reading has a hue of its own"
     for theme in (DARK, LIGHT):
         looking = {theme.tools.search, theme.tools.image, theme.tools.shell, theme.tools.plan}
-        assert len(looking) == 1, "what the agent looks around with or runs is one hue"
+        assert len(looking) >= 3, "search, image, shell, and plan are differentiated instead of monochrome"
         assert theme.tools.read not in looking
-        families = {theme.tools.read, *looking, theme.tools.write, theme.tools.delete, theme.tools.subagent}
-        assert len(families) == 5, families
-        assert theme.tools.message not in families
+        core_families = {
+            theme.tools.read,
+            theme.tools.search,
+            theme.tools.write,
+            theme.tools.delete,
+            theme.tools.subagent,
+        }
+        assert len(core_families) == 5, core_families
+        assert theme.tools.message not in core_families
     assert DARK.tools.delete == DARK.error, "a deletion is the colour of a failure, on purpose"
     # Reading sits in the warm-yellow family, which is the warning's colour in the bundled themes: accepted and
     # documented in ToolTheme rather than papered over, because the alternatives are worse — a step toward the
@@ -504,10 +510,10 @@ def test_tool_rows_are_painted_by_what_the_tool_did():
     assert DARK.tools.message != DARK.tools.subagent and LIGHT.tools.message != LIGHT.tools.subagent
     # A search the endpoint ran has a role of its own, spelled with a hyphen where the role does not fall back.
     assert tool_color("web_search", DARK) == DARK.tools.web_search
-    assert DARK.tools.web_search == DARK.tools.search, "the same hue until a theme pulls them apart"
+    assert DARK.tools.web_search != DARK.tools.write and DARK.tools.web_search != DARK.tools.delete
     # Asking the reader is its own role too: the one row that waits for a person.
     assert tool_color("ask_user", DARK) == DARK.tools.ask_user
-    assert DARK.tools.ask_user == DARK.tools.plan, "the same hue until a theme pulls them apart"
+    assert DARK.tools.ask_user != DARK.tools.write and DARK.tools.ask_user != DARK.tools.delete
     # An unfamiliar tool still gets a colour rather than no style at all.
     assert tool_color("mcp__something", DARK) == DARK.accent
 
@@ -856,11 +862,18 @@ def test_a_sent_message_is_folded_to_a_few_lines_and_expands_to_all_of_them():
 
     assert transcript.toggle(entry.id) is True
     opened = _plain(render_entry(entry, 60, DARK, 0))
-    assert "▾" in opened[1] and "line 29" in "".join(opened)
+    assert "▾" in opened[1] and "line 0" in "".join(opened)
+    assert any("scroll wheel" in row for row in opened)
     assert not any("more rows" in row for row in opened)
-    assert "Follow in /hub \u2192 Sessions or Subdaemons" in "".join(opened)
+
+    # Scrolling the in-place tool viewport reveals the tail and outcome without leaving the row.
+    assert transcript.scroll_tool(entry.id, 12) is True
+    scrolled = _plain(render_entry(entry, 60, DARK, 0))
+    assert "line 29" in "".join(scrolled)
+    assert "Follow in /hub \u2192 Sessions or Subdaemons" in "".join(scrolled)
 
     assert transcript.toggle(entry.id) is True
+    assert entry.scroll_offset == 0
     assert _plain(render_entry(entry, 60, DARK, 0)) == folded
 
 

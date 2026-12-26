@@ -3544,23 +3544,111 @@ def test_daemon_row_details_show_a_measured_speed_like_the_turn_stats_row(tab, r
 
 
 @pytest.mark.parametrize("tab", [SESSIONS, HISTORY])
-def test_session_and_history_row_details_have_no_usage_lines(tab):
-    """The broker and stored history report no token totals, speed or call count, so neither tab grows a line."""
+def test_session_and_history_row_details_show_usage_and_speed(tab):
+    """Sessions and History row details expose token totals, decode speed, and model calls."""
     from zettcode.tui.testing import Harness
 
-    peer = Peer("marked", "t", "idle", "/work", session_id="marked", model="m")
-    stored = Daemon("marked", "old", "offline", model="m", workspace="/work", title="t", input_tokens=10, requests=2)
+    peer = Peer(
+        "marked",
+        "t",
+        "idle",
+        "/work",
+        session_id="marked",
+        model="m",
+        input_tokens=8_400,
+        output_tokens=2_100,
+        output_rate=48.0,
+        requests=5,
+    )
+    stored = Daemon(
+        "marked",
+        "old",
+        "offline",
+        model="m",
+        workspace="/work",
+        title="t",
+        input_tokens=8_400,
+        output_tokens=2_100,
+        output_rate=48.0,
+        requests=5,
+    )
     opened = HubPage(data(peers=(peer,), stored=(stored,)), on_close=lambda: None)
     opened._show(tab)
-    drive = Harness(opened, width=80, height=24)
+    drive = Harness(opened, width=80, height=30)
 
     assert drive.write("i")
     rows = [line.split() for line in drive.text().splitlines()]
-    assert not any(row[:1] in (["Tokens"], ["Speed"]) for row in rows)
-    assert not any(row[:2] == ["Model", "calls"] for row in rows)
+    assert ["Tokens", "8.4k", "in", "\u00b7", "2.1k", "out"] in rows
+    assert ["Speed", "48", "tok/s"] in rows
+    assert ["Model", "calls", "5"] in rows
 
 
-def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it():
+async def test_read_populates_history_row_usage_and_speed_from_session_stats_info(tmp_path, monkeypatch):
+    """_read(history=True) maps real SessionStatsInfo (.id + .tokens_per_second) onto History rows."""
+    from zettcode.sdk import daemons
+    from zettcode.sdk.types import SessionStatsInfo
+
+    monkeypatch.setattr(daemons, "list_daemons", lambda: [])
+    stat = SessionStatsInfo(
+        id="old-9",
+        entries=6,
+        requests=4,
+        input_tokens=18_000,
+        output_tokens=2_400,
+        timed_output_tokens=2_400,
+        timed_duration_ns=40_000_000_000,  # 60 tok/s
+    )
+    client = _FakeClient(tmp_path)
+
+    async def _session_stats(session_ids):
+        assert "old-9" in list(session_ids)
+        return (stat,)
+
+    client.session_stats = _session_stats  # type: ignore[attr-defined]
+    read = await HubCommand()._read(client, history=True)
+    row = next(item for item in read.stored if item.session_id == "old-9")
+    assert row.input_tokens == 18_000
+    assert row.output_tokens == 2_400
+    assert row.requests == 4
+    assert row.output_rate == pytest.approx(60.0)
+
+    # Opening History from an initial Graph read (without history=True) also populates ledger stats via _history().
+    cmd = HubCommand()
+    initial = await cmd._read(client, history=False)
+    page = HubPage(initial, on_close=lambda: None)
+    await cmd._history(page, client)
+    loaded = next(item for item in page.data.stored if item.session_id == "old-9")
+    assert loaded.input_tokens == 18_000
+    assert loaded.output_tokens == 2_400
+    assert loaded.requests == 4
+    assert loaded.output_rate == pytest.approx(60.0)
+
+    # Refreshing while on another tab (Graph) must preserve previously fetched History ledger stats.
+    page._show(GRAPH)
+    refreshed = await cmd._reading(page, client)
+    page.set_data(refreshed)
+    kept = next(item for item in page.data.stored if item.session_id == "old-9")
+    assert kept.input_tokens == 18_000
+    assert kept.output_tokens == 2_400
+    assert kept.requests == 4
+    assert kept.output_rate == pytest.approx(60.0)
+
+    # Graph-first _read(history=False) hydrates ledger stats for offline sessions referenced by graph nodes.
+    graph_client = _FakeClient(
+        tmp_path,
+        {
+            "sessions": [{"session_id": "self-1", "handle": "main", "title": "Main", "status": "idle"}],
+            "edges": [{"a": "self-1", "b": "old-9", "a_to_b": 1, "b_to_a": 0, "last": NOW}],
+        },
+    )
+    graph_client.session_stats = _session_stats  # type: ignore[attr-defined]
+    graph_read = await cmd._read(graph_client, history=False)
+    graph_stored = next(item for item in graph_read.stored if item.session_id == "old-9")
+    assert graph_stored.input_tokens == 18_000
+    assert graph_stored.output_rate == pytest.approx(60.0)
+
+
+def test_graph_node_details_show_usage_and_speed_for_daemons_and_stored_rows():
     from zettcode.tui.testing import Harness
 
     daemon = Daemon(
@@ -3575,7 +3663,15 @@ def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it()
         requests=7,
     )
     stored = Daemon(
-        "s-old", "archived", "offline", workspace="/work", title="Old run", input_tokens=120, output_tokens=45
+        "s-old",
+        "archived",
+        "offline",
+        workspace="/work",
+        title="Old run",
+        input_tokens=120,
+        output_tokens=45,
+        output_rate=24.0,
+        requests=3,
     )
     opened = HubPage(
         data(
@@ -3599,8 +3695,32 @@ def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it()
     opened.selected = "s-old"
     assert drive.write("i")
     stored_rows = [line.split() for line in drive.text().splitlines()]
-    assert not any(row[:1] in (["Tokens"], ["Speed"]) for row in stored_rows)
-    assert not any(row[:2] == ["Model", "calls"] for row in stored_rows)
+    assert ["Tokens", "120", "in", "\u00b7", "45", "out"] in stored_rows
+    assert ["Speed", "24", "tok/s"] in stored_rows
+    assert ["Model", "calls", "3"] in stored_rows
+
+
+def test_history_view_renders_compaction_summary_as_collapsible_row():
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.commands.external_history import _native
+    from zettcode.plugin_api.entries import EntryKind, ThinkingEntry
+    from zettcode.sdk.types import Message
+
+    transcript = Transcript()
+    _native(
+        transcript,
+        [
+            Message("user", "first prompt"),
+            Message("summary", "Summarized earlier context"),
+            Message("assistant", "continuing work"),
+        ],
+    )
+    assert any(
+        e.kind is EntryKind.ANNOUNCEMENT and "Context compacted" in getattr(e, "text", "") for e in transcript.entries
+    )
+    compactions = [e for e in transcript.entries if isinstance(e, ThinkingEntry) and e.title == "Compacting"]
+    assert len(compactions) == 1
+    assert compactions[0].text == "Summarized earlier context"
 
 
 @pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])

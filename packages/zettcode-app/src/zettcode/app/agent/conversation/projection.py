@@ -37,6 +37,7 @@ from zettcode.sdk.events import (
     SubagentActivity,
     TextDelta,
     ToolFinished,
+    ToolProgress,
     ToolStarted,
     UsageUpdated,
 )
@@ -126,7 +127,14 @@ class TranscriptProjector(AgentEventDispatcher):
         self._side_running = side_running
         self._steering_interruption_reported = False
 
-    def begin_turn(self, prompt: str, *, side: bool = False, relayed: Relayed | None = None) -> None:
+    def begin_turn(
+        self,
+        prompt: str,
+        *,
+        side: bool = False,
+        relayed: Relayed | None = None,
+        images: tuple[tuple[bytes, str], ...] = (),
+    ) -> None:
         """Begin drawing one run into the transcript, echoing the prompt that asked for it.
 
         The shell begins a turn before every run it shows on screen, which is also how a side question it asked
@@ -136,11 +144,12 @@ class TranscriptProjector(AgentEventDispatcher):
             prompt: What the reader asked, echoed as the turn's first row.
             side: The question is a side one, which the transcript shows as such.
             relayed: The turn answers a message another session sent, which the transcript shows as that.
+            images: Attached image payloads ``(bytes, media_type)`` to preview inline.
         """
         # The row first, the flag second: an echo that raises leaves no run to draw, and a flag set before it would
         # stay set, drawing every later side question as an answer of its own.
         if relayed is None:
-            self.transcript.begin_turn(prompt, side=side)
+            self.transcript.begin_turn(prompt, side=side, images=images)
         else:
             self.transcript.begin_turn(prompt, side=side, relayed=relayed)
         self._begun = True
@@ -204,6 +213,8 @@ class TranscriptProjector(AgentEventDispatcher):
                 transcript.start_tool(call_id, name, arguments)
             case SubagentActivity(call_id=call_id, activity=activity):
                 transcript.update_task_activity(call_id, activity)
+            case ToolProgress(call_id=call_id, output=output):
+                transcript.update_tool_progress(call_id, output)
             case ToolFinished(call_id=call_id, name=name, output=output, ok=ok, skipped=skipped):
                 logger.debug("tool.finish", extra={"tool": name, "call": call_id, "ok": ok, "skipped": skipped})
                 self._tool_finished(call_id, name, output, ok, skipped)

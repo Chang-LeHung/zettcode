@@ -596,7 +596,7 @@ def test_output_lines_keeps_the_preview_and_expanded_row_limits():
         call_id="c",
         tool="t",
         title="Ran t",
-        text="\n".join(f"row {index}" for index in range(60)),
+        text="\n".join(f"row {index}" for index in range(TOOL_EXPANDED_ROWS + 20)),
         status=EntryStatus.COMPLETED,
     )
     muted = Style(foreground=DARK.muted)
@@ -607,3 +607,144 @@ def test_output_lines_keeps_the_preview_and_expanded_row_limits():
     entry.expanded = True
     expanded = ToolPresenter.output_lines(entry, 80, DARK, muted, language=None)
     assert len(expanded) == TOOL_EXPANDED_ROWS + 1
+
+
+def test_shell_command_wrap_keeps_argument_colour_across_wrapped_rows():
+    from zettcode.plugin_api.entries import EntryStatus, ShellEntry
+    from zettcode.presenters.presenters import ShellPresenter
+    from zettcode.tui import Style
+
+    command = (
+        'grep -rn "ImportPipeline" '
+        "packages/zettcode-engine/src/zettcode/engine/core.py "
+        "packages/zettcode-engine/src/zettcode/engine/pipeline.py | head -20"
+    )
+    entry = ShellEntry(
+        id=9,
+        call_id="c9",
+        tool="bash",
+        title="Check call sites",
+        description="Check call sites",
+        command=command,
+        text="1: match",
+        status=EntryStatus.COMPLETED,
+    )
+    muted = Style(foreground=DARK.muted)
+    lines = ShellPresenter().body_lines(entry, 96, DARK, muted)
+    # The command wraps onto row 2 right inside the second file path; that continuation must stay
+    # argument text colour rather than flipping to command/function colour at column 0.
+    assert len(lines) >= 2
+    row2_spans = [span for span in lines[1].spans[2:] if span.text.strip()]
+    first_wrapped = row2_spans[0]
+    assert first_wrapped.style.foreground == DARK.code.text
+    assert first_wrapped.style.foreground != DARK.code.function
+    # The command after the pipe on row 2 must still be highlighted as a shell command.
+    head_span = next(span for span in row2_spans if "head" in span.text)
+    assert head_span.style.foreground == DARK.code.function
+
+
+def test_detail_lines_wrap_keeps_string_colour_across_wrapped_rows():
+    from zettcode.presenters.presenters import ToolPresenter
+    from zettcode.tui import Style
+
+    code = 'message = "' + ("alpha_beta_" * 8) + '"'
+    muted = Style(foreground=DARK.muted)
+    lines = ToolPresenter.detail_lines(code, 50, DARK, muted, limit=10, language="python")
+    assert len(lines) >= 2
+    continuation_spans = [span for span in lines[1].spans[1:] if span.text.strip()]
+    assert continuation_spans
+    assert all(span.style.foreground == DARK.code.string for span in continuation_spans)
+
+
+def test_read_and_user_presenters_render_inline_terminal_images(tmp_path):
+    import struct
+    import zlib
+
+    from zettcode.plugin_api.entries import EntryKind, EntryStatus, ReadEntry, TextEntry
+    from zettcode.presenters.presenters import ReadPresenter, UserPresenter
+    from zettcode.tui import Style
+    from zettcode.tui.render import image_rendering_available
+
+    if not image_rendering_available():
+        return
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 6, 4, 8, 6, 0, 0, 0)
+    raw = b"".join(b"\x00" + bytes([20, 140, 220, 255] * 6) for _ in range(4))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    img_path = tmp_path / "screen.png"
+    img_path.write_bytes(png)
+
+    read_entry = ReadEntry(
+        id=11,
+        call_id="c11",
+        tool="read",
+        title="Read screen.png",
+        picture=True,
+        path=str(img_path),
+        text="Image screen.png: image/png",
+        status=EntryStatus.COMPLETED,
+    )
+    read_lines = ReadPresenter().body_lines(read_entry, 80, DARK, Style(foreground=DARK.muted))
+    assert any("6×4" in line.text for line in read_lines)
+    assert any("█" in line.text or "▀" in line.text for line in read_lines)
+
+    user_entry = TextEntry(id=12, kind=EntryKind.USER, text="See attached", images=((png, "image/png"),))
+    user_lines = UserPresenter().lines(user_entry, 80, DARK, 0)
+    assert any("image #1" in line.text and "6×4" in line.text for line in user_lines)
+    assert any("█" in line.text or "▀" in line.text for line in user_lines)
+
+
+def test_tool_viewport_edge_highlight_marks_boundary_row_scrollbar_and_footer():
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.presenters.presenters import ToolPresenter
+    from zettcode.presenters.text import TOOL_EXPANDED_VIEWPORT
+
+    body = "\n".join(f"row-{i:02d}" for i in range(40))
+    entry = ToolEntry(
+        id=99,
+        call_id="c99",
+        tool="bash",
+        title="Run seq",
+        text=body,
+        expanded=True,
+        status=EntryStatus.COMPLETED,
+    )
+    presenter = ToolPresenter()
+
+    # Resting at top: calm footer notes "top" without warning highlight.
+    resting = presenter.lines(entry, 72, DARK, 0)
+    assert "top" in resting[-1].text
+    assert "At top" not in resting[-1].text
+    assert all(span.style.background is None for span in resting[2].spans)
+
+    # Top edge hit: first viewport row highlighted, scrollbar capped with ▲, footer announces At top.
+    entry.scroll_edge = "top"
+    at_top = presenter.lines(entry, 72, DARK, 0)
+    assert "At top" in at_top[-1].text
+    assert any(span.style.foreground == DARK.warning for span in at_top[-1].spans)
+    assert at_top[2].spans[-1].text == "\u25b2"
+    assert at_top[2].spans[-1].style.foreground == DARK.warning
+    assert any(span.style.background is not None for span in at_top[2].spans[:-2])
+
+    # Stale "top" edge while scrolled into the middle must not misreport "At top".
+    entry.scroll_offset = 6
+    mid = presenter.lines(entry, 72, DARK, 0)
+    assert "At top" not in mid[-1].text
+
+    # Bottom edge hit: last viewport row highlighted, scrollbar capped with ▼, footer announces At bottom.
+    entry.scroll_offset = 40 - TOOL_EXPANDED_VIEWPORT
+    entry.scroll_edge = "bottom"
+    at_bottom = presenter.lines(entry, 72, DARK, 0)
+    assert "At bottom" in at_bottom[-1].text
+    last_body = at_bottom[-2]
+    assert last_body.spans[-1].text == "\u25bc"
+    assert last_body.spans[-1].style.foreground == DARK.warning
+    assert any(span.style.background is not None for span in last_body.spans[:-2])
+
+    # Narrow widths truncate cleanly without overflowing.
+    narrow = presenter.lines(entry, 20, DARK, 0)
+    assert all(line.width <= 20 for line in narrow)

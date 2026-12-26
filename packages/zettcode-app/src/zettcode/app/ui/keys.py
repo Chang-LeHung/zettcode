@@ -40,7 +40,7 @@ _DEFAULT_KEY_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from zettcode.plugin_api.commands import Command
 
@@ -1037,7 +1037,8 @@ class KeysMixin(ShellState):
         # Up and Down from then on, and the walk through the history would stop at the first
         # command it met. Editing the entry (or typing from scratch) ends the walk and brings it back.
         candidates = () if self.composer.browsing_history else self.composer.completion_candidates()
-        if candidates == self.completions.items:
+        next_footer = self._completion_footer(candidates)
+        if candidates == self.completions.items and next_footer == self.completions.footer:
             return
         # The highlight starts on what is in force (a setting the reader is choosing among), so Enter
         # straight after the space asks for no change.
@@ -1045,9 +1046,25 @@ class KeysMixin(ShellState):
         previous = self.completions.current
         if keep_selection and previous is not None:
             start = next((index for index, item in enumerate(candidates) if item.value == previous.value), start)
+        self.completions.footer = next_footer
         self.completions.set_items(candidates, selected=start)
         self._sync_preview()
         self.app.request_layout()
+
+    def _completion_footer(self, candidates: Sequence[object]) -> str:
+        """Hint that pressing Enter on a bare panel-opening command opens its interactive panel."""
+        if not candidates:
+            return ""
+        match = COMMAND_PREFIX.fullmatch(self.composer.text[: self.composer.token_start()])
+        if match is None:
+            return ""
+        token = self.composer.text[self.composer.token_start() : self.composer.position]
+        if token:
+            return ""
+        command = next((cmd for cmd in self.commands if cmd.name == match.group(1)), None)
+        if command is None or "opens a panel" not in command.description:
+            return ""
+        return f"Enter runs {command.name} (opens panel) · Tab fills subcommand"
 
     def _menu_command(self) -> Command | None:
         """Return the command whose subcommand menu is open under the cursor, if one is."""

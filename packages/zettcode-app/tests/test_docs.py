@@ -290,6 +290,8 @@ def test_the_terminal_preview_is_offline_deterministic_and_leaves_no_workspace(r
     assert "Workspaces" in text
     assert "Pagination for /users" in text
     assert "DeepSeek-V4.1-Flash" in text
+    assert "ctx 38.6%" in text
+    assert "49.4k/128.0k" in text
     assert "Your model" not in text
     assert "ultra" in text
     assert "example-token" not in text

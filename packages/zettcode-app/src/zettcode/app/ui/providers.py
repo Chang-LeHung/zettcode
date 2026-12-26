@@ -9,14 +9,36 @@ and nothing is written until the last answer is in. What is written is decided b
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, cast
+from dataclasses import replace as dataclass_replace
+from typing import TYPE_CHECKING, TypeAlias, cast
 
-from zettcode.config import DEFAULT_COMPACT_PERCENT, DEFAULT_CONTEXT_WINDOW, model_from_entry
+from zettcode.config import (
+    DEFAULT_COMPACT_PERCENT,
+    DEFAULT_CONTEXT_WINDOW,
+    MAX_MOUSE_SCROLL_SPEED,
+    ZettCodeConfig,
+    load_config,
+    model_from_entry,
+)
+from zettcode.config_edit import (
+    ConfigEditError,
+    set_boolean,
+    set_number,
+    set_plugin_setting,
+    set_string,
+    toml_key_segment,
+    write_text_atomically,
+)
+from zettcode.plugin_api import PluginSettings, PluginSettingSpec
+from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.text import compact_path
 from zettcode.providers import API_FLAG_KEYS, Api, check_url
 from zettcode.sdk.errors import ConfigurationError
 from zettcode.tui import SEPARATOR, ListItem, ListPage, Screen, Widget
+from zettcode.tui.icons import icons_named
+from zettcode.tui.render import set_inline_images_enabled
 
+from ..agent.conversation.tips import TipDeck
 from .config_form import (
     Draft,
     describe,
@@ -29,7 +51,16 @@ from .config_form import (
     whole_if_whole,
 )
 from .shell import PAGE_SCREEN, ShellState
-from .widgets import Field, FormPage, ModelSettingsPage, bottom_panel, form_rows, model_settings_rows
+from .widgets import (
+    CONFIG_PANEL_ROWS,
+    ConfigTabsPage,
+    Field,
+    FormPage,
+    ModelSettingsPage,
+    bottom_panel,
+    form_rows,
+    model_settings_rows,
+)
 from .widgets.model_settings_page import Action, Answer, Setting
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -40,6 +71,9 @@ LIST_ROWS = 13
 
 #: Columns the file's path may take under the title; a longer one keeps its end, where the name is.
 SUBTITLE_COLUMNS = 70
+
+#: Scalar value accepted by a plugin setting (matches ``zettcode.engine.plugins.settings.Value``).
+_PluginValue: TypeAlias = bool | int | float | str
 
 
 class _Refused(Exception):
@@ -75,13 +109,26 @@ class ConfigMixin(ShellState):
         self._config_end(f"/config: {error}", error=True)
 
     # -- the first page ------------------------------------------------------------------
-    def config_page(self) -> Widget:
-        """Return the models in the file, and a row to add another.
+    def _current_file_config(self) -> ZettCodeConfig:
+        """Read the current file-backed settings, falling back to the running runtime config."""
+        cfg = self.agent.runtime.config
+        try:
+            if self.client.config_file.is_file():
+                return load_config(self.client.workspace, path=self.client.config_file, require_models=False)
+        except (OSError, ValueError):
+            pass
+        return cfg
 
-        The list is read from the file rather than from the session: it is what an edit will act
-        on, and a reader who changed the file by hand since the start sees that here.
+    def config_page(self, *, active_tab: str = "models") -> Widget:
+        """Return the tabbed ``/config`` overlay: Models, Display, Agent, Features, and Plugins.
+
+        Tab 1 (``Models``) hosts the model ``ListPage`` read directly from the config file so
+        existing keyboard flows and tests work identically; Tabs 2–4 edit display, agent, and
+        feature settings; Tab 5 (``Plugins``) discovers every loaded plugin's declared settings
+        (``ctx.settings.declare(...)``) so any built-in or third-party plugin can be configured here.
         """
         entries = self.client.model_entries()
+        subtitle = compact_path(self.client.config_file, limit=SUBTITLE_COLUMNS)
         digits = len(str(len(entries)))
         rows = [
             ListItem(
@@ -92,14 +139,754 @@ class ConfigMixin(ShellState):
             for index, (model, _) in enumerate(entries)
         ]
         rows.append(ListItem(None, "+ Add a model", "choose the API, then the model"))
-        page = ListPage(
+        models_page = ListPage(
             rows,
             title="Models",
-            subtitle=compact_path(self.client.config_file, limit=SUBTITLE_COLUMNS),
+            subtitle=subtitle,
             on_select=self._config_chosen,
             on_cancel=self.close_page,
         )
-        return bottom_panel(page, rows=LIST_ROWS)
+
+        cfg = self._current_file_config()
+        display_page = self._build_display_settings_page(cfg)
+        agent_page = self._build_agent_settings_page(cfg)
+        features_page = self._build_features_settings_page(cfg)
+        plugins_page = self._build_plugins_list_page(cfg, subtitle=subtitle)
+
+        tabs = (
+            ("models", "Models", models_page),
+            ("display", "Display", display_page),
+            ("agent", "Agent", agent_page),
+            ("features", "Features", features_page),
+            ("plugins", "Plugins", plugins_page),
+        )
+        active_idx = next((idx for idx, (key, _, _) in enumerate(tabs) if key == active_tab), 0)
+        container = ConfigTabsPage(tabs, active=active_idx, on_cancel=self.close_page)
+        return bottom_panel(container, rows=CONFIG_PANEL_ROWS)
+
+    def _build_display_settings_page(self, cfg: ZettCodeConfig) -> ModelSettingsPage:
+        """Build the Display tab: inline images, icons, tool display, max entries, scroll speed, tips."""
+        icon_words = ("nerd", "unicode")
+        tool_words = ("detailed", "compact")
+        settings = (
+            Setting(
+                "inline_images",
+                "Inline images",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.inline_images else 0,
+                hint="Show terminal image previews for Read and attached photos (applies immediately).",
+            ),
+            Setting(
+                "icons",
+                "Icon set",
+                kind="choice",
+                words=icon_words,
+                value=icon_words.index(cfg.icons) if cfg.icons in icon_words else 0,
+                hint="Glyph set used across the shell and sidebar (applies immediately).",
+            ),
+            Setting(
+                "tool_display",
+                "Tool display",
+                kind="choice",
+                words=tool_words,
+                value=tool_words.index(cfg.tool_display) if cfg.tool_display in tool_words else 0,
+                hint="Default tool layout in the transcript; Ctrl+O toggles at any time.",
+            ),
+            Setting(
+                "transcript_max_entries",
+                "Max entries",
+                initial=str(cfg.transcript_max_entries),
+                placeholder="1024",
+                hint="Maximum conversation entries kept on screen (positive integer; applies immediately).",
+                required=True,
+            ),
+            Setting(
+                "mouse_scroll_speed",
+                "Scroll speed",
+                initial=str(whole_if_whole(cfg.mouse_scroll_speed)),
+                placeholder="1",
+                hint=f"Rows scrolled per mouse-wheel notch (greater than 0, up to {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}).",
+                required=True,
+            ),
+            Setting(
+                "tips",
+                "Waiting tips",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.tips else 0,
+                hint="Show a short tip below the waiting row while a request runs.",
+            ),
+        )
+        return ModelSettingsPage(
+            "Display settings",
+            settings,
+            (Action("save", "Save display settings", "write to config.toml and apply immediately", saves=True),),
+            on_save=lambda answers: self._save_display_settings(cfg, answers),
+            on_action=lambda _action, answers: self._save_display_settings(cfg, answers),
+            on_cancel=self.close_page,
+        )
+
+    def _build_agent_settings_page(self, cfg: ZettCodeConfig) -> ModelSettingsPage:
+        """Build the Agent tab: subagent limits, JIT harness, todo tool, self compaction, shell network."""
+        settings = (
+            Setting(
+                "subagent_enabled",
+                "Subagents",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.subagent_enabled else 0,
+                hint="Allow spawning child coding subagents via the task tool (takes effect on next session).",
+            ),
+            Setting(
+                "subagent_max_iterations",
+                "Subagent turns",
+                initial=str(cfg.subagent_max_iterations),
+                placeholder="512",
+                hint="Maximum model calls one child subagent may make per task (positive integer).",
+                required=True,
+            ),
+            Setting(
+                "subagent_messaging",
+                "Subagent msg",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.subagent_messaging else 0,
+                hint="Let child subagents message sibling sessions via the broker.",
+            ),
+            Setting(
+                "jit_harness",
+                "JIT harness",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.jit_harness else 0,
+                hint="Allow the model to write and run workspace Python helper tools.",
+            ),
+            Setting(
+                "todowrite_enabled",
+                "Todo tool",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.todowrite_enabled else 0,
+                hint="Expose todo_write for in-turn task checklists.",
+            ),
+            Setting(
+                "self_compaction",
+                "Self compact",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.self_compaction else 0,
+                hint="Allow the model to trigger context compaction itself when needed.",
+            ),
+            Setting(
+                "shell_network",
+                "Safe network",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.shell_network else 0,
+                hint="Allow commands in the safe shell sandbox to use the network.",
+            ),
+        )
+        return ModelSettingsPage(
+            "Agent settings",
+            settings,
+            (Action("save", "Save agent settings", "write to config.toml", saves=True),),
+            on_save=lambda answers: self._save_agent_settings(cfg, answers),
+            on_action=lambda _action, answers: self._save_agent_settings(cfg, answers),
+            on_cancel=self.close_page,
+        )
+
+    def _build_features_settings_page(self, cfg: ZettCodeConfig) -> ModelSettingsPage:
+        """Build the Features tab: AGENTS.md, ask_user, skills, MCP, sessions broker, plugins, updates."""
+        scope_words = ("both", "workspace", "global")
+        settings = (
+            Setting(
+                "agents_md_enabled",
+                "AGENTS.md",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.agents_md_enabled else 0,
+                hint="Automatically read project AGENTS.md instructions for the model.",
+            ),
+            Setting(
+                "ask_user_enabled",
+                "Ask user tool",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.ask_user_enabled else 0,
+                hint="Let the model pause and ask clarifying questions in the shell.",
+            ),
+            Setting(
+                "skills_enabled",
+                "Skills",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.skills_enabled else 0,
+                hint="Discover local and workspace skills and advertise them to the model.",
+            ),
+            Setting(
+                "skills_scope",
+                "Skills scope",
+                kind="choice",
+                words=scope_words,
+                value=scope_words.index(cfg.skills_scope) if cfg.skills_scope in scope_words else 0,
+                hint="Scan both global & workspace skills, workspace only, or global only.",
+            ),
+            Setting(
+                "mcp_enabled",
+                "MCP servers",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.mcp_enabled else 0,
+                hint="Load configured Model Context Protocol servers.",
+            ),
+            Setting(
+                "mcp_scope",
+                "MCP scope",
+                kind="choice",
+                words=scope_words,
+                value=scope_words.index(cfg.mcp_scope) if cfg.mcp_scope in scope_words else 0,
+                hint="Read both global & workspace MCP configs, workspace only, or global only.",
+            ),
+            Setting(
+                "sessions_enabled",
+                "Session broker",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.sessions_enabled else 0,
+                hint="Register with the background session broker for @mentions and /hub.",
+            ),
+            Setting(
+                "plugins_enabled",
+                "Plugins",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.plugins_enabled else 0,
+                hint="Load third-party plugins from entry points and ~/.zettcode/plugins.",
+            ),
+            Setting(
+                "update_enabled",
+                "Update checks",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.update_enabled else 0,
+                hint="Check PyPI in the background for newer ZettCode releases.",
+            ),
+        )
+        return ModelSettingsPage(
+            "Feature settings",
+            settings,
+            (Action("save", "Save feature settings", "write to config.toml", saves=True),),
+            on_save=lambda answers: self._save_features_settings(cfg, answers),
+            on_action=lambda _action, answers: self._save_features_settings(cfg, answers),
+            on_cancel=self.close_page,
+        )
+
+    def _write_config_edits(self, edits: list[tuple[str, str, str, object]], *, label: str) -> tuple[str, str] | None:
+        """Apply ``(kind, table, key, value)`` edits atomically to ``config.toml``."""
+        if not edits:
+            return None
+        path = self.client.config_file
+        try:
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
+            updated = text
+            for kind, table, key, value in edits:
+                if kind == "bool":
+                    updated = set_boolean(updated, table, key, bool(value), where=path, command="/config")
+                elif kind == "str":
+                    updated = set_string(updated, table, key, str(value), where=path, command="/config")
+                elif kind == "num":
+                    assert isinstance(value, (int, float)) and not isinstance(value, bool)
+                    updated = set_number(updated, table, key, value, where=path, command="/config")
+            write_text_atomically(path, updated)
+        except (OSError, ConfigEditError) as error:
+            return "", f"Could not save {label} settings: {error}"
+        return None
+
+    def _save_display_settings(self, previous: ZettCodeConfig, answers: dict[str, Answer]) -> tuple[str, str] | None:
+        """Validate, persist, and immediately apply Display settings."""
+        raw_max = str(answers.get("transcript_max_entries", "")).replace(",", "").strip()
+        try:
+            max_entries = int(raw_max)
+        except ValueError:
+            return "transcript_max_entries", "max entries must be a positive whole number"
+        if max_entries < 1:
+            return "transcript_max_entries", "max entries must be at least 1"
+
+        raw_speed = str(answers.get("mouse_scroll_speed", "")).strip()
+        try:
+            scroll_speed = float(raw_speed)
+        except ValueError:
+            return (
+                "mouse_scroll_speed",
+                f"scroll speed must be a number up to {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}",
+            )
+        if not 0.0 < scroll_speed <= MAX_MOUSE_SCROLL_SPEED:
+            return (
+                "mouse_scroll_speed",
+                f"scroll speed must be greater than 0 and at most {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}",
+            )
+        if scroll_speed.is_integer():
+            scroll_speed = float(int(scroll_speed))
+
+        inline_images = bool(answers.get("inline_images", True))
+        icons = str(answers.get("icons", previous.icons))
+        tool_display = str(answers.get("tool_display", previous.tool_display))
+        tips = bool(answers.get("tips", True))
+
+        edits: list[tuple[str, str, str, object]] = []
+        if inline_images != previous.inline_images:
+            edits.append(("bool", "ui", "inline_images", inline_images))
+        if icons != previous.icons:
+            edits.append(("str", "ui", "icons", icons))
+        if tool_display != previous.tool_display:
+            edits.append(("str", "transcript", "tool_display", tool_display))
+        if max_entries != previous.transcript_max_entries:
+            edits.append(("num", "transcript", "max_entries", max_entries))
+        if scroll_speed != previous.mouse_scroll_speed:
+            edits.append(("num", "transcript", "mouse_scroll_speed", scroll_speed))
+        if tips != previous.tips:
+            edits.append(("bool", "transcript", "tips", tips))
+
+        if not edits:
+            self._config_end("Display settings unchanged")
+            return None
+
+        refused = self._write_config_edits(edits, label="Display")
+        if refused is not None:
+            return refused
+
+        self.agent.runtime.config = dataclass_replace(
+            self.agent.runtime.config,
+            inline_images=inline_images,
+            icons=icons,
+            tool_display=tool_display,
+            transcript_max_entries=max_entries,
+            mouse_scroll_speed=scroll_speed,
+            tips=tips,
+        )
+        set_inline_images_enabled(inline_images)
+        self.app.icons = icons_named(icons)
+        mode = ToolDisplayMode(tool_display)
+        # Apply live display updates across active, primary, and every loaded workbench transcript
+        # so switching sessions never exposes stale settings or cached image previews.
+        transcripts = [self.transcript]
+        primary = getattr(self, "_primary_transcript", None)
+        if primary is not None:
+            transcripts.append(primary)
+        workbench = getattr(self, "_workbench", None)
+        if workbench is not None:
+            for session_state in workbench.sessions.values():
+                if session_state.transcript is not None:
+                    transcripts.append(session_state.transcript)
+        seen_ids: set[int] = set()
+        for transcript in transcripts:
+            tid = id(transcript)
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            transcript.set_tool_display(mode)
+            transcript.set_max_entries(max_entries)
+            transcript.tip_deck = TipDeck(self.agent.plugin_tips) if tips else None
+            transcript.invalidate_all()
+        self.view.wheel_speed = scroll_speed
+        if inline_images != previous.inline_images:
+            self.app.refreshed = True
+        self._config_end("saved Display settings (applied immediately)")
+        return None
+
+    def _save_agent_settings(self, previous: ZettCodeConfig, answers: dict[str, Answer]) -> tuple[str, str] | None:
+        """Validate and persist Agent settings."""
+        raw_iter = str(answers.get("subagent_max_iterations", "")).replace(",", "").strip()
+        try:
+            subagent_max = int(raw_iter)
+        except ValueError:
+            return "subagent_max_iterations", "subagent turns must be a positive whole number"
+        if subagent_max < 1:
+            return "subagent_max_iterations", "subagent turns must be at least 1"
+
+        subagent_enabled = bool(answers.get("subagent_enabled", True))
+        subagent_messaging = bool(answers.get("subagent_messaging", False))
+        jit_harness = bool(answers.get("jit_harness", True))
+        todowrite_enabled = bool(answers.get("todowrite_enabled", False))
+        self_compaction = bool(answers.get("self_compaction", False))
+        shell_network = bool(answers.get("shell_network", False))
+
+        edits: list[tuple[str, str, str, object]] = []
+        if subagent_enabled != previous.subagent_enabled:
+            edits.append(("bool", "harness", "subagent", subagent_enabled))
+        if subagent_max != previous.subagent_max_iterations:
+            edits.append(("num", "harness", "subagent_max_iterations", subagent_max))
+        if subagent_messaging != previous.subagent_messaging:
+            edits.append(("bool", "harness", "subagent_messaging", subagent_messaging))
+        if jit_harness != previous.jit_harness:
+            edits.append(("bool", "harness", "jit", jit_harness))
+        if todowrite_enabled != previous.todowrite_enabled:
+            edits.append(("bool", "harness", "todowrite", todowrite_enabled))
+        if self_compaction != previous.self_compaction:
+            edits.append(("bool", "compaction", "self", self_compaction))
+        if shell_network != previous.shell_network:
+            edits.append(("bool", "shell", "network", shell_network))
+
+        if not edits:
+            self._config_end("Agent settings unchanged")
+            return None
+
+        refused = self._write_config_edits(edits, label="Agent")
+        if refused is not None:
+            return refused
+
+        self.agent.runtime.config = dataclass_replace(
+            self.agent.runtime.config,
+            subagent_enabled=subagent_enabled,
+            subagent_max_iterations=subagent_max,
+            subagent_messaging=subagent_messaging,
+            jit_harness=jit_harness,
+            todowrite_enabled=todowrite_enabled,
+            self_compaction=self_compaction,
+            shell_network=shell_network,
+        )
+        self._config_end("saved Agent settings (restart ZettCode to rebuild agent tools)")
+        return None
+
+    def _save_features_settings(self, previous: ZettCodeConfig, answers: dict[str, Answer]) -> tuple[str, str] | None:
+        """Persist Features settings."""
+        agents_md_enabled = bool(answers.get("agents_md_enabled", True))
+        ask_user_enabled = bool(answers.get("ask_user_enabled", True))
+        skills_enabled = bool(answers.get("skills_enabled", True))
+        skills_scope = str(answers.get("skills_scope", previous.skills_scope))
+        mcp_enabled = bool(answers.get("mcp_enabled", True))
+        mcp_scope = str(answers.get("mcp_scope", previous.mcp_scope))
+        sessions_enabled = bool(answers.get("sessions_enabled", True))
+        plugins_enabled = bool(answers.get("plugins_enabled", True))
+        update_enabled = bool(answers.get("update_enabled", True))
+
+        edits: list[tuple[str, str, str, object]] = []
+        if agents_md_enabled != previous.agents_md_enabled:
+            edits.append(("bool", "agents_md", "enabled", agents_md_enabled))
+        if ask_user_enabled != previous.ask_user_enabled:
+            edits.append(("bool", "ask_user", "enabled", ask_user_enabled))
+        if skills_enabled != previous.skills_enabled:
+            edits.append(("bool", "skills", "enabled", skills_enabled))
+        if skills_scope != previous.skills_scope:
+            edits.append(("str", "skills", "scope", skills_scope))
+        if mcp_enabled != previous.mcp_enabled:
+            edits.append(("bool", "mcp", "enabled", mcp_enabled))
+        if mcp_scope != previous.mcp_scope:
+            edits.append(("str", "mcp", "scope", mcp_scope))
+        if sessions_enabled != previous.sessions_enabled:
+            edits.append(("bool", "sessions", "enabled", sessions_enabled))
+        if plugins_enabled != previous.plugins_enabled:
+            edits.append(("bool", "plugins", "enabled", plugins_enabled))
+        if update_enabled != previous.update_enabled:
+            edits.append(("bool", "update", "enabled", update_enabled))
+
+        if not edits:
+            self._config_end("Feature settings unchanged")
+            return None
+
+        refused = self._write_config_edits(edits, label="Feature")
+        if refused is not None:
+            return refused
+
+        self.agent.runtime.config = dataclass_replace(
+            self.agent.runtime.config,
+            agents_md_enabled=agents_md_enabled,
+            ask_user_enabled=ask_user_enabled,
+            skills_enabled=skills_enabled,
+            skills_scope=skills_scope,
+            mcp_enabled=mcp_enabled,
+            mcp_scope=mcp_scope,
+            sessions_enabled=sessions_enabled,
+            plugins_enabled=plugins_enabled,
+            update_enabled=update_enabled,
+        )
+        self._config_end("saved Feature settings (restart ZettCode to apply)")
+        return None
+
+    @staticmethod
+    def _coerce_plugin_value(raw: object, spec: PluginSettingSpec) -> _PluginValue:
+        """Return ``raw`` coerced to ``spec.default``'s scalar type, else ``spec.default``."""
+        default = spec.default
+        if isinstance(default, bool):
+            return raw if isinstance(raw, bool) else default
+        if isinstance(default, int):
+            return raw if isinstance(raw, int) and not isinstance(raw, bool) else default
+        if isinstance(default, float):
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return float(raw)
+            return default
+        return raw if isinstance(raw, str) else default
+
+    @staticmethod
+    def _format_plugin_preview(spec: PluginSettingSpec, value: _PluginValue) -> str:
+        """Format one plugin setting as a concise ``key=value`` preview for the Plugins list."""
+        if spec.secret:
+            shown = "\u2022\u2022\u2022" if value else "unset"
+        elif isinstance(value, bool):
+            shown = "on" if value else "off"
+        elif isinstance(value, float):
+            shown = str(whole_if_whole(value))
+        elif isinstance(value, str):
+            shown = value if value else "empty"
+        else:
+            shown = str(value)
+        return f"{spec.key}={shown}"
+
+    def _build_plugins_list_page(self, cfg: ZettCodeConfig, *, subtitle: str) -> ListPage:
+        """Build Tab 5 (Plugins): every loaded plugin that declares settings via ``ctx.settings.declare()``."""
+        declared = self.agent.plugin_settings
+        rows: list[ListItem] = []
+        for plugin_name, schema in declared.items():
+            specs = schema.specs()
+            if not specs:
+                continue
+            file_table = cfg.plugin_settings.get(plugin_name, {})
+            previews = [
+                self._format_plugin_preview(
+                    spec,
+                    self._coerce_plugin_value(
+                        file_table[spec.key] if spec.key in file_table else schema.get(spec.key),
+                        spec,
+                    ),
+                )
+                for spec in specs[:3]
+            ]
+            summary = f" {SEPARATOR} ".join(previews)
+            if len(specs) > 3:
+                summary = f"{summary} {SEPARATOR} +{len(specs) - 3} more"
+            count_word = f"{len(specs)} setting" if len(specs) == 1 else f"{len(specs)} settings"
+            rows.append(ListItem(plugin_name, plugin_name, f"{count_word} {SEPARATOR} {summary}"))
+        if not rows:
+            rows.append(
+                ListItem(
+                    None,
+                    "No loaded plugins declare settings",
+                    "Plugins using ctx.settings.declare(...) appear here automatically",
+                    disabled=True,
+                )
+            )
+        return ListPage(
+            rows,
+            title="Plugin settings",
+            subtitle=subtitle,
+            on_select=self._config_plugin_chosen,
+            on_cancel=self.close_page,
+        )
+
+    def _config_plugin_chosen(self, item: ListItem) -> None:
+        """Open the dynamic settings editor for the chosen plugin."""
+        if isinstance(item.value, str) and item.value:
+            self._config_plugin_settings(item.value, replace=True)
+
+    def _config_plugin_settings(self, plugin_name: str, *, replace: bool) -> None:
+        """Show a dynamically generated settings page for every key ``plugin_name`` declared."""
+        schema = self.agent.plugin_settings.get(plugin_name)
+        if schema is None or not schema.specs():
+            self._config_back(active_tab="plugins")
+            return
+        cfg = self._current_file_config()
+        file_table = cfg.plugin_settings.get(plugin_name, {})
+        specs = schema.specs()
+        current_values: dict[str, _PluginValue] = {}
+        settings: list[Setting] = []
+        table_display = f"[plugins.{toml_key_segment(plugin_name)}]"
+        for spec in specs:
+            raw_current = file_table[spec.key] if spec.key in file_table else schema.get(spec.key)
+            current = self._coerce_plugin_value(raw_current, spec)
+            if spec.choices and isinstance(current, str):
+                canonical = spec.canonical_choice(current)
+                if canonical is not None:
+                    current = canonical
+            current_values[spec.key] = current
+            label = spec.label or spec.key.replace("_", " ").capitalize()
+            if spec.secret:
+                default_word = "set" if spec.default else "empty"
+            elif isinstance(spec.default, bool):
+                default_word = "on" if spec.default else "off"
+            elif isinstance(spec.default, float):
+                default_word = str(whole_if_whole(spec.default))
+            else:
+                default_word = str(spec.default) if spec.default != "" else "empty"
+            key_path = f"{table_display} {toml_key_segment(spec.key)}"
+            hint = f"{spec.hint} ({key_path})" if spec.hint else f"{key_path} (default: {default_word})."
+            if isinstance(spec.default, bool):
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        kind="switch",
+                        words=("off", "on"),
+                        value=1 if bool(current) else 0,
+                        hint=hint,
+                    )
+                )
+            elif spec.choices:
+                current_text = str(current)
+                choice_index = spec.choices.index(current_text) if current_text in spec.choices else 0
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        kind="choice",
+                        words=spec.choices,
+                        value=choice_index,
+                        hint=hint,
+                    )
+                )
+            elif spec.secret:
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        kind="secret",
+                        initial="",
+                        placeholder="unchanged (leave empty to keep)" if current else "empty",
+                        hint=hint,
+                    )
+                )
+            elif isinstance(spec.default, (int, float)):
+                initial = str(whole_if_whole(current) if isinstance(current, float) else current)
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        initial=initial,
+                        placeholder=str(default_word),
+                        hint=hint,
+                        required=True,
+                    )
+                )
+            else:
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        initial=str(current),
+                        placeholder=str(spec.default) or "empty",
+                        hint=hint,
+                    )
+                )
+        actions = (
+            Action(
+                "save",
+                f"Save {plugin_name} settings",
+                f"write {table_display} to config.toml",
+                saves=True,
+            ),
+        )
+        page = ModelSettingsPage(
+            f"Plugin: {plugin_name}",
+            settings,
+            actions,
+            on_save=lambda answers: self._save_plugin_settings(plugin_name, schema, current_values, answers),
+            on_action=lambda _action, answers: self._save_plugin_settings(plugin_name, schema, current_values, answers),
+            on_cancel=lambda: self._config_back(active_tab="plugins"),
+        )
+        self._config_show(
+            page, rows=max(CONFIG_PANEL_ROWS, model_settings_rows(len(settings), len(actions))), replace=replace
+        )
+
+    def _save_plugin_settings(
+        self,
+        plugin_name: str,
+        schema: PluginSettings,
+        previous: Mapping[str, _PluginValue],
+        answers: dict[str, Answer],
+    ) -> tuple[str, str] | None:
+        """Validate, persist ``[plugins.<plugin_name>]`` keys atomically, and notify live plugin hooks."""
+        import math
+
+        parsed: dict[str, _PluginValue] = {}
+        for spec in schema.specs():
+            default = spec.default
+            raw_answer = answers.get(spec.key)
+            if isinstance(default, bool):
+                parsed[spec.key] = bool(raw_answer)
+            elif isinstance(default, int):
+                raw_text = str(raw_answer or "").replace(",", "").strip()
+                try:
+                    value_int = int(raw_text)
+                except ValueError:
+                    return spec.key, f"{spec.key} must be a whole number"
+                if not -(1 << 63) <= value_int <= (1 << 63) - 1:
+                    return spec.key, f"{spec.key} is outside the 64-bit TOML integer range"
+                if spec.minimum is not None:
+                    too_low = value_int <= spec.minimum if spec.exclusive_minimum else value_int < spec.minimum
+                    if too_low:
+                        word = "greater than" if spec.exclusive_minimum else "at least"
+                        return spec.key, f"{spec.key} must be {word} {whole_if_whole(float(spec.minimum))}"
+                if spec.maximum is not None and value_int > spec.maximum:
+                    return spec.key, f"{spec.key} must be at most {whole_if_whole(float(spec.maximum))}"
+                parsed[spec.key] = value_int
+            elif isinstance(default, float):
+                raw_text = str(raw_answer or "").strip()
+                try:
+                    value_float = float(raw_text)
+                except ValueError:
+                    return spec.key, f"{spec.key} must be a number"
+                if not math.isfinite(value_float):
+                    return spec.key, f"{spec.key} must be a finite number"
+                if spec.minimum is not None:
+                    too_low = value_float <= spec.minimum if spec.exclusive_minimum else value_float < spec.minimum
+                    if too_low:
+                        word = "greater than" if spec.exclusive_minimum else "at least"
+                        return spec.key, f"{spec.key} must be {word} {whole_if_whole(float(spec.minimum))}"
+                if spec.maximum is not None and value_float > spec.maximum:
+                    return spec.key, f"{spec.key} must be at most {whole_if_whole(float(spec.maximum))}"
+                parsed[spec.key] = value_float
+            else:
+                raw_text = str(raw_answer if raw_answer is not None else "")
+                if spec.secret and not raw_text:
+                    parsed[spec.key] = previous[spec.key]
+                else:
+                    if spec.choices and raw_text not in spec.choices:
+                        return spec.key, f"{spec.key} must be one of {', '.join(spec.choices)}"
+                    parsed[spec.key] = raw_text
+
+        refusal = schema.check(parsed)
+        if refusal is not None:
+            return "", refusal
+
+        changed = [
+            (key, value)
+            for key, value in parsed.items()
+            if value != previous.get(key) or type(value) is not type(previous.get(key))
+        ]
+        if not changed:
+            self._config_end(f"{plugin_name} settings unchanged")
+            return None
+
+        path = self.client.config_file
+        try:
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
+            updated = text
+            for key, value in changed:
+                updated = set_plugin_setting(updated, plugin_name, key, value, where=path, command="/config")
+            write_text_atomically(path, updated)
+        except (OSError, ConfigEditError) as error:
+            return "", f"Could not save {plugin_name} settings: {error}"
+
+        applied_live = False
+        try:
+            applied_live = schema.apply(parsed)
+        except Exception as error:  # noqa: BLE001 - keep running config aligned with live plugin state on hook failure
+            self._config_end(
+                f"saved {plugin_name} settings to disk, but live reload failed ({error}); restart ZettCode to apply"
+            )
+            return None
+
+        merged_plugins: dict[str, dict[str, object]] = {
+            name: dict(values) for name, values in self.agent.runtime.config.plugin_settings.items()
+        }
+        plugin_table = merged_plugins.setdefault(plugin_name, {})
+        for key, value in changed:
+            plugin_table[key] = value
+        self.agent.runtime.config = dataclass_replace(self.agent.runtime.config, plugin_settings=merged_plugins)
+
+        suffix = "applied immediately" if applied_live else "restart ZettCode to apply"
+        self._config_end(f"saved {plugin_name} settings ({suffix})")
+        return None
 
     def _config_chosen(self, item: ListItem) -> None:
         """A row of the model list: a model to change, or the row that adds one."""
@@ -109,10 +896,10 @@ class ConfigMixin(ShellState):
             self._config_actions(int(item.value), replace=True)  # type: ignore[call-overload]
 
     # -- adding --------------------------------------------------------------------------
-    def _config_back(self) -> None:
-        """Go back to the model list."""
+    def _config_back(self, *, active_tab: str = "models") -> None:
+        """Go back to the tabbed ``/config`` overlay on ``active_tab``."""
         try:
-            page = self.config_page()
+            page = self.config_page(active_tab=active_tab)
         except ConfigurationError as error:
             self._config_failed(error)
             return

@@ -964,6 +964,10 @@ def _describe(info: SessionInfo) -> dict[str, Any]:
         **({"cache_hit_rate": info.cache_hit_rate} if info.cache_hit_rate is not None else {}),
         **({"session_cache": info.session_cache.to_wire()} if info.session_cache is not None else {}),
         **({"branch_cache": info.branch_cache.to_wire()} if info.branch_cache is not None else {}),
+        **({"input_tokens": info.input_tokens} if info.input_tokens is not None else {}),
+        **({"output_tokens": info.output_tokens} if info.output_tokens is not None else {}),
+        **({"output_rate": info.output_rate} if info.output_rate is not None else {}),
+        **({"requests": info.requests} if info.requests is not None else {}),
     }
 
 

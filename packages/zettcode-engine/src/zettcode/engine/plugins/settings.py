@@ -17,15 +17,54 @@ number was declared — is refused when the plugin activates, naming the plugin,
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 #: What a plugin's settings may hold: what TOML calls a scalar.
 Value: TypeAlias = bool | int | float | str
 
-__all__ = ["PluginSettings", "Value"]
+__all__ = ["PluginSettingSpec", "PluginSettings", "Value"]
+
+
+@dataclass(frozen=True, slots=True)
+class PluginSettingSpec:
+    """Declared metadata for one plugin setting key, consumed by configuration UIs.
+
+    Every key declared through :meth:`PluginSettings.declare` has a spec even when the plugin never calls
+    :meth:`PluginSettings.describe`; ``describe`` only enriches the default with human labels, hints, choices, or
+    numeric bounds.
+    """
+
+    key: str
+    default: Value
+    label: str = ""
+    hint: str = ""
+    choices: tuple[str, ...] = ()
+    aliases: tuple[tuple[str, str], ...] = ()
+    minimum: int | float | None = None
+    maximum: int | float | None = None
+    exclusive_minimum: bool = False
+    secret: bool = False
+
+    def canonical_choice(self, value: str) -> str | None:
+        """Resolve ``value`` (exact, case-insensitive, or declared alias) to one of :attr:`choices`, else ``None``."""
+        if not self.choices:
+            return None
+        cleaned = value.strip()
+        if cleaned in self.choices:
+            return cleaned
+        lowered = cleaned.lower()
+        for alias, target in self.aliases:
+            if lowered == alias.lower():
+                return target
+        for choice in self.choices:
+            if lowered == choice.lower():
+                return choice
+        return None
 
 
 def _matches(value: object, default: Value) -> bool:
@@ -48,8 +87,11 @@ def _as_written(value: object, default: Value) -> Value:
     if not _matches(value, default):
         expected = _WORDS[type(default)]
         raise ValueError(f"must be {expected}, not {type(value).__name__}")
-    if isinstance(default, float) and isinstance(value, int):
-        return float(value)
+    if isinstance(default, float):
+        out = float(value)  # type: ignore[arg-type]  # narrowed by `_matches`
+        if not math.isfinite(out):
+            raise ValueError("must be a finite number")
+        return out
     return value  # type: ignore[return-value]  # narrowed by `_matches`
 
 
@@ -66,6 +108,9 @@ class PluginSettings:
         self.plugin = plugin
         self._given: dict[str, object] = dict(given or {})
         self._defaults: dict[str, Value] = {}
+        self._specs: dict[str, PluginSettingSpec] = {}
+        self._validators: list[Callable[[Mapping[str, Value]], str | None]] = []
+        self._on_change: list[Callable[[Mapping[str, Value]], bool | None]] = []
 
     def declare(self, **defaults: object) -> dict[str, object]:
         """Declare the keys the plugin reads and return the values in effect.
@@ -85,8 +130,179 @@ class PluginSettings:
         for key, default in defaults.items():
             if not isinstance(default, (bool, int, float, str)):
                 raise ValueError(f"{self._where(key)} declares a default that is not a string, a number or a boolean")
+            if isinstance(default, float) and not math.isfinite(default):
+                raise ValueError(f"{self._where(key)} declares a non-finite float default")
             self._defaults.setdefault(key, default)
         return {key: self.get(key) for key in defaults}
+
+    def describe(
+        self,
+        key: str,
+        *,
+        label: str = "",
+        hint: str = "",
+        choices: Sequence[str] = (),
+        aliases: Mapping[str, str] | None = None,
+        minimum: int | float | None = None,
+        maximum: int | float | None = None,
+        exclusive_minimum: bool = False,
+        secret: bool = False,
+    ) -> None:
+        """Attach optional UI metadata and bounds to one already-declared setting key.
+
+        Configuration panels such as ``/config`` use this metadata to render choice selectors, secret inputs,
+        numeric range checks, and helpful hints; plugins that omit ``describe`` still get automatic controls
+        inferred from the declared default's type.
+        """
+        if key not in self._defaults:
+            raise ValueError(f"{self._where(key)} is not a setting this plugin declared")
+        default = self._defaults[key]
+        cleaned_choices = tuple(choices)
+        cleaned_aliases: tuple[tuple[str, str], ...] = ()
+        if cleaned_choices:
+            if not isinstance(default, str):
+                raise ValueError(f"{self._where(key)} declares choices for a non-string setting")
+            if any(not isinstance(choice, str) or not choice for choice in cleaned_choices):
+                raise ValueError(f"{self._where(key)} choices must be non-empty strings")
+            if default not in cleaned_choices:
+                raise ValueError(f"{self._where(key)} default {default!r} is not in choices {cleaned_choices!r}")
+        if aliases:
+            if not cleaned_choices:
+                raise ValueError(f"{self._where(key)} aliases require declared choices")
+            lowered_choices = {choice.lower() for choice in cleaned_choices}
+            seen_aliases: set[str] = set()
+            pairs: list[tuple[str, str]] = []
+            for alias, target in aliases.items():
+                if not isinstance(alias, str) or not alias.strip():
+                    raise ValueError(f"{self._where(key)} alias names must be non-empty strings")
+                cleaned_alias = alias.strip()
+                lowered_alias = cleaned_alias.lower()
+                if lowered_alias in lowered_choices:
+                    raise ValueError(f"{self._where(key)} alias {alias!r} collides with a declared choice")
+                if lowered_alias in seen_aliases:
+                    raise ValueError(f"{self._where(key)} duplicate alias {alias!r}")
+                if target not in cleaned_choices:
+                    raise ValueError(f"{self._where(key)} alias {alias!r} maps to unknown choice {target!r}")
+                seen_aliases.add(lowered_alias)
+                pairs.append((cleaned_alias, target))
+            cleaned_aliases = tuple(pairs)
+        if minimum is not None or maximum is not None:
+            if isinstance(default, bool) or not isinstance(default, (int, float)):
+                raise ValueError(f"{self._where(key)} declares numeric bounds for a non-numeric setting")
+            for bound_name, bound in (("minimum", minimum), ("maximum", maximum)):
+                if bound is not None and (isinstance(bound, bool) or not math.isfinite(float(bound))):
+                    raise ValueError(f"{self._where(key)} {bound_name} must be a finite number")
+            if minimum is not None and maximum is not None and float(minimum) > float(maximum):
+                raise ValueError(f"{self._where(key)} minimum cannot exceed maximum")
+            default_num = float(default)
+            if minimum is not None:
+                too_low = default_num <= float(minimum) if exclusive_minimum else default_num < float(minimum)
+                if too_low:
+                    word = "greater than" if exclusive_minimum else "at least"
+                    raise ValueError(f"{self._where(key)} default {default!r} must be {word} {minimum:g}")
+            if maximum is not None and default_num > float(maximum):
+                raise ValueError(f"{self._where(key)} default {default!r} must be at most {maximum:g}")
+        if secret and not isinstance(default, str):
+            raise ValueError(f"{self._where(key)} secret flag requires a string setting")
+        self._specs[key] = PluginSettingSpec(
+            key=key,
+            default=default,
+            label=label.strip(),
+            hint=hint.strip(),
+            choices=cleaned_choices,
+            aliases=cleaned_aliases,
+            minimum=minimum,
+            maximum=maximum,
+            exclusive_minimum=exclusive_minimum,
+            secret=secret,
+        )
+
+    def validate(self, validator: Callable[[Mapping[str, Value]], str | None]) -> None:
+        """Register an optional cross-field validator called before a configuration UI saves changes.
+
+        The validator receives all declared settings with their candidate values and returns ``None`` when valid
+        or a short human-readable refusal message when invalid.
+        """
+        self._validators.append(validator)
+
+    def on_change(self, callback: Callable[[Mapping[str, Value]], bool | None]) -> None:
+        """Register an optional callback invoked when a configuration UI updates this plugin's settings.
+
+        Returning ``False`` signals that at least one changed setting still requires restarting ZettCode to take
+        full effect; returning ``True`` or ``None`` indicates the change applied live. Put refusal checks in
+        :meth:`validate` rather than raising here: if multiple callbacks are registered, an error in a later
+        callback cannot roll back side effects already performed by an earlier one.
+        """
+        self._on_change.append(callback)
+
+    def check(self, values: Mapping[str, Value]) -> str | None:
+        """Run every registered cross-field validator against ``values``, returning the first refusal or ``None``."""
+        for validator in self._validators:
+            try:
+                refusal = validator(values)
+            except Exception as error:  # noqa: BLE001 - a buggy third-party validator must refuse cleanly, not crash UI
+                return str(error).strip() or type(error).__name__
+            if refusal:
+                return refusal
+        return None
+
+    def defaults(self) -> dict[str, Value]:
+        """Return every declared key mapped to its default value, in declaration order."""
+        return dict(self._defaults)
+
+    def specs(self) -> tuple[PluginSettingSpec, ...]:
+        """Return one :class:`PluginSettingSpec` per declared key, in declaration order."""
+        return tuple(
+            self._specs.get(key, PluginSettingSpec(key=key, default=default)) for key, default in self._defaults.items()
+        )
+
+    def apply(self, updates: Mapping[str, Value]) -> bool:
+        """Validate and apply updated values in memory, notifying registered ``on_change`` callbacks.
+
+        Returns:
+            ``True`` when at least one live-update callback ran and none asked for a restart; ``False`` otherwise.
+        """
+        validated: dict[str, Value] = {}
+        for key, value in updates.items():
+            if key not in self._defaults:
+                raise ValueError(f"{self._where(key)} is not a setting this plugin declared")
+            try:
+                coerced = _as_written(value, self._defaults[key])
+            except ValueError as error:
+                raise ValueError(f"{self._where(key)} {error}") from None
+            if isinstance(coerced, float) and not math.isfinite(coerced):
+                raise ValueError(f"{self._where(key)} must be a finite number")
+            spec = self._specs.get(key)
+            if spec is not None:
+                if spec.choices and isinstance(coerced, str):
+                    canonical = spec.canonical_choice(coerced)
+                    if canonical is None:
+                        raise ValueError(f"{self._where(key)} must be one of {', '.join(spec.choices)}")
+                    coerced = canonical
+                if not isinstance(coerced, bool) and isinstance(coerced, (int, float)):
+                    if spec.minimum is not None:
+                        too_low = coerced <= spec.minimum if spec.exclusive_minimum else coerced < spec.minimum
+                        if too_low:
+                            word = "greater than" if spec.exclusive_minimum else "at least"
+                            raise ValueError(f"{self._where(key)} must be {word} {spec.minimum:g}")
+                    if spec.maximum is not None and coerced > spec.maximum:
+                        raise ValueError(f"{self._where(key)} must be at most {spec.maximum:g}")
+            validated[key] = coerced
+        merged = {key: validated.get(key, self.get(key)) for key in self._defaults}
+        refusal = self.check(merged)
+        if refusal is not None:
+            raise ValueError(refusal)
+        if not self._on_change:
+            self._given.update(validated)
+            return False
+        live = True
+        snapshot = dict(merged)
+        for callback in self._on_change:
+            if callback(snapshot) is False:
+                live = False
+        # Commit in-memory overrides only after every live hook succeeds so failed hooks leave state consistent.
+        self._given.update(validated)
+        return live
 
     def get(self, key: str) -> Value:
         """Return the value in effect for one declared key.

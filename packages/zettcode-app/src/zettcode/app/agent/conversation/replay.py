@@ -14,9 +14,18 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
-from zett_agent.messages import AnyMessage, AssistantMessage, SystemMessage, ToolMessage, UserMessage
+from zett_agent.messages import (
+    AnyMessage,
+    AssistantMessage,
+    ImageBytesSource,
+    ImageContent,
+    SystemMessage,
+    ToolMessage,
+    UserMessage,
+)
 
 from zettcode.config import DEFAULT_TRANSCRIPT_MAX_ENTRIES
 from zettcode.engine.dialogue.ask import declined_answer
@@ -89,7 +98,7 @@ def entries_added_by(message: AnyMessage) -> int:
             return 0
 
 
-def window_start(lines: Sequence[MessageLine], entries: int) -> int:
+def window_start(lines: Sequence[MessageLine], entries: int, *, compactions: Sequence[Any] = ()) -> int:
     """Return the index of the line to start replaying from to end with ``entries`` rows.
 
     The branch is walked from its newest line, so the only messages looked inside are
@@ -101,13 +110,18 @@ def window_start(lines: Sequence[MessageLine], entries: int) -> int:
     Args:
         lines: The active branch, oldest first.
         entries: Rows the window has to hold.
+        compactions: Compaction checkpoints attached to lines on the branch.
     """
+    compaction_rows: dict[str, int] = {}
+    for compaction in compactions:
+        if getattr(compaction, "message", None):
+            compaction_rows[compaction.parent] = compaction_rows.get(compaction.parent, 0) + 2
     wanted = entries + WINDOW_SLACK
     seen = 0
     for index in range(len(lines) - 1, -1, -1):
         if is_side_line(lines[index]) and not is_watched_side_line(lines[index]):
             continue
-        seen += entries_added_by(lines[index].message[0])
+        seen += entries_added_by(lines[index].message[0]) + compaction_rows.get(lines[index].id, 0)
         if seen >= wanted:
             return index
     return 0
@@ -120,6 +134,7 @@ def replay(
     presenters: Presenters = DEFAULT_PRESENTERS,
     frame: int = 0,
     max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES,
+    workspace: Path | None = None,
 ) -> Replayed:
     """Rebuild a session's active branch into entries, totals, and messages.
 
@@ -134,13 +149,18 @@ def replay(
             the totals and nothing else.
     """
     lines = cast("Session", session).branch()
-    start = window_start(lines, max_entries)
+    compactions = cast("Session", session).compactions
+    start = (
+        window_start(lines, max_entries, compactions=compactions) if compactions else window_start(lines, max_entries)
+    )
     transcript = replay_window(
         lines[start:],
+        compactions=compactions,
         renderers=renderers,
         presenters=presenters,
         frame=frame,
         max_entries=max_entries,
+        workspace=workspace,
     )
     return Replayed(transcript=transcript, usage=session_usage(lines), lines=lines)
 
@@ -148,10 +168,12 @@ def replay(
 def replay_window(
     window: Sequence[MessageLine],
     *,
+    compactions: Sequence[Any] = (),
     renderers: Renderers = DEFAULT_RENDERERS,
     presenters: Presenters = DEFAULT_PRESENTERS,
     frame: int = 0,
     max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES,
+    workspace: Path | None = None,
 ) -> Transcript:
     """Rebuild a transcript from the lines one replay window holds.
 
@@ -169,8 +191,11 @@ def replay_window(
         max_entries: How many entries the transcript keeps; the oldest overflow
             is dropped as the rows are added.
     """
-    transcript = Transcript(renderers=renderers, presenters=presenters, max_entries=max_entries)
+    transcript = Transcript(renderers=renderers, presenters=presenters, max_entries=max_entries, workspace=workspace)
     transcript.frame = frame
+    by_parent: dict[str, list[Any]] = {}
+    for compaction in sorted(compactions, key=lambda item: item.version):
+        by_parent.setdefault(compaction.parent, []).append(compaction)
     for line in window:
         # A side question the reader watched is shown again — restoring the session restores the transcript they were
         # looking at — while staying out of ``history``, which is what the next request would carry. One nobody watched
@@ -194,7 +219,14 @@ def replay_window(
                 if relayed is not None and not side:
                     transcript.relayed_message(relayed)
                 else:
-                    transcript.user_message(shown, side=side)
+                    attached = tuple(
+                        (part.source.data, part.source.media_type)
+                        for part in message.parts
+                        if isinstance(part, ImageContent)
+                        and isinstance(part.source, ImageBytesSource)
+                        and part.source.data
+                    )[:4]
+                    transcript.user_message(shown, side=side, images=attached)
             case AssistantMessage():
                 if message.reasoning:
                     transcript.restore_thinking(message.reasoning, line.timing.reasoning_duration_ns)
@@ -231,5 +263,8 @@ def replay_window(
                 transcript.complete_tool(message.tool_call_id, message.text, status=status, wait=False)
             case _:
                 continue
+        for compaction in by_parent.get(line.id, ()):
+            if compaction.message:
+                transcript.restore_compaction(compaction.message[0].text)
     transcript.finish_restored_tools()
     return transcript

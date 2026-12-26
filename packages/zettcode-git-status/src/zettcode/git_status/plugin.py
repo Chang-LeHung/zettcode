@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import cast
 
 from zettcode.plugin_api import (
@@ -54,8 +55,11 @@ class GitStatusPlugin(TuiPlugin):
         self._position = "header"
         self._side = "left"
         self._branch_width = 20
+        self._explicit_branch_width = False
         self._icon = BRANCH_MARK
         self._show_diff = True
+        self._refresh_seconds = 2.0
+        self._timeout_seconds = GIT_TIMEOUT
         self._cache = GitStatusCache()
         self._host_link: HostLink | None = None
 
@@ -72,6 +76,50 @@ class GitStatusPlugin(TuiPlugin):
             timeout_seconds=GIT_TIMEOUT,
             show_diff=True,
         )
+        ctx.settings.describe(
+            "position",
+            label="Position",
+            choices=POSITIONS,
+            aliases={"statusline": "status"},
+            hint="Row where git status appears (header or status; restart to move rows).",
+        )
+        ctx.settings.describe(
+            "side",
+            label="Side",
+            choices=SIDES,
+            hint="Side of the row for git status (left or right; restart to move rows).",
+        )
+        ctx.settings.describe(
+            "branch_width",
+            label="Branch width",
+            minimum=MIN_BRANCH_WIDTH,
+            hint=f"Maximum columns shown for the branch name (at least {MIN_BRANCH_WIDTH}).",
+        )
+        ctx.settings.describe(
+            "icon",
+            label="Branch icon",
+            hint="Prefix glyph shown before the branch name.",
+        )
+        ctx.settings.describe(
+            "refresh_seconds",
+            label="Refresh (s)",
+            minimum=0,
+            exclusive_minimum=True,
+            hint="Seconds between background git status refreshes (greater than 0).",
+        )
+        ctx.settings.describe(
+            "timeout_seconds",
+            label="Timeout (s)",
+            minimum=0,
+            exclusive_minimum=True,
+            hint="Maximum seconds to wait for a git command (greater than 0).",
+        )
+        ctx.settings.describe(
+            "show_diff",
+            label="Show diff",
+            hint="Show uncommitted +added/-removed line counts beside the branch.",
+        )
+        ctx.settings.on_change(self._apply_settings)
         unknown = sorted(set(ctx.config.plugin_settings.get(ctx.settings.plugin, {})) - set(given))
         if unknown:
             raise ValueError(
@@ -97,8 +145,11 @@ class GitStatusPlugin(TuiPlugin):
         self._position = position
         self._side = side
         self._branch_width = branch_width
+        self._explicit_branch_width = "branch_width" in ctx.config.plugin_settings.get(ctx.settings.plugin, {})
         self._icon = str(given["icon"]).strip()
         self._show_diff = bool(given["show_diff"])
+        self._refresh_seconds = refresh_seconds
+        self._timeout_seconds = timeout_seconds
         self._cache.close()
         self._cache = GitStatusCache(
             refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
@@ -117,6 +168,34 @@ class GitStatusPlugin(TuiPlugin):
         }[(self._position, self._side)]
         register(self.render, name="git-status")
 
+    def _apply_settings(self, values: Mapping[str, object]) -> bool:
+        """Apply updated settings live when changed from ``/config``; placement changes take effect on restart."""
+        position = _choice(values["position"], "position", POSITIONS)
+        side = _choice(values["side"], "side", SIDES)
+        branch_width = cast(int, values["branch_width"])
+        refresh_seconds = float(cast(float, values["refresh_seconds"]))
+        timeout_seconds = float(cast(float, values["timeout_seconds"]))
+        show_diff = bool(values["show_diff"])
+        if branch_width != self._branch_width:
+            self._branch_width = branch_width
+            self._explicit_branch_width = True
+        self._icon = str(values["icon"]).strip()
+        cache_changed = (
+            refresh_seconds != self._refresh_seconds
+            or timeout_seconds != self._timeout_seconds
+            or show_diff != self._show_diff
+        )
+        self._show_diff = show_diff
+        self._refresh_seconds = refresh_seconds
+        self._timeout_seconds = timeout_seconds
+        if cache_changed:
+            self._cache.close()
+            self._cache = GitStatusCache(
+                refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
+            )
+        self._notify_ready()
+        return position == self._position and side == self._side
+
     async def aclose(self) -> None:
         """Cancel any pending background git refresh when the runtime closes."""
         self._cache.close()
@@ -133,13 +212,20 @@ class GitStatusPlugin(TuiPlugin):
         if link is not None and link.host is not None:
             link.host.request_layout()
 
+    def _effective_branch_width(self, display_width: int) -> int:
+        """Dynamically expand the branch column into spare terminal width unless explicitly pinned."""
+        if self._explicit_branch_width or display_width <= 100:
+            return self._branch_width
+        # Grow smoothly with extra viewport columns so long branch names render untruncated on wide screens.
+        return max(self._branch_width, min(80, self._branch_width + (display_width - 100) // 2))
+
     def render(self, context: ShellContext) -> TextLine | None:
         """Return the branch and line counts for the session's workspace, or nothing outside a repository."""
         status = self._cache.get(context.session.workspace, on_ready=self._notify_ready)
         if status is None:
             return None
         theme = context.display.theme
-        branch = truncate(status.branch, self._branch_width)
+        branch = truncate(status.branch, self._effective_branch_width(context.display.width))
         label = f"{self._icon} {branch}" if self._icon else branch
         spans = [Span(label, Style(foreground=theme.muted))]
         if self._show_diff and status.changed:

@@ -17,7 +17,23 @@ HOST_SESSION_COMMANDS = frozenset({"/model", "/new", "/resume"})
 
 #: Terminal shell commands owned by ZettCode across all harnesses.
 HOST_SHELL_COMMANDS = frozenset(
-    {"/codex", "/effort", "/help", "/hub", "/inbox", "/tree", "/theme", "/pet", "/statusline", "/quit", "/exit"}
+    {
+        "/codex",
+        "/config",
+        "/effort",
+        "/help",
+        "/hub",
+        "/inbox",
+        "/keybinds",
+        "/pet",
+        "/plugins",
+        "/quit",
+        "/exit",
+        "/sidebar",
+        "/statusline",
+        "/theme",
+        "/tree",
+    }
 )
 
 #: All slash commands reserved by the ZettCode host regardless of active harness.
@@ -217,14 +233,19 @@ class ExternalInputSurface(InputSurface):
         file_mentions: MentionProvider | None = None,
         subcommand_items: SubcommandAdjuster | None = None,
         on_discover: Callable[[], None] | None = None,
+        session_mode: str = MODE_GENERAL,
     ) -> None:
         self.harness_id = harness_id
         self.harness_title = harness_title
+        self._session_mode = session_mode or MODE_GENERAL
         self._all_host = tuple(host_commands)
         self._allowed_host = tuple(
             command
             for command in self._all_host
-            if command.name in HOST_RESERVED_COMMANDS and (command.name != "/codex" or harness_id == "codex")
+            if (
+                (command.name in HOST_RESERVED_COMMANDS and (command.name != "/codex" or harness_id == "codex"))
+                or (command.external_visible and command.matches_mode(self._session_mode))
+            )
         )
         self._allowed_by_name = {command.name: command for command in self._allowed_host}
         self._all_host_by_name = {command.name: command for command in self._all_host}

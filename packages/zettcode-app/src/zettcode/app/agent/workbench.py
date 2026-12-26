@@ -60,6 +60,16 @@ MIN_RIGHT_PANEL_WIDTH = 22
 MAX_RIGHT_PANEL_WIDTH = 64
 MIN_MAIN_PANE_WIDTH = 44
 
+#: Persisted vertical split bounds for the BOTS vs WORKSPACES accordion panes in the left sidebar.
+MIN_SECTION_SPLIT_RATIO = 0.0001
+MAX_SECTION_SPLIT_RATIO = 0.9999
+DEFAULT_BOTS_SPLIT_RATIO = 0.35
+
+
+def clamp_section_split_ratio(ratio: float) -> float:
+    """Clamp the persisted horizontal split ratio between the BOTS and WORKSPACES panes."""
+    return max(MIN_SECTION_SPLIT_RATIO, min(MAX_SECTION_SPLIT_RATIO, float(ratio)))
+
 
 def clamp_sidebar_width(width: int, terminal_width: int = 120) -> int:
     """Clamp requested sidebar width within readable bounds (reserving 1 column for its divider)."""
@@ -336,12 +346,20 @@ class TuiSessionState:
     compact_requests: dict[str, int] = field(default_factory=dict)
     compact_seq: int = 0
 
+    def __post_init__(self) -> None:
+        if getattr(self.transcript, "workspace", None) is None:
+            self.transcript.workspace = self.workspace
+
     def __setattr__(self, name: str, value: object) -> None:
         if name == "workspace":
             previous = self.__dict__.get("workspace")
             object.__setattr__(self, name, value)
+            if isinstance(value, Path) and hasattr(self, "transcript"):
+                self.transcript.workspace = value
             _notify_workspace_change(self, previous)
             return
+        if name == "transcript" and getattr(value, "workspace", None) is None and "workspace" in self.__dict__:
+            value.workspace = self.workspace  # type: ignore[attr-defined]
         object.__setattr__(self, name, value)
         if name in _SESSION_ROW_FIELDS:
             _notify_row_change(self)
@@ -847,6 +865,7 @@ class WorkbenchState:
         self._active_session_key: str | None = None
         self._bots_section_collapsed = False
         self._workspaces_section_collapsed = False
+        self._bots_section_ratio: float | None = None
         #: True while the background disk scan is in flight; an anchor requested then is not applied to the
         #: empty pre-scan scores — ``finish_discovery`` re-anchors the held row once the real scores are in.
         self._discovery_pending = False
@@ -1006,6 +1025,17 @@ class WorkbenchState:
         if value != self._workspaces_section_collapsed:
             self._workspaces_section_collapsed = value
             self._bump()
+
+    @property
+    def bots_section_ratio(self) -> float | None:
+        """Persisted vertical share (0..1) of the left sidebar body allocated to BOTS, or None for auto-fit."""
+        return self._bots_section_ratio
+
+    @bots_section_ratio.setter
+    def bots_section_ratio(self, value: float | None) -> None:
+        clamped = None if value is None else round(clamp_section_split_ratio(value), 6)
+        if clamped != self._bots_section_ratio:
+            self._bots_section_ratio = clamped
 
     @property
     def discovery_pending(self) -> bool:
@@ -1437,7 +1467,13 @@ class WorkbenchState:
         cap: int,
         session_anchor: str | None,
     ) -> tuple[list[TuiSessionState], int]:
-        """Enforce the paginated Tier 4 display limit on already-ordered sessions."""
+        """Enforce the paginated Tier 4 display limit on already-ordered sessions.
+
+        Focusing or hovering a Tier 4 session never increases the visible count past
+        ``limit``. If an anchored Tier 4 session would otherwise fall past ``limit``
+        (for example when a newer session arrives while the reader holds it), it
+        replaces the oldest visible non-active Tier 4 row instead of expanding the list.
+        """
         if entry is not None and entry.show_all_history:
             return list(ordered), 0
         limit = max(cap, entry.history_limit) if entry is not None else cap
@@ -1445,14 +1481,23 @@ class WorkbenchState:
         visible: list[TuiSessionState] = []
         tier4_seen = 0
         hidden = 0
+        anchored_outside: TuiSessionState | None = None
         for session in ordered:
-            if session_priority_tier(session) < 4 or session.key == active_key or session.key == session_anchor:
+            if session_priority_tier(session) < 4 or session.key == active_key:
                 visible.append(session)
             elif tier4_seen < limit:
                 visible.append(session)
                 tier4_seen += 1
             else:
+                if session.key == session_anchor:
+                    anchored_outside = session
                 hidden += 1
+        if anchored_outside is not None and limit > 0:
+            for idx in range(len(visible) - 1, -1, -1):
+                candidate = visible[idx]
+                if session_priority_tier(candidate) >= 4 and candidate.key != active_key and not candidate.pinned:
+                    visible[idx] = anchored_outside
+                    break
         return visible, hidden
 
     def visible_sessions(
@@ -1757,6 +1802,9 @@ def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
         workbench.bots_section_collapsed = raw["bots_section_collapsed"]
     if isinstance(raw.get("workspaces_section_collapsed"), bool):
         workbench.workspaces_section_collapsed = raw["workspaces_section_collapsed"]
+    raw_split = raw.get("bots_section_ratio")
+    if isinstance(raw_split, (int, float)) and not isinstance(raw_split, bool) and math.isfinite(raw_split):
+        workbench.bots_section_ratio = float(raw_split)
     hidden = raw.get("hidden_keys")
     if isinstance(hidden, list):
         workbench.hidden_keys.update(item for item in hidden if isinstance(item, str))
@@ -1822,6 +1870,7 @@ def save_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
         "right_panel_width": workbench.right_panel_width,
         "bots_section_collapsed": workbench.bots_section_collapsed,
         "workspaces_section_collapsed": workbench.workspaces_section_collapsed,
+        "bots_section_ratio": workbench.bots_section_ratio,
         "hidden_keys": sorted(workbench.hidden_keys)[-500:],
         "pinned_sessions": sorted(pinned)[-200:],
         "pinned_bots": sorted(pinned_bots)[-200:],
@@ -2573,6 +2622,21 @@ def _native_window_lines(window: bytes) -> list[MessageLine] | None:
     return lines
 
 
+def _file_has_compaction(data_path: Path) -> bool:
+    """Return whether a native JSONL conversation file contains any compaction checkpoint line."""
+    try:
+        with data_path.open("rb") as handle:
+            overlap = b""
+            while chunk := handle.read(65536):
+                buf = overlap + chunk
+                if b'"kind":"compaction"' in buf or b'"kind": "compaction"' in buf:
+                    return True
+                overlap = buf[-32:]
+    except OSError:
+        return True
+    return False
+
+
 def _fast_native_session_snapshot(
     session_core: Any,
     data_path: Path,
@@ -2580,15 +2644,17 @@ def _fast_native_session_snapshot(
     session_id: str,
     max_entries: int,
     presenters: Any,
+    workspace: Path | None = None,
 ) -> NativeSessionSnapshot | None:
     """Build one native session snapshot from the Rust window, or return None for the Python reader.
 
     The extension returns only the active branch's window lines and the usage of the whole branch;
     Python validates those lines, replays them through the same :func:`replay_window` the full path
     uses, and reads the same metadata. Every failure — the extension absent, the file below the size
-    threshold or changing while read, a window line or usage block with an unexpected shape, or
-    anything raised while building the rows — returns None, so :func:`load_native_session_snapshot`
-    runs its Python path and keeps its exact behavior and errors.
+    threshold or changing while read, a compaction checkpoint that needs full Python replay, a window
+    line or usage block with an unexpected shape, or anything raised while building the rows — returns
+    None, so :func:`load_native_session_snapshot` runs its Python path and keeps its exact behavior
+    and errors.
     """
     from zettcode.engine.storage.metadata import effective_updated_at, read_session_metadata
     from zettcode.sdk.translation import usage_from
@@ -2596,6 +2662,8 @@ def _fast_native_session_snapshot(
     from .conversation.replay import WINDOW_SLACK, replay_window
 
     try:
+        if _file_has_compaction(data_path):
+            return None
         found = session_core.load_session_window(data_path, max_entries=max_entries, window_slack=WINDOW_SLACK)
         if not isinstance(found, tuple) or len(found) != 2:
             return None
@@ -2606,7 +2674,7 @@ def _fast_native_session_snapshot(
         usage = _native_usage(raw_usage)
         if window is None or usage is None:
             return None
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {"workspace": workspace}
         if presenters is not None:
             kwargs["presenters"] = presenters
         transcript = replay_window(window, max_entries=max_entries, **kwargs)
@@ -2643,7 +2711,8 @@ def load_native_session_snapshot(
 
     from .conversation.replay import replay
 
-    session_store = SessionStore(store, normalize_workspace(workspace))
+    norm_ws = normalize_workspace(workspace)
+    session_store = SessionStore(store, norm_ws)
     data_path = session_store.session_path(session_id)
     meta_path = session_store.session_dir(session_id) / SESSION_METADATA_FILE
     effective_entries = DEFAULT_TRANSCRIPT_MAX_ENTRIES if max_entries is None else max_entries
@@ -2651,12 +2720,12 @@ def load_native_session_snapshot(
         from zettcode.engine.storage import session_core
 
         fast = _fast_native_session_snapshot(
-            session_core, data_path, meta_path, session_id, effective_entries, presenters
+            session_core, data_path, meta_path, session_id, effective_entries, presenters, workspace=norm_ws
         )
         if fast is not None:
             return fast
     stored = session_store.read(session_id)
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {"workspace": norm_ws}
     if presenters is not None:
         kwargs["presenters"] = presenters
     if max_entries is not None:

@@ -9,13 +9,16 @@ why this builds on :class:`~.turn.TurnMixin` rather than on the log alone.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
 from zettcode.plugin_api.entries import (
     EntryKind,
     EntryStatus,
     MarkdownEntry,
+    ReadEntry,
     ShellEntry,
     TaskEntry,
+    TextEntry,
     ThinkingEntry,
     ToolEntry,
 )
@@ -73,6 +76,18 @@ class StreamMixin(TurnMixin):
             return
         entry.finish(EntryStatus.COMPLETED, self.clock())
         self._changed(entry)
+
+    def restore_compaction(self, text: str) -> ThinkingEntry:
+        """Append a restored compaction boundary and its collapsible summary from stored history."""
+        self._add(TextEntry(id=self._next_id, kind=EntryKind.ANNOUNCEMENT, text="Context compacted"))
+        return self._add(
+            ThinkingEntry(
+                id=self._next_id,
+                title=COMPACTING_LABEL,
+                text=text,
+                status=EntryStatus.COMPLETED,
+            )
+        )
 
     # -- compaction -----------------------------------------------------------
     def start_compaction(self) -> ThinkingEntry:
@@ -164,7 +179,13 @@ class StreamMixin(TurnMixin):
         self.complete_thinking()
         # The tool's own handler decides which entry the call is, so what a row carries is its
         # tool's business and this opens every one the same way.
-        self._add(self.renderers.open_tool(name, arguments, id=self._next_id, call_id=call_id, started_at=self.clock()))
+        entry = self.renderers.open_tool(name, arguments, id=self._next_id, call_id=call_id, started_at=self.clock())
+        workspace = getattr(self, "workspace", None)
+        if isinstance(entry, ReadEntry) and entry.path and workspace is not None:
+            raw_path = Path(entry.path).expanduser()
+            if not raw_path.is_absolute():
+                entry.path = str(workspace / raw_path)
+        self._add(entry)
 
     def update_task_activity(self, call_id: str, activity: str) -> None:
         """Update one live native task, never a settled, external, or unrelated tool row."""
@@ -181,10 +202,27 @@ class StreamMixin(TurnMixin):
                     self._changed(entry)
                 break
 
+    def update_tool_progress(self, call_id: str, output: str) -> None:
+        """Update one running shell tool's bounded live stdout/stderr tail in place."""
+        for index in range(len(self.entries) - 1, self._turn_from - 1, -1):
+            entry = self.entries[index]
+            if isinstance(entry, ToolEntry) and entry.call_id == call_id:
+                if isinstance(entry, ShellEntry) and entry.running and entry.live_output != output:
+                    entry.live_output = output
+                    self._touch(index, in_place=True)
+                    self.version += 1
+                break
+
     def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
         """Open a display-only row from a vendor call or its locally journaled payload."""
         self.complete_thinking()
-        self._add(open_external_tool(harness, name, arguments, id=self._next_id, call_id=call_id, now=self.clock()))
+        entry = open_external_tool(harness, name, arguments, id=self._next_id, call_id=call_id, now=self.clock())
+        workspace = getattr(self, "workspace", None)
+        if isinstance(entry, ReadEntry) and entry.path and workspace is not None:
+            raw_path = Path(entry.path).expanduser()
+            if not raw_path.is_absolute():
+                entry.path = str(workspace / raw_path)
+        self._add(entry)
 
     def restate_tool(self, call_id: str, arguments: Mapping[str, object]) -> None:
         """Phrase a row again with arguments that arrived after it opened.

@@ -57,14 +57,21 @@ class TurnMixin(EntryLog):
         """
         return isinstance(entry, (ThinkingEntry, ToolEntry)) and entry.running
 
-    def user_message(self, text: str, *, side: bool = False) -> None:
+    def user_message(
+        self,
+        text: str,
+        *,
+        side: bool = False,
+        images: tuple[tuple[bytes, str], ...] = (),
+    ) -> None:
         """Append a historical user message without opening a live wait row.
 
         Args:
             text: What the reader asked.
             side: The message was a side question, which the row shows as such.
+            images: Attached image payloads ``(bytes, media_type)`` to preview inline.
         """
-        self._add(TextEntry(id=self._next_id, kind=EntryKind.USER, text=text, side=side))
+        self._add(TextEntry(id=self._next_id, kind=EntryKind.USER, text=text, side=side, images=images))
 
     def relayed_message(self, relayed: Relayed) -> None:
         """Append a message another session sent, without opening a wait row."""
@@ -90,7 +97,14 @@ class TurnMixin(EntryLog):
         """
         self._add(RelayEntry(id=self._next_id, peer=peer, text=text, outgoing=True, by_agent=False, note=note))
 
-    def begin_turn(self, prompt: str, *, side: bool = False, relayed: Relayed | None = None) -> None:
+    def begin_turn(
+        self,
+        prompt: str,
+        *,
+        side: bool = False,
+        relayed: Relayed | None = None,
+        images: tuple[tuple[bytes, str], ...] = (),
+    ) -> None:
         """Record the user prompt and open the first wait row for the reply.
 
         Args:
@@ -99,11 +113,12 @@ class TurnMixin(EntryLog):
                 conversation the model carries afterwards.
             relayed: The turn answers a message from another session, which is drawn as that
                 and not as something the reader typed.
+            images: Attached image payloads ``(bytes, media_type)`` to preview inline.
         """
         if relayed is not None:
             self.relayed_message(relayed)
         else:
-            self.user_message(prompt, side=side)
+            self.user_message(prompt, side=side, images=images)
         self.wait_for_model()
 
     def wait_for_model(self, title: str = PROCESSING, *, tips: bool = True) -> bool:

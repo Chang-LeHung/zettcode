@@ -20,6 +20,7 @@ from zettcode.plugin_api.entries import (
     FileChangeEntry,
     MessageEntry,
     ShellEntry,
+    ThinkingEntry,
     ToolEntry,
     WriteEntry,
 )
@@ -27,7 +28,7 @@ from zettcode.plugin_api.presenters import content_width
 from zettcode.tui import DONE, MARKER, LineSource, Span, StaticLines, Style, TextLine, Theme
 from zettcode.tui.render import display_width, layout_rich_lines, truncate
 
-from .presenters import _change_counts, tool_color
+from .presenters import COMPACTING_LABEL, _change_counts, tool_color
 from .text import duration_text, terminal_safe
 
 #: Inline hint appended once on the trailing collapsed/running tool row when width allows.
@@ -101,58 +102,86 @@ def tool_group_key(entry: ToolEntry) -> str | None:
     return _structural_group_key(entry)
 
 
+def is_hidden_in_compact(entry: Entry) -> bool:
+    """Return whether ``entry`` renders zero lines in compact mode and should not break tool folding."""
+    return (
+        isinstance(entry, ThinkingEntry)
+        and not entry.running
+        and not entry.expanded
+        and entry.title != COMPACTING_LABEL
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CompactItem:
     """One projected slot in compact mode: either a standalone entry or a collapsed tool group."""
 
     target: Entry | ToolGroup
     in_expanded_group: bool = False
+    source_start: int = 0
 
 
 def project_compact_entries(entries: Sequence[Entry], *, expanded_groups: Iterable[int] = ()) -> list[CompactItem]:
-    """Project transcript entries into compact slots, marking entries from user-expanded groups."""
+    """Project transcript entries into compact slots, marking entries from user-expanded groups.
+
+    Settled unexpanded reasoning rows are hidden in compact mode and skipped here so they never
+    break consecutive tool runs or insert phantom gaps between adjacent tools.
+    """
     expanded = set(expanded_groups)
     projected: list[CompactItem] = []
     index = 0
     total = len(entries)
     while index < total:
         current = entries[index]
+        if is_hidden_in_compact(current):
+            index += 1
+            continue
         if not isinstance(current, ToolEntry):
-            projected.append(CompactItem(current))
+            projected.append(CompactItem(current, source_start=index))
             index += 1
             continue
         key = _structural_group_key(current)
         if key is None:
-            projected.append(CompactItem(current))
+            projected.append(CompactItem(current, source_start=index))
             index += 1
             continue
-        run: list[ToolEntry] = [current]
+        run: list[tuple[int, ToolEntry]] = [(index, current)]
         cursor = index + 1
         while cursor < total:
             candidate = entries[cursor]
+            if is_hidden_in_compact(candidate):
+                cursor += 1
+                continue
             if isinstance(candidate, ToolEntry) and _structural_group_key(candidate) == key:
-                run.append(candidate)
+                run.append((cursor, candidate))
                 cursor += 1
             else:
                 break
         pos = 0
         while pos < len(run):
-            if len(run) - pos >= 2 and run[pos].id in expanded:
+            if len(run) - pos >= 2 and run[pos][1].id in expanded:
                 # Keep every member in detailed mode even if one child inside the group is toggled.
-                projected.extend(CompactItem(member, in_expanded_group=True) for member in run[pos:])
+                projected.extend(
+                    CompactItem(member, in_expanded_group=True, source_start=src_idx) for src_idx, member in run[pos:]
+                )
                 break
-            if run[pos].expanded:
-                projected.append(CompactItem(run[pos]))
+            if run[pos][1].expanded:
+                projected.append(CompactItem(run[pos][1], source_start=run[pos][0]))
                 pos += 1
                 continue
             sub_end = pos + 1
-            while sub_end < len(run) and not run[sub_end].expanded and run[sub_end].id not in expanded:
+            while sub_end < len(run) and not run[sub_end][1].expanded and run[sub_end][1].id not in expanded:
                 sub_end += 1
             sub = run[pos:sub_end]
             if len(sub) >= 2:
-                projected.append(CompactItem(ToolGroup(key=key, entries=tuple(sub))))
+                projected.append(
+                    CompactItem(
+                        ToolGroup(key=key, entries=tuple(member for _, member in sub)),
+                        source_start=sub[0][0],
+                    )
+                )
             else:
-                projected.append(CompactItem(sub[0]))
+                projected.append(CompactItem(sub[0][1], source_start=sub[0][0]))
             pos = sub_end
         index = cursor
     return projected

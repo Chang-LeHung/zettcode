@@ -113,6 +113,8 @@ class TerminalRunner:
         self.renderer = DifferentialRenderer(
             self.terminal.output,
             color_depth=self.terminal.capabilities.color_depth,
+            image_settle_delay=0.12,
+            clock=app.clock,
         )
         self.queue: asyncio.Queue[InputEvent] = asyncio.Queue()
         self.wakeup: _WakeupEvent = _WakeupEvent()
@@ -164,8 +166,11 @@ class TerminalRunner:
             self._input = asyncio.ensure_future(self.queue.get())
             try:
                 while app.running:
-                    if app.scheduler.poll(now=app.clock()):
-                        self.paint(animation_only=not app.scheduler.requested)
+                    now = app.clock()
+                    img_delay = self.renderer.pending_image_delay(now=now)
+                    img_due = img_delay is not None and img_delay <= 0.0
+                    if app.scheduler.poll(now=now) or img_due:
+                        self.paint(animation_only=not app.scheduler.requested and not img_due)
                     if not app.running:
                         break
                     await self.wait_for_work()
@@ -293,7 +298,11 @@ class TerminalRunner:
 
     async def wait_for_work(self) -> None:
         """Sleep until input arrives, a repaint is requested, or a frame is due."""
-        delay = self.app.scheduler.delay(now=self.app.clock())
+        now = self.app.clock()
+        delay = self.app.scheduler.delay(now=now)
+        img_delay = self.renderer.pending_image_delay(now=now)
+        if img_delay is not None and (delay is None or img_delay < delay):
+            delay = img_delay
         self.wakeup.clear()
         if self._input is not None and self._input.done():
             return

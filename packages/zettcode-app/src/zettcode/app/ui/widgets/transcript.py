@@ -11,20 +11,23 @@ import asyncio
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from time import perf_counter
+from time import monotonic, perf_counter
+from typing import Literal
 
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.plugin_api.entries import Entry, EntryKind, MarkdownEntry, RelayEntry, ToolEntry
-from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode, right_margin
+from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode, content_width, right_margin
 from zettcode.presenters.groups import (
     CompactItem,
     StripLeadingBlank,
     ToolGroup,
     WithTrailingHint,
+    is_hidden_in_compact,
     project_compact_entries,
     tool_group_block,
 )
 from zettcode.presenters.presenters import block_for
+from zettcode.presenters.text import TOOL_EXPANDED_VIEWPORT
 from zettcode.tui import (
     ARROW_DOWN,
     SEPARATOR,
@@ -55,6 +58,29 @@ _BADGE_FALLBACKS = (
     " Esc",
     "",
 )
+
+#: Minimum hold duration (seconds) a tool viewport edge detent absorbs continuous momentum scrolling.
+TOOL_EDGE_DETENT_SECONDS = 0.45
+#: Minimum extra wheel ticks absorbed before continuous scrolling passes through a tool viewport edge.
+TOOL_EDGE_DETENT_TICKS = 4
+#: Pause (seconds) after hitting a tool edge that marks the next scroll as an intentional pass-through.
+TOOL_EDGE_GESTURE_GAP = 0.22
+#: Duration (seconds) the top/bottom boundary highlight stays lit after the last edge scroll.
+TOOL_EDGE_HIGHLIGHT_SECONDS = 1.1
+#: Recent outer-transcript scroll grace window so passing over an already-at-edge tool does not snag.
+TOOL_OUTER_SCROLL_GRACE = 0.25
+
+
+@dataclass(slots=True)
+class _ToolEdgeDetent:
+    """Short-lived boundary hold preventing tool wheel momentum from immediately scrolling the page."""
+
+    entry_id: int
+    edge: Literal["top", "bottom"]
+    armed_at: float
+    last_hit_at: float
+    hits: int = 0
+
 
 #: The same jump keys in the live conversation and the read-only snapshot.
 MESSAGE_JUMP_KEYS = {"alt_up": -1, "ctrl_up": -1, "alt_down": 1, "ctrl_down": 1}
@@ -759,12 +785,10 @@ class TranscriptSource(LineSource):
         entry_starts: list[int] = []
         meta: list[tuple[bool, bool, bool]] = []
         items: list[Entry | ToolGroup] = []
-        cursor = 0
         prev_was_compact_tool = False
         for idx, slot in enumerate(projected):
             target = slot.target
-            entry_starts.append(cursor)
-            cursor += len(target.entries) if isinstance(target, ToolGroup) else 1
+            entry_starts.append(slot.source_start)
             show_hint = idx == last_hint_index
             is_compact_tool = _is_compact_tool_slot(slot)
             leading_gap = not (is_compact_tool and prev_was_compact_tool)
@@ -809,8 +833,10 @@ class TranscriptSource(LineSource):
         1–2 slots instead of re-projecting and rebuilding the entire conversation.
         """
         safe_entry = min(dirty, self._entry_count, len(entries))
-        # Walk back across any contiguous tool run that could regroup with ``safe_entry``.
-        while safe_entry > 0 and isinstance(entries[safe_entry - 1], ToolEntry):
+        # Walk back across any contiguous tool run (including hidden settled thinking rows) that could regroup.
+        while safe_entry > 0 and (
+            isinstance(entries[safe_entry - 1], ToolEntry) or is_hidden_in_compact(entries[safe_entry - 1])
+        ):
             safe_entry -= 1
         if safe_entry == 0 or not self._compact_entry_starts:
             self._sync_compact_full(entries, width, frame, prev_heights=self._heights, prev_items=self._items)
@@ -885,15 +911,13 @@ class TranscriptSource(LineSource):
                     min_changed = min(min_changed, new_hint_slot)
         self._last_hint_slot = new_hint_slot
 
-        cursor = cut_entry
         for offset, slot in enumerate(suffix_projected):
             target = slot.target
             slot_idx = cut_slot + offset
             show_hint = slot_idx == new_hint_slot
             is_compact_tool = _is_compact_tool_slot(slot)
             leading_gap = not (is_compact_tool and prev_was_compact_tool)
-            self._compact_entry_starts.append(cursor)
-            cursor += len(target.entries) if isinstance(target, ToolGroup) else 1
+            self._compact_entry_starts.append(cut_entry + slot.source_start)
             self._compact_meta.append((slot.in_expanded_group, leading_gap, show_hint))
             self._items.append(target)
             block = self._build_block(slot_idx, width, frame)
@@ -980,6 +1004,10 @@ class TranscriptView(ScrollView):
         self._scrollbar_drag_offset = 0
         self._pointer_cursor_active = False
         self._last_scrolled_up = False
+        self._tool_edge_detent: _ToolEdgeDetent | None = None
+        self._tool_edge_timer: asyncio.TimerHandle | None = None
+        self._last_outer_scroll: tuple[float, Literal["up", "down"]] | None = None
+        self._clock: Callable[[], float] = monotonic
 
     def _presenting(self) -> bool:
         """Return whether a live runner is painting this view, enabling viewport-first lazy reflow."""
@@ -1004,6 +1032,123 @@ class TranscriptView(ScrollView):
         if timer is not None:
             timer.cancel()
 
+    def _clear_tool_edge(self, *, invalidate: bool = True) -> bool:
+        """Cancel any pending edge-highlight fade timer and clear the active tool boundary highlight."""
+        timer, self._tool_edge_timer = self._tool_edge_timer, None
+        if timer is not None:
+            timer.cancel()
+        detent, self._tool_edge_detent = self._tool_edge_detent, None
+        if detent is not None:
+            changed = self.transcript.set_tool_scroll_edge(detent.entry_id, None)
+            if changed and invalidate and self.app is not None:
+                self.app.invalidate()
+            return changed
+        return False
+
+    def _schedule_tool_edge_clear(self) -> None:
+        """Schedule automatic fade-out for an expanded tool's top/bottom boundary highlight."""
+        timer, self._tool_edge_timer = self._tool_edge_timer, None
+        if timer is not None:
+            timer.cancel()
+        if not self._presenting():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._tool_edge_timer = loop.call_later(TOOL_EDGE_HIGHLIGHT_SECONDS, self._on_tool_edge_timeout)
+
+    def _on_tool_edge_timeout(self) -> None:
+        """Fade the tool edge highlight once the reader stops bumping against the boundary."""
+        self._tool_edge_timer = None
+        if not self._mounted:
+            self._tool_edge_detent = None
+            return
+        self._clear_tool_edge(invalidate=True)
+
+    def _handle_tool_wheel(self, target: ToolEntry, action: MouseAction, host: Host) -> bool:
+        """Scroll an expanded tool viewport in place, with a brief boundary highlight and detent at top/bottom."""
+        presenter = self.transcript.presenters.for_entry(target)
+        total_fn = getattr(presenter, "expanded_body_total", None)
+        if not callable(total_fn):
+            return False
+        total_rows = int(total_fn(target, content_width(self.line_width), self.theme))
+        max_scroll = max(0, total_rows - TOOL_EXPANDED_VIEWPORT)
+        if max_scroll <= 0:
+            return False
+        direction: Literal["up", "down"] = "up" if action is MouseAction.SCROLL_UP else "down"
+        edge: Literal["top", "bottom"] = "top" if direction == "up" else "bottom"
+        step = -3 if direction == "up" else 3
+        now = self._clock()
+        current = max(0, min(max_scroll, target.scroll_offset))
+        next_offset = max(0, min(max_scroll, current + step))
+
+        if next_offset != current:
+            landed_edge: Literal["top", "bottom"] | None = (
+                edge
+                if (next_offset == 0 and direction == "up") or (next_offset == max_scroll and direction == "down")
+                else None
+            )
+            if self._tool_edge_detent is not None and self._tool_edge_detent.entry_id != target.id:
+                self._clear_tool_edge(invalidate=False)
+            self.transcript.scroll_tool(target.id, next_offset, edge=landed_edge)
+            if landed_edge is not None:
+                self._tool_edge_detent = _ToolEdgeDetent(target.id, landed_edge, armed_at=now, last_hit_at=now, hits=0)
+                self._schedule_tool_edge_clear()
+            else:
+                timer, self._tool_edge_timer = self._tool_edge_timer, None
+                if timer is not None:
+                    timer.cancel()
+                self._tool_edge_detent = None
+            self._last_outer_scroll = None
+            host.invalidate()
+            return True
+
+        detent = self._tool_edge_detent
+        active = (
+            detent is not None
+            and detent.entry_id == target.id
+            and detent.edge == edge
+            and (now - detent.last_hit_at) <= TOOL_EDGE_HIGHLIGHT_SECONDS
+        )
+        if not active:
+            if self._last_outer_scroll is not None:
+                last_at, last_dir = self._last_outer_scroll
+                if last_dir == direction and (now - last_at) <= TOOL_OUTER_SCROLL_GRACE:
+                    return False
+            self._clear_tool_edge(invalidate=False)
+            self._tool_edge_detent = _ToolEdgeDetent(target.id, edge, armed_at=now, last_hit_at=now, hits=1)
+            self.transcript.scroll_tool(target.id, current, edge=edge)
+            self._schedule_tool_edge_clear()
+            host.invalidate()
+            return True
+
+        assert detent is not None
+        if detent.hits == 0:
+            detent.hits = 1
+            detent.last_hit_at = now
+            self.transcript.set_tool_scroll_edge(target.id, edge)
+            self._schedule_tool_edge_clear()
+            host.invalidate()
+            return True
+
+        paused_then_scrolled = (now - detent.last_hit_at) >= TOOL_EDGE_GESTURE_GAP
+        pushed_past_detent = (
+            now - detent.armed_at
+        ) >= TOOL_EDGE_DETENT_SECONDS and detent.hits >= TOOL_EDGE_DETENT_TICKS
+        if paused_then_scrolled or pushed_past_detent:
+            self._clear_tool_edge(invalidate=False)
+            self._last_outer_scroll = (now, direction)
+            host.invalidate()
+            return False
+
+        detent.hits += 1
+        detent.last_hit_at = now
+        self.transcript.set_tool_scroll_edge(target.id, edge)
+        self._schedule_tool_edge_clear()
+        host.invalidate()
+        return True
+
     def _on_reflow_slice(self) -> None:
         """Resolve a bounded slice of offscreen entries and keep the scrolled anchor steady."""
         self._reflow_timer = None
@@ -1024,6 +1169,7 @@ class TranscriptView(ScrollView):
     def on_unmount(self) -> None:
         """Drop any pending background reflow so a closed view cannot wake the event loop."""
         self._cancel_reflow()
+        self._clear_tool_edge(invalidate=False)
         self._pending_anchor = None
         if self._pointer_cursor_active:
             self._pointer_cursor_active = False
@@ -1035,6 +1181,8 @@ class TranscriptView(ScrollView):
         """Bind this view to another ``Transcript`` model, reusing its cached source if present."""
         self._fold_press = None
         self._cancel_reflow()
+        self._clear_tool_edge(invalidate=False)
+        self._last_outer_scroll = None
         self._pending_anchor = None
         self.transcript = transcript
         cached = transcript._view_sources.get(self)
@@ -1331,6 +1479,15 @@ class TranscriptView(ScrollView):
                 self._pointer_cursor_active = want_pointer
                 host.set_pointer_shape("pointer" if want_pointer else None)
             return super().handle(event, host)
+        if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN) and self.rect.contains(event.x, event.y):
+            index = self.top + event.y - self.rect.y
+            target = self.transcript_source.target_at(index, self.line_width)
+            if isinstance(target, ToolEntry) and target.expanded and not target.running:
+                if self._handle_tool_wheel(target, event.action, host):
+                    return True
+            if self._clear_tool_edge(invalidate=False):
+                host.invalidate()
+            self._last_outer_scroll = (self._clock(), "up" if event.action is MouseAction.SCROLL_UP else "down")
         if (
             event.action is MouseAction.SCROLL_UP
             and self.top == 0

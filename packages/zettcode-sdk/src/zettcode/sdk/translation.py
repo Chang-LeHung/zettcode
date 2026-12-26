@@ -22,6 +22,7 @@ from zett_agent.messages import TextContent
 
 from zettcode.engine.dialogue.ask import question_from
 from zettcode.engine.extensions.context import ContextReport as EngineContextReport
+from zettcode.engine.extensions.files import MAX_TOOL_PROGRESS, TOOL_PROGRESS
 from zettcode.engine.extensions.mcp_notice import notice_from, notice_level_from
 from zettcode.engine.extensions.relay import MAX_ACTIVITY, SUBAGENT_ACTIVITY
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageSnapshot
@@ -49,6 +50,7 @@ from .events import (
     SubagentActivity,
     TextDelta,
     ToolFinished,
+    ToolProgress,
     ToolStarted,
     UsageUpdated,
     _Reply,
@@ -75,6 +77,7 @@ __all__ = [
     "checks_from",
     "context_report_from",
     "ledger_from",
+    "session_usage_for",
     "stats_from",
     "translate",
     "usage_from",
@@ -435,6 +438,66 @@ def workspace_usage_for(usage: GlobalUsage, workspace: str) -> WorkspaceUsage | 
     )
 
 
+def session_usage_for(
+    usage: WorkspaceUsage,
+    session_id: str | None,
+    *,
+    fallback_usage: Usage | None = None,
+    model_name: str = "",
+    title: str = "",
+    today: date | None = None,
+) -> WorkspaceUsage:
+    """Build a single-session :class:`WorkspaceUsage` for ``session_id`` from a workspace ledger.
+
+    When the active session has not persisted any replies yet but ``fallback_usage`` carries live
+    in-memory counters, synthesizes a single-session view so ``/usage session`` stays responsive.
+    """
+    if session_id:
+        row = next((item for item in usage.sessions if item.id == session_id), None)
+        if row is not None:
+            models = _models_from_days(row.days)
+            if not models and row.models:
+                models = (ModelTotals(row.models[0], row.tokens),)
+            return WorkspaceUsage(
+                sessions=(row,),
+                models=models,
+                days=row.days,
+                total=row.tokens,
+            )
+    if fallback_usage is not None and fallback_usage.requests > 0:
+        from datetime import datetime, timezone
+
+        now_dt = datetime.now(timezone.utc)
+        day = today or date.today()
+        duration_ns = round(max(0.0, fallback_usage.seconds) * 1_000_000_000)
+        totals = Totals(
+            input_tokens=fallback_usage.input_tokens,
+            output_tokens=fallback_usage.output_tokens,
+            cache_read_tokens=fallback_usage.cache_read_tokens,
+            cache_write_tokens=fallback_usage.cache_write_tokens,
+            reasoning_tokens=fallback_usage.reasoning_tokens,
+            requests=fallback_usage.requests,
+            duration_ns=duration_ns,
+            timed_output_tokens=fallback_usage.output_tokens if duration_ns > 0 else 0,
+            timed_duration_ns=duration_ns,
+        )
+        name = model_name or "current"
+        model_totals = (ModelTotals(name, totals),)
+        day_totals = (DayTotals(day=day, tokens=totals, models=model_totals),)
+        session_row = SessionTotals(
+            id=session_id or "current",
+            title=title or None,
+            started=now_dt,
+            updated=now_dt,
+            tokens=totals,
+            models=(name,),
+            entries=fallback_usage.requests,
+            days=day_totals,
+        )
+        return WorkspaceUsage(sessions=(session_row,), models=model_totals, days=day_totals, total=totals)
+    return WorkspaceUsage(sessions=(), models=(), days=(), total=Totals())
+
+
 def _session_day_totals(usage: SessionUsage) -> tuple[DayTotals, ...]:
     """Return one session's per-day spend, with its per-day model breakdown when known."""
     return tuple(
@@ -478,6 +541,8 @@ def stats_from(stats: SessionStats) -> SessionStatsInfo:
         cache_read_tokens=stats.cache_read_tokens,
         reasoning_tokens=stats.reasoning_tokens,
         cache_reported=stats.cache_reported,
+        timed_output_tokens=stats.timed_output_tokens,
+        timed_duration_ns=stats.timed_duration_ns,
     )
 
 
@@ -628,6 +693,12 @@ def _custom(event: AgentEvent, session: str, bridge: Bridge) -> list[AnyEvent]:
         if isinstance(call_id, str) and call_id and isinstance(activity, str) and 0 < len(activity) <= MAX_ACTIVITY:
             if activity.isprintable():
                 return [SubagentActivity(session, call_id, activity)]
+        return []
+    if name == TOOL_PROGRESS:
+        payload = _payload(event)
+        call_id, output = payload.get("call_id"), payload.get("output")
+        if isinstance(call_id, str) and call_id and isinstance(output, str) and 0 < len(output) <= MAX_TOOL_PROGRESS:
+            return [ToolProgress(session, call_id, output)]
         return []
     if name == SHELL_APPROVAL_EVENT_NAME:
         payload = _payload(event)

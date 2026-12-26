@@ -19,7 +19,7 @@ from zettcode.app.agent.conversation.rendering import (
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.app.ui.widgets import TranscriptSource
 from zettcode.plugin_api.entries import EditEntry, EntryStatus, ToolEntry, WriteEntry
-from zettcode.presenters.text import TOOL_EXPANDED_ROWS, TOOL_PREVIEW_ROWS
+from zettcode.presenters.text import TOOL_PREVIEW_ROWS
 from zettcode.tui import DARK, LIGHT, TextLine, Theme
 from zettcode.tui.render import contrast
 
@@ -383,16 +383,26 @@ def test_a_long_diff_shows_a_preview_and_counts_the_rest():
 
 
 def test_clicking_a_long_diff_open_shows_a_screenful_and_it_can_be_closed_again():
+    from zettcode.presenters.text import TOOL_EXPANDED_VIEWPORT
+
     old = "\n".join(f"old {i}" for i in range(50))
     new = "\n".join(f"new {i}" for i in range(50))
     transcript = _edit_transcript([_edit(old, new)])
     tool = next(entry for entry in transcript.entries if isinstance(entry, ToolEntry))
 
     assert transcript.toggle(tool.id) is True
-    opened = [row for row in _screen(transcript) if row.lstrip(" \u2502\u2514").startswith(("- ", "+ "))]
-    assert len(opened) == TOOL_EXPANDED_ROWS
+    opened_screen = _screen(transcript)
+    opened = [row for row in opened_screen if row.lstrip(" \u2502\u2514").startswith(("- ", "+ "))]
+    assert len(opened) == TOOL_EXPANDED_VIEWPORT
+    assert any("rows 1–24 / 100" in row for row in opened_screen)
+
+    # Scrolling reaches the very last modified line (full diff up to cap is accessible).
+    assert transcript.scroll_tool(tool.id, 100) is True
+    tail_screen = _screen(transcript)
+    assert any("+ new 49" in row for row in tail_screen)
 
     assert transcript.toggle(tool.id) is True
+    assert tool.scroll_offset == 0
     closed = [row for row in _screen(transcript) if row.lstrip(" \u2502\u2514").startswith(("- ", "+ "))]
     assert len(closed) == TOOL_PREVIEW_ROWS
 
@@ -599,6 +609,8 @@ def test_while_the_write_runs_the_content_is_not_shown_yet():
 
 
 def test_a_long_written_file_shows_a_preview_and_opens_to_a_screenful():
+    from zettcode.presenters.text import TOOL_EXPANDED_VIEWPORT
+
     content = "\n".join(f"row {i}" for i in range(60))
     transcript = _write_transcript(content)
     tool = next(entry for entry in transcript.entries if isinstance(entry, ToolEntry))
@@ -609,7 +621,9 @@ def test_a_long_written_file_shows_a_preview_and_opens_to_a_screenful():
     )
     assert transcript.toggle(tool.id) is True
     opened = [r for r in _screen(transcript) if r.lstrip(" \u2502\u2514").startswith("+ ")]
-    assert len(opened) == TOOL_EXPANDED_ROWS
+    assert len(opened) == TOOL_EXPANDED_VIEWPORT
+    assert transcript.scroll_tool(tool.id, 40) is True
+    assert any("+ row 59" in r for r in _screen(transcript))
 
 
 def test_an_empty_file_that_was_written_has_nothing_to_unfold_beyond_the_answer():

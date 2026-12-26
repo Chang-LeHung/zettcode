@@ -177,6 +177,10 @@ class Peer:
     context_window: int | None = None
     branch_cache: BranchCache | None = None
     session_cache: SessionCache | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    output_rate: float | None = None
+    requests: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2209,13 +2213,18 @@ class HubPage(ListPage):
         self._repaint()
         return True
 
-    def apply_history_cache(self, history: Mapping[str, BranchCache]) -> None:
-        """Put the selected-branch counters read after the History tab was first shown on its rows."""
+    def apply_history_cache(
+        self, history: Mapping[str, BranchCache], *, stats: Mapping[str, Any] | None = None
+    ) -> None:
+        """Put the selected-branch counters and ledger stats read for the History tab on its rows."""
         if self.closed:
             return
+        updated_rows = _history_cache_rows(self.data.stored, history)
+        if stats:
+            updated_rows = _history_stats_rows(updated_rows, stats)
         self.data = dataclasses.replace(
             self.data,
-            stored=_history_cache_rows(self.data.stored, history),
+            stored=updated_rows,
             history_cached=True,
         )
         if self.tab == HISTORY:
@@ -2479,7 +2488,15 @@ class HubPage(ListPage):
             CTX=_unpad_context(_context_parts(_unmarked(fields["CTX"]))[0]),
             CACHE_COVERAGE=_row_cache_coverage(row),
         )
-        if self.tab in DAEMON_TABS and daemon is not None:
+        if self.tab == SESSIONS and isinstance(row, Peer):
+            fields["TOKENS"] = _tokens_text(row.input_tokens, row.output_tokens)
+            fields["SPEED"] = _speed_text(row.output_rate)
+            fields["REQUESTS"] = _requests_text(row.requests)
+        elif self.tab == HISTORY and daemon is not None:
+            fields["TOKENS"] = _tokens_text(daemon.input_tokens, daemon.output_tokens)
+            fields["SPEED"] = _speed_text(daemon.output_rate)
+            fields["REQUESTS"] = _requests_text(daemon.requests)
+        elif self.tab in DAEMON_TABS and daemon is not None:
             fields["CTX_SOURCE"] = daemon.context_source or (
                 "Daemon report" if daemon.context_tokens is not None else "Not reported by the daemon"
             )
@@ -2573,9 +2590,9 @@ class HubPage(ListPage):
                     pending = _pending_change(record)
                     if pending:
                         fields["PENDING"] = pending
-                    fields["TOKENS"] = _tokens_text(record.input_tokens, record.output_tokens)
-                    fields["SPEED"] = _speed_text(record.output_rate)
-                    fields["REQUESTS"] = _requests_text(record.requests)
+                fields["TOKENS"] = _tokens_text(record.input_tokens, record.output_tokens)
+                fields["SPEED"] = _speed_text(record.output_rate)
+                fields["REQUESTS"] = _requests_text(record.requests)
             else:
                 state = hub_graph.state_of(record.status, record.kind)
                 fields = {
@@ -2594,6 +2611,9 @@ class HubPage(ListPage):
                     "CTX": context_size(record.context_tokens, record.context_window) or NEVER,
                     "CACHE": _cache_cell(_row_cache(record)),
                     "CACHE_COVERAGE": _row_cache_coverage(record),
+                    "TOKENS": _tokens_text(record.input_tokens, record.output_tokens),
+                    "SPEED": _speed_text(record.output_rate),
+                    "REQUESTS": _requests_text(record.requests),
                 }
             self.app.push_screen(Screen(_row_details_page("Graph", fields), name=PAGE_SCREEN, modal=True))
             return
@@ -2780,7 +2800,7 @@ class HubCommand(TuiPlugin):
             return
         ctx.tui.register_command(
             "hub",
-            "who is here, the daemons and who talked to whom",
+            "sessions, daemons and message graph: /hub opens a panel",
             self.hub,
             when_busy="now",
         )
@@ -2814,27 +2834,43 @@ class HubCommand(TuiPlugin):
         return CommandResult(widget=page)
 
     async def _reading(self, page: HubPage, client: object) -> HubData:
-        """Read the page again; History's branch counters are read only while its tab is in front."""
+        """Read the page again; History's branch counters and ledger stats are read while its tab is in front."""
         data = await self._read(client)
         if page.tab == HISTORY and page.history_requested:
+            # Read branch caches before ledger stats sequentially: `_history_stats` may write
+            # `sessions.json` inside the workspace store folder, which changes `folder.lstat()`
+            # mtime and would invalidate a concurrent `BranchCacheReader` folder-stamp check.
             history = await _history_caches(client, data.stored)
+            stats = await _history_stats(client, data.stored)
+            stored = data.stored
             if history is not None:
-                data = dataclasses.replace(data, stored=_history_cache_rows(data.stored, history), history_cached=True)
+                stored = _history_cache_rows(stored, history)
+            if stats:
+                stored = _history_stats_rows(stored, stats)
+            if history is not None or stats:
+                data = dataclasses.replace(
+                    data,
+                    stored=stored,
+                    history_cached=bool(history is not None or data.history_cached),
+                )
         return data
 
     async def _history(self, page: HubPage, client: object) -> None:
-        """Read the History tab's selected-branch counters the first time its tab is shown."""
+        """Read the History tab's selected-branch counters and ledger stats the first time its tab is shown."""
         if page.closed:
             return
         version = page._reading_version
         ids = {row.session_id for row in page.data.stored}
+        # Sequential order avoids racing `sessions.json` writes in `_history_stats` against
+        # `BranchCacheReader`'s workspace folder mtime verification in `_history_caches`.
         history = await _history_caches(client, page.data.stored)
+        stats = await _history_stats(client, page.data.stored)
         if page.closed:
             return
         if page._reading_version == version or (
             not page.data.history_cached and {row.session_id for row in page.data.stored} == ids
         ):
-            page.apply_history_cache(history or {})
+            page.apply_history_cache(history or {}, stats=stats)
 
     async def _follow(self, page: HubPage, client: object) -> None:
         """Refresh live state while open; do not clear a pending forced-stop warning."""
@@ -3185,6 +3221,10 @@ class HubCommand(TuiPlugin):
                 context_window=getattr(peer, "context_window", None),
                 branch_cache=getattr(peer, "branch_cache", None),
                 session_cache=getattr(peer, "session_cache", None),
+                input_tokens=getattr(peer, "input_tokens", None),
+                output_tokens=getattr(peer, "output_tokens", None),
+                output_rate=getattr(peer, "output_rate", None),
+                requests=getattr(peer, "requests", None),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
         )
@@ -3322,6 +3362,10 @@ class HubCommand(TuiPlugin):
                     context_window=entry.get("context_window"),
                     branch_cache=BranchCache.from_wire(entry.get("branch_cache")),
                     session_cache=SessionCache.from_wire(entry.get("session_cache")),
+                    input_tokens=entry.get("input_tokens"),
+                    output_tokens=entry.get("output_tokens"),
+                    output_rate=entry.get("output_rate"),
+                    requests=entry.get("requests"),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me
@@ -3348,6 +3392,16 @@ class HubCommand(TuiPlugin):
             if peer.harness == HARNESS_ZETTCODE and (not peer.workspace or _is_in(peer.workspace, here))
         }
         accounted = {me, *roster, *(row.session_id for row in ours if row.harness == HARNESS_ZETTCODE)}
+        offline_ids = [info.id for info in listed if info.id not in accounted]
+        offline_stats: dict[str, Any] = {}
+        if offline_ids:
+            if history:
+                offline_stats = await _fetch_session_stats(client, offline_ids)
+            else:
+                graph_ids = {node.key for node in nodes}
+                graph_offline_ids = [sid for sid in offline_ids if sid in graph_ids]
+                if graph_offline_ids:
+                    offline_stats = await _fetch_session_stats(client, graph_offline_ids)
         offline = tuple(
             Daemon(
                 session_id=info.id,
@@ -3359,6 +3413,10 @@ class HubCommand(TuiPlugin):
                 workspace=str(here),
                 title=info.title or "",
                 activity=moments.get(info.id, 0.0),
+                input_tokens=stat.input_tokens if (stat := offline_stats.get(info.id)) is not None else None,
+                output_tokens=stat.output_tokens if stat is not None else None,
+                output_rate=getattr(stat, "tokens_per_second", None) if stat is not None else None,
+                requests=stat.requests if stat is not None else None,
             )
             for info in listed
             if info.id not in accounted
@@ -3455,6 +3513,41 @@ async def _with_saved_usage(client: object, daemons: tuple[Daemon, ...]) -> tupl
     return tuple(rows)
 
 
+async def _fetch_session_stats(client: object, session_ids: Sequence[str]) -> dict[str, Any]:
+    """Fetch capped ledger stats keyed by session id, tolerating absent or failing clients."""
+    stats_fn = getattr(client, "session_stats", None)
+    if not session_ids or not callable(stats_fn):
+        return {}
+    try:
+        fetched = await stats_fn(list(session_ids)[:SAVED_USAGE_LIMIT])
+    except Exception:  # noqa: BLE001 - optional ledger stats must not block Hub loading
+        return {}
+    return {row.id: row for row in fetched if getattr(row, "id", None)}
+
+
+async def _history_stats(client: object, rows: Sequence[Daemon]) -> dict[str, Any]:
+    """Read capped ledger stats for offline History rows."""
+    return await _fetch_session_stats(client, [row.session_id for row in rows])
+
+
+def _history_stats_rows(rows: tuple[Daemon, ...], stats: Mapping[str, Any]) -> tuple[Daemon, ...]:
+    """Attach ledger totals and decode speed onto offline History rows."""
+    if not stats:
+        return rows
+    return tuple(
+        dataclasses.replace(
+            row,
+            input_tokens=stat.input_tokens,
+            output_tokens=stat.output_tokens,
+            output_rate=getattr(stat, "tokens_per_second", None),
+            requests=stat.requests,
+        )
+        if (stat := stats.get(row.session_id)) is not None
+        else row
+        for row in rows
+    )
+
+
 async def _history_caches(client: object, rows: Sequence[Daemon]) -> dict[str, BranchCache] | None:
     """Return the stored rows' selected-branch counters, or ``None`` when the optional reading fails."""
     ids = tuple(row.session_id for row in rows)
@@ -3484,10 +3577,18 @@ def _history_cache_rows(rows: tuple[Daemon, ...], history: Mapping[str, BranchCa
 
 
 def _kept_history_cache(rows: tuple[Daemon, ...], previous: tuple[Daemon, ...]) -> tuple[Daemon, ...]:
-    """Keep the stored rows' branch counters when a reading did not ask History for them again."""
+    """Keep the stored rows' branch counters and ledger stats when a reading did not ask History for them again."""
     cached = {row.session_id: row for row in previous}
     return tuple(
-        dataclasses.replace(row, branch_cache=old.branch_cache, cache_note=old.cache_note)
+        dataclasses.replace(
+            row,
+            branch_cache=old.branch_cache,
+            cache_note=old.cache_note,
+            input_tokens=row.input_tokens if row.input_tokens is not None else old.input_tokens,
+            output_tokens=row.output_tokens if row.output_tokens is not None else old.output_tokens,
+            output_rate=row.output_rate if row.output_rate is not None else old.output_rate,
+            requests=row.requests if row.requests is not None else old.requests,
+        )
         if (old := cached.get(row.session_id)) is not None
         else row
         for row in rows

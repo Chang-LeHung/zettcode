@@ -127,7 +127,9 @@ class SessionSink(ABC):
         """Notify that the active turn settled."""
 
     @abstractmethod
-    def on_commands(self, harness_id: str, commands: tuple[HarnessCommand, ...]) -> None:
+    def on_commands(
+        self, harness_id: str, commands: tuple[HarnessCommand, ...], *, workspace: Path | None = None
+    ) -> None:
         """Report dynamic slash commands announced by an external harness."""
 
     def on_tasks(self, session_key: str, tasks: tuple[tuple[str, str], ...]) -> None:
@@ -312,6 +314,8 @@ def project_server_event(
         transcript.start_tool(call_id, name, dict(args) if isinstance(args, dict) else {})
     elif kind == "subagent_activity":
         transcript.update_task_activity(str(payload.get("call_id", "")), str(payload.get("activity", "")))
+    elif kind == "tool_progress":
+        transcript.update_tool_progress(str(payload.get("call_id", "")), str(payload.get("output", "")))
     elif kind == "tool_finished":
         call_id = str(payload.get("call_id", ""))
         name = str(payload.get("name", ""))
@@ -557,7 +561,8 @@ class NativeServerDriver(SessionDriver):
         cache: str | None = None,
     ) -> None:
         self._cancelled = False
-        self.transcript.begin_turn(shown or text)
+        attached_images = tuple(part for part in parts if isinstance(part, tuple))[:4]
+        self.transcript.begin_turn(shown or text, images=attached_images)
         await self._execute_stream(
             lambda worker, sid: worker.run_prompt(
                 sid,
@@ -972,7 +977,7 @@ class ExternalSessionDriver(SessionDriver):
                 Prompt(text),
                 on_event=on_event,
                 on_preview=on_preview,
-                on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds),
+                on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds, workspace=self.workspace),
                 on_approval=on_approval,
                 on_question=on_question,
                 approval_timeout=None,

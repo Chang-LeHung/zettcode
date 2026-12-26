@@ -9,17 +9,39 @@ from typing import cast
 from zettcode.presenters.usage_charts import compact
 from zettcode.sdk.client import Client
 from zettcode.sdk.types import ModelInfo
-from zettcode.tui import SEPARATOR, Canvas, ListItem, ListPage, Rect, Span, Style, Theme
+from zettcode.tui import (
+    SEPARATOR,
+    AnyEvent,
+    Canvas,
+    Host,
+    KeyEvent,
+    ListItem,
+    ListPage,
+    PasteEvent,
+    Rect,
+    Span,
+    Style,
+    TextEvent,
+    Theme,
+)
 from zettcode.tui.render import display_width, truncate, wrap_words
-from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule, tail_text
 from zettcode.tui.widgets.list import Part
 
 from ..foreground import ForegroundChoice
+from .search_field import CARET
 
 _FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+    (("\u2191 \u2193", "move"), ("Type", "search"), ("Enter", "select"), ("Esc", "back")),
     (("\u2191 \u2193", "move"), ("Enter", "select"), ("Esc", "back")),
     (("Enter", "select"), ("Esc", "back")),
     (("Esc", "back"),),
+)
+
+_FILTERED_FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+    (("\u2191 \u2193", "move"), ("Enter", "select"), ("Backspace", "edit"), ("Esc", "clear")),
+    (("Enter", "select"), ("Esc", "clear")),
+    (("Esc", "clear"),),
 )
 
 
@@ -52,6 +74,8 @@ class ModelPage(ListPage):
         """
 
         def select(item: ListItem) -> None:
+            if item.disabled:
+                return
             if isinstance(item.value, ForegroundChoice):
                 if on_external is not None:
                     on_external(item.value)
@@ -63,6 +87,10 @@ class ModelPage(ListPage):
         self._subtitle_note = ""
         self._count = 0
         self._bound = bound
+        self._query = ""
+        self._all_items: tuple[ListItem, ...] = ()
+        self._search_keys: tuple[str, ...] = ()
+        self._default_selected = 0
         self.update_choices(client, external, current=current, bound=bound)
 
     def update_choices(
@@ -83,6 +111,7 @@ class ModelPage(ListPage):
         self._count = total
         digits = len(str(max(1, total)))
         rows: list[ListItem] = []
+        keys: list[str] = []
 
         for index, entry in enumerate(models, start=1):
             is_current = entry.active and current is None
@@ -98,6 +127,10 @@ class ModelPage(ListPage):
                     label_parts=_row_parts_builder(prefix, entry.name, active=is_current),
                     current=is_current,
                 )
+            )
+            keys.append(
+                f"{entry.name} {entry.model} {entry.provider or 'file'} {entry.api} "
+                f"{'multimodal' if entry.multimodal else 'text'} {sub}".casefold()
             )
         for index, choice in enumerate(external, start=len(models) + 1):
             is_current = choice == current
@@ -116,6 +149,7 @@ class ModelPage(ListPage):
                     current=is_current,
                 )
             )
+            keys.append(f"{choice.label} {choice.title} {choice.harness} {choice.argument} {sub}".casefold())
 
         if external:
             if bound:
@@ -137,7 +171,7 @@ class ModelPage(ListPage):
             else next((i for i, entry in enumerate(models) if entry.active), 0)
         )
 
-        if previous is not None:
+        if previous is not None and not previous.disabled:
             value = previous.value
             if isinstance(value, ForegroundChoice):
                 selected = next(
@@ -146,16 +180,115 @@ class ModelPage(ListPage):
                 )
             else:
                 selected = next((i for i, entry in enumerate(models) if entry == value), selected)
-        self.list.set_items(rows)
-        self.list.select(selected, notify=False)
+        self._all_items = tuple(rows)
+        self._search_keys = tuple(keys)
+        self._default_selected = selected
+        self._apply_filter(preferred_value=rows[selected].value if rows else None)
+
+    @property
+    def query(self) -> str:
+        """Return the current live search filter text."""
+        return self._query
+
+    def _matches(self, haystack: str, tokens: tuple[str, ...]) -> bool:
+        return all(token in haystack for token in tokens)
+
+    def _apply_filter(self, *, preferred_value: object = None) -> None:
+        """Filter ``_all_items`` by ``_query`` while keeping the highlighted choice when it still matches."""
+        tokens = tuple(part for part in self._query.casefold().split() if part)
+        if not tokens:
+            filtered = list(self._all_items)
+        else:
+            filtered = [
+                item for item, key in zip(self._all_items, self._search_keys, strict=True) if self._matches(key, tokens)
+            ]
+        if not filtered:
+            self.list.set_items(
+                [ListItem(None, f'No models matching "{self._query}"', "press Esc to clear search", disabled=True)]
+            )
+            return
+        target = 0
+        if preferred_value is not None:
+            for idx, item in enumerate(filtered):
+                if item.value == preferred_value:
+                    target = idx
+                    break
+        elif not tokens:
+            target = min(self._default_selected, len(filtered) - 1)
+        self.list.set_items(filtered)
+        self.list.select(target, notify=False)
+
+    def capture_event(self, event: AnyEvent, host: Host) -> bool:
+        """Type directly to filter models; Esc clears an active query before closing the picker."""
+        search_enabled = self._has_search_bar(self.rect) if not self.rect.empty else not self._bound
+        if not search_enabled:
+            if self._query:
+                self._query = ""
+                self._apply_filter()
+                host.invalidate()
+            return super().capture_event(event, host)
+        if isinstance(event, KeyEvent):
+            if event.key == "escape" and self._query:
+                current = self.list.current
+                self._query = ""
+                self._apply_filter(
+                    preferred_value=current.value if (current is not None and not current.disabled) else None
+                )
+                host.invalidate()
+                return True
+            if event.key == "backspace" and not (event.alt or event.meta):
+                if self._query:
+                    current = self.list.current
+                    self._query = self._query[:-1]
+                    self._apply_filter(
+                        preferred_value=current.value if (current is not None and not current.disabled) else None
+                    )
+                    host.invalidate()
+                return True
+            if event.key == "ctrl_u" or (event.control and event.key == "u"):
+                if self._query:
+                    current = self.list.current
+                    self._query = ""
+                    self._apply_filter(
+                        preferred_value=current.value if (current is not None and not current.disabled) else None
+                    )
+                    host.invalidate()
+                return True
+        if isinstance(event, PasteEvent) and not (event.alt or event.control or event.meta):
+            pasted = " ".join(event.text.splitlines()).strip()
+            if pasted:
+                current = self.list.current
+                self._query += pasted
+                self._apply_filter(
+                    preferred_value=current.value if (current is not None and not current.disabled) else None
+                )
+                host.invalidate()
+            return True
+        if isinstance(event, TextEvent) and not (event.alt or event.control or event.meta):
+            if event.text and event.text.isprintable():
+                current = self.list.current
+                self._query += event.text
+                self._apply_filter(
+                    preferred_value=current.value if (current is not None and not current.disabled) else None
+                )
+                host.invalidate()
+            return True
+        return super().capture_event(event, host)
+
+    def _has_search_bar(self, rect: Rect) -> bool:
+        return rect.height >= 7 and not self._bound
+
+    def _list_top(self, rect: Rect) -> int:
+        return rect.y + (4 if self._has_search_bar(rect) else 3)
 
     def _detail_lines(self, room: int) -> list[str]:
         """Return wrapped detail lines for the highlighted model when truncated or when spare rows sit below the list."""
         item = self.list.current
-        if item is None or room < 16 or self.rect.height < 9:
+        if item is None or item.disabled or room < 16 or self.rect.height < 9:
             return []
         has_bottom_rule = self.rect.height >= 6
-        list_space = max(0, self.rect.height - 3 - (2 if has_bottom_rule else 1))
+        top_offset = 4 if self._has_search_bar(self.rect) else 3
+        list_space = max(0, self.rect.height - top_offset - (2 if has_bottom_rule else 1))
         col = self._balanced_column(room)
         label_w = self._rendered_label_width(item)
         desc_room = max(0, room - (2 + col + 2))
@@ -197,9 +330,10 @@ class ModelPage(ListPage):
         """Return ``(list_rows, detail_lines, has_bottom_rule)`` consistently for both layout and render."""
         room = max(0, rect.width - 4)
         footer_y = rect.bottom - 1
-        has_bottom_rule = rect.height >= 6 and footer_y - 1 > rect.y + 2
+        list_top = self._list_top(rect)
+        has_bottom_rule = rect.height >= 6 and footer_y - 1 > list_top - 1
         detail_lines = self._detail_lines(room)
-        detail_space = (footer_y - (1 if has_bottom_rule else 0)) - (rect.y + 3)
+        detail_space = (footer_y - (1 if has_bottom_rule else 0)) - list_top
         if detail_lines and detail_space <= len(detail_lines):
             detail_lines = []
         list_rows = max(0, detail_space - len(detail_lines))
@@ -224,11 +358,68 @@ class ModelPage(ListPage):
         return min(natural_label, max(1, room - 8))
 
     def layout(self, rect: Rect) -> None:
-        """Reserve top title + rule and bottom detail + rule + key footer around the scrollable list."""
+        """Reserve top title + rule + search bar and bottom detail + rule + key footer around the scrollable list."""
         super(ListPage, self).layout(rect)
         room = max(0, rect.width - 4)
         list_rows, _, _ = self._list_geometry(rect)
-        self.list.layout(Rect(rect.x + 2, rect.y + 3, room, list_rows))
+        self.list.layout(Rect(rect.x + 2, self._list_top(rect), room, list_rows))
+
+    def _draw_search_bar(self, canvas: Canvas, theme: Theme, x: int, y: int, room: int, surface: str) -> None:
+        """Draw a compact single-row live filter bar above the model list."""
+        if room < 8:
+            return
+        bar_bg = theme.surface
+        canvas.fill(x, y, room, 1, Style(background=bar_bg))
+        matched = 0 if (len(self.list.items) == 1 and self.list.items[0].disabled) else len(self.list.items)
+        badge = f" {matched}/{self._count} " if self._query else ""
+        badge_w = display_width(badge)
+        prefix = " Search: "
+        prefix_w = display_width(prefix)
+        field_room = max(0, room - prefix_w - badge_w - 1)
+        canvas.draw_text(
+            x,
+            y,
+            prefix,
+            Style(
+                foreground=theme.accent_bright if self._query else theme.subtle,
+                background=bar_bg,
+                bold=bool(self._query),
+            ),
+            max_width=room,
+        )
+        if field_room > 0:
+            if self._query:
+                shown = tail_text(self._query, max(0, field_room - 1))
+                canvas.draw_text(
+                    x + prefix_w,
+                    y,
+                    shown,
+                    Style(foreground=theme.text, background=bar_bg),
+                    max_width=field_room,
+                )
+                canvas.draw_text(
+                    x + prefix_w + display_width(shown),
+                    y,
+                    CARET,
+                    Style(foreground=theme.accent_bright, background=bar_bg),
+                    max_width=1,
+                )
+            else:
+                canvas.draw_text(
+                    x + prefix_w,
+                    y,
+                    truncate("type to filter by name, id, or provider\u2026", field_room),
+                    Style(foreground=theme.muted, background=bar_bg),
+                    max_width=field_room,
+                )
+        if badge and badge_w < room:
+            canvas.draw_text(
+                x + room - badge_w,
+                y,
+                badge,
+                Style(foreground=theme.accent_bright if matched else theme.warning, background=bar_bg, bold=True),
+                max_width=badge_w,
+            )
 
     def render(self, canvas: Canvas) -> None:
         """Paint the unified panel chrome around the model list."""
@@ -240,7 +431,12 @@ class ModelPage(ListPage):
         x = self.rect.x + 2
         room = max(0, self.rect.width - 4)
 
-        count_label = f"{self._count} {'model' if self._count == 1 else 'models'}"
+        matched = 0 if (len(self.list.items) == 1 and self.list.items[0].disabled) else len(self.list.items)
+        count_label = (
+            f"{matched}/{self._count} models"
+            if self._query
+            else f"{self._count} {'model' if self._count == 1 else 'models'}"
+        )
         count_width = display_width(count_label)
         left_spans: list[Span] = [Span(self._heading, Style(foreground=theme.text, background=surface, bold=True))]
         if self._subtitle_note:
@@ -267,10 +463,15 @@ class ModelPage(ListPage):
 
         if self.rect.height >= 4:
             draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
+        if self._has_search_bar(self.rect):
+            self._draw_search_bar(canvas, theme, x, self.rect.y + 3, room, surface)
+        elif self._query:
+            self._query = ""
+            self._apply_filter()
 
         footer_y = self.rect.bottom - 1
         list_rows, detail_lines, has_bottom_rule = self._list_geometry(self.rect)
-        self.list.layout(Rect(x, self.rect.y + 3, room, list_rows))
+        self.list.layout(Rect(x, self._list_top(self.rect), room, list_rows))
         col = self._balanced_column(room)
         rows = self.list.items
         if room - (2 + col + 2) < 8:
@@ -297,7 +498,15 @@ class ModelPage(ListPage):
                         Style(foreground=theme.muted, background=surface),
                         max_width=tag_w,
                     )
-        draw_key_footer(canvas, theme, x, footer_y, room, _FOOTER_CANDIDATES, background=surface)
+        draw_key_footer(
+            canvas,
+            theme,
+            x,
+            footer_y,
+            room,
+            _FILTERED_FOOTER_CANDIDATES if self._query else _FOOTER_CANDIDATES,
+            background=surface,
+        )
 
 
 def _row_parts_builder(prefix: str, name: str, *, active: bool) -> Callable[[Theme], tuple[Part, ...]]:

@@ -57,13 +57,96 @@ _ULTRA_WORD = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
 _PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
 
 
+#: Width in cells of the inline status-bar context progress meter.
+_CTX_BAR_WIDTH = 10
+
+
+def _context_bar_spans(
+    text: str,
+    context: ShellContext,
+    theme: Theme,
+    *,
+    short_context: bool = False,
+) -> tuple[Span, ...]:
+    """Render the status-line context slot with a visual gauge, compaction marker, and numbers."""
+    muted = Style(foreground=theme.muted)
+    subtle = Style(foreground=theme.subtle)
+    match = _PERCENT.search(text)
+    if not match:
+        return (Span(text, muted),)
+    pct = max(0.0, min(100.0, float(match.group(1))))
+    model = context.model.config
+    ext_usage = context.activity.external_usage
+    is_external = ext_usage is not None
+    window = ext_usage[1] if ext_usage is not None else (model.context_window if model is not None else None)
+    compact_pct = None if is_external or model is None else float(model.compact_percent)
+    trigger_pct = compact_pct if compact_pct is not None and 0.0 < compact_pct <= 100.0 else 100.0
+    if pct >= trigger_pct:
+        fill_fg = theme.error
+        hot = True
+    elif pct >= trigger_pct * 0.75:
+        fill_fg = theme.warning
+        hot = False
+    else:
+        fill_fg = theme.accent if pct < 60.0 else context_colour(theme, pct)
+        hot = False
+
+    pct_label = match.group(0)
+    if short_context:
+        return (
+            Span("ctx ", muted),
+            Span(pct_label, Style(foreground=fill_fg, bold=hot)),
+        )
+
+    filled = 0 if pct <= 0.0 else max(1, min(_CTX_BAR_WIDTH, round(pct / 100.0 * _CTX_BAR_WIDTH)))
+    mark: int | None = None
+    if compact_pct is not None and 0.0 < compact_pct < 100.0:
+        mark = max(0, min(_CTX_BAR_WIDTH - 1, round(compact_pct / 100.0 * _CTX_BAR_WIDTH) - 1))
+
+    spans: list[Span] = [
+        Span("ctx ", muted),
+        Span(pct_label, Style(foreground=fill_fg, bold=hot)),
+        Span(" ", muted),
+    ]
+    fill_style = Style(foreground=fill_fg, bold=hot)
+    track_style = Style(foreground=theme.border)
+    for cell in range(_CTX_BAR_WIDTH):
+        if mark is not None and cell == mark:
+            passed = cell < filled
+            spans.append(
+                Span(
+                    "\u2503" if passed else "\u2502",
+                    Style(foreground=theme.error if passed else theme.warning, bold=passed),
+                )
+            )
+        elif cell < filled:
+            spans.append(Span("\u2588", fill_style))
+        else:
+            spans.append(Span("\u2591", track_style))
+
+    # Keep the numeric token count alongside the bar, showing ``used/window`` when the window is known.
+    count_start = text.find("(")
+    count_end = text.rfind(")")
+    if count_start != -1 and count_end > count_start:
+        used_str = text[count_start + 1 : count_end]
+        if window is not None and window > 0:
+            from zettcode.presenters.text import compact_tokens
+
+            spans.append(Span(f" {used_str}/{compact_tokens(window)}", subtle))
+        else:
+            spans.append(Span(f" ({used_str})", subtle))
+    return tuple(spans)
+
+
 def _style_shell_part(
     name: str,
     text: str,
     context: ShellContext,
     theme: Theme,
+    *,
+    short_context: bool = False,
 ) -> tuple[Span, ...]:
-    """Style one builtin ``ShellRows`` part with restrained semantic hierarchy."""
+    """Style one builtin ``ShellRows`` part with vivid, balanced semantic hierarchy."""
     muted = Style(foreground=theme.muted)
     subtle = Style(foreground=theme.subtle)
     if name == "app":
@@ -80,7 +163,7 @@ def _style_shell_part(
     if name == "workspace":
         return (Span(text, muted),)
     if name == "model":
-        return (Span(text, muted if text == labels.NO_MODEL else subtle),)
+        return (Span(text, muted if text == labels.NO_MODEL else Style(foreground=theme.tools.shell)),)
     if name == "effort":
         if text in ("high", "xhigh", "max", "ultra"):
             efforts = context.model.efforts
@@ -98,9 +181,25 @@ def _style_shell_part(
     if name in ("permission", "mode"):
         if text in ("full", "bypass"):
             return (Span(text, Style(foreground=theme.warning, bold=True)),)
+        if text == "safe":
+            return (Span(text, Style(foreground=theme.accent)),)
         return (Span(text, subtle),)
     if name == "tokens":
-        return (Span(text, subtle),)
+        parts: list[Span] = []
+        for idx, token in enumerate(text.split(" ")):
+            if idx:
+                parts.append(Span(" ", muted))
+            if token.startswith("\u2191"):
+                parts.append(Span("\u2191", Style(foreground=theme.tools.search)))
+                parts.append(Span(token[1:], subtle))
+            elif token.startswith("\u2193"):
+                parts.append(Span("\u2193", Style(foreground=theme.tools.subagent)))
+                parts.append(Span(token[1:], subtle))
+            else:
+                parts.append(Span(token, subtle))
+        return tuple(parts)
+    if name == "speed":
+        return (Span(text, Style(foreground=theme.accent_bright)),)
     if name == "cache":
         match = _PERCENT.search(text)
         if match:
@@ -108,12 +207,7 @@ def _style_shell_part(
             return (Span(text, Style(foreground=cache_colour(theme, rate))),)
         return (Span(text, muted),)
     if name == "ctx":
-        match = _PERCENT.search(text)
-        if match:
-            pct = float(match.group(1))
-            fg = context_colour(theme, pct)
-            return (Span(text, Style(foreground=fg, bold=pct >= 80.0)),)
-        return (Span(text, muted),)
+        return _context_bar_spans(text, context, theme, short_context=short_context)
     if name == "keys":
         return _style_keycap(text, theme)
     return (Span(text, muted),)
@@ -146,7 +240,7 @@ def _style_shell_row(
             part_text = shortcut
         elif short_context and part_name == "ctx" and isinstance(row, StatusRow):
             part_text = part_text.partition(" (")[0]
-        spans.extend(_style_shell_part(part_name, part_text, context, theme))
+        spans.extend(_style_shell_part(part_name, part_text, context, theme, short_context=short_context))
     if row.trail:
         spans.append(Span(row.trail, muted))
     return TextLine(tuple(spans))
@@ -924,7 +1018,7 @@ class BarsMixin(ShellState):
     ) -> TextLine:
         style = Style(foreground=self.app.theme.muted)
         hidden = (*self.agent.runtime.config.statusline_hidden, *spare)
-        spans: list[Span] = []
+        rendered: list[tuple[UiSegment, object, bool]] = []
         for segment in segments:
             if context is None:
                 context = self._shell_context()
@@ -935,39 +1029,76 @@ class BarsMixin(ShellState):
             overrides = False
             if isinstance(value, tuple):
                 value, overrides = value
-            if isinstance(value, Row):
-                is_builtin = type(getattr(segment.builder, "__self__", None)) is ShellRows
+            if overrides:
+                rendered.clear()
+            rendered.append((segment, value, overrides))
+
+        # When header-left has companion plugin segments (e.g. git-status), measure their width first so the
+        # builtin header-left row can still dynamically expand into (or shrink for) the remaining room.
+        sep_width = display_width(f" {SEPARATOR} ")
+        converted: list[TextLine | None] = [None] * len(rendered)
+        deferred_header_idx: int | None = None
+        for idx, (segment, seg_value, _overrides) in enumerate(rendered):
+            if isinstance(seg_value, Row):
+                owner = getattr(segment.builder, "__self__", None)
+                is_builtin = isinstance(owner, ShellRows)
+                is_exact_builtin = type(owner) is ShellRows
                 if (
                     header_room is not None
-                    and len(segments) == 1
-                    and is_builtin
+                    and is_exact_builtin
                     and getattr(segment.builder, "__name__", "") == "render_header_left"
+                    and deferred_header_idx is None
                 ):
-                    fitted_row, effective_hidden = _fit_header_left_row(context, value, hidden, header_room)
-                    value = _style_shell_row(fitted_row, effective_hidden, context, self.app.theme)
-                elif is_builtin:
-                    value = _style_shell_row(
-                        value,
+                    deferred_header_idx = idx
+                    continue
+                if is_builtin:
+                    assert context is not None
+                    seg_value = _style_shell_row(
+                        seg_value,
                         hidden,
                         context,
                         self.app.theme,
                         shortcut=shortcut,
                         short_context=short_context,
                     )
-                elif short_context and isinstance(value, StatusRow):
-                    value = value.text_without_context_count(hidden)
+                elif short_context and isinstance(seg_value, StatusRow):
+                    seg_value = seg_value.text_without_context_count(hidden)
                 elif shortcut is None:
-                    value = value.text(hidden)
+                    seg_value = seg_value.text(hidden)
                 else:
-                    pieces = value.shown(hidden if shortcut else (*hidden, "keys"))
+                    pieces = seg_value.shown(hidden if shortcut else (*hidden, "keys"))
                     words = (
                         piece.glue + (shortcut if piece.part.name == "keys" else piece.part.text) for piece in pieces
                     )
-                    value = "".join(words) + value.trail if pieces else ""
-            line = value if isinstance(value, TextLine) else TextLine((Span(str(value)),)) if value else None
-            if overrides:
-                spans.clear()
-            if line is None or not line.width:
+                    seg_value = "".join(words) + seg_value.trail if pieces else ""
+            line = (
+                seg_value
+                if isinstance(seg_value, TextLine)
+                else TextLine((Span(str(seg_value)),))
+                if seg_value
+                else None
+            )
+            if line is not None and line.width:
+                converted[idx] = line
+
+        if deferred_header_idx is not None:
+            assert context is not None and header_room is not None
+            _, raw_row, _ = rendered[deferred_header_idx]
+            assert isinstance(raw_row, Row)
+            other_lines = [
+                line for idx, line in enumerate(converted) if idx != deferred_header_idx and line is not None
+            ]
+            other_width = sum(line.width for line in other_lines) + len(other_lines) * sep_width
+            builtin_room = max(0, header_room - other_width)
+            if builtin_room > 0:
+                fitted_row, effective_hidden = _fit_header_left_row(context, raw_row, hidden, builtin_room)
+                line = _style_shell_row(fitted_row, effective_hidden, context, self.app.theme)
+                if line.width:
+                    converted[deferred_header_idx] = line
+
+        spans: list[Span] = []
+        for line in converted:
+            if line is None:
                 continue
             if spans:
                 spans.append(Span(f" {SEPARATOR} ", style))

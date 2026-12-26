@@ -7,7 +7,7 @@ in place and tells the log it did.
 
 from __future__ import annotations
 
-from typing import TypeGuard
+from typing import Literal, TypeGuard
 
 from zettcode.plugin_api.entries import Entry, ThinkingEntry, ToolEntry
 from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode
@@ -37,7 +37,50 @@ class FoldMixin(EntryLog):
         if not self.can_toggle(entry):
             return False
         entry.expanded = not entry.expanded
+        if isinstance(entry, ToolEntry) and not entry.expanded:
+            entry.scroll_offset = 0
+            entry.scroll_edge = None
         self._changed(entry)
+        return True
+
+    def scroll_tool(
+        self,
+        entry_id: int,
+        offset: int,
+        *,
+        edge: Literal["top", "bottom"] | None = None,
+    ) -> bool:
+        """Scroll an expanded tool block's in-place viewport to ``offset`` and update edge highlight."""
+        entry = self.entry(entry_id)
+        if not isinstance(entry, ToolEntry) or not entry.expanded or entry.running:
+            return False
+        clamped = max(0, offset)
+        if clamped == entry.scroll_offset and edge == entry.scroll_edge:
+            return False
+        entry.scroll_offset = clamped
+        entry.scroll_edge = edge
+        for index, candidate in enumerate(self.entries):
+            if candidate.id == entry_id:
+                self._touch(index, in_place=True)
+                break
+        self.version += 1
+        return True
+
+    def set_tool_scroll_edge(self, entry_id: int, edge: Literal["top", "bottom"] | None) -> bool:
+        """Set or clear the boundary highlight on a scrollable expanded tool entry."""
+        entry = self.entry(entry_id)
+        if not isinstance(entry, ToolEntry):
+            return False
+        if edge is not None and (not entry.expanded or entry.running):
+            return False
+        if entry.scroll_edge == edge:
+            return False
+        entry.scroll_edge = edge
+        for index, candidate in enumerate(self.entries):
+            if candidate.id == entry_id:
+                self._touch(index, in_place=True)
+                break
+        self.version += 1
         return True
 
     def toggle_latest_thinking(self) -> bool:
@@ -87,6 +130,8 @@ class FoldMixin(EntryLog):
             for entry in self.entries:
                 if isinstance(entry, ToolEntry) and entry.expanded:
                     entry.expanded = False
+                    entry.scroll_offset = 0
+                    entry.scroll_edge = None
         self.version += 1
         return True
 

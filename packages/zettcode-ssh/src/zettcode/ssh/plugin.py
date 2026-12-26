@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from zett_agent.agent import AgentRunContext
@@ -212,6 +213,27 @@ class SSHPlugin(Plugin[PluginContext]):
     def activate(self, ctx: PluginContext) -> None:
         # Host/path can be configured without connecting. Unknown keys are rejected rather than ignored.
         settings = ctx.settings.declare(host="", path="")
+        ctx.settings.describe(
+            "host",
+            label="SSH host",
+            hint="Remote OpenSSH host or user@host (must be paired with remote path).",
+        )
+        ctx.settings.describe(
+            "path",
+            label="Remote path",
+            hint="Absolute workspace path on the remote host (starts with /; paired with SSH host).",
+        )
+
+        def _validate_ssh(values: Mapping[str, object]) -> str | None:
+            raw_host = str(values.get("host", ""))
+            raw_path = str(values.get("path", ""))
+            if bool(raw_host) != bool(raw_path):
+                return "host and path must be supplied together"
+            if raw_host and raw_path:
+                Target(raw_host, raw_path)
+            return None
+
+        ctx.settings.validate(_validate_ssh)
         if set(ctx.config.plugin_settings.get(ctx.settings.plugin, {})) - set(settings):
             raise ValueError("[plugins.ssh] accepts only host and path")
         host, path = settings["host"], settings["path"]

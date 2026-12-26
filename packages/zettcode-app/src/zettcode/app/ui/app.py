@@ -92,6 +92,7 @@ from zettcode.sdk.events import (
 from zettcode.sdk.harnesses import external_backends, sanitize_commands
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
+from zettcode.session_mode import MODE_BOT
 from zettcode.wording import UNTITLED_SESSION
 
 if TYPE_CHECKING:
@@ -258,7 +259,7 @@ class ZettCodeApp(
     @property
     def commands(self) -> tuple[Command, ...]:
         """Return the slash commands available on the active input surface."""
-        if self._foreground_choice is not None:
+        if hasattr(self, "_native_surface"):
             return self._input_surface().help_commands()
         return self._commands
 
@@ -328,10 +329,14 @@ class ZettCodeApp(
             else (SessionMentions(self.messenger.peers), *agent.plugin_mentions)
         )
         self._workspace_mentions: dict[Path, MentionRegistry] = {}
+        from zettcode.tui.render import set_inline_images_enabled
+
+        set_inline_images_enabled(bool(getattr(agent.runtime.config, "inline_images", True)))
         tool_display = ToolDisplayMode(getattr(agent.runtime.config, "tool_display", ToolDisplayMode.DETAILED))
         self._transcript = Transcript(
             presenters=agent.presenters.with_tool_display(tool_display),
             max_entries=agent.runtime.config.transcript_max_entries,
+            workspace=self.client.workspace,
         )
         self._init_workbench()
         if agent.runtime.config.tips:
@@ -1593,17 +1598,57 @@ class ZettCodeApp(
             return self._mentions_for_workspace(active.workspace)
         return self.mentions
 
+    def _foreground_input_key(self, harness_id: str, workspace: Path | None = None) -> str:
+        """Return the cache key for an external harness's input catalog, scoped by workspace when secondary."""
+        if workspace is None:
+            return harness_id
+        try:
+            resolved = workspace.resolve()
+            primary = self.client.workspace.resolve()
+        except OSError:
+            resolved = workspace
+            primary = self.client.workspace
+        if resolved == primary:
+            return harness_id
+        return f"{harness_id}@{resolved}"
+
+    def _active_external_harness(self) -> tuple[str, Path] | None:
+        """Return ``(harness_id, workspace)`` when the currently visible session uses an external harness."""
+        active = self._workbench.active_session() if self._workbench is not None else None
+        if active is not None and not active.is_primary_local:
+            if active.runtime_kind == "external" and active.harness_id:
+                return (active.harness_id, active.workspace)
+            return None
+        if self._foreground_choice is not None:
+            return (self._foreground_choice.harness, self.client.workspace)
+        return None
+
     def _input_surface(self) -> InputSurface:
         """Return the slash-command and ``@``-mention surface for the active harness."""
         active = self._workbench.active_session() if self._workbench is not None else None
+        harness_id: str | None = None
+        harness_title = ""
+        workspace = self.client.workspace
+        session_mode = self._active_session_mode()
         if active is not None and not active.is_primary_local:
-            return self._native_surface
-        choice = self._foreground_choice
-        if choice is None:
-            return self._native_surface
-        catalog = self._foreground_inputs.get(choice.harness)
+            if active.runtime_kind == "external" and active.harness_id:
+                harness_id = active.harness_id
+                workspace = active.workspace
+                backend = external_backends().get(harness_id)
+                harness_title = backend.title if backend is not None else harness_id
+            else:
+                return self._native_surface
+        else:
+            choice = self._foreground_choice
+            if choice is None:
+                return self._native_surface
+            harness_id = choice.harness
+            harness_title = choice.title
+        assert harness_id is not None
+        cache_key = self._foreground_input_key(harness_id, workspace)
+        catalog = self._foreground_inputs.get(cache_key)
         if catalog is None:
-            backend = external_backends().get(choice.harness)
+            backend = external_backends().get(harness_id)
             catalog = (
                 HarnessInputCatalog(commands=backend.descriptor.commands)
                 if backend is not None
@@ -1617,21 +1662,28 @@ class ZettCodeApp(
             ),
             None,
         )
+
+        def _discover() -> None:
+            self._start_input_discovery(harness_id, workspace=workspace)
+
         return ExternalInputSurface(
-            choice.harness,
-            choice.title,
+            harness_id,
+            harness_title,
             self._commands,
             catalog,
             file_mentions=file_mentions,
             subcommand_items=self._subcommand_items,
-            on_discover=lambda: self._start_input_discovery(choice.harness),
+            on_discover=_discover,
+            session_mode=session_mode,
         )
 
-    def _start_input_discovery(self, harness_id: str) -> None:
+    def _start_input_discovery(self, harness_id: str, *, workspace: Path | None = None) -> None:
         """Probe an external harness's workspace commands and mentions in the background."""
-        if harness_id in self._foreground_input_discovered:
+        target_ws = workspace if workspace is not None else self.client.workspace
+        cache_key = self._foreground_input_key(harness_id, target_ws)
+        if cache_key in self._foreground_input_discovered:
             return
-        task = self._foreground_input_tasks.get(harness_id)
+        task = self._foreground_input_tasks.get(cache_key)
         if task is not None and not task.done():
             return
         backend = external_backends().get(harness_id)
@@ -1641,41 +1693,51 @@ class ZettCodeApp(
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._foreground_input_tasks[harness_id] = loop.create_task(self._discover_harness_input(harness_id))
+        self._foreground_input_tasks[cache_key] = loop.create_task(
+            self._discover_harness_input(harness_id, workspace=target_ws)
+        )
 
-    async def _discover_harness_input(self, harness_id: str) -> None:
+    async def _discover_harness_input(self, harness_id: str, *, workspace: Path | None = None) -> None:
+        target_ws = workspace if workspace is not None else self.client.workspace
+        cache_key = self._foreground_input_key(harness_id, target_ws)
         backend = external_backends().get(harness_id)
         discover = getattr(backend, "discover_input", None) if backend is not None else None
         if not callable(discover):
             return
-        discovered = await discover(self.client.workspace)
-        self._foreground_input_discovered.add(harness_id)
-        existing = self._foreground_inputs.get(harness_id)
+        discovered = await discover(target_ws)
+        self._foreground_input_discovered.add(cache_key)
+        existing = self._foreground_inputs.get(cache_key)
         if existing is not None:
             merged_commands = sanitize_commands((*discovered.commands, *existing.commands))
             merged_mentions = discovered.mentions or existing.mentions
             catalog = HarnessInputCatalog(commands=merged_commands, mentions=merged_mentions)
         else:
             catalog = discovered
-        self._foreground_inputs[harness_id] = catalog
-        if self._foreground_choice is not None and self._foreground_choice.harness == harness_id:
+        self._foreground_inputs[cache_key] = catalog
+        active_ext = self._active_external_harness()
+        if active_ext is not None and self._foreground_input_key(active_ext[0], active_ext[1]) == cache_key:
             self.composer._hits = None
             self._refresh_completions(keep_selection=True)
             self.app.invalidate()
 
-    def _update_foreground_commands(self, harness_id: str, commands: tuple[HarnessCommand, ...]) -> None:
+    def _update_foreground_commands(
+        self, harness_id: str, commands: tuple[HarnessCommand, ...], *, workspace: Path | None = None
+    ) -> None:
         """Merge commands announced by a live external conversation into its cached catalog."""
         if not commands:
             return
+        target_ws = workspace if workspace is not None else self.client.workspace
+        cache_key = self._foreground_input_key(harness_id, target_ws)
         backend = external_backends().get(harness_id)
         static = backend.descriptor.commands if backend is not None else ()
-        existing = self._foreground_inputs.get(harness_id)
+        existing = self._foreground_inputs.get(cache_key)
         merged = sanitize_commands((*static, *(existing.commands if existing is not None else ()), *commands))
         mentions = existing.mentions if existing is not None else ()
         if existing is not None and existing.commands == merged:
             return
-        self._foreground_inputs[harness_id] = HarnessInputCatalog(commands=merged, mentions=mentions)
-        if self._foreground_choice is not None and self._foreground_choice.harness == harness_id:
+        self._foreground_inputs[cache_key] = HarnessInputCatalog(commands=merged, mentions=mentions)
+        active_ext = self._active_external_harness()
+        if active_ext is not None and self._foreground_input_key(active_ext[0], active_ext[1]) == cache_key:
             self.composer._hits = None
             if self.completions.visible:
                 self._refresh_completions(keep_selection=True)
@@ -1922,16 +1984,25 @@ class ZettCodeApp(
             # half-installed package is not a thing to hand a prompt to.
             self.flash("updating ZettCode \u2014 this window takes no input until it is done", level="info")
             return False
-        # A visible secondary uses the native surface whatever the hidden primary is, so its draft is routed too.
+        # A visible secondary uses its own harness surface; allow unbound drafts to run `/harness <name>`.
         if (
             explicit_command is not False
             and value.startswith("/")
             and (self._foreground_choice is None or not self._visible_is_primary())
         ):
-            route = self._input_surface().route_submit(value)
-            if isinstance(route, BlockedCommandRoute):
-                self.flash(route.reason, level="error")
-                return False
+            active = self._workbench.active_session() if self._workbench is not None else None
+            first_word = value.strip().split(None, 1)[0].lower() if value.strip() else ""
+            is_draft_harness = (
+                first_word == "/harness"
+                and active is not None
+                and not active.is_primary_local
+                and active.session_id is None
+            )
+            if not is_draft_harness:
+                route = self._input_surface().route_submit(value)
+                if isinstance(route, BlockedCommandRoute):
+                    self.flash(route.reason, level="error")
+                    return False
         if (handled := self._workbench_submit(value, command=command)) is not None:
             return handled
         if command and not self._visible_is_primary():
@@ -2561,8 +2632,9 @@ class ZettCodeApp(
         if self._harness_draft:
             self._harness_draft = False
             self._refresh_completions()
+        attached_images = tuple(part for part in parts if isinstance(part, tuple))[:4]
         if relayed is None:
-            self.projector.begin_turn(prompt)
+            self.projector.begin_turn(prompt, images=attached_images)
         else:
             self.projector.begin_turn(prompt, relayed=relayed)
         # Before the request goes out: a plugin that waits for the reader to stop asking cancels that wait here.
@@ -2794,6 +2866,17 @@ class ZettCodeApp(
                     if name == "/effort" and self._foreground_choice is not None:
                         result = await self._harness_effort(argument)
                     else:
+                        if (
+                            name == "/new"
+                            and self.client.session.mode == MODE_BOT
+                            and self._foreground_choice is not None
+                            and not self._harness_draft
+                        ):
+                            self.flash(
+                                f"Cannot reset an external {self._foreground_choice.title} Bot session in place while keeping its session ID.",
+                                level="error",
+                            )
+                            return
                         result = await self._harness_model(argument) if name == "/model" else None
                         if result is None:
                             host: Any = _PrimaryTranscriptHost(self, target_transcript)
@@ -2803,7 +2886,12 @@ class ZettCodeApp(
                     result = await self._finish_command(result, transcript=target_transcript)
                     if name == "/clear" or self.client.session.id != previous_session:
                         await self._stop_primary_side_answer()
-                    if name == "/new" and self.client.session.id != previous_session:
+                    bot_context_reset = (
+                        name == "/new"
+                        and self.client.session.id == previous_session
+                        and self.client.session.mode == MODE_BOT
+                    )
+                    if name == "/new" and (self.client.session.id != previous_session or bot_context_reset):
                         self._reset_foreground_draft()
                         target_transcript.clear()
                         target_transcript.welcome(WELCOME)

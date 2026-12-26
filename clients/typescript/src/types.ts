@@ -418,6 +418,9 @@ export interface SessionStatsInfo {
   reasoning_tokens: number;
   total_tokens: number;
   cache_share: number | null;
+  timed_output_tokens?: number;
+  timed_duration_ns?: number;
+  tokens_per_second?: number | null;
 }
 
 /** Whether the model may compact this session itself, and the session's own choice. */
@@ -468,6 +471,7 @@ export type RunEvent =
   | { type: "reasoning_finished" }
   | { type: "tool_started"; call_id: string; name: string; arguments: Record<string, unknown> }
   | { type: "subagent_activity"; call_id: string; activity: string }
+  | { type: "tool_progress"; call_id: string; output: string }
   | { type: "tool_finished"; call_id: string; name: string; output: string; ok: boolean; skipped: boolean }
   | { type: "server_tool_started"; call_id: string; name: string; arguments: Record<string, unknown> }
   | {

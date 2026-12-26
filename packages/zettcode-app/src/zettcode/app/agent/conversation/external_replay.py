@@ -8,6 +8,7 @@ from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api.entries import Entry, EntryStatus, ThinkingEntry
 from zettcode.sdk.external_history import (
     ASSISTANT,
+    COMPACTION,
     LEGACY_TOOL,
     PLAN,
     REASONING,
@@ -116,6 +117,8 @@ def replay_external(
                     anchors[call] = transcript.entries[-1]
             pending.pop(call, None)
             transcript.complete_tool(call, output if isinstance(output, str) else "", status=status, wait=False)
+        elif event.kind == COMPACTION:
+            transcript.restore_compaction(str(data.get("text", "")))
         elif event.kind == LEGACY_TOOL:
             transcript.notice(f"{data.get('name')} (older record; no details)")
         elif event.kind == TURN_END:

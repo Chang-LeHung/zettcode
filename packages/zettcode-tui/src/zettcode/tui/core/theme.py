@@ -64,15 +64,15 @@ class ToolTheme:
     """
 
     read: str = "#f9e2af"
-    search: str = "#b4befe"
-    image: str = "#b4befe"
+    search: str = "#8aadf4"
+    image: str = "#f5bde6"
     write: str = "#ef9a62"
     delete: str = "#e67e80"
-    shell: str = "#b4befe"
-    plan: str = "#b4befe"
+    shell: str = "#7dc4e4"
+    plan: str = "#a6da95"
     subagent: str = "#94e2d5"
     message: str = "#cba6f7"
-    web_search: str = "#b4befe"
+    web_search: str = "#74c7ec"
     ask_user: str = "#b4befe"
 
 
@@ -216,16 +216,16 @@ LIGHT = Theme(
     selection="#cfe4d6",
     tools=ToolTheme(
         read="#7d5f10",
-        search="#5b3fa8",
-        image="#5b3fa8",
+        search="#3b5998",
+        image="#9b3b7a",
         write="#b85a14",
         delete="#b23b30",
-        shell="#5b3fa8",
-        plan="#5b3fa8",
+        shell="#1c6b8a",
+        plan="#2e7d32",
         subagent="#1e7f76",
         message="#8a4a9e",
-        web_search="#5b3fa8",
-        ask_user="#1e7f76",
+        web_search="#1976a2",
+        ask_user="#5b3fa8",
     ),
     code=CodeTheme(
         name="light",

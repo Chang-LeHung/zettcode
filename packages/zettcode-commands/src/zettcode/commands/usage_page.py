@@ -1274,6 +1274,8 @@ class UsagePage(Widget):
         *,
         workspace: str = "",
         workspace_path: str | None = None,
+        session_ledger: WorkspaceUsage | None = None,
+        session_label: str = "",
         global_ledger: GlobalUsage | None = None,
         load_global: Callable[[], Awaitable[GlobalUsage]] | None = None,
         scope: str = "workspace",
@@ -1303,11 +1305,19 @@ class UsagePage(Widget):
         self.ledger = ledger
         self.workspace = workspace
         self.workspace_path = workspace_path
+        self.session_ledger = session_ledger
+        self.session_label = session_label
+        self._has_session = session_ledger is not None
         self.global_ledger = global_ledger
         self._load_global = load_global
         self._has_global = global_ledger is not None or load_global is not None
         self._tabs = ALL_TABS if self._has_global else TABS
-        self.scope = "global" if scope == "global" and self._has_global else "workspace"
+        if scope == "global" and self._has_global:
+            self.scope = "global"
+        elif scope == "session" and self._has_session:
+            self.scope = "session"
+        else:
+            self.scope = "workspace"
         window_keys = [key for key, _ in TIME_WINDOWS]
         self.window_index = window_keys.index(window) if window in window_keys else 0
         self.sort_index = 0
@@ -1364,8 +1374,21 @@ class UsagePage(Widget):
         """Return the active sort key for ``Models`` and ``All Models`` tabs."""
         return charts.MODEL_SORTS[self.model_sort_index][0]
 
+    def _is_session_view(self) -> bool:
+        """Return whether the currently open tab is showing current-session data."""
+        if not self._has_session or self.inspected_workspace is not None:
+            return False
+        if self.tab_name in ("All Models", "Workspaces"):
+            return False
+        return self.scope == "session"
+
     def _effective_workspace_ledger(self) -> WorkspaceUsage:
-        base = self._inspected_ledger if self._inspected_ledger is not None else self.ledger
+        if self._inspected_ledger is not None:
+            base = self._inspected_ledger
+        elif self._is_session_view() and self.session_ledger is not None:
+            base = self.session_ledger
+        else:
+            base = self.ledger
         key = (id(base), self.window, self.today)
         if self._ws_slice_cache is not None and self._ws_slice_cache[0] == key:
             return self._ws_slice_cache[1]
@@ -1500,7 +1523,11 @@ class UsagePage(Widget):
             ws_title = charts.workspace_display_path(self.inspected_workspace)
             scope_tag: str | None = self._scope_badge("Inspect")
             scope_label = tail_text(ws_title, max(12, min(60, width // 2)))
-        elif self._has_global:
+        elif self._is_session_view():
+            sess_title = self.session_label or "Current session"
+            scope_tag = self._scope_badge("Session")
+            scope_label = tail_text(sess_title, max(12, min(60, width // 2)))
+        elif self._has_global or self._has_session:
             ws_title = self.workspace or "This workspace"
             scope_tag = self._scope_badge("Workspace")
             scope_label = tail_text(ws_title, max(12, min(60, width // 2)))
@@ -1605,8 +1632,10 @@ class UsagePage(Widget):
             self._exit_inspect()
         elif key == "enter" and self.tab_name == "Workspaces":
             self._enter_workspace()
-        elif key == "g" and self._has_global:
+        elif key == "g" and (self._has_global or self._has_session):
             self._toggle_scope()
+        elif key == "c" and self._has_session:
+            self._toggle_session_scope()
         elif key == "s" and self.tab_name == "Workspaces":
             self.sort_index = (self.sort_index + 1) % len(charts.WORKSPACE_SORTS)
             self.selected_workspace = 0
@@ -1767,29 +1796,58 @@ class UsagePage(Widget):
             self.selected_workspace = count - 1
         self._ensure_workspace_visible()
 
+    def _toggle_session_scope(self) -> None:
+        """Toggle directly into or out of current-session scope."""
+        if not self._has_session:
+            return
+        if self.inspected_workspace is not None:
+            self.inspected_workspace = None
+            self._inspected_ledger = None
+            self._ws_slice_cache = None
+        if self.tab_name in ("All Models", "Workspaces"):
+            self.scope = "session"
+            self._open(0)
+            return
+        self.scope = "workspace" if self.scope == "session" else "session"
+        self.offset = 0
+
     def _toggle_scope(self) -> None:
-        """Switch between current-workspace and all-workspaces views."""
-        if not self._has_global:
+        """Cycle between workspace, global, and current-session views."""
+        if not self._has_global and not self._has_session:
             return
         if self.inspected_workspace is not None:
             self._exit_inspect()
             return
         if self.tab_name == "Models":
-            self._open(self._tabs.index("All Models"))
-            return
+            if self.scope == "session":
+                self.scope = "workspace"
+                self.offset = 0
+                return
+            if self._has_global:
+                self._open(self._tabs.index("All Models"))
+                return
+            if self._has_session:
+                self.scope = "session"
+                self.offset = 0
+                return
         if self.tab_name in ("All Models", "Workspaces"):
             if self._load_error is not None and self.global_ledger is None:
                 self._load_error = None
                 self._ensure_global_loaded()
                 return
-            self.scope = "workspace"
+            self.scope = "session" if self._has_session else "workspace"
             self._open(0)
             return
         if self.scope == "global" and self._load_error is not None and self.global_ledger is None:
             self._load_error = None
             self._ensure_global_loaded()
             return
-        self.scope = "global" if self.scope == "workspace" else "workspace"
+        if self.scope == "workspace":
+            self.scope = "global" if self._has_global else "session"
+        elif self.scope == "global":
+            self.scope = "session" if self._has_session else "workspace"
+        else:
+            self.scope = "workspace"
         self.offset = 0
         if self._needs_global():
             self._ensure_global_loaded()
@@ -2109,7 +2167,7 @@ class UsagePage(Widget):
         if limit <= 0:
             return ()
         win_suffix = f" \u00b7 {self.window_label}" if self.window != "all" else ""
-        if self._has_global:
+        if self._has_global or self._has_session:
             if self.inspected_workspace is not None:
                 tail = f"{win_suffix} \u00b7 esc"
                 fixed = display_width("Inspect ") + display_width(tail)
@@ -2121,6 +2179,19 @@ class UsagePage(Widget):
                 return (
                     Span("Inspect ", Style(foreground=theme.warning, background=surface, bold=True)),
                     Span(ws_label, Style(foreground=theme.text, background=surface)),
+                    Span(tail, Style(foreground=theme.muted, background=surface)),
+                )
+            if self._is_session_view():
+                tail = f"{win_suffix} \u00b7 g"
+                fixed = display_width("Session ") + display_width(tail)
+                max_label = max(8, min(72, room // 2) - 10)
+                label_room = min(max_label, limit - fixed)
+                if label_room < 6:
+                    return ()
+                sess_label = tail_text(self.session_label or "current", label_room)
+                return (
+                    Span("Session ", Style(foreground=theme.accent, background=surface, bold=True)),
+                    Span(sess_label, Style(foreground=theme.text, background=surface)),
                     Span(tail, Style(foreground=theme.muted, background=surface)),
                 )
             if self._is_global_view():
@@ -2162,16 +2233,15 @@ class UsagePage(Widget):
         tab_key = f"Tab / 1-{len(self._tabs)}"
         esc_label = "workspaces" if self.inspected_workspace is not None else "back"
         window_hint: KeyHint = ("t", f"range:{self.window_label}")
-        scope_hint: tuple[KeyHint, ...] = (
-            (
-                (
-                    "g",
-                    "workspaces" if self.inspected_workspace else ("workspace" if self._is_global_view() else "global"),
-                ),
-            )
-            if self._has_global
-            else ()
-        )
+        if self.inspected_workspace:
+            next_scope_label = "workspaces"
+        elif self._is_session_view():
+            next_scope_label = "workspace"
+        elif self._is_global_view():
+            next_scope_label = "session" if self._has_session else "workspace"
+        else:
+            next_scope_label = "global" if self._has_global else "session"
+        scope_hint: tuple[KeyHint, ...] = (("g", next_scope_label),) if (self._has_global or self._has_session) else ()
         scroll_hint: tuple[KeyHint, ...] = (("\u2191\u2193", "scroll"),) if scrollable else ()
         esc_only: tuple[KeyHint, ...] = (("Esc", esc_label),)
         if self.tab_name == "Workspaces":

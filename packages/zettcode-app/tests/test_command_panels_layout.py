@@ -612,3 +612,76 @@ def test_update_page_shows_the_full_command_at_40_columns_and_shipped_height() -
     assert "Upgrade now: uv tool upgrade zettcode --index-url https://pypi.org/simple" in joined
     for line in snap.text.splitlines():
         assert display_width(line.rstrip()) <= 40
+
+
+def test_model_page_live_search_filters_selects_and_clears_on_escape() -> None:
+    models = (
+        ModelInfo(
+            name="claude-sonnet-4",
+            model="claude-sonnet-4-20250514",
+            api="anthropic",
+            provider="anthropic",
+            token_env=None,
+            multimodal=True,
+            active=True,
+            context_window=200_000,
+            efforts=("off", "medium", "high"),
+        ),
+        ModelInfo(
+            name="deepseek-v4.1-flash",
+            model="deepseek-chat",
+            api="openai-chat",
+            provider="deepseek",
+            token_env=None,
+            multimodal=False,
+            active=False,
+            context_window=128_000,
+            efforts=("off", "high", "ultra"),
+        ),
+        ModelInfo(
+            name="gpt-5-codex",
+            model="gpt-5-codex",
+            api="openai-responses",
+            provider="openai",
+            token_env=None,
+            multimodal=True,
+            active=False,
+            context_window=400_000,
+            efforts=("off", "high"),
+        ),
+    )
+    chosen: list[ModelInfo] = []
+    cancelled: list[bool] = []
+    page = ModelPage(
+        SimpleNamespace(models=models),  # type: ignore[arg-type]
+        on_select=chosen.append,
+        on_cancel=lambda: cancelled.append(True),
+    )
+    harness = Harness(page, width=80, height=14, theme=DARK)
+    initial = harness.render().text
+    assert "Search:" in initial and "3 models" in initial
+
+    for ch in "deep":
+        harness.app.dispatch(TextEvent(text=ch))
+    filtered = harness.render().text
+    assert page.query == "deep"
+    assert "deepseek-v4.1-flash" in filtered
+    assert "claude-sonnet-4" not in filtered
+    assert "1/3 models" in filtered
+
+    # First Esc clears the query rather than dismissing the model picker.
+    harness.app.dispatch(KeyEvent(key="escape"))
+    assert page.query == ""
+    assert cancelled == []
+    assert "claude-sonnet-4" in harness.render().text
+
+    # Re-filter and press Enter to pick the matching model.
+    for ch in "codex":
+        harness.app.dispatch(TextEvent(text=ch))
+    harness.app.dispatch(KeyEvent(key="enter"))
+    assert [m.name for m in chosen] == ["gpt-5-codex"]
+
+    # Esc on empty query closes the picker.
+    harness.app.dispatch(KeyEvent(key="escape"))
+    harness.app.dispatch(KeyEvent(key="escape"))
+    assert cancelled == [True]

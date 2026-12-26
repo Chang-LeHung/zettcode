@@ -86,9 +86,9 @@ ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 #: kept for context, ``("@", label)`` the break between one edit and the next.
 DiffRow = tuple[str, str]
 
-#: Rows kept of one edit call's diff. The arguments are what the model sent and can be a whole file; the
-#: row shows a handful and expands to a screenful, so what is stored only has to be more than that.
-MAX_DIFF_ROWS = 400
+#: Rows kept of one edit call's diff. Generous enough to inspect full edits inside the scrollable
+#: expanded tool viewport while still capping huge generated files.
+MAX_DIFF_ROWS = 2000
 
 #: Unchanged lines kept on each side of a change, so an edit reads in place without repeating the file.
 DIFF_CONTEXT = 1
@@ -463,6 +463,7 @@ class ReadTool(ToolHandler):
             title=row.title,
             language=row.language,
             picture=is_picture_path(path),
+            path=path,
             started_at=started_at,
         )
 

@@ -14,6 +14,7 @@ so has a status, a start, and a duration.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from zettcode._compat import StrEnum
 from zettcode.tui import LineSource, Markdown
@@ -146,6 +147,8 @@ class TextEntry(Entry):
     level: NoticeLevel = NoticeLevel.INFO
     #: Side question: an answer that never joined the conversation.
     side: bool = False
+    #: Attached images ``(raw_bytes, media_type)`` displayed inline below a user message.
+    images: tuple[tuple[bytes, str], ...] = ()
 
     def validate(self) -> None:
         """Keep the kind to the plain-text ones, and the level to a known one."""
@@ -233,6 +236,10 @@ class ToolEntry(TimedEntry):
     title: str
     text: str = ""
     expanded: bool = False
+    #: Vertical row offset inside an expanded tool's scrollable viewport (reset on collapse).
+    scroll_offset: int = 0
+    #: Boundary highlight shown when scrolling hits the top or bottom of the viewport.
+    scroll_edge: Literal["top", "bottom"] | None = None
     #: Bounded raw arguments for an external call; ``None`` for a native call.
     external_arguments: str | None = None
     #: The native presentation family an external call can reuse, if any. ``tool`` stays the actual name.
@@ -275,6 +282,8 @@ class ReadEntry(ToolEntry):
     language: str | None = None
     lines: int | None = None
     picture: bool = False
+    #: Resolved or relative path read by the tool, used to render inline terminal image previews.
+    path: str = ""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -345,6 +354,13 @@ class ShellEntry(ToolEntry):
     command: str = ""
     description: str = ""
     work_dir: str = ""
+    #: Bounded live stdout/stderr tail streamed while the command is running; cleared on finish.
+    live_output: str = ""
+
+    def finish(self, status: EntryStatus, now: float) -> None:
+        """Clear transient live tail once the final captured output arrives."""
+        self.live_output = ""
+        ToolEntry.finish(self, status, now)
 
     @property
     def foldable(self) -> bool:

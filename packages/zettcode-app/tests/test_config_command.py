@@ -2033,3 +2033,327 @@ async def test_an_export_without_a_model_says_the_page_has_none(shell, tmp_path)
     assert "none configured" in page, "the sidebar says there is no model"
     assert "no model" in page, "and so does the page's tag"
     assert fx.errors() == []
+
+
+# -- tabbed /config settings (Display, Agent, Features) -----------------------------------------------
+
+
+async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
+    """Display tab edits inline_images, max_entries, scroll_speed, and icons live and persists to config.toml."""
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.tui.render import inline_images_enabled, set_inline_images_enabled
+
+    fx = shell()
+    try:
+        await fx.command("/config")
+        tabs = fx.page(ConfigTabsPage)
+        assert tabs is not None and tabs.active_key == "models"
+
+        # All 5 tabs remain visible and clickable across narrow widths (36..100 cols) without hint crowding.
+        from zettcode.tui import Canvas, Rect
+
+        for width in (36, 48, 50, 52, 60, 67, 72, 78, 100):
+            tabs.layout(Rect(0, 0, width, 20))
+            probe = Canvas(width, 20)
+            tabs.render(probe)
+            assert len(tabs._tab_hits) == 5, f"width={width} hid a tab"
+        fx.app.app.layout()
+
+        # Tab cycles cleanly through ALL 5 tabs and Shift+Tab cycles back.
+        fx.harness.press("tab")
+        assert tabs.active_key == "display"
+        fx.harness.press("tab")
+        assert tabs.active_key == "agent"
+        fx.harness.press("tab")
+        assert tabs.active_key == "features"
+        fx.harness.press("tab")
+        assert tabs.active_key == "plugins"
+        fx.harness.press("tab")
+        assert tabs.active_key == "models"
+        fx.harness.press("backtab")
+        assert tabs.active_key == "plugins"
+        fx.harness.press("tab")
+        fx.harness.press("tab")
+        assert tabs.active_key == "display"
+        assert fx.panel is not None
+
+        # Toggle inline_images off (default is on -> Left flips it to off).
+        fx.go("inline_images")
+        fx.harness.press("left")
+        # Set Max entries to 256 and Scroll speed to 3.
+        fx.edit("transcript_max_entries", "256")
+        fx.edit("mouse_scroll_speed", "3")
+        fx.pick("icons", "unicode")
+        fx.act("save")
+
+        assert fx.errors() == []
+        parsed = tomllib.loads(fx.text)
+        assert parsed["ui"]["inline_images"] is False
+        assert parsed["ui"]["icons"] == "unicode"
+        assert parsed["transcript"]["max_entries"] == 256
+        assert parsed["transcript"]["mouse_scroll_speed"] == 3.0
+        # Applied immediately to running app & image runtime flag.
+        assert inline_images_enabled() is False
+        assert fx.app.transcript.max_entries == 256
+        assert fx.app.view.wheel_speed == 3.0
+        assert fx.app.agent.runtime.config.inline_images is False
+        assert fx.app.app.refreshed is True
+    finally:
+        set_inline_images_enabled(True)
+
+
+async def test_config_panel_display_syncs_inactive_workbench_secondary_transcripts(shell):
+    """Saving Display settings also updates & invalidates inactive secondary workbench transcripts."""
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.plugin_api.presenters import ToolDisplayMode
+    from zettcode.tui.render import set_inline_images_enabled
+
+    fx = shell()
+    secondary_transcript = Transcript(presenters=fx.app.agent.presenters, max_entries=1024)
+    initial_version = secondary_transcript.version
+    if fx.app._workbench is None:
+        fx.app._workbench = WorkbenchState(fx.app.client.workspace)
+    fx.app._workbench.add_session(
+        TuiSessionState(
+            key="secondary-1",
+            workspace=fx.app.client.workspace,
+            session_id="secondary-1",
+            title="Secondary",
+            transcript=secondary_transcript,
+        )
+    )
+    try:
+        await fx.command("/config")
+        tabs = fx.page(ConfigTabsPage)
+        assert tabs is not None
+        fx.harness.press("tab")
+        assert tabs.active_key == "display"
+        fx.go("inline_images")
+        fx.harness.press("left")
+        fx.pick("tool_display", "compact")
+        fx.edit("transcript_max_entries", "128")
+        fx.act("save")
+
+        assert fx.errors() == []
+        assert secondary_transcript.max_entries == 128
+        assert secondary_transcript.presenters.tool_display is ToolDisplayMode.COMPACT
+        assert secondary_transcript.version > initial_version
+    finally:
+        set_inline_images_enabled(True)
+
+
+async def test_config_panel_display_rejects_invalid_numeric_bounds(shell):
+    """Out-of-range max_entries stays on the Display tab with a clear inline refusal."""
+    from zettcode.app.ui.widgets import ConfigTabsPage
+
+    fx = shell()
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.press("tab")
+    assert tabs.active_key == "display"
+
+    fx.edit("transcript_max_entries", "0")
+    fx.act("save")
+    assert fx.page(ConfigTabsPage) is not None
+    assert "at least 1" in (fx.panel.refusal or "")
+    assert "max_entries" not in tomllib.loads(fx.text).get("transcript", {})
+
+
+async def test_config_panel_agent_and_features_tabs_persist_to_toml(shell):
+    """Agent and Features tabs write subagent_max_iterations, jit, and skills_scope atomically."""
+    from zettcode.app.ui.widgets import ConfigTabsPage
+
+    fx = shell()
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+
+    # Switch to Agent tab via digit key 3 (not inside a text field on Models tab).
+    fx.harness.write("3")
+    assert tabs.active_key == "agent"
+    fx.edit("subagent_max_iterations", "200")
+    fx.go("shell_network")
+    fx.harness.press("right")
+    fx.act("save")
+
+    parsed = tomllib.loads(fx.text)
+    assert parsed["harness"]["subagent_max_iterations"] == 200
+    assert parsed["shell"]["network"] is True
+
+    # Reopen /config and switch to Features tab via digit key 4.
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.write("4")
+    assert tabs.active_key == "features"
+    fx.pick("skills_scope", "global")
+    fx.go("update_enabled")
+    fx.harness.press("left")
+    fx.act("save")
+
+    parsed = tomllib.loads(fx.text)
+    assert parsed["skills"]["scope"] == "global"
+    assert parsed["update"]["enabled"] is False
+    # Existing tables like [skills] enabled = false remain untouched.
+    assert parsed["skills"]["enabled"] is False
+
+
+async def test_config_panel_plugins_tab_discovers_validates_persists_and_applies_live(shell, monkeypatch):
+    """Tab 5 (Plugins) discovers any plugin calling ctx.settings.declare(), saves [plugins.<name>], and runs live hooks."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    fx = shell()
+    live_updates: list[dict[str, object]] = []
+
+    # Plugin 1: rich metadata + choices + bounds + cross-field validation + live on_change hook.
+    rich = PluginSettings("demo-rich", {"retries": 3, "token": "keep-secret"})
+    rich.declare(enabled=True, retries=3, mode="fast", ratio=1.5, token="")
+    rich.describe("retries", label="Retries", minimum=1, maximum=10, hint="Retry attempts.")
+    rich.describe("mode", label="Mode", choices=("fast", "safe"))
+    rich.describe("ratio", label="Ratio", minimum=0, exclusive_minimum=True)
+    rich.describe("token", label="API token", secret=True)
+    rich.validate(
+        lambda vals: "safe mode needs retries >= 2" if vals["mode"] == "safe" and int(vals["retries"]) < 2 else None
+    )
+    rich.on_change(lambda vals: live_updates.append(dict(vals)) or True)
+
+    # Plugin 2: plain third-party plugin calling ONLY ctx.settings.declare() with zero describe() metadata.
+    plain = PluginSettings("third-party")
+    plain.declare(endpoint="https://api.example", active=False, timeout=30)
+
+    bundle = dataclass_replace(
+        fx.app.agent.runtime.plugins,
+        plugin_settings={"demo-rich": rich, "third-party": plain},
+    )
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+
+    # Switch to Tab 5 (Plugins) via digit key `5`.
+    fx.harness.write("5")
+    assert tabs.active_key == "plugins"
+    screen = fx.screen()
+    assert "demo-rich" in screen and "third-party" in screen
+    assert "keep-secret" not in screen, "secret plugin settings must be masked in the list preview"
+
+    # Enter on demo-rich opens its dynamically generated settings page; Esc returns to Plugins tab.
+    fx.choose("demo-rich")
+    assert fx.panel is not None and "Plugin: demo-rich" in fx.screen()
+    fx.harness.press("escape")
+    tabs_back = fx.page(ConfigTabsPage)
+    assert tabs_back is not None and tabs_back.active_key == "plugins"
+
+    # Re-open demo-rich, verify bounds & cross-field validation block bad saves inline.
+    fx.choose("demo-rich")
+    fx.edit("retries", "0")
+    fx.act("save")
+    assert "at least 1" in (fx.panel.refusal or "")
+
+    fx.edit("retries", "1")
+    fx.pick("mode", "safe")
+    fx.act("save")
+    assert "safe mode needs retries >= 2" in (fx.panel.refusal or "")
+
+    # Now enter valid values (leaving secret token empty keeps the existing secret untouched).
+    fx.go("enabled")
+    fx.harness.press("left")  # False
+    fx.edit("retries", "5")
+    fx.edit("ratio", "2.25")
+    fx.act("save")
+
+    assert fx.errors() == []
+    parsed = tomllib.loads(fx.text)
+    assert parsed["plugins"]["demo-rich"] == {
+        "enabled": False,
+        "retries": 5,
+        "mode": "safe",
+        "ratio": 2.25,
+    }
+    assert live_updates[-1] == {
+        "enabled": False,
+        "retries": 5,
+        "mode": "safe",
+        "ratio": 2.25,
+        "token": "keep-secret",
+    }
+    assert fx.app.agent.runtime.config.plugin_settings["demo-rich"]["retries"] == 5
+
+    # Now configure the zero-boilerplate third-party plugin as well.
+    await fx.command("/config")
+    fx.harness.write("5")
+    fx.choose("third-party")
+    fx.edit("endpoint", "https://custom.local")
+    fx.go("active")
+    fx.harness.press("right")  # True
+    fx.edit("timeout", "45")
+    fx.act("save")
+
+    assert fx.errors() == []
+    parsed2 = tomllib.loads(fx.text)
+    assert parsed2["plugins"]["third-party"] == {
+        "endpoint": "https://custom.local",
+        "active": True,
+        "timeout": 45,
+    }
+    # Sibling [plugins.demo-rich] stays completely intact.
+    assert parsed2["plugins"]["demo-rich"]["retries"] == 5
+
+
+async def test_config_panel_plugins_tab_empty_state_when_no_plugin_declares_settings(shell, monkeypatch):
+    """When no loaded plugin calls ctx.settings.declare(), Tab 5 shows a helpful disabled placeholder row."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.app.ui.widgets import ConfigTabsPage
+
+    fx = shell()
+    bundle = dataclass_replace(fx.app.agent.runtime.plugins, plugin_settings={})
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.write("5")
+    assert tabs.active_key == "plugins"
+    assert "No loaded plugins declare settings" in fx.screen()
+
+
+async def test_config_panel_plugins_tab_preserves_aliases_masks_secret_defaults_and_quotes_names(shell, monkeypatch):
+    """Verify choice aliases (e.g. statusline -> status) are not clobbered, secret defaults never leak, and dotted names quote."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    fx = shell(BASE + '\n[plugins."my.plugin"]\nposition = "statusline"\nicon = "old"\n')
+    schema = PluginSettings("my.plugin", {"position": "statusline", "icon": "old"})
+    schema.declare(position="header", icon="x", secret_key="top-secret-default")
+    schema.describe("position", choices=("header", "status"), aliases={"statusline": "status"})
+    schema.describe("secret_key", secret=True)
+
+    bundle = dataclass_replace(fx.app.agent.runtime.plugins, plugin_settings={"my.plugin": schema})
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    fx.harness.write("5")
+    fx.choose("my.plugin")
+    # Secret default must NEVER appear in the explanation hint, and dotted name must be TOML-quoted.
+    fx.go("secret_key")
+    screen = fx.screen()
+    assert "top-secret-default" not in screen
+    assert '[plugins."my.plugin"]' in screen
+
+    # Editing only `icon` must NOT overwrite `position = "statusline"` with `"header"`.
+    fx.edit("icon", "new")
+    fx.act("save")
+
+    assert fx.errors() == []
+    parsed = tomllib.loads(fx.text)
+    assert parsed["plugins"]["my.plugin"]["icon"] == "new"
+    assert parsed["plugins"]["my.plugin"]["position"] == "statusline"

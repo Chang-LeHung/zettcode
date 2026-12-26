@@ -313,6 +313,20 @@ def _build_parser(
         "-n", "--lines", type=_positive, default=200, metavar="N", help="how many last lines (default 200)"
     )
 
+    history = commands.add_parser(
+        "history",
+        help="show a daemon's conversation history (including compaction summaries for native sessions)",
+        description=(
+            "Print the stored conversation history of a daemon (native or external), including "
+            "compaction summaries for native sessions and tool calls."
+        ),
+    )
+    history.add_argument("session", metavar="SESSION", help="the session id `daemon list` shows")
+    history.add_argument(
+        "-n", "--limit", type=_positive, default=50, metavar="N", help="maximum items to print (default 50)"
+    )
+    history.add_argument("--json", action="store_true", help="print the history items as JSON")
+
     # Started by `spawn`, never by hand: it is the process a reader's shell would otherwise own.
     run = commands.add_parser(
         "run",
@@ -382,6 +396,8 @@ def daemon_program(argv: Sequence[str] | None = None) -> int:
         return _prompt(args)
     if args.command == "log":
         return _log(args.session, args.lines)
+    if args.command == "history":
+        return _history(args.session, args.limit, args.json)
     if args.command == "kill":
         return _kill(args.session, args.json, force=args.force, keep=False)
     if args.command == "stop":
@@ -912,6 +928,143 @@ def _log(session: str, lines: int) -> int:
         sys.stderr.write(f"no daemon with that session: {session}\n")
         return EXIT_FAILED
     print(text or "(nothing logged)")
+    return EXIT_OK
+
+
+def _history(session: str, limit: int, as_json: bool) -> int:
+    """Print a daemon's stored conversation history, including native compaction checkpoints."""
+    import asyncio
+
+    from zettcode.config import load_config
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+    from zettcode.sdk.daemons import daemon_history_page
+    from zettcode.sdk.errors import SessionNotFoundError
+    from zettcode.sdk.session import messages_of
+    from zettcode.wire import HARNESS_ZETTCODE
+
+    from .state import Registry
+
+    record = Registry().find(session)
+    if record is None or record.state is None:
+        sys.stderr.write(f"no daemon with that session: {session}\n")
+        return EXIT_FAILED
+    state = record.state
+    effective_limit = max(1, limit)
+    if state.harness == HARNESS_ZETTCODE:
+        store_root = None
+        try:
+            store_root = load_config(state.workspace, require_models=False).store
+        except Exception:  # noqa: BLE001 - fall back to default store root when config is unreadable
+            store_root = None
+        store = SessionPersistenceMixin(workspace=state.workspace, root=store_root, move=False)
+        try:
+            stored = store.read(record.session_id)
+        except (OSError, ValueError) as error:
+            sys.stderr.write(f"zettcode daemon: cannot read history: {error}\n")
+            return EXIT_FAILED
+        if stored.header is None:
+            print("(no history)")
+            return EXIT_OK
+        messages = messages_of(stored, full=True)[-effective_limit:]
+        if as_json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            "role": "compaction" if msg.role == "summary" else msg.role,
+                            "text": msg.text,
+                            "tool_calls": [call.name for call in msg.tool_calls],
+                        }
+                        for msg in messages
+                    ],
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return EXIT_OK
+        for msg in messages:
+            if msg.role == "summary":
+                print(f"[compaction]\n{msg.text}\n")
+            elif msg.role == "user":
+                print(f"[user] {msg.text}")
+            elif msg.role == "assistant":
+                if msg.text:
+                    print(f"[assistant] {msg.text}")
+                for call in msg.tool_calls:
+                    print(f"[tool_call] {call.name}")
+            elif msg.role == "tool":
+                status = "ok" if msg.ok else "error"
+                preview = msg.text.splitlines()[0] if msg.text else ""
+                print(f"[tool:{status}] {preview}")
+        return EXIT_OK
+
+    from zettcode.sdk.external_history import HistoryEvent
+
+    async def _collect_external() -> tuple[list[HistoryEvent], bool]:
+        max_cap = min(effective_limit, 1000)
+        collected: list[HistoryEvent] = []
+        cursor: int | None = None
+        has_more = False
+        while len(collected) < max_cap:
+            batch = min(200, max_cap - len(collected))
+            page = await daemon_history_page(
+                state.workspace, record.session_id, state.harness, before=cursor, limit=batch
+            )
+            if not page.events:
+                break
+            collected = [*page.events, *collected]
+            cursor = page.older
+            has_more = cursor is not None
+            if cursor is None:
+                break
+        return collected[-max_cap:], has_more
+
+    try:
+        events, truncated = asyncio.run(_collect_external())
+    except SessionNotFoundError as error:
+        sys.stderr.write(f"zettcode daemon: {error}\n")
+        return EXIT_FAILED
+    if as_json:
+        print(
+            json.dumps(
+                [{"turn": ev.turn, "kind": ev.kind, "payload": ev.payload} for ev in events],
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return EXIT_OK
+    if truncated:
+        print(f"(showing newest {len(events)} external journal events; older events exist)")
+    for ev in events:
+        if ev.kind == "compaction":
+            print(f"[compaction]\n{ev.payload.get('text', '')}\n")
+        elif ev.kind in ("user", "assistant", "reasoning"):
+            print(f"[{ev.kind}] {ev.payload.get('text', '')}")
+        elif ev.kind == "tool_call":
+            print(f"[tool_call] {ev.payload.get('name', '')}")
+        elif ev.kind == "tool_result":
+            first_lines = str(ev.payload.get("text") or "").splitlines()[:1]
+            print(f"[tool_result] {first_lines[0] if first_lines else ''}")
+        elif ev.kind == "tool":
+            name = ev.payload.get("name", "")
+            summary = str(ev.payload.get("summary") or ev.payload.get("text") or "").splitlines()[:1]
+            print(f"[tool] {name}{(' · ' + summary[0]) if summary else ''}")
+        elif ev.kind == "plan":
+            raw_items = ev.payload.get("items")
+            if not isinstance(raw_items, (list, tuple)):
+                raw_items = ev.payload.get("steps")
+            step_count = len(raw_items) if isinstance(raw_items, (list, tuple)) else 0
+            print(f"[plan] {step_count} steps")
+        elif ev.kind == "end":
+            if ev.payload.get("interrupted"):
+                turn_status = "interrupted"
+            elif ev.payload.get("error"):
+                turn_status = f"failed: {ev.payload.get('error')}"
+            else:
+                turn_status = str(ev.payload.get("status") or "completed")
+            print(f"[turn:{turn_status}]")
+        else:
+            print(f"[{ev.kind}] {ev.payload.get('text', '')}")
     return EXIT_OK
 
 

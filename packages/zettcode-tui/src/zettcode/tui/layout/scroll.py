@@ -11,7 +11,7 @@ from ..core.events import KeyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, Cell, TextLine
+from ..render import Canvas, CanvasImage, Cell, ImagePlacement, Style, TextLine, detect_graphics_protocol
 from ..render.text import display_width, slice_columns
 
 #: Rows one wheel event scrolls. One event is one row however fast they come, which is how Codex does it:
@@ -182,6 +182,9 @@ class ScrollView(Widget):
         use_cache = self.cache_rows and not canvas.uses_rust and self.rect.width > 0 and canvas._cells is not None
         if use_cache and len(self._row_cache) > 512:
             self._row_cache.clear()
+        # Track native image placements per occurrence (keyed by placement id + screen origin y)
+        # so identical images shown twice on screen each receive their own placement.
+        image_tracks: dict[tuple[int, int], tuple[ImagePlacement, int, int, set[int]]] = {}
         for row in range(self.rect.height):
             index = self.top + row
             if index >= count:
@@ -213,6 +216,56 @@ class ScrollView(Widget):
             else:
                 canvas.draw_spans(self.rect.x, y, line.spans, max_width=self.rect.width)
             self._paint_selection(canvas, row, index, line, selection)
+            meta = line.metadata.get("image_placement") if isinstance(line.metadata, dict) else None
+            if (
+                isinstance(meta, tuple)
+                and len(meta) == 3
+                and isinstance(meta[0], ImagePlacement)
+                and (selection is None or not (selection[0][0] <= index <= selection[1][0]))
+            ):
+                placement, row_idx, x_offset = meta
+                origin_y = y - row_idx
+                track_key = (id(placement), origin_y)
+                if track_key not in image_tracks:
+                    image_tracks[track_key] = (placement, self.rect.x + x_offset, origin_y, {row_idx})
+                else:
+                    image_tracks[track_key][3].add(row_idx)
+        for placement, img_x, img_y, seen_rows in image_tracks.values():
+            if not seen_rows:
+                continue
+            row_start = min(seen_rows)
+            row_end = max(seen_rows)
+            vis_rows = row_end - row_start + 1
+            vis_y = img_y + row_start
+            if (
+                len(seen_rows) == vis_rows
+                and vis_rows >= 1
+                and vis_y >= self.rect.y
+                and vis_y + vis_rows <= self.rect.bottom
+                and img_x >= self.rect.x
+                and img_x + placement.cols <= self.rect.right
+            ):
+                canvas.add_image(
+                    CanvasImage(
+                        image_id=placement.image_id,
+                        x=img_x,
+                        y=vis_y,
+                        cols=placement.cols,
+                        rows=vis_rows,
+                        png_bytes=placement.png_bytes,
+                        px_width=placement.px_width,
+                        px_height=placement.px_height,
+                        src_row_start=row_start,
+                        src_row_count=vis_rows,
+                        total_rows=placement.rows,
+                    )
+                )
+                # On stateful Kitty protocol, blank the covered box so differential repaints skip
+                # interior cells; on stateless iTerm2 OSC 1337, keep the Chafa symbol cells underneath
+                # so active scrolling glides at 60 FPS with zero blank flash before Retina settle.
+                if detect_graphics_protocol() == "kitty":
+                    bg = canvas.cell_at(self.rect.x, vis_y).style.background
+                    canvas.fill(img_x, vis_y, placement.cols, vis_rows, Style(background=bg))
 
     def handle(self, event, host: Host) -> bool:
         """Scroll with the wheel or keys, running selection when enabled."""

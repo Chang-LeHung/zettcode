@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -11,11 +12,13 @@ from time import monotonic, time
 from typing import Literal
 
 from zettcode.app.agent.workbench import (
+    DEFAULT_BOTS_SPLIT_RATIO,
     HISTORY_PAGE_STEP,
     BotEntry,
     TuiSessionState,
     WorkbenchRows,
     WorkbenchState,
+    clamp_section_split_ratio,
 )
 from zettcode.session_mode import MODE_BOT
 from zettcode.tui import (
@@ -118,6 +121,12 @@ _HANDLED_KEYS = frozenset(
         "【",
         "]",
         "】",
+        "shift_up",
+        "shift_down",
+        "ctrl_up",
+        "ctrl_down",
+        "alt_up",
+        "alt_down",
         "escape",
         "tab",
         "backtab",
@@ -207,6 +216,20 @@ class SidebarRow:
     @property
     def identity(self) -> tuple[str, Path | None, str | None]:
         return (self.kind, self.workspace, self.session_key)
+
+
+@dataclass(frozen=True, slots=True)
+class _PaneLayout:
+    """VS Code-style layered pane geometry inside the sidebar list viewport."""
+
+    bots_header_y: int | None
+    bots_body_y: int
+    bots_body_h: int
+    splitter_y: int | None
+    ws_header_y: int | None
+    ws_body_y: int
+    ws_body_h: int
+    split_body_total: int
 
 
 def _compact_age(timestamp: float, *, now: float) -> tuple[str, float | None]:
@@ -310,6 +333,7 @@ class WorkspaceSidebar(Widget):
         on_delete_bot: Callable[[str], None] | None = None,
         on_toggle_section: Callable[[Literal["bots", "workspaces"]], None] | None = None,
         on_toggle_pin_bot: Callable[[str], None] | None = None,
+        on_section_split_end: Callable[[], None] | None = None,
         shortcut_hints: Callable[[], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None = None,
         shortcut_index: Callable[[], int] | None = None,
         clock: Callable[[], float] | None = None,
@@ -336,19 +360,24 @@ class WorkspaceSidebar(Widget):
         self._on_delete_bot = on_delete_bot
         self._on_toggle_section = on_toggle_section
         self._on_toggle_pin_bot = on_toggle_pin_bot
+        self._on_section_split_end = on_section_split_end
         self._clock: Callable[[], float] = clock if clock is not None else getattr(workbench, "_clock", time)
         self._selected: tuple[str, Path | None, str | None] | None = None
+        self._bots_scroll_top = 0
         self._scroll_top = 0
         self._follow_selection = True
         self._focused = False
         self._hovered = False
         self._pointer: tuple[int, int] | None = None
-        self._scrollbar_grab: int | None = None
+        self._scrollbar_grab: tuple[Literal["bots", "workspaces"], int] | None = None
+        self._splitter_grab = False
+        self._splitter_y: int | None = None
         self._spinner_index = 0
         self._last_spinner_at = 0.0
         self._new_hitboxes: dict[int, tuple[int, int, Path]] = {}
         self._section_action_hitboxes: dict[int, tuple[int, int, Literal["bots", "workspaces"]]] = {}
         self._fold_all_hitbox: tuple[int, int, int] | None = None
+        self._bots_scrollbar_visible = False
         self._scrollbar_visible = False
         self._renaming_key: str | None = None
         self._rename_text: str = ""
@@ -373,7 +402,9 @@ class WorkspaceSidebar(Widget):
         self._hint_urgent_hints: tuple[_FlowHint, ...] = ()
         self._hint_drawn_frame: tuple[_FlowHint, int, int, bool] | None = None
         self._hint_urgent_active = False
+        self._hint_focus_kind: str | None = None
         self._pointer_cursor_active = False
+        self._cursor_shape: str | None = None
         #: Row model cached against ``workbench.revision``; rebuilt only when a mutation moved it
         #: or the score clock moved past ``_ROWS_MODEL_TTL``.
         self._rows_model_cache: WorkbenchRows | None = None
@@ -447,22 +478,30 @@ class WorkspaceSidebar(Widget):
         self.invalidate()
         return True
 
+    def _set_cursor_shape(self, shape: str | None, host: Host | None = None) -> None:
+        """Apply a pointer-cursor override only when the requested shape actually changes."""
+        if shape == self._cursor_shape:
+            return
+        self._cursor_shape = shape
+        self._pointer_cursor_active = shape is not None
+        target = host if host is not None else self.app
+        if target is not None:
+            target.set_pointer_shape(shape)
+
     def _clear_pointer_cursor(self, host: Host | None = None) -> None:
-        """Reset any footer pointer-cursor override on the active host or app."""
-        if self._pointer_cursor_active:
-            self._pointer_cursor_active = False
-            target = host if host is not None else self.app
-            if target is not None:
-                target.set_pointer_shape(None)
+        """Reset any pointer-cursor override on the active host or app."""
+        self._set_cursor_shape(None, host)
 
     def clear_hover(self, host: Host) -> None:
         """Clear hover state and release the hovered row's anchor when the pointer leaves the sidebar."""
         if self._hovered:
             self._hovered = False
             self._pointer = None
-            self._clear_pointer_cursor(host)
+            if not self._splitter_grab:
+                self._clear_pointer_cursor(host)
             self._resume_hint_cycle()
             self._sync_freeze()
+            host.invalidate()
             host.invalidate()
 
     def clear_interaction_state(self) -> None:
@@ -471,6 +510,8 @@ class WorkspaceSidebar(Widget):
         self._focused = False
         self._pointer = None
         self._scrollbar_grab = None
+        self._splitter_grab = False
+        self._splitter_y = None
         self._renaming_key = None
         self._rename_text = ""
         self._rename_cursor = 0
@@ -575,13 +616,188 @@ class WorkspaceSidebar(Widget):
         self._selected = rows[0].identity
         return 0
 
-    def _ensure_visible(self, index: int, height: int) -> None:
-        if height <= 0:
+    @staticmethod
+    def _split_rows(
+        rows: Sequence[SidebarRow],
+    ) -> tuple[SidebarRow | None, list[SidebarRow], SidebarRow | None, list[SidebarRow]]:
+        """Partition unified sidebar rows into the BOTS and WORKSPACES accordion panes."""
+        bots_header: SidebarRow | None = None
+        bots_items: list[SidebarRow] = []
+        ws_header: SidebarRow | None = None
+        ws_items: list[SidebarRow] = []
+        section: Literal["bots", "workspaces"] = "bots"
+        for row in rows:
+            if row.kind == "section" and row.session_key == "bots":
+                bots_header = row
+                section = "bots"
+            elif row.kind == "section" and row.session_key == "workspaces":
+                ws_header = row
+                section = "workspaces"
+            elif section == "bots":
+                bots_items.append(row)
+            else:
+                ws_items.append(row)
+        return bots_header, bots_items, ws_header, ws_items
+
+    def _pane_layout(
+        self,
+        list_y: int,
+        list_height: int,
+        bots_items: Sequence[SidebarRow],
+        ws_items: Sequence[SidebarRow],
+    ) -> _PaneLayout:
+        """Compute VS Code-style stacked pane geometry for BOTS and WORKSPACES."""
+        del ws_items
+        if list_height <= 0:
+            return _PaneLayout(None, list_y, 0, None, None, list_y, 0, 0)
+        if list_height == 1:
+            return _PaneLayout(list_y, list_y + 1, 0, None, None, list_y + 1, 0, 0)
+
+        bots_collapsed = self.workbench.bots_section_collapsed
+        ws_collapsed = self.workbench.workspaces_section_collapsed
+
+        if bots_collapsed and ws_collapsed:
+            return _PaneLayout(list_y, list_y + 1, 0, None, list_y + 1, list_y + 2, 0, 0)
+        if bots_collapsed:
+            return _PaneLayout(list_y, list_y + 1, 0, None, list_y + 1, list_y + 2, max(0, list_height - 2), 0)
+        if ws_collapsed:
+            bots_h = max(0, list_height - 2)
+            ws_header_y = list_y + list_height - 1
+            return _PaneLayout(list_y, list_y + 1, bots_h, None, ws_header_y, ws_header_y + 1, 0, 0)
+
+        # Both sections expanded.
+        if not bots_items:
+            # No bots and no '+ New bot' affordance: keep BOTS as a compact header so WORKSPACES gets all rows.
+            return _PaneLayout(list_y, list_y + 1, 0, None, list_y + 1, list_y + 2, max(0, list_height - 2), 0)
+
+        if list_height < 5:
+            # Very short viewport: omit the horizontal splitter so headers and at least one body row remain usable.
+            bots_h = 1 if list_height >= 3 else 0
+            ws_header_y = list_y + 1 + bots_h
+            ws_h = max(0, list_height - 2 - bots_h)
+            return _PaneLayout(list_y, list_y + 1, bots_h, None, ws_header_y, ws_header_y + 1, ws_h, 0)
+
+        # Full VS Code dual-pane split with a 1-row draggable horizontal splitter between panes.
+        split_body_total = list_height - 3
+        max_bots = max(1, split_body_total - 1)
+        saved_ratio = self.workbench.bots_section_ratio
+        if saved_ratio is not None:
+            bots_h = max(1, min(max_bots, round(split_body_total * saved_ratio)))
+        else:
+            default_cap = max(2, round(split_body_total * DEFAULT_BOTS_SPLIT_RATIO))
+            bots_h = max(1, min(max_bots, min(len(bots_items), default_cap)))
+        ws_h = max(0, split_body_total - bots_h)
+        bots_body_y = list_y + 1
+        splitter_y = bots_body_y + bots_h
+        ws_header_y = splitter_y + 1
+        ws_body_y = ws_header_y + 1
+        return _PaneLayout(list_y, bots_body_y, bots_h, splitter_y, ws_header_y, ws_body_y, ws_h, split_body_total)
+
+    def _set_split_from_bots_height(self, target_bots_h: int, split_body_total: int) -> bool:
+        """Update persisted BOTS/WORKSPACES split ratio from a desired BOTS body height."""
+        if split_body_total < 2:
+            return False
+        clamped_h = max(1, min(split_body_total - 1, target_bots_h))
+        ratio = clamp_section_split_ratio(clamped_h / split_body_total)
+        if ratio == self.workbench.bots_section_ratio:
+            return False
+        self.workbench.bots_section_ratio = ratio
+        return True
+
+    def _adjust_split_rows(self, delta: int) -> bool:
+        """Adjust the horizontal pane splitter by ``delta`` rows using keyboard navigation."""
+        list_y, list_height = self._list_bounds()
+        rows = self.build_rows()
+        _, bots_items, _, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        if layout.splitter_y is None or layout.split_body_total < 2:
+            return False
+        return self._set_split_from_bots_height(layout.bots_body_h + delta, layout.split_body_total)
+
+    def row_screen_y(self, identity: tuple[str, Path | None, str | None]) -> int | None:
+        """Return the screen y-coordinate of ``identity`` if currently visible, else ``None``."""
+        list_y, list_height = self._list_bounds()
+        rows = self.build_rows()
+        bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        if bots_header is not None and bots_header.identity == identity:
+            return layout.bots_header_y
+        if ws_header is not None and ws_header.identity == identity:
+            return layout.ws_header_y
+        if layout.bots_body_h > 0:
+            for idx, item in enumerate(bots_items):
+                if item.identity == identity:
+                    rel = idx - self._bots_scroll_top
+                    return layout.bots_body_y + rel if 0 <= rel < layout.bots_body_h else None
+        if layout.ws_body_h > 0:
+            for idx, item in enumerate(ws_items):
+                if item.identity == identity:
+                    rel = idx - self._scroll_top
+                    return layout.ws_body_y + rel if 0 <= rel < layout.ws_body_h else None
+        return None
+
+    def _ensure_row_visible(
+        self,
+        row: SidebarRow,
+        bots_items: Sequence[SidebarRow],
+        ws_items: Sequence[SidebarRow],
+        layout: _PaneLayout,
+    ) -> None:
+        """Scroll whichever pane owns ``row`` so it is visible."""
+        if row.kind == "section":
             return
-        if index < self._scroll_top:
-            self._scroll_top = index
-        elif index >= self._scroll_top + height:
-            self._scroll_top = index - height + 1
+        if row.kind in ("bot", "add_bot"):
+            if layout.bots_body_h <= 0:
+                return
+            for idx, item in enumerate(bots_items):
+                if item.identity == row.identity:
+                    if idx < self._bots_scroll_top:
+                        self._bots_scroll_top = idx
+                    elif idx >= self._bots_scroll_top + layout.bots_body_h:
+                        self._bots_scroll_top = idx - layout.bots_body_h + 1
+                    return
+            return
+        if layout.ws_body_h <= 0:
+            return
+        for idx, item in enumerate(ws_items):
+            if item.identity == row.identity:
+                if idx < self._scroll_top:
+                    self._scroll_top = idx
+                elif idx >= self._scroll_top + layout.ws_body_h:
+                    self._scroll_top = idx - layout.ws_body_h + 1
+                return
+
+    def _is_row_visible(
+        self,
+        row: SidebarRow,
+        bots_items: Sequence[SidebarRow],
+        ws_items: Sequence[SidebarRow],
+        layout: _PaneLayout,
+    ) -> bool:
+        if row.kind == "section":
+            return (layout.bots_header_y is not None) if row.session_key == "bots" else (layout.ws_header_y is not None)
+        if row.kind in ("bot", "add_bot"):
+            if layout.bots_body_h <= 0:
+                return False
+            for idx, item in enumerate(bots_items):
+                if item.identity == row.identity:
+                    return self._bots_scroll_top <= idx < self._bots_scroll_top + layout.bots_body_h
+            return False
+        if layout.ws_body_h <= 0:
+            return False
+        for idx, item in enumerate(ws_items):
+            if item.identity == row.identity:
+                return self._scroll_top <= idx < self._scroll_top + layout.ws_body_h
+        return False
+
+    def _ensure_visible(self, index: int, height: int) -> None:
+        rows = self.build_rows()
+        if not rows or not (0 <= index < len(rows)):
+            return
+        list_y, list_height = self._list_bounds()
+        _, bots_items, _, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height if list_height > 0 else height, bots_items, ws_items)
+        self._ensure_row_visible(rows[index], bots_items, ws_items, layout)
 
     def _row_under_pointer(self) -> SidebarRow | None:
         """Return the list row under the pointer, if it is over one."""
@@ -591,16 +807,28 @@ class WorkspaceSidebar(Widget):
         x, y = pointer
         if not self.rect.contains(x, y):
             return None
-        if self._scrollbar_visible and x >= self.rect.right - _SCROLLBAR_COLS:
-            return None
         list_y, list_height = self._list_bounds()
-        rel = y - list_y
-        if rel < 0 or rel >= list_height:
+        if list_height <= 0 or y < list_y or y >= list_y + list_height:
             return None
         rows = self.build_rows()
-        idx = self._scroll_top + rel
-        if 0 <= idx < len(rows):
-            return rows[idx]
+        bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        if layout.splitter_y is not None and y == layout.splitter_y:
+            return None
+        if layout.bots_header_y is not None and y == layout.bots_header_y:
+            return bots_header
+        if layout.ws_header_y is not None and y == layout.ws_header_y:
+            return ws_header
+        if layout.bots_body_h > 0 and layout.bots_body_y <= y < layout.bots_body_y + layout.bots_body_h:
+            if self._bots_scrollbar_visible and x >= self.rect.right - _SCROLLBAR_COLS:
+                return None
+            idx = self._bots_scroll_top + (y - layout.bots_body_y)
+            return bots_items[idx] if 0 <= idx < len(bots_items) else None
+        if layout.ws_body_h > 0 and layout.ws_body_y <= y < layout.ws_body_y + layout.ws_body_h:
+            if self._scrollbar_visible and x >= self.rect.right - _SCROLLBAR_COLS:
+                return None
+            idx = self._scroll_top + (y - layout.ws_body_y)
+            return ws_items[idx] if 0 <= idx < len(ws_items) else None
         return None
 
     @staticmethod
@@ -697,7 +925,9 @@ class WorkspaceSidebar(Widget):
         self._new_hitboxes.clear()
         self._section_action_hitboxes.clear()
         self._fold_all_hitbox = None
+        self._bots_scrollbar_visible = False
         self._scrollbar_visible = False
+        self._splitter_y = None
         if self.rect.empty:
             self._release_hint_animation()
             return
@@ -718,32 +948,33 @@ class WorkspaceSidebar(Widget):
         if rows:
             selected_idx = self._selected_index(rows, bot_sessions=bot_sessions)
             selected_row = rows[selected_idx]
-        else:
-            selected_idx = 0
 
         if list_height > 0:
-            if self._focused and self._follow_selection:
-                self._ensure_visible(selected_idx, list_height)
-            max_scroll = max(0, len(rows) - list_height)
-            self._scroll_top = max(0, min(self._scroll_top, max_scroll))
-            show_scrollbar = len(rows) > list_height and self.rect.width >= 18
-            self._scrollbar_visible = show_scrollbar
-            row_width = max(1, self.rect.width - (_SCROLLBAR_COLS if show_scrollbar else 0))
+            bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
+            layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+            self._splitter_y = layout.splitter_y
+            if self._focused and self._follow_selection and selected_row is not None:
+                self._ensure_row_visible(selected_row, bots_items, ws_items, layout)
+
+            max_bots_scroll = max(0, len(bots_items) - layout.bots_body_h)
+            self._bots_scroll_top = max(0, min(self._bots_scroll_top, max_bots_scroll))
+            max_ws_scroll = max(0, len(ws_items) - layout.ws_body_h)
+            self._scroll_top = max(0, min(self._scroll_top, max_ws_scroll))
+
+            show_bots_bar = layout.bots_body_h > 0 and len(bots_items) > layout.bots_body_h and self.rect.width >= 18
+            show_ws_bar = layout.ws_body_h > 0 and len(ws_items) > layout.ws_body_h and self.rect.width >= 18
+            self._bots_scrollbar_visible = show_bots_bar
+            self._scrollbar_visible = show_ws_bar
+
             labels = model.labels
             scores = model.scores
             now = self._clock()
-            # Constant for every row of this frame; blending per row parsed the palette on each one.
             guide_fg = blend(theme.border, theme.muted, 0.55)
             sel_sub = blend(theme.subtle, theme.text, 0.65)
             section_bg = blend(theme.surface, theme.surface_alt, 0.45)
 
-            for offset in range(list_height):
-                row_idx = self._scroll_top + offset
-                if row_idx >= len(rows):
-                    break
-                row = rows[row_idx]
-                y = list_y + offset
-                is_selected = self._focused and row_idx == selected_idx
+            def paint_item(y: int, row: SidebarRow, row_width: int) -> None:
+                is_selected = self._focused and selected_row is not None and row.identity == selected_row.identity
                 is_active = (row.kind == "session" and row.session_key == self.workbench.active_session_key) or (
                     row.kind == "bot"
                     and row.session_key is not None
@@ -784,7 +1015,7 @@ class WorkspaceSidebar(Widget):
                         self.rect.x,
                         y,
                     )
-                    continue
+                    return
                 if bg is not None:
                     canvas.fill(self.rect.x, y, row_width, 1, Style(background=bg))
                 self._paint_row(
@@ -804,8 +1035,52 @@ class WorkspaceSidebar(Widget):
                     sel_sub=sel_sub,
                 )
 
-            if show_scrollbar:
-                self._paint_scrollbar(canvas, list_y, list_height, len(rows))
+            if layout.bots_header_y is not None and bots_header is not None:
+                paint_item(layout.bots_header_y, bots_header, self.rect.width)
+            if layout.bots_body_h > 0:
+                bots_w = max(1, self.rect.width - (_SCROLLBAR_COLS if show_bots_bar else 0))
+                for offset in range(layout.bots_body_h):
+                    row_idx = self._bots_scroll_top + offset
+                    if row_idx >= len(bots_items):
+                        break
+                    paint_item(layout.bots_body_y + offset, bots_items[row_idx], bots_w)
+                if show_bots_bar:
+                    self._paint_scrollbar(
+                        canvas,
+                        layout.bots_body_y,
+                        layout.bots_body_h,
+                        len(bots_items),
+                        scroll_top=self._bots_scroll_top,
+                    )
+
+            if layout.splitter_y is not None:
+                splitter_hot = self._splitter_grab or self._pointer_in(layout.splitter_y, self.rect.x, self.rect.right)
+                glyph = "━" if splitter_hot else "─"
+                fg = theme.accent_bright if splitter_hot else theme.border
+                canvas.draw_spans(
+                    self.rect.x,
+                    layout.splitter_y,
+                    (Span(glyph * self.rect.width, Style(foreground=fg, bold=splitter_hot)),),
+                    max_width=self.rect.width,
+                )
+
+            if layout.ws_header_y is not None and ws_header is not None:
+                paint_item(layout.ws_header_y, ws_header, self.rect.width)
+            if layout.ws_body_h > 0:
+                ws_w = max(1, self.rect.width - (_SCROLLBAR_COLS if show_ws_bar else 0))
+                for offset in range(layout.ws_body_h):
+                    row_idx = self._scroll_top + offset
+                    if row_idx >= len(ws_items):
+                        break
+                    paint_item(layout.ws_body_y + offset, ws_items[row_idx], ws_w)
+                if show_ws_bar:
+                    self._paint_scrollbar(
+                        canvas,
+                        layout.ws_body_y,
+                        layout.ws_body_h,
+                        len(ws_items),
+                        scroll_top=self._scroll_top,
+                    )
 
         if footer_rows:
             self._paint_footer(canvas, footer_rows, selected_row=selected_row)
@@ -891,26 +1166,36 @@ class WorkspaceSidebar(Widget):
         )
         canvas.draw_spans(x, y, title_spans, max_width=left_budget)
 
-    def _scrollbar_thumb(self, height: int, total: int) -> tuple[int, int]:
+    def _scrollbar_thumb(self, height: int, total: int, *, scroll_top: int | None = None) -> tuple[int, int]:
         size = max(1, min(height - 1, round(height * height / total)))
         travel = height - size
-        return round(travel * self._scroll_top / (total - height)), size
+        offset = self._scroll_top if scroll_top is None else scroll_top
+        return round(travel * offset / (total - height)), size
 
-    def _scroll_to_thumb(self, top: int, height: int, total: int) -> None:
+    def _scroll_to_thumb(
+        self, top: int, height: int, total: int, *, pane: Literal["bots", "workspaces"] = "workspaces"
+    ) -> None:
         if height <= 0 or total <= height:
             return
-        thumb_top, size = self._scrollbar_thumb(height, total)
+        current = self._bots_scroll_top if pane == "bots" else self._scroll_top
+        thumb_top, size = self._scrollbar_thumb(height, total, scroll_top=current)
         travel = height - size
         if travel > 0 and top != thumb_top:
             self._follow_selection = False
-            self._scroll_top = round(min(travel, max(0, top)) * (total - height) / travel)
+            new_top = round(min(travel, max(0, top)) * (total - height) / travel)
+            if pane == "bots":
+                self._bots_scroll_top = new_top
+            else:
+                self._scroll_top = new_top
 
-    def _paint_scrollbar(self, canvas: Canvas, list_y: int, list_height: int, total: int) -> None:
+    def _paint_scrollbar(
+        self, canvas: Canvas, list_y: int, list_height: int, total: int, *, scroll_top: int | None = None
+    ) -> None:
         theme = self.theme
         bar_x = self.rect.right - 1
         track = Style(foreground=theme.muted)
         thumb = Style(foreground=theme.accent)
-        thumb_y, thumb_h = self._scrollbar_thumb(list_height, total)
+        thumb_y, thumb_h = self._scrollbar_thumb(list_height, total, scroll_top=scroll_top)
         for row in range(list_height):
             in_thumb = thumb_y <= row < thumb_y + thumb_h
             canvas.draw_text(bar_x, list_y + row, "┃" if in_thumb else "│", thumb if in_thumb else track, max_width=1)
@@ -952,10 +1237,12 @@ class WorkspaceSidebar(Widget):
         return start_y, footer_rows, -1
 
     def _footer_flow_y(self) -> int | None:
-        """Return the y-coordinate of the clickable flow row when unfocused with 2+ content rows."""
+        """Return the y-coordinate of the clickable rotating flow row when 2+ content rows are visible."""
         content_y, content_rows, _ = self._footer_bounds()
-        if content_rows < 2 or self._focused or self.is_renaming:
+        if content_rows < 2 or self.is_renaming:
             return None
+        if self._focused:
+            return content_y + 1
         pinned, _, _ = self._inactive_hint_groups()
         fixed, _ = self._fit_fixed_pairs(pinned, self.rect.width)
         return content_y + 1 if fixed else content_y
@@ -978,8 +1265,8 @@ class WorkspaceSidebar(Widget):
         return py == row_y and self.rect.x <= px < self.rect.right
 
     def _pointer_over_clickable_footer(self) -> bool:
-        """Whether the pointer is over a clickable footer affordance (unfocused pinned or flow row)."""
-        return not self._focused and not self.is_renaming and self._footer_hovered()
+        """Whether the pointer is over a clickable footer affordance (pinned or rotating flow row)."""
+        return not self.is_renaming and self._footer_hovered()
 
     def _hint_pair_styles(
         self,
@@ -1321,7 +1608,7 @@ class WorkspaceSidebar(Widget):
 
     def _slides_hints(self) -> bool:
         """Whether the lower-left flow row should animate smoothly rather than stepping discretely."""
-        return not self._focused and not self.is_renaming and not self._reduced_motion()
+        return not self.is_renaming and not self._reduced_motion()
 
     def _flow_hint_spans(
         self,
@@ -1772,6 +2059,7 @@ class WorkspaceSidebar(Widget):
         self._hint_urgent_hints = ()
         self._hint_drawn_frame = None
         self._hint_urgent_active = False
+        self._hint_focus_kind = None
 
     def _release_hint_animation(self) -> None:
         self._cancel_hint_timer()
@@ -1781,12 +2069,11 @@ class WorkspaceSidebar(Widget):
                 self.app.scheduler.animate(self._hint_token, active=False)
 
     def _hint_slide_ready(self) -> bool:
-        """Whether a running shell should keep animating the flow hint footer."""
+        """Whether a running shell should keep animating the rotating hint footer."""
         return (
             self.app is not None
             and not self.app.reduced_motion
             and self._footer_on_screen()
-            and not self._focused
             and not self.is_renaming
             and self.rect.width > 0
             and self._footer_rows(self.rect.height) >= 2
@@ -1880,40 +2167,47 @@ class WorkspaceSidebar(Widget):
                 rescued.append(fitted.pair)
         return tuple(dict.fromkeys((*rescued, *flow)))
 
+    @staticmethod
+    def _split_hint() -> _HintPair:
+        """Return the platform-appropriate key label for adjusting the Bots/Workspaces split."""
+        return ("⌥/⇧↑↓", "split") if sys.platform == "darwin" else ("Alt/⇧↑↓", "split")
+
     def _focused_footer_pairs(
         self, selected_row: SidebarRow | None
     ) -> tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]:
-        """Build context-aware shortcuts for the focused sidebar based on the selected row."""
+        """Build ``(pinned_row, rotating_flow_hints)`` for the focused sidebar based on the selected row."""
         focus_hint: tuple[_HintPair, ...] = ((self._hint_focus, ""),) if self._hint_focus else ()
+        split_hint = self._split_hint()
+        tail_flow: tuple[_HintPair, ...] = (split_hint, ("[ ]", "size"), ("Drag", "bar"), ("Esc", "back"))
         if selected_row is not None and selected_row.kind == "section":
             is_bots = selected_row.session_key == "bots"
-            top: tuple[_HintPair, ...] = (
-                (("Enter", "fold"), ("↑↓", "move")) if is_bots else (("Enter", "fold"), ("↑↓", "move"), ("a", "all"))
-            )
+            pinned: tuple[_HintPair, ...] = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
             new_hint: tuple[_HintPair, ...] = (("n", "new"),) if (not is_bots or self._on_new_bot is not None) else ()
-            bottom: tuple[_HintPair, ...] = (*new_hint, ("Esc", "back"), *focus_hint)
+            all_hint: tuple[_HintPair, ...] = () if is_bots else (("a", "all"),)
+            flow: tuple[_HintPair, ...] = (*new_hint, *all_hint, *tail_flow)
         elif selected_row is not None and selected_row.kind == "bot":
-            top_items: list[_HintPair] = []
-            if self._on_edit_bot is not None:
-                top_items.append(("e", "edit"))
-            top_items.append(("p", "pin"))
-            if self._on_delete_bot is not None:
-                top_items.append(("d", "del"))
-            top_items.append(("↑↓", ""))
-            top = tuple(top_items)
             new_bot_hint: tuple[_HintPair, ...] = (("n", "new"),) if self._on_new_bot is not None else ()
-            bottom = (("Enter", "open"), *new_bot_hint, ("c", "fold"), *focus_hint)
+            pinned = (("Enter", "open"), *new_bot_hint, *focus_hint)
+            flow_items: list[_HintPair] = []
+            if self._on_edit_bot is not None:
+                flow_items.append(("e", "edit"))
+            flow_items.append(("p", "pin"))
+            if self._on_delete_bot is not None:
+                flow_items.append(("d", "del"))
+            flow_items.append(("c", "fold"))
+            flow_items.extend(tail_flow)
+            flow = tuple(flow_items)
         elif selected_row is not None and selected_row.kind == "workspace":
-            top = (("c", "fold"), ("p", "pin"), ("a", "all"), ("[ ]", "size"), ("↑↓", ""))
-            bottom = (("Enter", "fold"), ("n", "new"), *focus_hint)
+            pinned = (("Enter", "fold"), ("n", "new"), *focus_hint)
+            flow = (("c", "fold"), ("p", "pin"), ("a", "all"), *tail_flow)
         elif selected_row is not None and selected_row.kind in ("more", "less", "add", "add_bot"):
-            top = (("↑↓", "move"), ("Enter", "open"), ("Esc", "back"))
-            bottom = (("c", "fold"), ("p", "pin"), *focus_hint)
+            pinned = (("Enter", "open"), ("↑↓", "move"), *focus_hint)
+            flow = (("c", "fold"), ("p", "pin"), *tail_flow)
         else:
             del_hint: tuple[_HintPair, ...] = (("d", "del"),) if self._on_delete_session is not None else ()
-            top = (("c", "fold"), ("p", "pin"), ("i", "rename"), *del_hint, ("x", "detach"), ("↑↓", ""))
-            bottom = (("Enter", "open"), ("n", "new"), *focus_hint)
-        return top, bottom
+            pinned = (("Enter", "open"), ("n", "new"), *focus_hint)
+            flow = (("c", "fold"), ("p", "pin"), ("i", "rename"), *del_hint, ("x", "detach"), *tail_flow)
+        return pinned, flow
 
     def _paint_footer(self, canvas: Canvas, footer_rows: int, *, selected_row: SidebarRow | None = None) -> None:
         theme = self.theme
@@ -1933,10 +2227,9 @@ class WorkspaceSidebar(Widget):
             return
         # Always paint the full footer dock background so empty rows never leave an unstyled strip.
         canvas.fill(x, start_y, width, content_rows, Style(background=footer_bg))
-        if self.is_renaming or self._focused:
+        if self.is_renaming:
             self._release_hint_animation()
             self._reset_hint_scroll()
-        if self.is_renaming:
             if content_rows >= 2:
                 canvas.draw_spans(
                     x,
@@ -1969,48 +2262,30 @@ class WorkspaceSidebar(Widget):
                     background=footer_bg,
                 )
             return
-        if self._focused:
-            top_pairs, bottom_pairs = self._focused_footer_pairs(selected_row)
-            if content_rows >= 2:
-                self._paint_hint_line(
-                    canvas,
-                    x,
-                    start_y,
-                    width,
-                    self._fit_focused_pairs(top_pairs, width),
-                    emphasis="focused",
-                    background=footer_bg,
-                )
-                self._paint_hint_line(
-                    canvas,
-                    x,
-                    start_y + 1,
-                    width,
-                    self._fit_focused_pairs(bottom_pairs, width, preserve_last=bool(self._hint_focus)),
-                    emphasis="focused",
-                    background=footer_bg,
-                )
-            else:
-                focus_hint = ((self._hint_focus, ""),) if self._hint_focus else ()
-                self._paint_hint_line(
-                    canvas,
-                    x,
-                    start_y,
-                    width,
-                    self._fit_focused_pairs(
-                        (("↑↓", ""), ("p", "pin"), *focus_hint), width, preserve_last=bool(self._hint_focus)
-                    ),
-                    emphasis="focused",
-                    background=footer_bg,
-                )
-            return
-        pinned, urgent, sliding = self._inactive_hint_groups()
-        fixed, kept_count = self._fit_fixed_pairs(pinned, width)
-        flow_hints = self._rescue_dropped_pinned(pinned, kept_count, sliding, width)
         if not self._footer_on_screen() and self._footer_hovered():
             self._pointer = None
             self._hovered = False
             self._clear_pointer_cursor()
+        if self._focused:
+            row_kind = (
+                f"{selected_row.kind}:{selected_row.session_key}"
+                if selected_row is not None and selected_row.kind == "section"
+                else (selected_row.kind if selected_row is not None else None)
+            )
+            if self._hint_focus_kind is not None and row_kind != self._hint_focus_kind:
+                self._reset_hint_scroll()
+            self._hint_focus_kind = row_kind
+            pinned, flow_hints = self._focused_footer_pairs(selected_row)
+            fixed = self._fit_focused_pairs(pinned, width, preserve_last=bool(self._hint_focus))
+            kept_count = len(fixed)
+            urgent: tuple[_HintPair, ...] = ()
+            fixed_emphasis: Literal["focused", "pinned"] = "focused"
+        else:
+            self._hint_focus_kind = None
+            pinned, urgent, sliding = self._inactive_hint_groups()
+            fixed, kept_count = self._fit_fixed_pairs(pinned, width)
+            flow_hints = self._rescue_dropped_pinned(pinned, kept_count, sliding, width)
+            fixed_emphasis = "pinned"
         if content_rows >= 2:
             flow_y = start_y + 1 if fixed else start_y
             if fixed:
@@ -2022,7 +2297,7 @@ class WorkspaceSidebar(Widget):
                     start_y,
                     width,
                     fixed,
-                    emphasis="pinned",
+                    emphasis=fixed_emphasis,
                     background=row1_bg,
                     hovered=row1_hovered,
                 )
@@ -2133,7 +2408,7 @@ class WorkspaceSidebar(Widget):
                 start_y,
                 width,
                 pairs,
-                emphasis="pinned",
+                emphasis=fixed_emphasis,
                 background=row_bg,
                 tones=tones,
                 hovered=row_hovered,
@@ -2880,27 +3155,63 @@ class WorkspaceSidebar(Widget):
     def _handle_mouse(self, event: MouseEvent, host: Host) -> bool:
         inside = self.rect.contains(event.x, event.y)
         list_y, list_height = self._list_bounds()
-        on_scrollbar = (
+        rows = self.build_rows()
+        bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+
+        if self._splitter_grab:
+            if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
+                self._splitter_grab = False
+                want_shape = (
+                    "ns-resize"
+                    if inside and layout.splitter_y is not None and event.y == layout.splitter_y
+                    else ("pointer" if inside and self._pointer_over_clickable_footer() else None)
+                )
+                self._set_cursor_shape(want_shape, host)
+                if self._on_section_split_end is not None:
+                    self._on_section_split_end()
+                host.invalidate()
+                return True
+            if event.action is MouseAction.MOVE:
+                if layout.split_body_total >= 2:
+                    self._set_split_from_bots_height(event.y - layout.bots_body_y, layout.split_body_total)
+                    host.invalidate()
+                return True
+
+        on_bots_scrollbar = (
+            inside
+            and self._bots_scrollbar_visible
+            and event.x >= self.rect.right - _SCROLLBAR_COLS
+            and layout.bots_body_h > 0
+            and layout.bots_body_y <= event.y < layout.bots_body_y + layout.bots_body_h
+        )
+        on_ws_scrollbar = (
             inside
             and self._scrollbar_visible
             and event.x >= self.rect.right - _SCROLLBAR_COLS
-            and list_height > 0
-            and list_y <= event.y < list_y + list_height
+            and layout.ws_body_h > 0
+            and layout.ws_body_y <= event.y < layout.ws_body_y + layout.ws_body_h
         )
         if event.action in (MouseAction.MOVE, MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
             was_footer_hovered = self._footer_hovered()
+            was_splitter_hovered = (
+                self._pointer is not None and layout.splitter_y is not None and self._pointer[1] == layout.splitter_y
+            )
             prev_pointer = self._pointer
             pointer = (event.x, event.y) if inside else None
             if prev_pointer != pointer:
                 self._pointer = pointer
                 now_footer_hovered = self._footer_hovered()
+                now_splitter_hovered = inside and layout.splitter_y is not None and event.y == layout.splitter_y
                 hover_changed = self._hovered != inside
                 if hover_changed:
                     self._hovered = inside
-                want_pointer = self._pointer_over_clickable_footer()
-                if want_pointer != self._pointer_cursor_active:
-                    self._pointer_cursor_active = want_pointer
-                    host.set_pointer_shape("pointer" if want_pointer else None)
+                want_shape = (
+                    "ns-resize"
+                    if now_splitter_hovered
+                    else ("pointer" if self._pointer_over_clickable_footer() else None)
+                )
+                self._set_cursor_shape(want_shape, host)
                 row_switched = now_footer_hovered and (prev_pointer is None or prev_pointer[1] != event.y)
                 if now_footer_hovered != was_footer_hovered:
                     if now_footer_hovered:
@@ -2908,15 +3219,29 @@ class WorkspaceSidebar(Widget):
                     else:
                         self._resume_hint_cycle()
                     host.invalidate()
-                elif row_switched or hover_changed:
+                elif row_switched or hover_changed or now_splitter_hovered != was_splitter_hovered:
                     host.invalidate()
                 self._sync_freeze(prefer_hover=True)
         if self._scrollbar_grab is not None:
+            grab_pane, grab_offset = self._scrollbar_grab
             if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
                 self._scrollbar_grab = None
                 return True
             if event.action is MouseAction.MOVE:
-                self._scroll_to_thumb(event.y - list_y - self._scrollbar_grab, list_height, len(self.build_rows()))
+                if grab_pane == "bots":
+                    self._scroll_to_thumb(
+                        event.y - layout.bots_body_y - grab_offset,
+                        layout.bots_body_h,
+                        len(bots_items),
+                        pane="bots",
+                    )
+                else:
+                    self._scroll_to_thumb(
+                        event.y - layout.ws_body_y - grab_offset,
+                        layout.ws_body_h,
+                        len(ws_items),
+                        pane="workspaces",
+                    )
                 self._sync_freeze(prefer_hover=True)
                 host.invalidate()
                 return True
@@ -2924,20 +3249,22 @@ class WorkspaceSidebar(Widget):
             return False
         if not inside:
             return False
-        if event.action is MouseAction.SCROLL_UP:
-            if list_height > 0:
+        if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+            delta = -2 if event.action is MouseAction.SCROLL_UP else 2
+            if layout.bots_body_h > 0 and layout.bots_body_y <= event.y < layout.bots_body_y + layout.bots_body_h:
                 self._follow_selection = False
-                self._scroll_top = max(0, self._scroll_top - 2)
+                self._bots_scroll_top = max(
+                    0, min(max(0, len(bots_items) - layout.bots_body_h), self._bots_scroll_top + delta)
+                )
                 self._sync_freeze(prefer_hover=True)
                 host.invalidate()
-            return True
-        if event.action is MouseAction.SCROLL_DOWN:
-            if list_height > 0:
-                rows = self.build_rows()
+                return True
+            if layout.ws_body_h > 0 and layout.ws_body_y <= event.y < layout.ws_body_y + layout.ws_body_h:
                 self._follow_selection = False
-                self._scroll_top = min(max(0, len(rows) - list_height), self._scroll_top + 2)
+                self._scroll_top = max(0, min(max(0, len(ws_items) - layout.ws_body_h), self._scroll_top + delta))
                 self._sync_freeze(prefer_hover=True)
                 host.invalidate()
+                return True
             return True
         if event.action is MouseAction.DOWN and event.button in (0, 1):
             if self._fold_all_hitbox is not None:
@@ -2948,23 +3275,41 @@ class WorkspaceSidebar(Widget):
                         self._on_collapse_all()
                     host.invalidate()
                     return True
+            if layout.splitter_y is not None and event.y == layout.splitter_y:
+                self._splitter_grab = True
+                self._set_cursor_shape("ns-resize", host)
+                host.invalidate()
+                return True
             rel_y = event.y - list_y
             if rel_y < 0 or rel_y >= list_height:
                 flow_y = self._footer_flow_y()
-                if not self._focused and not self.is_renaming and flow_y is not None and event.y == flow_y:
+                if not self.is_renaming and flow_y is not None and event.y == flow_y:
                     if self._advance_hint_now():
                         host.invalidate()
                     return True
                 host.focus(self)
                 return True
-            if on_scrollbar:
-                total = len(self.build_rows())
-                if total > list_height:
-                    thumb_top, size = self._scrollbar_thumb(list_height, total)
-                    if thumb_top <= rel_y < thumb_top + size:
-                        self._scrollbar_grab = rel_y - thumb_top
+            if on_bots_scrollbar:
+                total = len(bots_items)
+                if total > layout.bots_body_h:
+                    rel_bar = event.y - layout.bots_body_y
+                    thumb_top, size = self._scrollbar_thumb(layout.bots_body_h, total, scroll_top=self._bots_scroll_top)
+                    if thumb_top <= rel_bar < thumb_top + size:
+                        self._scrollbar_grab = ("bots", rel_bar - thumb_top)
                     else:
-                        self._scroll_to_thumb(rel_y - size // 2, list_height, total)
+                        self._scroll_to_thumb(rel_bar - size // 2, layout.bots_body_h, total, pane="bots")
+                        self._sync_freeze(prefer_hover=True)
+                host.invalidate()
+                return True
+            if on_ws_scrollbar:
+                total = len(ws_items)
+                if total > layout.ws_body_h:
+                    rel_bar = event.y - layout.ws_body_y
+                    thumb_top, size = self._scrollbar_thumb(layout.ws_body_h, total, scroll_top=self._scroll_top)
+                    if thumb_top <= rel_bar < thumb_top + size:
+                        self._scrollbar_grab = ("workspaces", rel_bar - thumb_top)
+                    else:
+                        self._scroll_to_thumb(rel_bar - size // 2, layout.ws_body_h, total, pane="workspaces")
                         self._sync_freeze(prefer_hover=True)
                 host.invalidate()
                 return True
@@ -2982,16 +3327,26 @@ class WorkspaceSidebar(Widget):
                 if x0 <= event.x < x1:
                     self._on_new_session(ws)
                     return True
-            rows = self.build_rows()
-            idx = self._scroll_top + rel_y
-            if 0 <= idx < len(rows):
-                row = rows[idx]
-                self._selected = row.identity
+            clicked_row: SidebarRow | None = None
+            if layout.bots_header_y is not None and event.y == layout.bots_header_y:
+                clicked_row = bots_header
+            elif layout.ws_header_y is not None and event.y == layout.ws_header_y:
+                clicked_row = ws_header
+            elif layout.bots_body_h > 0 and layout.bots_body_y <= event.y < layout.bots_body_y + layout.bots_body_h:
+                idx = self._bots_scroll_top + (event.y - layout.bots_body_y)
+                if 0 <= idx < len(bots_items):
+                    clicked_row = bots_items[idx]
+            elif layout.ws_body_h > 0 and layout.ws_body_y <= event.y < layout.ws_body_y + layout.ws_body_h:
+                idx = self._scroll_top + (event.y - layout.ws_body_y)
+                if 0 <= idx < len(ws_items):
+                    clicked_row = ws_items[idx]
+            if clicked_row is not None:
+                self._selected = clicked_row.identity
                 self._follow_selection = True
-                if row.kind not in ("session", "bot"):
+                if clicked_row.kind not in ("session", "bot"):
                     host.focus(self)
                 self._sync_freeze()
-                self._trigger_row(row)
+                self._trigger_row(clicked_row)
                 host.invalidate()
                 return True
             host.focus(self)
@@ -3004,20 +3359,29 @@ class WorkspaceSidebar(Widget):
             # Unhandled keys bubble (PageUp/PageDown scroll the transcript through the shell's
             # bindings); returning before ``build_rows`` keeps that dispatch off the row path.
             return False
+        if key in ("shift_up", "ctrl_up", "alt_up", "shift_down", "ctrl_down", "alt_down"):
+            delta = -1 if key in ("shift_up", "ctrl_up", "alt_up") else 1
+            if self._adjust_split_rows(delta):
+                if self._on_section_split_end is not None:
+                    self._on_section_split_end()
+                host.invalidate()
+            return True
         rows = self.build_rows()
         if not rows:
             return False
         idx = self._selected_index(rows)
         row = rows[idx]
-        _, list_height = self._list_bounds()
+        list_y, list_height = self._list_bounds()
+        _, bots_items, _, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
         if (
             key in ("enter", "i", "p", "x", "d", "delete", "backspace", "e", "n", "c", "left", "h", "right", "l")
             and list_height > 0
         ):
-            if not self._scroll_top <= idx < self._scroll_top + list_height:
+            if not self._is_row_visible(row, bots_items, ws_items, layout):
                 # The first row action after scrolling reveals its target rather than acting blindly.
                 self._follow_selection = True
-                self._ensure_visible(idx, list_height)
+                self._ensure_row_visible(row, bots_items, ws_items, layout)
                 host.invalidate()
                 return True
         if key in ("up", "k"):

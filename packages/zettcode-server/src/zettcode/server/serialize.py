@@ -249,6 +249,9 @@ def stats_out(stats: SessionStatsInfo) -> SessionStatsOut:
         reasoning_tokens=stats.reasoning_tokens,
         total_tokens=stats.total_tokens,
         cache_share=stats.cache_share,
+        timed_output_tokens=stats.timed_output_tokens,
+        timed_duration_ns=stats.timed_duration_ns,
+        tokens_per_second=stats.tokens_per_second,
     )
 
 
@@ -472,6 +475,8 @@ def event_payload(event: AnyEvent) -> dict[str, Any]:
             return {"type": "tool_started", "call_id": call_id, "name": name, "arguments": dict(arguments)}
         case events.SubagentActivity(call_id=call_id, activity=activity):
             return {"type": "subagent_activity", "call_id": call_id, "activity": activity}
+        case events.ToolProgress(call_id=call_id, output=output):
+            return {"type": "tool_progress", "call_id": call_id, "output": output}
         case events.ToolFinished(call_id=call_id, name=name, output=output, ok=ok, skipped=skipped):
             return {
                 "type": "tool_finished",
