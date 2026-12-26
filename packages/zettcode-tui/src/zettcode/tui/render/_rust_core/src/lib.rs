@@ -1718,6 +1718,7 @@ fn _tui_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         image_render::prepare_terminal_image_file_png,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(image_render::crop_terminal_image_rows, m)?)?;
     Ok(())
 }
 

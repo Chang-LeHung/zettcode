@@ -17,9 +17,10 @@
 //! - Fast Retina PNG preparation (`prepare_terminal_image_png`) for zero-blur native
 //!   pixel rendering via Kitty Graphics Protocol and iTerm2 OSC 1337.
 
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{ColorType, ImageEncoder, ImageReader, Limits, RgbaImage};
+use image::{ColorType, DynamicImage, ImageEncoder, ImageReader, Limits, RgbaImage};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -40,10 +41,12 @@ const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 const MAX_RENDER_COLS: u32 = 160;
 const MAX_RENDER_ROWS: u32 = 60;
 /// Maximum Retina pixel dimensions encoded for native terminal graphics protocols.
-const MAX_NATIVE_PX_W: u32 = 1600;
-const MAX_NATIVE_PX_H: u32 = 1200;
-/// Pass through already-encoded small PNGs up to 1.5 MiB without re-encoding.
-const PASSTHROUGH_PNG_MAX_BYTES: usize = 1_500_000;
+const MAX_NATIVE_PX_W: u32 = 1280;
+const MAX_NATIVE_PX_H: u32 = 960;
+/// Pass through already-encoded small PNGs up to 400 KiB without re-encoding.
+const PASSTHROUGH_PNG_MAX_BYTES: usize = 400_000;
+/// JPEG quality used for opaque iTerm2 OSC 1337 images (visually crisp, ~20-40x smaller than PNG).
+const ITERM_JPEG_QUALITY: u8 = 88;
 /// Number of decoded RGBA images kept in the Rust LRU cache across resizes.
 const DECODED_CACHE_LIMIT: usize = 16;
 /// Maximum total decoded RGBA bytes kept in the Rust LRU cache (64 MiB).
@@ -51,6 +54,10 @@ const DECODED_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// One rendered terminal row: sequence of RLE spans `(text, fg_hex, bg_hex_or_none)`.
 pub type HalfBlockRow = Vec<(String, String, Option<String>)>;
+
+/// Encoded native terminal image payload: `(orig_w, orig_h, cols, rows, dst_w, dst_h, bytes)`.
+pub type NativePayload = (u32, u32, u32, u32, u32, u32, Vec<u8>);
+type PyNativePayload<'py> = (u32, u32, u32, u32, u32, u32, Bound<'py, PyBytes>);
 
 type Rgb = (u8, u8, u8);
 type CellGlyph = (char, Rgb, Option<Rgb>);
@@ -655,28 +662,93 @@ fn render_rgba_chafa(
     (orig_w, orig_h, rendered)
 }
 
-/// Prepare a crisp Retina-scaled PNG for native Kitty / iTerm2 terminal graphics protocols.
+/// Return whether `rgba` contains any non-opaque pixel (`alpha < 255`).
+fn has_transparency(rgba: &RgbaImage) -> bool {
+    rgba.as_raw().chunks_exact(4).any(|px| px[3] < 255)
+}
+
+/// Encode `img` compactly as JPEG (when `prefer_jpeg` and opaque) or PNG.
+fn encode_compact_payload(img: &RgbaImage, prefer_jpeg: bool) -> Result<Vec<u8>, String> {
+    let opaque = !has_transparency(img);
+    if prefer_jpeg && opaque {
+        let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        let mut out = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut out, ITERM_JPEG_QUALITY);
+        enc.encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            ColorType::Rgb8.into(),
+        )
+        .map_err(|e| format!("failed to encode JPEG for terminal graphics: {e}"))?;
+        return Ok(out);
+    }
+
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new_with_quality(
+        &mut png_bytes,
+        CompressionType::Default,
+        PngFilterType::Adaptive,
+    );
+    if opaque {
+        let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        encoder
+            .write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                ColorType::Rgb8.into(),
+            )
+            .map_err(|e| format!("failed to encode RGB PNG for terminal graphics: {e}"))?;
+    } else {
+        encoder
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ColorType::Rgba8.into(),
+            )
+            .map_err(|e| format!("failed to encode RGBA PNG for terminal graphics: {e}"))?;
+    }
+    Ok(png_bytes)
+}
+
+/// Prepare a crisp Retina-scaled payload for native Kitty (PNG) or iTerm2 (compact JPEG/PNG).
+/// Returns `(orig_w, orig_h, cell_cols, cell_rows, dst_w, dst_h, payload_bytes)`.
 pub fn encode_native_terminal_png(
     data: Option<&[u8]>,
     rgba: &RgbaImage,
     max_cols: u32,
     max_rows: u32,
-) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    prefer_jpeg: bool,
+) -> Result<NativePayload, String> {
     let orig_w = rgba.width();
     let orig_h = rgba.height();
     let (cell_cols, cell_rows) = fit_cell_grid(orig_w, orig_h, max_cols, max_rows);
 
-    let px_cap_w = (cell_cols * 20).min(MAX_NATIVE_PX_W);
-    let px_cap_h = (cell_rows * 40).min(MAX_NATIVE_PX_H);
+    let px_cap_w = (cell_cols * 16).min(MAX_NATIVE_PX_W);
+    let px_cap_h = (cell_rows * 32).min(MAX_NATIVE_PX_H);
 
-    // Zero-cost passthrough when source bytes are already a compact PNG within the Retina cap.
+    // Zero-cost passthrough when source bytes are already a compact PNG within the Retina cap
+    // and the caller wants PNG (Kitty) or source is tiny.
     if let Some(raw) = data {
-        if raw.len() <= PASSTHROUGH_PNG_MAX_BYTES
-            && raw.starts_with(b"\x89PNG\r\n\x1a\n")
-            && orig_w <= px_cap_w
+        let is_png = raw.starts_with(b"\x89PNG\r\n\x1a\n");
+        let is_jpeg = raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
+        if orig_w <= px_cap_w
             && orig_h <= px_cap_h
+            && raw.len() <= PASSTHROUGH_PNG_MAX_BYTES
+            && ((!prefer_jpeg && is_png)
+                || (prefer_jpeg && (is_jpeg || raw.len() <= 32_768 && is_png)))
         {
-            return Ok((orig_w, orig_h, cell_cols, cell_rows, raw.to_vec()));
+            return Ok((
+                orig_w,
+                orig_h,
+                cell_cols,
+                cell_rows,
+                orig_w,
+                orig_h,
+                raw.to_vec(),
+            ));
         }
     }
 
@@ -697,21 +769,34 @@ pub fn encode_native_terminal_png(
         ))
     };
 
-    let mut png_bytes = Vec::new();
-    let encoder = PngEncoder::new_with_quality(
-        &mut png_bytes,
-        CompressionType::Fast,
-        PngFilterType::Adaptive,
-    );
-    encoder
-        .write_image(
-            out_img.as_raw(),
-            out_img.width(),
-            out_img.height(),
-            ColorType::Rgba8.into(),
-        )
-        .map_err(|e| format!("failed to encode PNG for terminal graphics: {e}"))?;
-    Ok((orig_w, orig_h, cell_cols, cell_rows, png_bytes))
+    let payload = encode_compact_payload(&out_img, prefer_jpeg)?;
+    Ok((orig_w, orig_h, cell_cols, cell_rows, dst_w, dst_h, payload))
+}
+
+/// Crop a native terminal image payload vertically to rows `[row_start, row_start + row_count)` of `total_rows`.
+pub fn crop_native_terminal_rows(
+    payload: &[u8],
+    row_start: u32,
+    row_count: u32,
+    total_rows: u32,
+    prefer_jpeg: bool,
+) -> Result<Vec<u8>, String> {
+    if total_rows == 0 || row_count == 0 || row_start >= total_rows {
+        return Err("invalid row crop range".to_string());
+    }
+    let key = hash_bytes_128(payload);
+    let rgba = decode_rgba_strict(payload, key)?;
+    let w = rgba.width();
+    let h = rgba.height();
+    let end_row = (row_start.saturating_add(row_count)).min(total_rows);
+    let y0 = ((h as u64 * row_start as u64) / total_rows as u64) as u32;
+    let y1 = (((h as u64 * end_row as u64) / total_rows as u64) as u32)
+        .max(y0.saturating_add(1))
+        .min(h);
+    let y0 = y0.min(h.saturating_sub(1));
+    let crop_h = (y1.saturating_sub(y0)).max(1);
+    let cropped = image::imageops::crop_imm(rgba.as_ref(), 0, y0, w, crop_h).to_image();
+    encode_compact_payload(&cropped, prefer_jpeg)
 }
 
 /// Core pure-Rust decoder and Chafa symbol encoder (usable directly in `cargo test` without Python).
@@ -781,45 +866,63 @@ pub fn render_image_file_halfblocks(
     ))
 }
 
-/// Prepare Retina PNG bytes from raw image bytes for native Kitty / iTerm2 display.
+/// Prepare Retina native bytes from raw image bytes for Kitty (PNG) / iTerm2 (JPEG or PNG).
 #[pyfunction]
-#[pyo3(signature = (data, max_cols, max_rows))]
+#[pyo3(signature = (data, max_cols, max_rows, prefer_jpeg=false))]
 pub fn prepare_terminal_image_png<'py>(
     py: Python<'py>,
     data: &[u8],
     max_cols: u32,
     max_rows: u32,
-) -> PyResult<(u32, u32, u32, u32, Bound<'py, PyBytes>)> {
+    prefer_jpeg: bool,
+) -> PyResult<PyNativePayload<'py>> {
     let key = hash_bytes_128(data);
     let rgba = decode_rgba_strict(data, key).map_err(PyValueError::new_err)?;
-    let (ow, oh, cols, rows, png) =
-        encode_native_terminal_png(Some(data), &rgba, max_cols, max_rows)
+    let (ow, oh, cols, rows, dst_w, dst_h, payload) =
+        encode_native_terminal_png(Some(data), &rgba, max_cols, max_rows, prefer_jpeg)
             .map_err(PyValueError::new_err)?;
-    Ok((ow, oh, cols, rows, PyBytes::new(py, &png)))
+    Ok((ow, oh, cols, rows, dst_w, dst_h, PyBytes::new(py, &payload)))
 }
 
-/// Prepare Retina PNG bytes from an image file on disk for native Kitty / iTerm2 display.
+/// Prepare Retina native bytes from an image file on disk for Kitty (PNG) / iTerm2 (JPEG or PNG).
 #[pyfunction]
-#[pyo3(signature = (path, max_cols, max_rows))]
+#[pyo3(signature = (path, max_cols, max_rows, prefer_jpeg=false))]
 pub fn prepare_terminal_image_file_png<'py>(
     py: Python<'py>,
     path: &str,
     max_cols: u32,
     max_rows: u32,
-) -> PyResult<(u32, u32, u32, u32, Bound<'py, PyBytes>)> {
+    prefer_jpeg: bool,
+) -> PyResult<PyNativePayload<'py>> {
     let (key, _size) = stat_file_key(path).map_err(PyValueError::new_err)?;
     if let Some(cached) = cache_get_decoded(key) {
-        let (ow, oh, cols, rows, png) =
-            encode_native_terminal_png(None, &cached, max_cols, max_rows)
+        let (ow, oh, cols, rows, dst_w, dst_h, payload) =
+            encode_native_terminal_png(None, &cached, max_cols, max_rows, prefer_jpeg)
                 .map_err(PyValueError::new_err)?;
-        return Ok((ow, oh, cols, rows, PyBytes::new(py, &png)));
+        return Ok((ow, oh, cols, rows, dst_w, dst_h, PyBytes::new(py, &payload)));
     }
     let (data, read_key) = read_bounded_file(path).map_err(PyValueError::new_err)?;
     let rgba = decode_rgba_strict(&data, read_key).map_err(PyValueError::new_err)?;
-    let (ow, oh, cols, rows, png) =
-        encode_native_terminal_png(Some(&data), &rgba, max_cols, max_rows)
+    let (ow, oh, cols, rows, dst_w, dst_h, payload) =
+        encode_native_terminal_png(Some(&data), &rgba, max_cols, max_rows, prefer_jpeg)
             .map_err(PyValueError::new_err)?;
-    Ok((ow, oh, cols, rows, PyBytes::new(py, &png)))
+    Ok((ow, oh, cols, rows, dst_w, dst_h, PyBytes::new(py, &payload)))
+}
+
+/// Crop a native image payload vertically to a visible cell-row slice for flicker-free partial scroll.
+#[pyfunction]
+#[pyo3(signature = (payload, row_start, row_count, total_rows, prefer_jpeg=true))]
+pub fn crop_terminal_image_rows<'py>(
+    py: Python<'py>,
+    payload: &[u8],
+    row_start: u32,
+    row_count: u32,
+    total_rows: u32,
+    prefer_jpeg: bool,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let cropped = crop_native_terminal_rows(payload, row_start, row_count, total_rows, prefer_jpeg)
+        .map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &cropped))
 }
 
 #[cfg(test)]
@@ -950,11 +1053,19 @@ mod tests {
         });
         let key = hash_bytes_128(&png);
         let rgba = decode_rgba_strict(&png, key).unwrap();
-        let (ow, oh, cols, rows, out_png) =
-            encode_native_terminal_png(Some(&png), &rgba, 40, 15).unwrap();
+        let (ow, oh, cols, rows, dst_w, dst_h, out_png) =
+            encode_native_terminal_png(Some(&png), &rgba, 40, 15, false).unwrap();
         assert_eq!((ow, oh), (240, 120));
         assert_eq!((cols, rows), (40, 10));
+        assert_eq!((dst_w, dst_h), (240, 120));
         assert!(out_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Opaque image with prefer_jpeg=true produces compact JPEG, and vertical row cropping works.
+        let (_, _, _, _, _, _, out_jpg) =
+            encode_native_terminal_png(None, &rgba, 40, 15, true).unwrap();
+        assert!(out_jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let cropped = crop_native_terminal_rows(&out_jpg, 2, 5, 10, true).unwrap();
+        assert!(cropped.starts_with(&[0xFF, 0xD8, 0xFF]));
     }
 
     #[test]

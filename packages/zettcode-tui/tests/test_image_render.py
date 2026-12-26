@@ -144,6 +144,30 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     kitty_renderer.render(c1_typed)
     assert "a=p," not in kitty_out.getvalue()
 
+    # Scrolling moves and crops the same Kitty placement atomically in place (reuses p=1, no a=d flicker!).
+    kitty_out.truncate(0)
+    kitty_out.seek(0)
+    c1_scrolled = Canvas(20, 10)
+    c1_scrolled.add_image(
+        CanvasImage(
+            image_id=42,
+            x=2,
+            y=0,
+            cols=4,
+            rows=1,
+            png_bytes=png,
+            px_width=64,
+            px_height=64,
+            src_row_start=1,
+            src_row_count=1,
+            total_rows=2,
+        )
+    )
+    kitty_renderer.render(c1_scrolled)
+    scroll_out = kitty_out.getvalue()
+    assert "\x1b[1;3H\x1b_Ga=p,i=42,p=1,y=32,h=32,c=4,r=1,C=1,q=2;\x1b\\" in scroll_out
+    assert "a=d," not in scroll_out
+
     # Clearing the image on the next frame emits Kitty placement delete (d=p, preserving uploaded image data).
     kitty_out.truncate(0)
     kitty_out.seek(0)
@@ -188,6 +212,33 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     iterm_renderer.render(c1_cross)
     assert "\x1b[2;3H\x1b]1337;File=inline=1;width=4;height=2;" in iterm_out.getvalue()
 
+    # Scrolling up by 1 row (y=1..2 -> y=0..1) repaints ONLY vacated row 2 (not covered row 1!) and crops cleanly.
+    iterm_out.truncate(0)
+    iterm_out.seek(0)
+    c1_up = Canvas(20, 10)
+    c1_up.draw_text(0, 9, "typing...")
+    c1_up.draw_text(0, 1, "Y")
+    c1_up.draw_text(10, 1, "Z")
+    c1_up.add_image(
+        CanvasImage(
+            image_id=42,
+            x=2,
+            y=0,
+            cols=4,
+            rows=2,
+            png_bytes=png,
+            px_width=2,
+            px_height=2,
+            src_row_start=0,
+            src_row_count=2,
+            total_rows=2,
+        )
+    )
+    iterm_renderer.render(c1_up)
+    up_out = iterm_out.getvalue()
+    assert "\x1b[3;3H" in up_out  # vacated row y=2 cleared
+    assert "\x1b[1;3H\x1b]1337;File=inline=1;width=4;height=2;" in up_out
+
     # Removing the image without changing any underlying cell still repaints its rect so iTerm2 clears the bitmap.
     iterm_out.truncate(0)
     iterm_out.seek(0)
@@ -197,7 +248,7 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     c1_cleared.draw_text(10, 1, "Z")
     iterm_renderer.render(c1_cleared)
     cleared_out = iterm_out.getvalue()
-    assert "\x1b[2;3H" in cleared_out and "\x1b[3;3H" in cleared_out
+    assert "\x1b[1;3H" in cleared_out and "\x1b[2;3H" in cleared_out
     assert "1337;File=" not in cleared_out
 
 
@@ -258,3 +309,25 @@ def test_scrollview_tracks_duplicate_identical_image_placements_separately() -> 
     view.render(canvas)
     assert len(canvas.images) == 2
     assert [img.y for img in canvas.images] == [0, 3]
+    # Covered cells are cleared to blank background spaces when native images are placed.
+    assert canvas.row_text(0, 2, 6).strip() == ""
+
+    # Partially scrolled image (top row scrolled off viewport) remains native with exact row-slice crop!
+    view_partial = ScrollView(StaticLines(lines))
+    view_partial.layout(Rect(0, 0, 20, 4))
+    view_partial.scroll_to(1)
+    canvas_p = Canvas(20, 4)
+    view_partial.render(canvas_p)
+    assert len(canvas_p.images) == 2
+    assert canvas_p.images[0].y == 0
+    assert (canvas_p.images[0].src_row_start, canvas_p.images[0].src_row_count, canvas_p.images[0].total_rows) == (
+        1,
+        1,
+        2,
+    )
+    assert canvas_p.images[1].y == 2
+    assert (canvas_p.images[1].src_row_start, canvas_p.images[1].src_row_count, canvas_p.images[1].total_rows) == (
+        0,
+        2,
+        2,
+    )

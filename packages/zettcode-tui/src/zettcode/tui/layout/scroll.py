@@ -11,7 +11,7 @@ from ..core.events import KeyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, CanvasImage, Cell, ImagePlacement, TextLine
+from ..render import Canvas, CanvasImage, Cell, ImagePlacement, Style, TextLine
 from ..render.text import display_width, slice_columns
 
 #: Rows one wheel event scrolls. One event is one row however fast they come, which is how Codex does it:
@@ -231,10 +231,17 @@ class ScrollView(Widget):
                 else:
                     image_tracks[track_key][3].add(row_idx)
         for placement, img_x, img_y, seen_rows in image_tracks.values():
+            if not seen_rows:
+                continue
+            row_start = min(seen_rows)
+            row_end = max(seen_rows)
+            vis_rows = row_end - row_start + 1
+            vis_y = img_y + row_start
             if (
-                len(seen_rows) == placement.rows
-                and img_y >= self.rect.y
-                and img_y + placement.rows <= self.rect.bottom
+                len(seen_rows) == vis_rows
+                and vis_rows >= 1
+                and vis_y >= self.rect.y
+                and vis_y + vis_rows <= self.rect.bottom
                 and img_x >= self.rect.x
                 and img_x + placement.cols <= self.rect.right
             ):
@@ -242,12 +249,21 @@ class ScrollView(Widget):
                     CanvasImage(
                         image_id=placement.image_id,
                         x=img_x,
-                        y=img_y,
+                        y=vis_y,
                         cols=placement.cols,
-                        rows=placement.rows,
+                        rows=vis_rows,
                         png_bytes=placement.png_bytes,
+                        px_width=placement.px_width,
+                        px_height=placement.px_height,
+                        src_row_start=row_start,
+                        src_row_count=vis_rows,
+                        total_rows=placement.rows,
                     )
                 )
+                # Clear the covered image box to uniform theme background so differential repaints
+                # during scrolling skip the interior cells and never flash Unicode mosaic blocks.
+                bg = canvas.cell_at(self.rect.x, vis_y).style.background
+                canvas.fill(img_x, vis_y, placement.cols, vis_rows, Style(background=bg))
 
     def handle(self, event, host: Host) -> bool:
         """Scroll with the wheel or keys, running selection when enabled."""

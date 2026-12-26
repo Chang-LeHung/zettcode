@@ -1791,6 +1791,31 @@ def test_read_entry_native_image_placement_survives_presenter_to_canvas(tmp_path
     assert len(canvas.images) == 1
     assert canvas.images[0].cols == 8 and canvas.images[0].rows == 2
 
+    # Expanding a tall portrait photo (>24 rows) must NEVER slice it with the tool viewport scrollbar,
+    # keeping native pixel graphics active in full proportional view.
+    ihdr_tall = struct.pack(">IIBBBBB", 120, 180, 8, 6, 0, 0, 0)
+    raw_tall = b"".join(b"\x00" + bytes([80, 160, 220, 255] * 120) for _ in range(180))
+    tall_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr_tall)
+        + chunk(b"IDAT", zlib.compress(raw_tall, 1))
+        + chunk(b"IEND", b"")
+    )
+    tall_file = tmp_path / "portrait.png"
+    tall_file.write_bytes(tall_png)
+    transcript2 = Transcript(workspace=tmp_path)
+    transcript2.start_tool("r2", "read_file", {"file_path": "portrait.png"})
+    transcript2.complete_tool("r2", "Image loaded", wait=False)
+    transcript2.toggle(transcript2.entries[-1].id)
+    view2 = TranscriptView(transcript2, theme=DARK)
+    view2.layout(Rect(0, 0, 120, 40))
+    canvas2 = Canvas(120, 40)
+    view2.render(canvas2)
+    screen_text = "\n".join(canvas2.row_text(y, 0, 120) for y in range(40))
+    assert "scroll wheel" not in screen_text
+    assert len(canvas2.images) == 1
+    assert canvas2.images[0].src_row_count == canvas2.images[0].total_rows
+
 
 def test_pinned_tier4_session_is_not_displaced_by_unpinned_anchor(tmp_path: Path):
     """An unpinned anchored Tier 4 session never hides a pinned session or exceeds the Tier 4 cap."""

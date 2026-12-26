@@ -30,6 +30,8 @@ _SGR_CACHE: dict[tuple[Style, ColorDepth], str] = {}
 _SGR_CACHE_LIMIT = 16384
 #: Maximum Kitty uploaded image IDs kept in terminal GPU memory before evicting oldest.
 _KITTY_UPLOAD_LIMIT = 32
+#: Maximum iTerm2 OSC 1337 encoded payloads (including scrolled row slices) kept in cache.
+_ITERM_OSC_CACHE_LIMIT = 64
 #: Base64 payload chunk size for Kitty Graphics Protocol transfers.
 _KITTY_CHUNK_SIZE = 4096
 
@@ -101,21 +103,22 @@ class DifferentialRenderer:
         self._cursor: tuple[int, int] | None | object = _UNKNOWN
         self._image_protocol: str = detect_graphics_protocol(output) if image_protocol is None else image_protocol
         self._kitty_uploaded: OrderedDict[int, int] = OrderedDict()
-        self._kitty_placed: dict[tuple[int, int, int, int, int], int] = {}
+        # Maps stable slot (image_id, occurrence_idx) -> (pid, placement_state_tuple) for atomic in-place scroll updates.
+        self._kitty_slots: dict[tuple[int, int], tuple[int, tuple[int, int, int, int, int, int, int]]] = {}
         self._kitty_next_pid: int = 1
-        self._iterm_placed: tuple[tuple[int, int, int, int, int], ...] = ()
-        self._iterm_osc_cache: OrderedDict[tuple[int, int, int], str] = OrderedDict()
+        self._iterm_placed: tuple[tuple[int, int, int, int, int, int, int, int], ...] = ()
+        self._iterm_osc_cache: OrderedDict[tuple[int, int, int, int, int, int], str] = OrderedDict()
 
     def reset(self) -> None:
         """Forget the previous frame so the next render repaints everything."""
-        if self._image_protocol == "kitty" and (self._kitty_placed or self._kitty_uploaded):
+        if self._image_protocol == "kitty" and (self._kitty_slots or self._kitty_uploaded):
             try:
                 self.output.write("\x1b_Ga=d,d=a,q=2;\x1b\\")
                 self.output.flush()
             except OSError:
                 pass
         self._kitty_uploaded.clear()
-        self._kitty_placed.clear()
+        self._kitty_slots.clear()
         self._iterm_placed = ()
         self._iterm_osc_cache.clear()
         self.previous = None
@@ -219,6 +222,44 @@ class DifferentialRenderer:
             out.write("\x1b[0m")
         return out.getvalue()
 
+    def _repaint_uncovered_rect(
+        self,
+        canvas: Canvas,
+        x: int,
+        y: int,
+        cols: int,
+        rows: int,
+        covered: list[tuple[int, int, int, int]],
+    ) -> list[tuple[int, int, int, int]]:
+        """Return uncovered ``(rx0, ry, rx1, ry+1)`` strips of ``[x, x+cols) x [y, y+rows)``."""
+        x0 = max(0, x)
+        x1 = min(canvas.width, x + cols)
+        y0 = max(0, y)
+        y1 = min(canvas.height, y + rows)
+        if x0 >= x1 or y0 >= y1:
+            return []
+        strips: list[tuple[int, int, int, int]] = []
+        for ry in range(y0, y1):
+            spans = [(x0, x1)]
+            for cx0, cy0, cx1, cy1 in covered:
+                if not (cy0 <= ry < cy1):
+                    continue
+                next_spans: list[tuple[int, int]] = []
+                for sx0, sx1 in spans:
+                    if cx1 <= sx0 or cx0 >= sx1:
+                        next_spans.append((sx0, sx1))
+                    else:
+                        if sx0 < cx0:
+                            next_spans.append((sx0, cx0))
+                        if cx1 < sx1:
+                            next_spans.append((cx1, sx1))
+                spans = next_spans
+                if not spans:
+                    break
+            for sx0, sx1 in spans:
+                strips.append((sx0, ry, sx1, ry + 1))
+        return strips
+
     def _emit_images(self, canvas: Canvas, *, painted: bool, full: bool) -> str:
         """Return native terminal graphics escape sequences for ``canvas.images``."""
         proto = self._image_protocol
@@ -226,26 +267,37 @@ class DifferentialRenderer:
             return ""
         images = canvas.images
         if proto == "kitty":
-            desired: dict[tuple[int, int, int, int, int], CanvasImage] = {
-                (img.image_id, img.x, img.y, img.cols, img.rows): img for img in images
-            }
-            in_use_ids = {k[0] for k in desired}
+            # Assign each visible image a stable slot (image_id, occurrence_idx) so scrolling moves
+            # and crops the same placement ID atomically in place without delete-then-create flicker.
+            counts: dict[int, int] = {}
+            desired_slots: dict[tuple[int, int], tuple[CanvasImage, tuple[int, int, int, int, int, int, int]]] = {}
+            for img in images:
+                occ = counts.get(img.image_id, 0)
+                counts[img.image_id] = occ + 1
+                state = (
+                    img.x,
+                    img.y,
+                    img.cols,
+                    img.rows,
+                    img.src_row_start,
+                    img.src_row_count,
+                    img.total_rows,
+                )
+                desired_slots[(img.image_id, occ)] = (img, state)
+            in_use_ids = {slot[0] for slot in desired_slots}
             out: list[str] = []
-            # Remove only placements that scrolled, moved, or disappeared (d=p preserves uploaded image data).
-            for key in list(self._kitty_placed):
-                if key not in desired:
-                    pid = self._kitty_placed.pop(key)
-                    out.append(f"\x1b_Ga=d,d=p,i={key[0]},p={pid},q=2;\x1b\\")
-            # Upload new image payloads and create any new placements (or restore after full ED2 screen clear).
-            for key, img in desired.items():
-                if key in self._kitty_placed and not full:
+
+            # 1. Upload new image payloads and create/reposition active placements FIRST so the GPU
+            #    atomically replaces moved placements with zero blank intermediate frame.
+            for slot, (img, state) in desired_slots.items():
+                existing = self._kitty_slots.get(slot)
+                if existing is not None and existing[1] == state and not full:
                     continue
                 if img.image_id not in self._kitty_uploaded:
                     out.append(_encode_kitty_upload(img.image_id, img.png_bytes))
                     self._kitty_uploaded[img.image_id] = len(img.png_bytes)
                     self._kitty_uploaded.move_to_end(img.image_id)
                     if len(self._kitty_uploaded) > _KITTY_UPLOAD_LIMIT:
-                        # Only evict uploaded image IDs that are NOT currently displayed on screen.
                         for candidate_id in list(self._kitty_uploaded):
                             if len(self._kitty_uploaded) <= _KITTY_UPLOAD_LIMIT:
                                 break
@@ -254,35 +306,62 @@ class DifferentialRenderer:
                                 out.append(f"\x1b_Ga=d,d=I,i={candidate_id},q=2;\x1b\\")
                 else:
                     self._kitty_uploaded.move_to_end(img.image_id)
-                existing_pid = self._kitty_placed.get(key)
-                if existing_pid is None:
+
+                if existing is None:
                     pid = self._kitty_next_pid
                     self._kitty_next_pid = (self._kitty_next_pid % 0x7FFF_FFFF) + 1
-                    self._kitty_placed[key] = pid
                 else:
-                    pid = existing_pid
+                    pid = existing[0]
+                self._kitty_slots[slot] = (pid, state)
+
+                crop_params = ""
+                if img.total_rows > 0 and 0 < img.src_row_count < img.total_rows and img.px_height > 0:
+                    crop_y = (img.px_height * img.src_row_start) // img.total_rows
+                    crop_y_end = (img.px_height * (img.src_row_start + img.src_row_count)) // img.total_rows
+                    crop_h = max(1, min(img.px_height - crop_y, crop_y_end - crop_y))
+                    crop_params = f",y={crop_y},h={crop_h}"
                 out.append(
                     f"\x1b[{img.y + 1};{img.x + 1}H"
-                    f"\x1b_Ga=p,i={img.image_id},p={pid},c={img.cols},r={img.rows},C=1,q=2;\x1b\\"
+                    f"\x1b_Ga=p,i={img.image_id},p={pid}{crop_params},c={img.cols},r={img.rows},C=1,q=2;\x1b\\"
                 )
+
+            # 2. Delete ONLY slots that truly left the viewport (d=p keeps uploaded payload in GPU RAM).
+            for slot in list(self._kitty_slots):
+                if slot not in desired_slots:
+                    pid, _ = self._kitty_slots.pop(slot)
+                    out.append(f"\x1b_Ga=d,d=p,i={slot[0]},p={pid},q=2;\x1b\\")
             return "".join(out)
 
-        # iTerm2 / VS Code OSC 1337: emit only images that are new/moved OR whose cell rect was repainted in `body`.
+        # iTerm2 / VS Code OSC 1337:
+        # - Clear ONLY uncovered strips vacated by removed/moved images (never double-painting rows covered by new ones).
+        # - Crop partially scrolled slices in Rust and LRU-cache base64 payloads so scrolling stays smooth.
         prev_keys = self._iterm_placed
         prev_set = set(prev_keys)
-        desired_keys = tuple((img.image_id, img.x, img.y, img.cols, img.rows) for img in images)
+        desired_keys = tuple(
+            (
+                img.image_id,
+                img.x,
+                img.y,
+                img.cols,
+                img.rows,
+                img.src_row_start,
+                img.src_row_count,
+                img.total_rows,
+            )
+            for img in images
+        )
         desired_set = set(desired_keys)
         self._iterm_placed = desired_keys
+        desired_rects = [(img.x, img.y, img.x + img.cols, img.y + img.rows) for img in images]
         chunks: list[str] = []
         cleared_rects: list[tuple[int, int, int, int]] = []
         if not full:
-            # Repaint the cell rect of every removed/moved inline image before placing new ones so iTerm2 never
-            # leaves behind stale or half-erased inline bitmap slices when underlying cells didn't all change.
             for old_key in prev_keys:
                 if old_key not in desired_set:
-                    _, ox, oy, ocols, orows = old_key
-                    cleared_rects.append((ox, oy, ox + ocols, oy + orows))
-                    chunks.append(self._repaint_rect(canvas, ox, oy, ocols, orows))
+                    _, ox, oy, ocols, orows, _, _, _ = old_key
+                    for sx0, sy0, sx1, sy1 in self._repaint_uncovered_rect(canvas, ox, oy, ocols, orows, desired_rects):
+                        cleared_rects.append((sx0, sy0, sx1, sy1))
+                        chunks.append(self._repaint_rect(canvas, sx0, sy0, sx1 - sx0, sy1 - sy0))
         for key, img in zip(desired_keys, images, strict=True):
             ix1, iy1 = img.x + img.cols, img.y + img.rows
             overlapped_clear = any(
@@ -294,16 +373,33 @@ class DifferentialRenderer:
                 and not (painted and self._rect_repainted(canvas, img, full=full))
             ):
                 continue
-            payload_key = (img.image_id, img.cols, img.rows)
+            payload_key = (img.image_id, img.cols, img.rows, img.src_row_start, img.src_row_count, img.total_rows)
             osc_body = self._iterm_osc_cache.get(payload_key)
             if osc_body is None:
-                encoded = b64encode(img.png_bytes).decode("ascii")
+                raw_bytes = img.png_bytes
+                if (
+                    img.total_rows > 0
+                    and 0 < img.src_row_count < img.total_rows
+                    and _rust_core is not None
+                    and hasattr(_rust_core, "crop_terminal_image_rows")
+                ):
+                    try:
+                        raw_bytes = bytes(
+                            _rust_core.crop_terminal_image_rows(
+                                img.png_bytes, img.src_row_start, img.src_row_count, img.total_rows, True
+                            )
+                        )
+                    except BaseException as exc:  # noqa: BLE001 - fall back to uncropped payload
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                            raise
+                        raw_bytes = img.png_bytes
+                encoded = b64encode(raw_bytes).decode("ascii")
                 osc_body = (
                     f"\x1b]1337;File=inline=1;width={img.cols};height={img.rows};"
-                    f"preserveAspectRatio=1;doNotMoveCursor=1;size={len(img.png_bytes)}:{encoded}\x07"
+                    f"preserveAspectRatio=1;doNotMoveCursor=1;size={len(raw_bytes)}:{encoded}\x07"
                 )
                 self._iterm_osc_cache[payload_key] = osc_body
-                if len(self._iterm_osc_cache) > _KITTY_UPLOAD_LIMIT:
+                if len(self._iterm_osc_cache) > _ITERM_OSC_CACHE_LIMIT:
                     self._iterm_osc_cache.popitem(last=False)
             else:
                 self._iterm_osc_cache.move_to_end(payload_key)

@@ -41,11 +41,18 @@ class ImagePlacement:
     cols: int
     rows: int
     png_bytes: bytes
+    px_width: int = 0
+    px_height: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class CanvasImage:
-    """One native terminal image placement anchored at screen coordinates ``(x, y)``."""
+    """One native terminal image placement anchored at screen coordinates ``(x, y)``.
+
+    When partially scrolled past the top or bottom of a viewport, ``src_row_start`` and
+    ``src_row_count`` identify the visible slice out of ``total_rows`` so native protocols
+    crop the image smoothly instead of flashing back to Unicode symbols.
+    """
 
     image_id: int
     x: int
@@ -53,6 +60,11 @@ class CanvasImage:
     cols: int
     rows: int
     png_bytes: bytes
+    px_width: int = 0
+    px_height: int = 0
+    src_row_start: int = 0
+    src_row_count: int = 0
+    total_rows: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,19 +171,20 @@ def fit_image_box(
 
     if usable < 44:
         max_cols = usable
-        base_rows = 16 if expanded else 10
+        base_rows = 14 if expanded else 9
     elif usable < 88:
-        max_cols = min(usable, 76 if expanded else 60)
-        base_rows = 26 if expanded else 16
+        max_cols = min(usable, 68 if expanded else 52)
+        base_rows = 22 if expanded else 14
     elif usable < 130:
-        max_cols = min(usable, 104 if expanded else 76)
-        base_rows = 34 if expanded else 20
+        max_cols = min(usable, 88 if expanded else 64)
+        base_rows = 26 if expanded else 16
     else:
-        max_cols = min(usable, 128 if expanded else 88)
-        base_rows = 42 if expanded else 24
+        max_cols = min(usable, 104 if expanded else 72)
+        base_rows = 30 if expanded else 18
 
-    # Respect terminal height too: cap at ~75% when expanded and ~50% when compact preview.
-    height_cap = max(6, int(max(12, height) * (0.75 if expanded else 0.50)))
+    # Respect terminal height too: cap at ~65% when expanded and ~42% when compact preview so
+    # an expanded photo always fits proportionally on screen without viewport slicing.
+    height_cap = max(6, int(max(12, height) * (0.65 if expanded else 0.42)))
     max_rows = min(base_rows, height_cap)
     return max_cols, max_rows
 
@@ -220,10 +233,12 @@ def render_image_bytes(
         return None
     cols = max(1, int(max_cols))
     rows = max(1, int(max_rows))
-    want_native = (detect_graphics_protocol() != "none") if include_native is None else bool(include_native)
+    proto = detect_graphics_protocol()
+    want_native = (proto != "none") if include_native is None else bool(include_native)
+    prefer_jpeg = proto == "iterm2"
     use_sextants = supports_unicode_sextants() if sextants is None else bool(sextants)
     digest = hashlib.blake2b(data, digest_size=16).digest()
-    key = ("bytes", digest, len(data), cols, rows, background, want_native, use_sextants)
+    key = ("bytes", digest, len(data), cols, rows, background, want_native, prefer_jpeg, use_sextants)
     if (cached := _cache_get(key)) is not None:
         return cached
     try:
@@ -235,14 +250,18 @@ def render_image_bytes(
     placement: ImagePlacement | None = None
     if want_native and hasattr(_rust_core, "prepare_terminal_image_png"):
         try:
-            _, _, cell_cols, cell_rows, png_bytes = _rust_core.prepare_terminal_image_png(data, cols, rows)
+            _, _, cell_cols, cell_rows, px_w, px_h, png_bytes = _rust_core.prepare_terminal_image_png(
+                data, cols, rows, prefer_jpeg
+            )
             placement = ImagePlacement(
                 image_id=_stable_image_id(digest + f":{cell_cols}x{cell_rows}".encode()),
                 cols=int(cell_cols),
                 rows=int(cell_rows),
                 png_bytes=bytes(png_bytes),
+                px_width=int(px_w),
+                px_height=int(px_h),
             )
-        except BaseException as exc:  # noqa: BLE001 - keep quadrant preview if native PNG prep fails
+        except BaseException as exc:  # noqa: BLE001 - keep symbol preview if native payload prep fails
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             placement = None
@@ -278,9 +297,22 @@ def render_image_file(
         return None
     cols = max(1, int(max_cols))
     rows = max(1, int(max_rows))
-    want_native = (detect_graphics_protocol() != "none") if include_native is None else bool(include_native)
+    proto = detect_graphics_protocol()
+    want_native = (proto != "none") if include_native is None else bool(include_native)
+    prefer_jpeg = proto == "iterm2"
     use_sextants = supports_unicode_sextants() if sextants is None else bool(sextants)
-    key = ("file", str(resolved), stat.st_mtime_ns, stat.st_size, cols, rows, background, want_native, use_sextants)
+    key = (
+        "file",
+        str(resolved),
+        stat.st_mtime_ns,
+        stat.st_size,
+        cols,
+        rows,
+        background,
+        want_native,
+        prefer_jpeg,
+        use_sextants,
+    )
     if (cached := _cache_get(key)) is not None:
         return cached
     try:
@@ -294,8 +326,8 @@ def render_image_file(
     placement: ImagePlacement | None = None
     if want_native and hasattr(_rust_core, "prepare_terminal_image_file_png"):
         try:
-            _, _, cell_cols, cell_rows, png_bytes = _rust_core.prepare_terminal_image_file_png(
-                str(resolved), cols, rows
+            _, _, cell_cols, cell_rows, px_w, px_h, png_bytes = _rust_core.prepare_terminal_image_file_png(
+                str(resolved), cols, rows, prefer_jpeg
             )
             seed = f"{resolved}:{stat.st_mtime_ns}:{stat.st_size}:{cell_cols}x{cell_rows}".encode()
             placement = ImagePlacement(
@@ -303,8 +335,10 @@ def render_image_file(
                 cols=int(cell_cols),
                 rows=int(cell_rows),
                 png_bytes=bytes(png_bytes),
+                px_width=int(px_w),
+                px_height=int(px_h),
             )
-        except BaseException as exc:  # noqa: BLE001 - keep quadrant preview if native PNG prep fails
+        except BaseException as exc:  # noqa: BLE001 - keep symbol preview if native payload prep fails
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             placement = None
