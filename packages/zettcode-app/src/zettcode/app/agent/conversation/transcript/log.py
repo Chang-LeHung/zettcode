@@ -13,6 +13,7 @@ while a request runs, its wait row is the last entry, and everything new lands a
 from __future__ import annotations
 
 from typing import TypeVar
+from weakref import WeakKeyDictionary
 
 from zettcode.plugin_api.entries import Entry, ToolEntry, WaitEntry
 
@@ -68,6 +69,13 @@ class EntryLog:
         # Earliest entry touched since the view last took the mark, so it can
         # re-measure only the changed suffix instead of the whole transcript.
         self._dirty_from: int | None = None
+        # Exact entry indices modified in place when no structural list mutation
+        # (insert, remove, trim, replace, clear) occurred since the last sync.
+        self._dirty_exact: set[int] = set()
+        self._dirty_structural = False
+        # Per-view TranscriptSource cache owned by this transcript and keyed weakly by view
+        # so dropping either the transcript or the view releases the cached source cleanly.
+        self._view_sources: WeakKeyDictionary[object, object] = WeakKeyDictionary()
 
     # -- telling the view what moved ------------------------------------------
     def take_dirty(self) -> int | None:
@@ -79,16 +87,35 @@ class EntryLog:
         from the new tail instead of the oldest edit ever made. ``None`` means
         no precise mark is available and the caller should rebuild in full.
         """
-        dirty = self._dirty_from
-        self._dirty_from = None
-        return dirty
+        return self.take_dirty_changes()[0]
 
-    def _touch(self, index: int) -> None:
+    def take_dirty_changes(self) -> tuple[int | None, set[int] | None]:
+        """Return ``(earliest_index, exact_in_place_indices)`` and reset dirty tracking.
+
+        When every change since the last call edited existing entries in place without
+        inserting, removing, or trimming, ``exact_in_place_indices`` holds those exact
+        indices so the view can re-measure only them and shift prefix offsets in O(N)
+        integer additions instead of calling presenters for the entire suffix.
+        """
+        dirty = self._dirty_from
+        exact = set(self._dirty_exact) if not self._dirty_structural and self._dirty_exact else None
+        self._dirty_from = None
+        self._dirty_exact.clear()
+        self._dirty_structural = False
+        return dirty, exact
+
+    def _touch(self, index: int, *, in_place: bool = False) -> None:
         """Record that the entry at ``index`` changed, keeping the earliest one."""
         self._dirty_from = index if self._dirty_from is None else min(self._dirty_from, index)
+        if in_place:
+            if not self._dirty_structural:
+                self._dirty_exact.add(index)
+        else:
+            self._dirty_structural = True
+            self._dirty_exact.clear()
 
     def _touch_entry(self, entry: Entry) -> None:
-        """Mark one entry changed, checking the tail before searching the list.
+        """Mark one entry changed in place, checking the tail before searching the list.
 
         A request pins its wait row at the bottom, so while an answer or reasoning row streams it
         sits one entry above the tail. The tail-first walk finds it in a constant number of reads
@@ -96,11 +123,11 @@ class EntryLog:
         """
         last = len(self.entries) - 1
         if last >= 0 and self.entries[last] is entry:
-            self._touch(last)
+            self._touch(last, in_place=True)
             return
         for index in range(last - 1, -1, -1):
             if self.entries[index] is entry:
-                self._touch(index)
+                self._touch(index, in_place=True)
                 return
 
     def _changed(self, entry: Entry) -> None:
@@ -210,6 +237,8 @@ class EntryLog:
         self._history_entries = 0
         self._turn_from = 0
         self._dirty_from = 0
+        self._dirty_structural = True
+        self._dirty_exact.clear()
         self.version += 1
 
     def replace_history(self, entries: list[Entry]) -> None:
@@ -226,6 +255,8 @@ class EntryLog:
         self._history_entries = len(entries)
         self._turn_from = self._history_entries + max(0, self._turn_from - previous)
         self._dirty_from = 0
+        self._dirty_structural = True
+        self._dirty_exact.clear()
         self.version += 1
 
     def replace(self, entries: list[Entry]) -> None:
@@ -240,4 +271,6 @@ class EntryLog:
         self._turn_from = len(self.entries)
         self._trim()
         self._dirty_from = 0
+        self._dirty_structural = True
+        self._dirty_exact.clear()
         self.version += 1

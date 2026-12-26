@@ -75,6 +75,9 @@ class Scheduler:
         self._animation_paint = 0.0
         self._has_animation_paint = False
         self._dirty = True
+        #: Whether the pending repaint was triggered by direct user input and should bypass
+        #: the adaptive CPU cooldown (still bounded by ``max_fps``) so interaction stays snappy.
+        self._urgent = False
         #: Whether the frame the last :meth:`poll` returned was asked for, as opposed to
         #: falling due on an animation's interval alone.
         self.requested = True
@@ -108,6 +111,11 @@ class Scheduler:
         return self._dirty
 
     @property
+    def urgent(self) -> bool:
+        """Return whether the pending repaint is an interactive request bypassing EMA cooldown."""
+        return self._urgent
+
+    @property
     def animations(self) -> tuple[str, ...]:
         """Return the registered animation tokens, sorted."""
         return tuple(sorted(self._animations))
@@ -128,9 +136,18 @@ class Scheduler:
         else:
             self._animation_paint = _PAINT_EMA_ALPHA * sample + (1.0 - _PAINT_EMA_ALPHA) * self._animation_paint
 
-    def request_repaint(self) -> None:
-        """Mark the frame as stale even if no animation is running."""
+    def request_repaint(self, *, urgent: bool = False) -> None:
+        """Mark the frame as stale even if no animation is running.
+
+        Args:
+            urgent: Direct user interaction (typing, panel resize, scrolling, clicking).
+                Urgent repaints still respect ``max_fps`` (:attr:`interval`) so event bursts
+                coalesce, but never wait behind an adaptive EMA cooldown left over from an
+                earlier heavy frame.
+        """
         self._dirty = True
+        if urgent:
+            self._urgent = True
         self._notify()
 
     def animate(self, token: str, *, active: bool = True) -> None:
@@ -161,10 +178,12 @@ class Scheduler:
             return False
         moment = self.clock() if now is None else now
         requested = self._dirty
-        if moment - self._last_frame < self._budget_for(requested):
+        required = self.interval if self._urgent else self._budget_for(requested)
+        if moment - self._last_frame < required:
             return False
         self.requested = requested
         self._dirty = False
+        self._urgent = False
         self._last_frame = moment
         return True
 
@@ -177,7 +196,8 @@ class Scheduler:
         if not self._dirty and not self._animations:
             return None
         moment = self.clock() if now is None else now
-        return max(0.0, self._budget_for(self._dirty) - (moment - self._last_frame))
+        required = self.interval if self._urgent else self._budget_for(self._dirty)
+        return max(0.0, required - (moment - self._last_frame))
 
     def _notify(self) -> None:
         """Wake a sleeping driver, which would otherwise miss a late request."""

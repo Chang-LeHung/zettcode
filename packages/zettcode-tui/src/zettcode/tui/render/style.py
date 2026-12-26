@@ -182,8 +182,7 @@ class TextLine:
         """Return the displayed column width of this line."""
         cached = self._width
         if cached is None:
-            measure = _display_width()
-            cached = sum(measure(span.text) for span in self.spans)
+            cached = sum(span.width for span in self.spans)
             object.__setattr__(self, "_width", cached)
         return cached
 

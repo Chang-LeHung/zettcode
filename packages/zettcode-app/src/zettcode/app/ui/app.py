@@ -793,7 +793,23 @@ class ZettCodeApp(
         if self.client.session.locked:
             self._start_lock_watch()
         self._start_messaging()
+        self._warm_mentions(self.mentions)
         self._run_workbench_startup()
+
+    def _warm_mentions(self, registry: MentionRegistry) -> None:
+        """Pre-warm mention providers off the UI thread."""
+        for provider in registry.mention_providers:
+            provider.warm(on_ready=self._on_mentions_ready)
+
+    def _on_mentions_ready(self) -> None:
+        """Refresh the completion menu when a background mention listing finishes, without undoing Escape."""
+        cursor_state = (self.composer.text, self.composer.position)
+        if getattr(self, "_completions_dismissed_at", None) == cursor_state:
+            return
+        token = self.composer.text[self.composer.token_start() : self.composer.position]
+        if self.completions.visible or token.startswith("@"):
+            self._refresh_completions(keep_selection=True)
+            self.app.invalidate()
 
     def _warm_runtime(self) -> None:
         """Start the runtime behind the first frame: its provider, its client, its token counter.
@@ -1512,6 +1528,8 @@ class ZettCodeApp(
                 providers.append(provider)
         registry = MentionRegistry(providers)
         self._workspace_mentions[norm] = registry
+        if self._background_started:
+            self._warm_mentions(registry)
         return registry
 
     def _active_mentions(self) -> MentionRegistry:

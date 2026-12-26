@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Callable, Sequence
 from heapq import nsmallest
@@ -78,31 +79,78 @@ class FileMentions(MentionProvider):
         self._clock = clock
         self._files: tuple[ListedFile, ...] = ()
         self._listed_at: float | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._on_ready: Callable[[], None] | None = None
 
-    def _listing(self) -> tuple[ListedFile, ...]:
-        """Return the workspace's files, walking it again when the listing is stale.
-
-        The walk happens on the first keystroke after an ``@``, so it is bounded three
-        ways: the directories nobody references are never entered, the walk stops at
-        :data:`MAX_FILES`, and the result is reused for :data:`LISTING_SECONDS`.
-        """
-        now = self._clock()
-        if self._listed_at is not None and now - self._listed_at < LISTING_SECONDS:
-            return self._files
+    def _scan(self) -> tuple[ListedFile, ...]:
+        """Walk ``workspace`` up to :data:`MAX_FILES`, skipping ignored directories."""
         found: list[ListedFile] = []
-        for root, directories, names in os.walk(self.workspace):
+        root_str = os.fspath(self.workspace)
+        for root, directories, names in os.walk(root_str):
             directories[:] = sorted(
                 name for name in directories if name not in SKIP_DIRECTORIES and not name.startswith(".")
             )
-            base = Path(root)
+            rel = os.path.relpath(root, root_str)
+            prefix = "" if rel == "." else f"{rel.replace(os.sep, '/')}/"
             for name in sorted(names):
-                path = (base / name).relative_to(self.workspace).as_posix()
+                path = f"{prefix}{name}"
                 found.append((path, path.lower(), name.lower()))
                 if len(found) >= MAX_FILES:
                     break
             if len(found) >= MAX_FILES:
                 break
-        self._files = tuple(found)
+        return tuple(found)
+
+    def warm(self, *, on_ready: Callable[[], None] | None = None) -> None:
+        """Pre-warm or refresh the file listing in a background thread when an event loop is running."""
+        if on_ready is not None:
+            self._on_ready = on_ready
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run() -> None:
+            try:
+                files = await asyncio.to_thread(self._scan)
+            except Exception:  # noqa: BLE001 - background refresh must never leave an unretrieved exception
+                return
+            finally:
+                self._refresh_task = None
+            self._files = files
+            self._listed_at = self._clock()
+            callback = self._on_ready
+            if callback is not None:
+                callback()
+
+        self._refresh_task = loop.create_task(_run())
+
+    def _listing(self) -> tuple[ListedFile, ...]:
+        """Return the workspace's files, refreshing asynchronously once warmed on a running loop.
+
+        Synchronous callers (tests, CLI scripts) and un-warmed first calls walk
+        immediately so every result is available right away. Once :meth:`warm` has been
+        called (or after a first listing on a running loop), subsequent TTL refreshes
+        serve the last cached snapshot immediately (0 ms) and refresh on a worker thread
+        so typing ``@`` never stalls the frame loop.
+        """
+        now = self._clock()
+        if self._listed_at is not None and now - self._listed_at < LISTING_SECONDS:
+            return self._files
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._files = self._scan()
+            self._listed_at = now
+            return self._files
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return self._files
+        if self._listed_at is not None:
+            self.warm()
+            return self._files
+        self._files = self._scan()
         self._listed_at = now
         return self._files
 

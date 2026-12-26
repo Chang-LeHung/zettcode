@@ -10,8 +10,9 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
+from typing import TypeAlias
 
 from zettcode.tui import ELLIPSIS, RULE, SEPARATOR
 
@@ -148,16 +149,129 @@ def stable_cut(text: str) -> int:
     return cut
 
 
-def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine]:
-    """Render Markdown source into wrapped, styled lines."""
+@dataclass(frozen=True, slots=True)
+class _RuleBlock:
+    """Horizontal rule parsed independently of terminal width."""
+
+
+@dataclass(frozen=True, slots=True)
+class _QuoteBlock:
+    """Blockquote line whose inline spans are parsed once and rewrapped on width change."""
+
+    spans: tuple[Span, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _MathBlock:
+    """Display formula whose source is kept so narrow/wide widths can re-render its layout."""
+
+    payload: str | None
+    fallback: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _HeadingBlock:
+    """ATX heading whose inline spans are parsed once and rewrapped on width change."""
+
+    spans: tuple[Span, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ListBlock:
+    """List item whose marker and body spans are parsed once and rewrapped on width change."""
+
+    prefix: str
+    prefix_width: int
+    spans: tuple[Span, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _TableBlock:
+    """Parsed GFM table whose cells and column metrics are computed once per theme."""
+
+    alignments: tuple[str, ...]
+    header_spans: tuple[tuple[Span, ...], ...]
+    row_spans: tuple[tuple[tuple[Span, ...], ...], ...]
+    natural_widths: tuple[int, ...]
+    header_widths: tuple[int, ...]
+
+
+_ParsedBlock: TypeAlias = TextLine | _RuleBlock | _QuoteBlock | _HeadingBlock | _ListBlock | _MathBlock | _TableBlock
+
+
+def _parse_table_block(
+    header: list[str],
+    alignments: list[str],
+    rows: list[list[str]],
+    theme: Theme,
+) -> _TableBlock:
+    """Parse every table cell once and measure each column's uncapped natural width."""
+    header_spans = tuple(tuple(inline_markdown(cell, theme=theme)) for cell in header)
+    row_spans = tuple(tuple(tuple(inline_markdown(cell, theme=theme)) for cell in row) for row in rows)
+    header_widths = tuple(display_width("".join(span.text for span in cell)) for cell in header_spans)
+    natural_widths: list[int] = []
+    for index, header_width in enumerate(header_widths):
+        natural = max(
+            (
+                header_width,
+                *(display_width("".join(span.text for span in row[index])) for row in row_spans if index < len(row)),
+            ),
+        )
+        natural_widths.append(natural)
+    return _TableBlock(
+        alignments=tuple(alignments),
+        header_spans=header_spans,
+        row_spans=row_spans,
+        natural_widths=tuple(natural_widths),
+        header_widths=header_widths,
+    )
+
+
+def _layout_table_block(
+    block: _TableBlock,
+    width: int,
+    theme: Theme,
+    *,
+    fixed: list[int | None] | None = None,
+) -> list[TextLine]:
+    """Lay out a pre-parsed table block into wrapped rows for ``width``."""
+    keep, with_ellipsis, alignments, widths, gap = _table_layout_widths(
+        block.natural_widths, block.header_widths, block.alignments, width, fixed
+    )
+    ellipsis_spans = (Span(ELLIPSIS, Style(foreground=theme.text)),)
+    header_cells = [*block.header_spans[:keep], ellipsis_spans] if with_ellipsis else list(block.header_spans[:keep])
+    body_rows = (
+        [[*row[:keep], ellipsis_spans] for row in block.row_spans]
+        if with_ellipsis
+        else [list(row[:keep]) for row in block.row_spans]
+    )
+    columns = len(header_cells)
+    lines = table_row(
+        [wrap_styled_words(header_cells[index], widths[index]) for index in range(columns)],
+        widths,
+        alignments,
+        theme,
+        header=True,
+        gap=gap,
+    )
+    lines.append(table_rule(widths, theme, gap=gap))
+    for row in body_rows:
+        cells = [wrap_styled_words(row[index], widths[index]) for index in range(columns)]
+        lines.extend(table_row(cells, widths, alignments, theme, gap=gap))
+        lines.append(table_rule(widths, theme, gap=gap))
+    return lines
+
+
+def _parse_markdown_blocks(text: str, theme: Theme) -> list[_ParsedBlock]:
+    """Parse Markdown into width-independent blocks so a resize only rewraps them."""
     if not text:
         return []
-    width = max(1, width)
     source = text.split("\n")
-    logical: list[TextLine] = []
+    blocks: list[_ParsedBlock] = []
     index = 0
     in_code = False
     language = ""
+    quote_base = Style(foreground=theme.subtle)
     while index < len(source):
         line = source[index]
         stripped = line.strip()
@@ -173,7 +287,7 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
             index += 1
             continue
         if in_code:
-            logical.append(TextLine(tuple(code_spans(line, language, theme)), metadata=2))
+            blocks.append(TextLine(tuple(code_spans(line, language, theme)), metadata=2))
             index += 1
             continue
         compact = _COMPACT_MATH.fullmatch(stripped) if stripped.startswith(_MATH_FENCE) else None
@@ -184,7 +298,7 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
                 end = index + 1
                 while end < len(source) and source[end].strip() != closer:
                     end += 1
-                formula = render_formula("\n".join(source[index + 1 : end]), width) if end < len(source) else None
+                payload = "\n".join(source[index + 1 : end]) if end < len(source) else None
                 stop = min(end + 1, len(source))
             else:
                 payload = None
@@ -192,10 +306,8 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
                     payload = bracket[1]
                 elif compact and compact[2] == _MATH_FENCE:
                     payload = compact[1]
-                formula = render_formula(payload, width) if payload is not None else None
                 stop = index + 1
-            style = Style(foreground=theme.text)
-            logical.extend(TextLine((Span(row, style),)) for row in (formula or source[index:stop]))
+            blocks.append(_MathBlock(payload=payload, fallback=tuple(source[index:stop])))
             index = stop
             continue
         if index + 1 < len(source):
@@ -210,42 +322,98 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
                         break
                     rows.append((row + [""] * len(header))[: len(header)])
                     cursor += 1
-                logical.extend(render_table(header, alignments, rows, width, theme))
+                blocks.append(_parse_table_block(header, alignments, rows, theme))
                 index = cursor
                 continue
         if _RULE.match(line):
-            logical.append(TextLine(rule_spans(width, theme)))
+            blocks.append(_RuleBlock())
             index += 1
             continue
         quote = _QUOTE.match(line)
         if quote:
-            # A quote wraps by word and keeps its bar on every row: the bar is part of the margin, not of the prose,
-            # so a wrapped answer stays inside the quotation instead of losing it after the first line.
-            logical.extend(quote_lines(quote.group(1), width, theme))
+            blocks.append(_QuoteBlock(tuple(inline_markdown(quote.group(1), base=quote_base, theme=theme))))
             index += 1
             continue
         heading = _HEADING.match(line)
         if heading:
             base = Style(foreground=theme.text, bold=True)
-            spans = inline_markdown(heading.group(2), base=base, theme=theme)
-            logical.extend(TextLine(row) for row in wrap_styled_words(spans, width))
+            blocks.append(_HeadingBlock(tuple(inline_markdown(heading.group(2), base=base, theme=theme))))
             index += 1
             continue
         bullet = _BULLET.match(line)
         if bullet:
-            logical.extend(list_lines(f"{bullet.group(1)}{SEPARATOR} ", bullet.group(2), width, theme))
+            prefix = " " * LIST_INDENT + f"{bullet.group(1)}{SEPARATOR} "
+            blocks.append(
+                _ListBlock(
+                    prefix=prefix,
+                    prefix_width=display_width(prefix),
+                    spans=tuple(inline_markdown(bullet.group(2), theme=theme)),
+                )
+            )
             index += 1
             continue
         ordered = _ORDERED.match(line)
         if ordered:
-            logical.extend(list_lines(f"{ordered.group(1)}{ordered.group(2)}. ", ordered.group(3), width, theme))
+            prefix = " " * LIST_INDENT + f"{ordered.group(1)}{ordered.group(2)}. "
+            blocks.append(
+                _ListBlock(
+                    prefix=prefix,
+                    prefix_width=display_width(prefix),
+                    spans=tuple(inline_markdown(ordered.group(3), theme=theme)),
+                )
+            )
             index += 1
             continue
         rendered = markdown_line(line, theme=theme)
         if rendered is not None:
-            logical.append(rendered)
+            blocks.append(rendered)
         index += 1
+    return blocks
+
+
+def _layout_markdown_blocks(blocks: Sequence[_ParsedBlock], width: int, theme: Theme) -> list[TextLine]:
+    """Wrap pre-parsed Markdown blocks to ``width`` without re-parsing inline syntax or code."""
+    if not blocks:
+        return []
+    width = max(1, width)
+    logical: list[TextLine] = []
+    bar = Span("\u2502 ", Style(foreground=theme.accent))
+    math_style = Style(foreground=theme.text)
+    prefix_style = Style(foreground=theme.text)
+    quote_room = max(1, width - 2)
+    for block in blocks:
+        if isinstance(block, TextLine):
+            logical.append(block)
+        elif isinstance(block, _RuleBlock):
+            logical.append(TextLine(rule_spans(width, theme)))
+        elif isinstance(block, _QuoteBlock):
+            logical.extend(TextLine((bar, *row)) for row in wrap_styled_words(block.spans, quote_room))
+        elif isinstance(block, _HeadingBlock):
+            logical.extend(TextLine(row) for row in wrap_styled_words(block.spans, width))
+        elif isinstance(block, _ListBlock):
+            if width <= block.prefix_width:
+                logical.append(TextLine((Span(block.prefix, prefix_style), *block.spans), metadata=block.prefix_width))
+            else:
+                indent = " " * block.prefix_width
+                room = max(1, width - block.prefix_width)
+                rows = wrap_styled_words(block.spans, room)
+                logical.extend(
+                    TextLine((Span(block.prefix if row_index == 0 else indent, prefix_style), *row))
+                    for row_index, row in enumerate(rows)
+                )
+        elif isinstance(block, _MathBlock):
+            formula = render_formula(block.payload, width) if block.payload is not None else None
+            logical.extend(TextLine((Span(row, math_style),)) for row in (formula or block.fallback))
+        else:
+            logical.extend(_layout_table_block(block, width, theme))
     return list(layout_rich_lines(logical, width))
+
+
+def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine]:
+    """Render Markdown source into wrapped, styled lines."""
+    if not text:
+        return []
+    return _layout_markdown_blocks(_parse_markdown_blocks(text, theme), max(1, width), theme)
 
 
 def code_spans(line: str, language: str, theme: Theme) -> list[Span]:
@@ -639,18 +807,17 @@ def _distribute_column_widths(
     return widths
 
 
-def _table_layout(
-    header: list[str],
-    alignments: list[str],
-    rows: list[list[str]],
+def _table_layout_widths(
+    natural: Sequence[int],
+    header_widths: Sequence[int],
+    alignments: Sequence[str],
     width: int,
     fixed: list[int | None] | None,
-) -> tuple[list[str], list[str], list[list[str]], list[int], int]:
-    """Compute column slice, widths, and inter-column gap for ``width`` cells."""
+) -> tuple[int, bool, list[str], list[int], int]:
+    """Compute kept column count, ellipsis flag, alignments, widths, and gap for ``width`` cells."""
     width = max(1, width)
-    columns = len(header)
+    columns = len(natural)
     pinned = list((fixed or [])[:columns]) + [None] * max(0, columns - len(fixed or []))
-    natural = _natural_table_widths(header, rows)
     desired = [
         max(TABLE_MIN_COLUMN, pin) if pin is not None else max(TABLE_MIN_COLUMN, nat)
         for nat, pin in zip(natural, pinned, strict=True)
@@ -660,8 +827,8 @@ def _table_layout(
     if columns == 1 or sum(desired) + TABLE_GAP * (columns - 1) <= width:
         gap = TABLE_GAP if columns > 1 else 0
         if columns == 1 and desired[0] > width:
-            return header, alignments, rows, [width], gap
-        return header, alignments, rows, desired, gap
+            return columns, False, list(alignments), [width], gap
+        return columns, False, list(alignments), desired, gap
 
     # Tight path: compact gaps and reclaim wasted padding on tiny columns before dropping any column.
     floors_4 = _column_floors(natural, pinned, base_min=TABLE_MIN_COLUMN)
@@ -672,7 +839,7 @@ def _table_layout(
     ]
 
     if sum(tight_targets) + 2 * (columns - 1) <= width:
-        return header, alignments, rows, tight_targets, 2
+        return columns, False, list(alignments), tight_targets, 2
 
     if sum(floors_4) + 2 * (columns - 1) <= width and (width - 2 * (columns - 1)) >= columns * 8:
         gap = 2
@@ -681,9 +848,8 @@ def _table_layout(
         locked = [pin is not None for pin in pinned]
         budget = max(1, width - gap * (columns - 1))
         widths = _distribute_column_widths(targets, floors, budget, locked=locked)
-        return header, alignments, rows, widths, gap
+        return columns, False, list(alignments), widths, gap
 
-    header_widths = [display_width(plain_inline(cell)) for cell in header]
     compact_headers = all(hw <= TABLE_MIN_COLUMN for hw in header_widths)
 
     if sum(floors_4) + (columns - 1) <= width and (width - (columns - 1) >= columns * 5 or compact_headers):
@@ -693,7 +859,7 @@ def _table_layout(
         locked = [pin is not None for pin in pinned]
         budget = max(1, width - gap * (columns - 1))
         widths = _distribute_column_widths(targets, floors, budget, locked=locked)
-        return header, alignments, rows, widths, gap
+        return columns, False, list(alignments), widths, gap
 
     if compact_headers and sum(floors_3) + (columns - 1) <= width:
         gap = 1
@@ -705,7 +871,7 @@ def _table_layout(
         locked = [pin is not None for pin in pinned]
         budget = max(1, width - gap * (columns - 1))
         widths = _distribute_column_widths(targets, floors, budget, locked=locked)
-        return header, alignments, rows, widths, gap
+        return columns, False, list(alignments), widths, gap
 
     # Even with gap=1 not all columns fit readably: keep as many real columns as fit plus a 1-cell ellipsis column.
     gap = 1
@@ -715,11 +881,9 @@ def _table_layout(
     if keep == 1 and floors_4[0] + 2 > width:
         keep = 0
     if keep == 0:
-        return header[:1], alignments[:1], [row[:1] for row in rows], [width], 0
+        return 1, False, list(alignments[:1]), [width], 0
 
-    kept_header = [*header[:keep], ELLIPSIS]
     kept_alignments = [*alignments[:keep], "left"]
-    kept_rows = [[*row[:keep], ELLIPSIS] for row in rows]
     kept_floors = [*floors_4[:keep], 1]
     kept_targets = [
         *(
@@ -731,7 +895,7 @@ def _table_layout(
     kept_locked = [*(pin is not None for pin in pinned[:keep]), True]
     budget = max(1, width - gap * keep)
     widths = _distribute_column_widths(kept_targets, kept_floors, budget, locked=kept_locked)
-    return kept_header, kept_alignments, kept_rows, widths, gap
+    return keep, True, kept_alignments, widths, gap
 
 
 def render_table(
@@ -754,23 +918,7 @@ def render_table(
         fixed: Per-column pinned widths; ``None`` leaves a column at its natural
             width. Columns are compacted and wrapped before any are dropped.
     """
-    header, alignments, rows, widths, gap = _table_layout(header, alignments, rows, width, fixed)
-    columns = len(header)
-
-    lines = table_row(
-        [wrap_styled_words(inline_markdown(cell, theme=theme), widths[index]) for index, cell in enumerate(header)],
-        widths,
-        alignments,
-        theme,
-        header=True,
-        gap=gap,
-    )
-    lines.append(table_rule(widths, theme, gap=gap))
-    for row in rows:
-        cells = [wrap_styled_words(inline_markdown(row[index], theme=theme), widths[index]) for index in range(columns)]
-        lines.extend(table_row(cells, widths, alignments, theme, gap=gap))
-        lines.append(table_rule(widths, theme, gap=gap))
-    return lines
+    return _layout_table_block(_parse_table_block(header, alignments, rows, theme), width, theme, fixed=fixed)
 
 
 def table_rule(widths: Sequence[int], theme: Theme, *, gap: int = TABLE_GAP) -> TextLine:
@@ -848,7 +996,7 @@ def plain_inline(value: str) -> str:
 
 
 class Markdown:
-    """Incrementally parsed Markdown with per-width line caching."""
+    """Incrementally parsed Markdown with separate parse and per-width layout caches."""
 
     def __init__(self, text: str = "", *, theme: Theme = DARK) -> None:
         """Start from empty caches, optionally parsing ``text`` up front.
@@ -862,6 +1010,11 @@ class Markdown:
         self.theme = theme
         self._text = ""
         self._stable_source = 0
+        self._parsed_stable: list[_ParsedBlock] = []
+        self._parsed_tail: list[_ParsedBlock] = []
+        self._parse_key: tuple[int, int, Theme] | None = None
+        self._wrapped_stable = 0
+        self._stable_has_boundary = False
         self._stable: list[TextLine] = []
         self._tail: list[TextLine] = []
         self._width = 0
@@ -879,6 +1032,11 @@ class Markdown:
         """Replace the document and drop every cached block."""
         self._text = ""
         self._stable_source = 0
+        self._parsed_stable = []
+        self._parsed_tail = []
+        self._parse_key = None
+        self._wrapped_stable = 0
+        self._stable_has_boundary = False
         self._stable = []
         self._tail = []
         self._tail_key = None
@@ -889,6 +1047,7 @@ class Markdown:
         if not delta:
             return
         self._text += delta
+        self._parse_key = None
         self._tail_key = None
 
     def lines(self, width: int) -> list[TextLine]:
@@ -916,25 +1075,66 @@ class Markdown:
     def _sync(self, width: int) -> None:
         """Re-render only what changed since the last call at this width and theme.
 
-        The palette is part of the cache key: switching themes keeps the same
-        text and width, so a cache that ignored it would keep painting the old
-        colours until the document changed.
+        Parsing (inline emphasis, code highlighting, table cell parsing) depends on the
+        source text and theme, never on width, so a width change only rewraps the cached
+        parsed blocks instead of re-parsing the entire document.
         """
-        if width != self._width or self.theme != self._theme:
-            self._width = width
+        if self.theme != self._theme:
             self._theme = self.theme
-            self._stable = []
             self._stable_source = 0
+            self._parsed_stable = []
+            self._parsed_tail = []
+            self._parse_key = None
+            self._wrapped_stable = 0
+            self._stable_has_boundary = False
+            self._stable = []
+            self._tail = []
+            self._tail_key = None
+        if width != self._width:
+            self._width = width
+            self._wrapped_stable = 0
+            self._stable_has_boundary = False
+            self._stable = []
+            self._tail = []
             self._tail_key = None
         key = (len(self._text), self._stable_source, self._width, self.theme)
         if key == self._tail_key:
             return
-        tail = self._text[self._stable_source :]
-        cut = stable_cut(tail)
-        if cut > 0:
-            self._stable.extend(render_markdown(tail[:cut], self._width, self.theme))
-            self._stable_source += cut
-        self._tail = render_markdown(tail[cut:], self._width, self.theme)
+        parse_key = (len(self._text), self._stable_source, self.theme)
+        if parse_key != self._parse_key:
+            tail = self._text[self._stable_source :]
+            # A previous cut always ends on a newline outside any fence, so leading
+            # blank or whitespace-only lines in ``tail`` still close a block.
+            if self._stable_source > 0 and tail:
+                cut = max(0, stable_cut("\n" + tail) - 1)
+            else:
+                cut = stable_cut(tail)
+            if cut > 0:
+                # ``stable_cut`` ends immediately after the closing blank line's ``\n``.
+                # Strip that single trailing delimiter before parsing so successive cuts
+                # never accumulate extra phantom blank lines; a single boundary line is
+                # kept at the end of ``_stable`` to match a fresh parse of ``text[:cut]``.
+                closed = tail[:cut]
+                closed_body = closed[:-1] if closed.endswith("\n") else closed
+                if closed_body:
+                    self._parsed_stable.extend(_parse_markdown_blocks(closed_body, self.theme))
+                elif closed:
+                    self._parsed_stable.append(TextLine())
+                self._stable_source += cut
+            self._parsed_tail = _parse_markdown_blocks(tail[cut:], self.theme)
+            self._parse_key = (len(self._text), self._stable_source, self.theme)
+        if self._wrapped_stable < len(self._parsed_stable):
+            if self._stable_has_boundary:
+                self._stable.pop()
+                self._stable_has_boundary = False
+            self._stable.extend(
+                _layout_markdown_blocks(self._parsed_stable[self._wrapped_stable :], self._width, self.theme)
+            )
+            self._wrapped_stable = len(self._parsed_stable)
+        if self._stable_source > 0 and not self._stable_has_boundary:
+            self._stable.append(TextLine())
+            self._stable_has_boundary = True
+        self._tail = _layout_markdown_blocks(self._parsed_tail, self._width, self.theme)
         self._tail_key = (len(self._text), self._stable_source, self._width, self.theme)
 
 

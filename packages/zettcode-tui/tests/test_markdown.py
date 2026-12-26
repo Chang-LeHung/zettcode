@@ -354,13 +354,13 @@ def test_stable_cut_stops_at_unterminated_code_fences():
 
 def test_markdown_caches_closed_blocks_and_only_reparses_the_tail(monkeypatch):
     calls: list[str] = []
-    real = markdown.render_markdown
+    real = markdown._parse_markdown_blocks
 
-    def spy(text: str, width: int, theme=DARK):
+    def spy(text: str, theme=DARK):
         calls.append(text)
-        return real(text, width, theme)
+        return real(text, theme)
 
-    monkeypatch.setattr(markdown, "render_markdown", spy)
+    monkeypatch.setattr(markdown, "_parse_markdown_blocks", spy)
     document = Markdown("alpha\n\nbeta\n\n")
     first = document.lines(20)
 
@@ -390,6 +390,79 @@ def test_markdown_rewraps_when_the_width_changes_and_indexes_lines():
     assert document.line_count(16) == len(narrow)
     assert document.line_at(0, 16).text == narrow[0].text
     assert document.line_at(len(narrow) - 1, 16).text == narrow[-1].text
+
+
+def test_markdown_width_change_rewraps_without_reparsing_blocks(monkeypatch):
+    parses: list[str] = []
+    real = markdown._parse_markdown_blocks
+
+    def spy(text: str, theme=DARK):
+        parses.append(text)
+        return real(text, theme)
+
+    monkeypatch.setattr(markdown, "_parse_markdown_blocks", spy)
+    source = (
+        "# Heading\n\n"
+        "Paragraph with **bold** and `inline`.\n\n"
+        "```python\ndef compute(x):\n    return x * 2\n```\n\n"
+        "| Col A | Col B |\n| --- | ---: |\n| alpha | 123 |\n"
+    )
+    document = Markdown(source)
+    lines_60 = document.lines(60)
+    assert len(parses) >= 1
+
+    parses.clear()
+    lines_32 = document.lines(32)
+    lines_48 = document.lines(48)
+    assert parses == [], "changing width rewraps cached parsed blocks without re-parsing"
+    assert [line.text for line in lines_32] == [line.text for line in Markdown(source).lines(32)]
+    assert [line.text for line in lines_48] == [line.text for line in Markdown(source).lines(48)]
+    assert [line.text for line in document.lines(60)] == [line.text for line in lines_60]
+
+
+def test_streamed_markdown_across_width_changes_matches_fresh_render():
+    document = Markdown()
+    chunks = ["first paragraph", "\n", "\n", "second paragraph", "\n", "\n", "third paragraph", "\n", "\n"]
+    for chunk in chunks:
+        document.append(chunk)
+        document.lines(60)
+    full = "".join(chunks)
+    assert [line.text for line in document.lines(60)] == [line.text for line in Markdown(full).lines(60)]
+    assert [line.text for line in document.lines(30)] == [line.text for line in Markdown(full).lines(30)]
+
+
+def test_streamed_markdown_is_invariant_to_chunking_including_blank_and_whitespace_lines():
+    cases = [
+        (["alpha\n\n", "   \n"], 40),
+        (["alpha\n\n", "\n"], 40),
+        (["alpha\n\n", "   ", "\n", "beta"], 40),
+        (["alpha\n\n", "\n", "\n", "   \n", "gamma\n\n"], 32),
+        (
+            [
+                "# Long Heading Title\n\n",
+                "- first item with words\n",
+                "\n",
+                "   \n",
+                "| A | B |\n| - | - |\n| 1 | 2 |\n\n",
+            ],
+            24,
+        ),
+        (["alpha\n\n", "```python\n", "\n", "x = 1\n", "```\n", "\n", "tail"], 30),
+    ]
+    for chunks, width in cases:
+        streamed = Markdown()
+        for chunk in chunks:
+            streamed.append(chunk)
+            streamed.lines(width)
+        full = "".join(chunks)
+        fresh = Markdown(full)
+        assert [line.text for line in streamed.lines(width)] == [line.text for line in fresh.lines(width)]
+        assert streamed.stable_line_count == fresh.stable_line_count
+        # Rewrapping to another width must also stay identical to a fresh parse.
+        other = 18 if width != 18 else 50
+        fresh_other = Markdown(full)
+        assert [line.text for line in streamed.lines(other)] == [line.text for line in fresh_other.lines(other)]
+        assert streamed.stable_line_count == fresh_other.stable_line_count
 
 
 def test_markdown_source_serves_a_virtualized_window():

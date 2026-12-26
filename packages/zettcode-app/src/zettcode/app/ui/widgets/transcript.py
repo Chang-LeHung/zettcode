@@ -11,11 +11,13 @@ import asyncio
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from time import perf_counter
 
 from zettcode.app.agent.conversation.transcript import Transcript
-from zettcode.plugin_api.entries import Entry, EntryKind, RelayEntry, ToolEntry
+from zettcode.plugin_api.entries import Entry, EntryKind, MarkdownEntry, RelayEntry, ToolEntry
 from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode, right_margin
 from zettcode.presenters.groups import (
+    CompactItem,
     StripLeadingBlank,
     ToolGroup,
     WithTrailingHint,
@@ -58,21 +60,25 @@ _BADGE_FALLBACKS = (
 MESSAGE_JUMP_KEYS = {"alt_up": -1, "ctrl_up": -1, "alt_down": 1, "ctrl_down": 1}
 MESSAGE_JUMP_HINT = "Alt/Ctrl+↑/↓ jump"
 
-#: Seconds the transcript waits after the last interactive width change before rewrapping every block.
-#: Each sidebar `[`/`]` step or divider drag changes the transcript width, and a full rewrap of a long
-#: conversation costs far more than a frame. The view keeps painting its settled width while steps are
-#: arriving and rebuilds once when the user stops; headless renders and the first layout are immediate.
-RESIZE_SETTLE_SECONDS = 0.12
+#: Pause between background offscreen reflow slices (seconds) so keyboard input and
+#: interactive frames always take priority on the event loop.
+REFLOW_SLICE_DELAY = 0.008
+
+#: Maximum wall time (seconds) spent resolving offscreen entries in one background slice.
+REFLOW_SLICE_BUDGET = 0.003
+
+#: Extra entries resolved above and below the visible viewport on a width change so
+#: immediate wheel scrolling hits already-resolved blocks.
+VIEWPORT_BUFFER_ENTRIES = 10
 
 
 @dataclass(slots=True)
 class _WidthLayout:
     """One complete block layout of a transcript at a width, kept for a width toggle.
 
-    Toggling a sidebar changes the transcript width and therefore rewraps every block; keeping the
-    outgoing width's layout lets the toggle back restore it instead of rebuilding a long
-    conversation twice. Only layouts whose version, theme, icons and presenters still match the
-    transcript are ever restored.
+    Toggling a sidebar or stepping back to a recent width restores the cached layout
+    instead of rebuilding every block. Only fully resolved layouts whose version, theme,
+    icons and presenters still match the transcript are ever stored or restored.
     """
 
     width: int
@@ -81,10 +87,44 @@ class _WidthLayout:
     icons: IconSet
     presenters: Presenters
     starts: list[int]
-    blocks: list[LineSource]
+    heights: list[int]
+    blocks: list[LineSource | None]
     items: list[Entry | ToolGroup]
     count: int
     entry_count: int
+    compact_entry_starts: list[int]
+    compact_meta: list[tuple[bool, bool, bool]]
+    last_hint_slot: int
+
+
+def _is_compact_hint_target(slot: CompactItem) -> bool:
+    """Return whether a projected compact slot qualifies for the trailing expand hint."""
+    target = slot.target
+    return isinstance(target, ToolGroup) or (
+        isinstance(target, ToolEntry)
+        and not slot.in_expanded_group
+        and not target.expanded
+        and (target.foldable or target.running)
+    )
+
+
+def _is_compact_tool_slot(slot: CompactItem) -> bool:
+    """Return whether a projected compact slot renders as a compact single-line tool row."""
+    target = slot.target
+    return isinstance(target, ToolGroup) or (
+        isinstance(target, ToolEntry) and not slot.in_expanded_group and not target.expanded
+    )
+
+
+def _estimate_height(item: Entry | ToolGroup, *, compact: bool) -> int:
+    """Return a cheap initial row-height estimate for an unresolved offscreen item."""
+    if isinstance(item, ToolGroup):
+        return 2
+    if isinstance(item, MarkdownEntry):
+        return max(3, item.text.count("\n") + 2)
+    if compact and isinstance(item, ToolEntry) and not item.expanded:
+        return 2
+    return 3
 
 
 class TranscriptSource(LineSource):
@@ -93,12 +133,19 @@ class TranscriptSource(LineSource):
     A *block* is one entry presented as rows (``presenters.block_for``); this stacks
     them into the single line source the scrolling view reads, remembering where each
     one starts so a line index finds its entry without walking the list.
+
+    When :attr:`lazy` is enabled (live terminal painting), a width or mode change creates
+    a skeleton layout in O(N) integer arithmetic and resolves only the blocks needed for
+    the visible viewport synchronously; offscreen blocks finish incrementally in small
+    background slices without blocking input.
     """
 
-    #: How many alternate-width layouts are kept so a sidebar toggle rewraps back from the cache.
-    #: A few steps back is enough to cover toggling the sidebar/right panel in sequence; the lists hold
-    #: references to the blocks, not rendered lines, so the bound stays cheap.
-    _CACHED_WIDTHS = 3
+    #: How many alternate-width layouts are kept so sidebar/right-panel toggles and
+    #: repeated `[`/`]` adjustments restore recent widths from cache.
+    _CACHED_WIDTHS = 6
+
+    #: Below this many items, measuring every block eagerly takes under a millisecond.
+    _LAZY_THRESHOLD = 24
 
     def __init__(self, transcript: Transcript, *, theme: Theme, frame: Callable[[], int] = lambda: 0) -> None:
         """Serve ``transcript`` as lines, caching blocks per width and version.
@@ -112,6 +159,8 @@ class TranscriptSource(LineSource):
         self.transcript = transcript
         self.theme = theme
         self.frame = frame
+        #: When true, width/mode rebuilds over large transcripts defer offscreen blocks.
+        self.lazy = False
         self._width = 0
         self._version = -1
         self._theme: Theme | None = None
@@ -119,11 +168,27 @@ class TranscriptSource(LineSource):
         self._presenters: Presenters | None = None
         self._detailed_presenters: Presenters | None = None
         self._starts: list[int] = []
-        self._blocks: list[LineSource] = []
+        self._heights: list[int] = []
+        self._blocks: list[LineSource | None] = []
         self._items: list[Entry | ToolGroup] = []
         self._count = 0
         self._entry_count = 0
+        self._unresolved_count = 0
+        self._compact_entry_starts: list[int] = []
+        self._compact_meta: list[tuple[bool, bool, bool]] = []
+        self._last_hint_slot = -1
+        self._expanded_groups_snapshot: frozenset[int] = frozenset()
         self._width_layouts: dict[int, _WidthLayout] = {}
+
+    @property
+    def width(self) -> int:
+        """Return the width the current block layout was built for (0 before first sync)."""
+        return self._width
+
+    @property
+    def has_unresolved(self) -> bool:
+        """Return whether any offscreen blocks still use estimated heights at the current width."""
+        return self._unresolved_count > 0
 
     def count(self, width: int) -> int:
         """Return how many terminal lines the transcript occupies at ``width``."""
@@ -131,12 +196,28 @@ class TranscriptSource(LineSource):
         return self._count
 
     def line(self, index: int, width: int) -> TextLine:
-        """Return one rendered line, resolving its owning entry block first."""
+        """Return one rendered line, resolving its owning entry block on demand if needed."""
         self._sync(width)
         if not self._blocks:
             return TextLine()
         position = self._owner(index)
-        return self._blocks[position].line(index - self._starts[position], width)
+        block = self._blocks[position]
+        if block is None:
+            self._resolve_positions((position,), width)
+            block = self._blocks[position]
+            assert block is not None
+            position = self._owner(min(index, max(0, self._count - 1)))
+            block = self._blocks[position]
+            if block is None:
+                self._resolve_positions((position,), width)
+                block = self._blocks[position]
+                assert block is not None
+        local = index - self._starts[position]
+        if local < 0:
+            local = 0
+        elif local >= self._heights[position]:
+            local = max(0, self._heights[position] - 1)
+        return block.line(local, width)
 
     def entry_at(self, index: int, width: int) -> Entry | None:
         """Return the entry that owns a rendered line, for hit testing."""
@@ -145,6 +226,14 @@ class TranscriptSource(LineSource):
             return None
         owner = self._items[self._owner(index)]
         return owner.entries[0] if isinstance(owner, ToolGroup) else owner
+
+    def anchor_at(self, line_index: int) -> tuple[Entry | ToolGroup, int] | None:
+        """Return ``(owning_item, offset_within_item)`` for ``line_index`` using the current layout."""
+        if not self._items or self._count <= 0:
+            return None
+        clamped = min(max(0, line_index), self._count - 1)
+        pos = self._owner(clamped)
+        return self._items[pos], max(0, clamped - self._starts[pos])
 
     def entry_start(self, entry: Entry, width: int) -> int | None:
         """Return the first line of this entry (or the group containing it) if still in the transcript."""
@@ -194,8 +283,262 @@ class TranscriptSource(LineSource):
         """
         return min(max(0, bisect_right(self._starts, index) - 1), len(self._blocks) - 1)
 
+    def _find_item_pos(self, target: Entry | ToolGroup) -> int | None:
+        """Return the position of ``target`` (or its enclosing group) in ``self._items``."""
+        needle = target.entries[0] if isinstance(target, ToolGroup) else target
+        for pos, item in enumerate(self._items):
+            if item is target or item is needle:
+                return pos
+            if isinstance(item, ToolGroup) and any(member is needle for member in item.entries):
+                return pos
+        return None
+
+    def _recompute_starts(self, from_index: int) -> None:
+        """Recompute ``_starts[from_index:]`` and ``_count`` from ``_heights`` in one tight loop."""
+        heights = self._heights
+        starts = self._starts
+        n = len(heights)
+        if n == 0:
+            starts.clear()
+            self._count = 0
+            return
+        if len(starts) != n:
+            starts[:] = [0] * n
+            from_index = 0
+        pos = max(0, from_index)
+        total = 0 if pos == 0 else starts[pos - 1] + heights[pos - 1]
+        for idx in range(pos, n):
+            starts[idx] = total
+            total += heights[idx]
+        self._count = total
+
+    def _build_block(self, pos: int, width: int, frame: int) -> LineSource:
+        """Construct the ``LineSource`` block for item ``pos`` at ``width``."""
+        item = self._items[pos]
+        if self._compact_meta:
+            in_expanded_group, leading_gap, show_hint = self._compact_meta[pos]
+            if isinstance(item, ToolGroup):
+                return tool_group_block(item, width, self.theme, leading_gap=leading_gap, show_hint=show_hint)
+            if isinstance(item, ToolEntry) and in_expanded_group:
+                detailed = self._detailed_presenters or self.transcript.presenters.with_tool_display(
+                    ToolDisplayMode.DETAILED
+                )
+                return block_for(item, width, self.theme, frame, presenters=detailed)
+            block = block_for(item, width, self.theme, frame, presenters=self.transcript.presenters)
+            if isinstance(item, ToolEntry) and not item.expanded and not leading_gap:
+                block = StripLeadingBlank(block)
+            if show_hint and isinstance(item, ToolEntry):
+                block = WithTrailingHint(block, self.theme)
+            return block
+        assert isinstance(item, Entry)
+        return block_for(item, width, self.theme, frame, presenters=self.transcript.presenters)
+
+    def _resolve_positions(
+        self,
+        positions: list[int] | tuple[int, ...],
+        width: int,
+    ) -> None:
+        """Resolve unresolved blocks at ``positions`` and recompute affected prefix sums."""
+        if not positions or self._unresolved_count == 0:
+            return
+        frame = self.frame()
+        blocks = self._blocks
+        heights = self._heights
+        min_changed = len(blocks)
+        for pos in positions:
+            if blocks[pos] is not None:
+                continue
+            block = self._build_block(pos, width, frame)
+            new_h = block.count(width)
+            old_h = heights[pos]
+            blocks[pos] = block
+            self._unresolved_count -= 1
+            if new_h != old_h:
+                heights[pos] = new_h
+                if pos < min_changed:
+                    min_changed = pos
+        if min_changed < len(blocks):
+            self._recompute_starts(min_changed + 1)
+
+    def resolve_viewport(
+        self,
+        width: int,
+        *,
+        follow_tail: bool,
+        top: int,
+        viewport_height: int,
+        anchor: tuple[Entry | ToolGroup, int] | None = None,
+        buffer_entries: int = VIEWPORT_BUFFER_ENTRIES,
+    ) -> int | None:
+        """Ensure every block overlapping the visible viewport is resolved at ``width``.
+
+        Returns:
+            Updated ``top`` line index when scrolled up and resolving changed heights above
+            the viewport (or anchored to an entry across a width change), else ``None``.
+        """
+        self._sync(width)
+        n = len(self._blocks)
+        if n == 0:
+            return None
+        if self._unresolved_count == 0:
+            if anchor is not None and not follow_tail:
+                pos = self._find_item_pos(anchor[0])
+                if pos is not None:
+                    return self._starts[pos] + min(anchor[1], max(0, self._heights[pos] - 1))
+            return None
+
+        frame = self.frame()
+        blocks = self._blocks
+        heights = self._heights
+
+        if follow_tail:
+            # Resolve backward from the tail until the exact resolved suffix covers the
+            # viewport plus a scrolling buffer; offscreen history stays estimated for now.
+            needed_rows = max(1, viewport_height) + 24
+            covered = 0
+            extra = 0
+            min_changed = n
+            for pos in range(n - 1, -1, -1):
+                if blocks[pos] is None:
+                    block = self._build_block(pos, width, frame)
+                    new_h = block.count(width)
+                    old_h = heights[pos]
+                    blocks[pos] = block
+                    self._unresolved_count -= 1
+                    if new_h != old_h:
+                        heights[pos] = new_h
+                        if pos < min_changed:
+                            min_changed = pos
+                covered += heights[pos]
+                if covered >= needed_rows:
+                    extra += 1
+                    if extra >= buffer_entries:
+                        break
+            if min_changed < n:
+                self._recompute_starts(min_changed + 1)
+            return None
+
+        anchor_pos: int | None = None
+        anchor_offset = 0
+        if anchor is not None:
+            anchor_pos = self._find_item_pos(anchor[0])
+            anchor_offset = anchor[1]
+        if anchor_pos is None:
+            clamped = min(max(0, top), max(0, self._count - 1))
+            anchor_pos = self._owner(clamped)
+            anchor_offset = max(0, clamped - self._starts[anchor_pos])
+
+        # Resolve the anchor and enough entries forward to cover the viewport, plus a
+        # buffer on both sides so immediate wheel/key scrolling stays instant.
+        needed_rows = max(1, viewport_height) + 16
+        covered = 0
+        min_changed = n
+        pos = anchor_pos
+        while pos < n and covered < needed_rows:
+            if blocks[pos] is None:
+                block = self._build_block(pos, width, frame)
+                new_h = block.count(width)
+                old_h = heights[pos]
+                blocks[pos] = block
+                self._unresolved_count -= 1
+                if new_h != old_h:
+                    heights[pos] = new_h
+                    if pos < min_changed:
+                        min_changed = pos
+            covered += heights[pos]
+            pos += 1
+        end_buf = min(n, pos + buffer_entries)
+        for idx in range(pos, end_buf):
+            if blocks[idx] is None:
+                block = self._build_block(idx, width, frame)
+                new_h = block.count(width)
+                old_h = heights[idx]
+                blocks[idx] = block
+                self._unresolved_count -= 1
+                if new_h != old_h:
+                    heights[idx] = new_h
+                    if idx < min_changed:
+                        min_changed = idx
+        start_buf = max(0, anchor_pos - buffer_entries)
+        for idx in range(anchor_pos - 1, start_buf - 1, -1):
+            if blocks[idx] is None:
+                block = self._build_block(idx, width, frame)
+                new_h = block.count(width)
+                old_h = heights[idx]
+                blocks[idx] = block
+                self._unresolved_count -= 1
+                if new_h != old_h:
+                    heights[idx] = new_h
+                    if idx < min_changed:
+                        min_changed = idx
+        if min_changed < n:
+            self._recompute_starts(min_changed + 1)
+        return self._starts[anchor_pos] + min(anchor_offset, max(0, heights[anchor_pos] - 1))
+
+    def resolve_budget(
+        self,
+        width: int,
+        *,
+        budget_seconds: float = REFLOW_SLICE_BUDGET,
+        anchor_line: int | None = None,
+        follow_tail: bool = True,
+    ) -> tuple[bool, int]:
+        """Resolve offscreen blocks for up to ``budget_seconds``.
+
+        Returns:
+            ``(still_has_unresolved, delta_above_anchor)``.
+        """
+        if self._width != width or self._unresolved_count == 0 or not self._blocks:
+            return False, 0
+        blocks = self._blocks
+        heights = self._heights
+        n = len(blocks)
+        anchor_pos: int | None = None
+        anchor_offset = 0
+        if not follow_tail and anchor_line is not None and self._count > 0:
+            clamped = min(max(0, anchor_line), self._count - 1)
+            anchor_pos = self._owner(clamped)
+            anchor_offset = max(0, clamped - self._starts[anchor_pos])
+
+        frame = self.frame()
+        deadline = perf_counter() + max(0.0, budget_seconds)
+        min_changed = n
+        resolved_any = False
+        # Walk backward from the newest unresolved entries so scrolling upward hits exact blocks first.
+        for pos in range(n - 1, -1, -1):
+            if blocks[pos] is not None:
+                continue
+            block = self._build_block(pos, width, frame)
+            new_h = block.count(width)
+            old_h = heights[pos]
+            blocks[pos] = block
+            self._unresolved_count -= 1
+            resolved_any = True
+            if new_h != old_h:
+                heights[pos] = new_h
+                if pos < min_changed:
+                    min_changed = pos
+            if self._unresolved_count == 0:
+                break
+            if resolved_any and perf_counter() >= deadline:
+                break
+        if min_changed < n:
+            self._recompute_starts(min_changed + 1)
+        if anchor_pos is not None and anchor_line is not None:
+            new_top = self._starts[anchor_pos] + min(anchor_offset, max(0, heights[anchor_pos] - 1))
+            return self._unresolved_count > 0, new_top - anchor_line
+        return self._unresolved_count > 0, 0
+
+    def resolve_all(self, width: int) -> None:
+        """Synchronously resolve every remaining offscreen block at ``width``."""
+        self._sync(width)
+        if self._unresolved_count == 0:
+            return
+        positions = [pos for pos, block in enumerate(self._blocks) if block is None]
+        self._resolve_positions(positions, width)
+
     def _stash_layout(self, icons: IconSet) -> None:
-        """Keep the current layout under its width when it still matches the transcript.
+        """Keep the current layout under its width when it is complete and matches the transcript.
 
         Called just before the current layout is replaced by a rebuild or another width's restored
         layout, so a width toggle can come back to it without rewrapping every block again.
@@ -203,6 +546,7 @@ class TranscriptSource(LineSource):
         theme = self._theme
         if (
             self._width <= 0
+            or self._unresolved_count > 0
             or self._version != self.transcript.version
             or theme is None
             or theme != self.theme
@@ -217,10 +561,14 @@ class TranscriptSource(LineSource):
             icons=icons,
             presenters=self._presenters,
             starts=self._starts,
+            heights=self._heights,
             blocks=self._blocks,
             items=self._items,
             count=self._count,
             entry_count=self._entry_count,
+            compact_entry_starts=self._compact_entry_starts,
+            compact_meta=self._compact_meta,
+            last_hint_slot=self._last_hint_slot,
         )
         while len(self._width_layouts) > self._CACHED_WIDTHS:
             self._width_layouts.pop(next(iter(self._width_layouts)))
@@ -228,14 +576,15 @@ class TranscriptSource(LineSource):
     def _sync(self, width: int) -> None:
         """Rebuild the block boundaries when the width or the transcript changed.
 
-        Only the entries the model marked dirty are re-measured. Streaming one
-        answer dirties a single index, so a token lands in O(1) work instead of
-        re-walking every entry ever written; a width, theme, icon, or presenter
-        change still rebuilds the whole list because it invalidates every block.
+        Only the entries the model marked dirty are re-measured. In-place edits
+        (folding a row, advancing an animation, streaming a token) update only the
+        exact modified entries and shift prefix sums in one integer pass; compact mode
+        re-projects only the affected tail instead of rebuilding the whole list.
 
-        A pure width change (opening or closing a sidebar) restores the layout this width had
-        before when it is still current — same transcript version, theme, icons and presenters —
-        so toggling the sidebar does not rewrap a long conversation twice.
+        A pure width change restores a cached layout when available, or — when
+        :attr:`lazy` is enabled on a large transcript — installs a skeleton with
+        previous-height estimates so only the visible viewport is rewrapped on the
+        interactive frame.
         """
         icons = current_icons()
         if (
@@ -245,6 +594,9 @@ class TranscriptSource(LineSource):
             and self._icons is icons
             and self._presenters is self.transcript.presenters
         ):
+            if not self.lazy and self._unresolved_count > 0:
+                positions = [pos for pos, block in enumerate(self._blocks) if block is None]
+                self._resolve_positions(positions, width)
             return
         entries = self.transcript.entries
         compact = self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT
@@ -265,105 +617,293 @@ class TranscriptSource(LineSource):
         if restore is not None:
             self._stash_layout(icons)
             self._starts = restore.starts
+            self._heights = restore.heights
             self._blocks = restore.blocks
             self._items = restore.items
             self._count = restore.count
             self._entry_count = restore.entry_count
+            self._unresolved_count = 0
+            self._compact_entry_starts = restore.compact_entry_starts
+            self._compact_meta = restore.compact_meta
+            self._last_hint_slot = restore.last_hint_slot
+            self._expanded_groups_snapshot = frozenset(self.transcript.expanded_groups)
             self._width = width
             self._version = restore.version
             self._theme = restore.theme
             self._icons = icons
             self._presenters = restore.presenters
             # The restored layout already reflects every entry change up to its version.
-            self.transcript.take_dirty()
+            self.transcript.take_dirty_changes()
             return
+        prev_heights = self._heights
+        prev_items = self._items
         self._stash_layout(icons)
-        rebuild_all = (
-            compact
-            or width != self._width
+        full_env_change = (
+            width != self._width
             or self._theme != theme
             or self._icons is not icons
             or self._presenters is not presenters
         )
-        dirty = None if rebuild_all else self.transcript.take_dirty()
-        if compact:
-            # Consume the dirty marker so subsequent detailed switches start clean.
-            self.transcript.take_dirty()
-        start = 0 if dirty is None else min(dirty, self._entry_count, len(entries))
+        dirty, exact = self.transcript.take_dirty_changes()
+        if full_env_change:
+            dirty = None
+            exact = None
         self._width = width
         self._version = version
         self._theme = theme
         self._icons = icons
         self._presenters = presenters
         frame = self.frame()
+
         if compact:
-            self._sync_compact(entries, width, frame)
+            expanded_now = frozenset(self.transcript.expanded_groups)
+            expanded_changed = expanded_now != self._expanded_groups_snapshot
+            self._expanded_groups_snapshot = expanded_now
+            if not full_env_change and not expanded_changed and dirty is not None and self._compact_entry_starts:
+                self._sync_compact_incremental(entries, dirty, width, frame)
+            else:
+                self._sync_compact_full(entries, width, frame, prev_heights=prev_heights, prev_items=prev_items)
             self._entry_count = len(entries)
             return
+
+        self._compact_entry_starts = []
+        self._compact_meta = []
+        self._last_hint_slot = -1
+        self._expanded_groups_snapshot = frozenset()
+
+        # Fast path: pure in-place edit(s) (fold toggle, streaming token, wait tick) with
+        # unchanged list length — re-measure ONLY the exact modified entry indices.
+        if (
+            exact is not None
+            and not full_env_change
+            and len(entries) == self._entry_count
+            and len(self._items) == len(entries)
+        ):
+            min_changed = len(entries)
+            for idx in sorted(exact):
+                if not 0 <= idx < len(entries):
+                    continue
+                entry = entries[idx]
+                self._items[idx] = entry
+                if self._blocks[idx] is None:
+                    continue
+                block = block_for(entry, width, theme, frame, presenters=presenters)
+                new_h = block.count(width)
+                self._blocks[idx] = block
+                if new_h != self._heights[idx]:
+                    self._heights[idx] = new_h
+                    if idx < min_changed:
+                        min_changed = idx
+            if min_changed < len(entries):
+                self._recompute_starts(min_changed + 1)
+            return
+
+        # Lazy full rebuild path: defer offscreen blocks when live-presenting a large transcript.
+        if dirty is None and self.lazy and len(entries) > self._LAZY_THRESHOLD:
+            reuse_heights = len(prev_heights) == len(entries) and len(prev_items) == len(entries)
+            self._items = list(entries)
+            self._blocks = [None] * len(entries)
+            self._heights = (
+                list(prev_heights) if reuse_heights else [_estimate_height(entry, compact=False) for entry in entries]
+            )
+            self._unresolved_count = len(entries)
+            self._starts = [0] * len(entries)
+            self._recompute_starts(0)
+            self._entry_count = len(entries)
+            return
+
+        start = 0 if dirty is None else min(dirty, self._entry_count, len(entries))
         if start == 0:
             self._starts = []
+            self._heights = []
             self._blocks = []
             self._items = []
+            self._unresolved_count = 0
             total = 0
         else:
+            dropped_unresolved = sum(1 for b in self._blocks[start:] if b is None)
+            self._unresolved_count = max(0, self._unresolved_count - dropped_unresolved)
             total = self._starts[start] if start < len(self._starts) else self._count
             del self._starts[start:]
+            del self._heights[start:]
             del self._blocks[start:]
             del self._items[start:]
         for entry in entries[start:]:
             self._starts.append(total)
-            block = block_for(entry, width, self.theme, frame, presenters=self.transcript.presenters)
+            block = block_for(entry, width, theme, frame, presenters=presenters)
+            h = block.count(width)
             self._blocks.append(block)
+            self._heights.append(h)
             self._items.append(entry)
-            total += block.count(width)
+            total += h
         self._count = total
         self._entry_count = len(entries)
 
-    def _sync_compact(self, entries: list[Entry], width: int, frame: int) -> None:
+    def _sync_compact_full(
+        self,
+        entries: list[Entry],
+        width: int,
+        frame: int,
+        *,
+        prev_heights: list[int],
+        prev_items: list[Entry | ToolGroup],
+    ) -> None:
         """Rebuild the virtualized blocks with consecutive tool runs grouped into single-line summaries."""
         projected = project_compact_entries(entries, expanded_groups=self.transcript.expanded_groups)
         last_hint_index = -1
         for idx in range(len(projected) - 1, -1, -1):
-            slot = projected[idx]
-            target = slot.target
-            if isinstance(target, ToolGroup) or (
-                isinstance(target, ToolEntry)
-                and not slot.in_expanded_group
-                and not target.expanded
-                and (target.foldable or target.running)
-            ):
+            if _is_compact_hint_target(projected[idx]):
                 last_hint_index = idx
                 break
 
-        detailed = self._detailed_presenters or self.transcript.presenters.with_tool_display(ToolDisplayMode.DETAILED)
-        self._starts = []
-        self._blocks = []
-        self._items = []
-        total = 0
+        entry_starts: list[int] = []
+        meta: list[tuple[bool, bool, bool]] = []
+        items: list[Entry | ToolGroup] = []
+        cursor = 0
         prev_was_compact_tool = False
         for idx, slot in enumerate(projected):
             target = slot.target
+            entry_starts.append(cursor)
+            cursor += len(target.entries) if isinstance(target, ToolGroup) else 1
             show_hint = idx == last_hint_index
-            is_compact_tool = isinstance(target, ToolGroup) or (
-                isinstance(target, ToolEntry) and not slot.in_expanded_group and not target.expanded
-            )
+            is_compact_tool = _is_compact_tool_slot(slot)
             leading_gap = not (is_compact_tool and prev_was_compact_tool)
-            if isinstance(target, ToolGroup):
-                block = tool_group_block(target, width, self.theme, leading_gap=leading_gap, show_hint=show_hint)
-            elif isinstance(target, ToolEntry) and slot.in_expanded_group:
-                block = block_for(target, width, self.theme, frame, presenters=detailed)
-            else:
-                block = block_for(target, width, self.theme, frame, presenters=self.transcript.presenters)
-                if is_compact_tool and not leading_gap:
-                    block = StripLeadingBlank(block)
-                if show_hint and isinstance(target, ToolEntry):
-                    block = WithTrailingHint(block, self.theme)
-            self._starts.append(total)
-            self._blocks.append(block)
-            self._items.append(target)
-            total += block.count(width)
+            meta.append((slot.in_expanded_group, leading_gap, show_hint))
+            items.append(target)
             prev_was_compact_tool = is_compact_tool
+
+        self._items = items
+        self._compact_entry_starts = entry_starts
+        self._compact_meta = meta
+        self._last_hint_slot = last_hint_index
+
+        if self.lazy and len(items) > self._LAZY_THRESHOLD:
+            reuse_heights = len(prev_heights) == len(items) and len(prev_items) == len(items)
+            self._blocks = [None] * len(items)
+            self._heights = (
+                list(prev_heights) if reuse_heights else [_estimate_height(item, compact=True) for item in items]
+            )
+            self._unresolved_count = len(items)
+            self._starts = [0] * len(items)
+            self._recompute_starts(0)
+            return
+
+        self._starts = []
+        self._heights = []
+        self._blocks = []
+        self._unresolved_count = 0
+        total = 0
+        for idx in range(len(items)):
+            self._starts.append(total)
+            block = self._build_block(idx, width, frame)
+            h = block.count(width)
+            self._blocks.append(block)
+            self._heights.append(h)
+            total += h
         self._count = total
+
+    def _sync_compact_incremental(self, entries: list[Entry], dirty: int, width: int, frame: int) -> None:
+        """Incrementally update compact slots from the earliest affected tool-run boundary on.
+
+        Streaming an answer token or ticking the pinned wait row only touches the trailing
+        1–2 slots instead of re-projecting and rebuilding the entire conversation.
+        """
+        safe_entry = min(dirty, self._entry_count, len(entries))
+        # Walk back across any contiguous tool run that could regroup with ``safe_entry``.
+        while safe_entry > 0 and isinstance(entries[safe_entry - 1], ToolEntry):
+            safe_entry -= 1
+        if safe_entry == 0 or not self._compact_entry_starts:
+            self._sync_compact_full(entries, width, frame, prev_heights=self._heights, prev_items=self._items)
+            return
+
+        cut_slot = bisect_right(self._compact_entry_starts, safe_entry) - 1
+        if cut_slot < 0:
+            cut_slot = 0
+        cut_entry = self._compact_entry_starts[cut_slot]
+
+        # Remember whether the slot immediately before ``cut_slot`` is a compact tool row.
+        if cut_slot > 0:
+            prev_item = self._items[cut_slot - 1]
+            prev_in_exp = self._compact_meta[cut_slot - 1][0]
+            prev_was_compact_tool = isinstance(prev_item, ToolGroup) or (
+                isinstance(prev_item, ToolEntry) and not prev_in_exp and not prev_item.expanded
+            )
+        else:
+            prev_was_compact_tool = False
+
+        suffix_projected = project_compact_entries(entries[cut_entry:], expanded_groups=self.transcript.expanded_groups)
+        suffix_hint_offset = -1
+        for idx in range(len(suffix_projected) - 1, -1, -1):
+            if _is_compact_hint_target(suffix_projected[idx]):
+                suffix_hint_offset = idx
+                break
+
+        old_hint_slot = self._last_hint_slot
+        if suffix_hint_offset >= 0:
+            new_hint_slot = cut_slot + suffix_hint_offset
+        elif old_hint_slot < cut_slot:
+            new_hint_slot = old_hint_slot
+        else:
+            new_hint_slot = -1
+            for idx in range(cut_slot - 1, -1, -1):
+                item = self._items[idx]
+                in_exp = self._compact_meta[idx][0]
+                if isinstance(item, ToolGroup) or (
+                    isinstance(item, ToolEntry) and not in_exp and not item.expanded and (item.foldable or item.running)
+                ):
+                    new_hint_slot = idx
+                    break
+
+        # Truncate suffix arrays from ``cut_slot`` on.
+        dropped_unresolved = sum(1 for b in self._blocks[cut_slot:] if b is None)
+        self._unresolved_count = max(0, self._unresolved_count - dropped_unresolved)
+        del self._starts[cut_slot:]
+        del self._heights[cut_slot:]
+        del self._blocks[cut_slot:]
+        del self._items[cut_slot:]
+        del self._compact_entry_starts[cut_slot:]
+        del self._compact_meta[cut_slot:]
+
+        # If the trailing hint moved to or from a preserved prefix slot, update only that slot.
+        min_changed = cut_slot
+        if old_hint_slot != new_hint_slot:
+            if 0 <= old_hint_slot < cut_slot:
+                in_exp, gap, _ = self._compact_meta[old_hint_slot]
+                self._compact_meta[old_hint_slot] = (in_exp, gap, False)
+                if self._blocks[old_hint_slot] is not None:
+                    block = self._build_block(old_hint_slot, width, frame)
+                    self._blocks[old_hint_slot] = block
+                    self._heights[old_hint_slot] = block.count(width)
+                    min_changed = min(min_changed, old_hint_slot)
+            if 0 <= new_hint_slot < cut_slot:
+                in_exp, gap, _ = self._compact_meta[new_hint_slot]
+                self._compact_meta[new_hint_slot] = (in_exp, gap, True)
+                if self._blocks[new_hint_slot] is not None:
+                    block = self._build_block(new_hint_slot, width, frame)
+                    self._blocks[new_hint_slot] = block
+                    self._heights[new_hint_slot] = block.count(width)
+                    min_changed = min(min_changed, new_hint_slot)
+        self._last_hint_slot = new_hint_slot
+
+        cursor = cut_entry
+        for offset, slot in enumerate(suffix_projected):
+            target = slot.target
+            slot_idx = cut_slot + offset
+            show_hint = slot_idx == new_hint_slot
+            is_compact_tool = _is_compact_tool_slot(slot)
+            leading_gap = not (is_compact_tool and prev_was_compact_tool)
+            self._compact_entry_starts.append(cursor)
+            cursor += len(target.entries) if isinstance(target, ToolGroup) else 1
+            self._compact_meta.append((slot.in_expanded_group, leading_gap, show_hint))
+            self._items.append(target)
+            block = self._build_block(slot_idx, width, frame)
+            h = block.count(width)
+            self._blocks.append(block)
+            self._heights.append(h)
+            self._starts.append(0)
+            prev_was_compact_tool = is_compact_tool
+
+        self._recompute_starts(min_changed)
 
 
 @dataclass(frozen=True)
@@ -420,6 +960,7 @@ class TranscriptView(ScrollView):
         """
         self.transcript = transcript
         self.transcript_source = TranscriptSource(transcript, theme=theme, frame=lambda: transcript.frame)
+        transcript._view_sources[self] = self.transcript_source
         super().__init__(
             self.transcript_source,
             follow_tail=True,
@@ -430,99 +971,69 @@ class TranscriptView(ScrollView):
         self._fold_press: _FoldPress | None = None
         self._back_badge = back_badge
         self._on_scroll_above = on_scroll_above
-        #: Width whose layout is currently shown; the outgoing width is kept while an interactive resize settles.
-        self._settled_width = 0
-        #: Width the last layout step asked for while the settle timer is pending, or None when settled.
-        self._pending_width: int | None = None
-        self._resize_timer: asyncio.TimerHandle | None = None
-
-    @property
-    def line_width(self) -> int:
-        """Return the width lines are wrapped to, holding the settled width while an interactive resize settles.
-
-        The sidebar, right panel and terminal can change the viewport every keypress or drag step. Rewrapping
-        every block is far more expensive than painting a frame, so while a resize is pending the view keeps
-        serving its previous layout (the renderer clips it to the new viewport) and switches to the final width
-        once the steps stop.
-        """
-        if self._pending_width is not None and self._settled_width > 0:
-            return self._settled_width
-        return max(1, self.rect.width)
+        self._reflow_timer: asyncio.TimerHandle | None = None
+        self._pending_anchor: tuple[Entry | ToolGroup, int] | None = None
 
     def _presenting(self) -> bool:
-        """Return whether a live runner is painting this view, so a resize may defer its rewrap."""
+        """Return whether a live runner is painting this view, enabling viewport-first lazy reflow."""
         app = self.app
         return app is not None and app.presenting
 
-    def _note_width(self, width: int) -> None:
-        """Record a layout width, settling now or scheduling one rewrap after the steps stop."""
-        if self._settled_width == 0 or not self._presenting():
-            self._cancel_resize_settle()
-            self._pending_width = None
-            self._settled_width = width
+    def _schedule_reflow(self) -> None:
+        """Schedule the next non-blocking background slice to resolve offscreen blocks."""
+        if self._reflow_timer is not None or not self.transcript_source.has_unresolved:
             return
-        if self._pending_width is None:
-            if width == self._settled_width:
-                return
-            self._pending_width = width
-        elif width == self._settled_width:
-            # The divider came back to the settled width: the layout already on screen is correct.
-            self._cancel_resize_settle()
-            self._pending_width = None
+        if not self._presenting():
             return
-        elif width == self._pending_width:
-            return
-        else:
-            self._pending_width = width
-        self._schedule_resize_settle()
-
-    def _schedule_resize_settle(self) -> None:
-        """Restart the quiet-period timer that switches to the final width."""
-        self._cancel_resize_settle()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            # No event loop (static renders and headless callers): there can be no further steps to merge.
-            self._settle_resize()
             return
-        self._resize_timer = loop.call_later(RESIZE_SETTLE_SECONDS, self._on_resize_settle_timer)
+        self._reflow_timer = loop.call_later(REFLOW_SLICE_DELAY, self._on_reflow_slice)
 
-    def _on_resize_settle_timer(self) -> None:
-        """Switch to the width the resize stopped at, or settle immediately if painting ended."""
-        self._resize_timer = None
-        self._settle_resize()
-
-    def _cancel_resize_settle(self) -> None:
-        timer, self._resize_timer = self._resize_timer, None
+    def _cancel_reflow(self) -> None:
+        """Cancel any pending background offscreen reflow timer."""
+        timer, self._reflow_timer = self._reflow_timer, None
         if timer is not None:
             timer.cancel()
 
-    def _settle_resize(self, *, repaint: bool = True) -> None:
-        """Adopt the current viewport width and repaint the blocks wrapped for it."""
-        self._cancel_resize_settle()
-        self._pending_width = None
-        previous, self._settled_width = self._settled_width, max(1, self.rect.width)
-        if self._settled_width == previous or not repaint:
+    def _on_reflow_slice(self) -> None:
+        """Resolve a bounded slice of offscreen entries and keep the scrolled anchor steady."""
+        self._reflow_timer = None
+        if not self._mounted or not self._presenting() or not self.transcript_source.has_unresolved:
             return
-        self.invalidate()
-        app = self.app
-        if app is not None and self._mounted:
-            app.invalidate()
+        width = self.line_width
+        more, delta = self.transcript_source.resolve_budget(
+            width,
+            budget_seconds=REFLOW_SLICE_BUDGET,
+            anchor_line=self.top,
+            follow_tail=self.follow_tail,
+        )
+        if not self.follow_tail and delta:
+            self.top = max(0, self.top + delta)
+        if more:
+            self._schedule_reflow()
 
     def on_unmount(self) -> None:
-        """Drop any pending rewrap so a closed view cannot wake the frame loop."""
-        self._cancel_resize_settle()
-        self._pending_width = None
-        self._settled_width = 0
+        """Drop any pending background reflow so a closed view cannot wake the event loop."""
+        self._cancel_reflow()
+        self._pending_anchor = None
         super().on_unmount()
 
     def set_transcript(self, transcript: Transcript) -> None:
-        """Bind this view to another ``Transcript`` model without rebuilding the widget."""
+        """Bind this view to another ``Transcript`` model, reusing its cached source if present."""
         self._fold_press = None
+        self._cancel_reflow()
+        self._pending_anchor = None
         self.transcript = transcript
-        self.transcript_source = TranscriptSource(
-            transcript, theme=self.transcript_source.theme, frame=lambda: transcript.frame
-        )
+        cached = transcript._view_sources.get(self)
+        if isinstance(cached, TranscriptSource):
+            cached.theme = self.transcript_source.theme
+            source = cached
+        else:
+            source = TranscriptSource(transcript, theme=self.transcript_source.theme, frame=lambda: transcript.frame)
+            transcript._view_sources[self] = source
+        self.transcript_source = source
         self.set_source(self.transcript_source)
 
     def scroll_by(self, amount: int) -> None:
@@ -531,11 +1042,29 @@ class TranscriptView(ScrollView):
         super().scroll_by(amount)
 
     def render(self, canvas: Canvas) -> None:
-        """Refresh the source theme, settle a deferred width if painting stopped, then float the return badge."""
-        if self._pending_width is not None and not self._presenting():
-            # This frame already paints the new width, so settle without asking for another frame.
-            self._settle_resize(repaint=False)
+        """Refresh the source theme, resolve the visible viewport at the live width, then paint."""
+        presenting = self._presenting()
         self.transcript_source.theme = self.theme
+        self.transcript_source.lazy = presenting
+        width = self.line_width
+        if not self.rect.empty:
+            anchor = self._pending_anchor
+            self._pending_anchor = None
+            if anchor is None and not self.follow_tail and self.transcript_source.width not in (0, width):
+                anchor = self.transcript_source.anchor_at(self.top)
+            adjusted_top = self.transcript_source.resolve_viewport(
+                width,
+                follow_tail=self.follow_tail,
+                top=self.top,
+                viewport_height=self.rect.height,
+                anchor=anchor,
+            )
+            if not self.follow_tail and adjusted_top is not None:
+                self.top = max(0, adjusted_top)
+            if presenting and self.transcript_source.has_unresolved:
+                self._schedule_reflow()
+            elif not presenting:
+                self._cancel_reflow()
         super().render(canvas)
         self._render_badge(canvas)
 
@@ -648,19 +1177,32 @@ class TranscriptView(ScrollView):
         super().clear_selection()
 
     def on_resize(self, rect: Rect) -> None:
-        """A rewrap cancels a press even if the original size is restored, and coalesces interactive widths."""
+        """Cancel any pending fold press and remember the scrolled reading anchor across width changes."""
         self._fold_press = None
+        new_width = max(1, rect.width)
+        old_width = self.transcript_source.width
+        if not self.follow_tail and self._pending_anchor is None and old_width not in (0, new_width):
+            self._pending_anchor = self.transcript_source.anchor_at(self.top)
+        if old_width not in (0, new_width):
+            # Row-based selection indices lose meaning across a rewrap and would otherwise
+            # force synchronous resolution of offscreen blocks inside ScrollView.render.
+            if self.selection_bounds() is not None:
+                self.clear_selection()
+            self._cancel_reflow()
+        elif old_width != new_width:
+            self._cancel_reflow()
         super().on_resize(rect)
-        self._note_width(max(1, rect.width))
 
     def scroll_end(self) -> None:
         """Following the tail cancels a pending fold click."""
         self._fold_press = None
+        self._pending_anchor = None
         super().scroll_end()
 
     def scroll_to(self, index: int) -> None:
         """Scrolling cancels a click even if the viewport later returns."""
         self._fold_press = None
+        self._pending_anchor = None
         super().scroll_to(index)
 
     def handle(self, event, host: Host) -> bool:

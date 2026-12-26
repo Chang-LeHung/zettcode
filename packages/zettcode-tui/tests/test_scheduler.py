@@ -203,3 +203,51 @@ def test_injected_clock_drives_poll_and_delay_when_now_is_omitted():
     assert scheduler.poll() is False
     clock.now = 0.1
     assert scheduler.poll() is True
+
+
+def test_urgent_repaint_bypasses_ema_cooldown_but_respects_max_fps():
+    clock = Clock()
+    scheduler = Scheduler(max_fps=10, clock=clock)
+    assert scheduler.poll() is True
+    scheduler.record_paint(0.2)  # 0.2 / 0.08 = 2.5s -> clamped to max_budget (1.2s)
+
+    # A non-urgent repaint respects the adaptive EMA cooldown.
+    scheduler.request_repaint()
+    assert scheduler.urgent is False
+    assert scheduler.delay(now=0.0) == pytest.approx(scheduler.max_budget)
+    assert scheduler.poll(now=0.1) is False
+
+    # Direct user input marks the repaint urgent: waits only one max_fps interval (0.1s).
+    scheduler.request_repaint(urgent=True)
+    assert scheduler.urgent is True
+    assert scheduler.delay(now=0.0) == pytest.approx(0.1)
+    assert scheduler.poll(now=0.09) is False
+    assert scheduler.poll(now=0.1) is True
+    assert scheduler.urgent is False
+
+    # Subsequent non-urgent repaints still follow the adaptive EMA cooldown.
+    scheduler.request_repaint()
+    assert scheduler.delay(now=0.1) == pytest.approx(scheduler.max_budget)
+
+
+def test_runner_urgent_classification_excludes_hover_motion_and_focus():
+    from zettcode.tui.core.events import (
+        FocusEvent,
+        KeyEvent,
+        MouseAction,
+        MouseEvent,
+        PasteEvent,
+        ResizeEvent,
+        TextEvent,
+    )
+    from zettcode.tui.runner import _is_urgent_input
+
+    assert _is_urgent_input(KeyEvent(key="enter")) is True
+    assert _is_urgent_input(TextEvent(text="]")) is True
+    assert _is_urgent_input(PasteEvent(text="abc")) is True
+    assert _is_urgent_input(ResizeEvent(width=120, height=40)) is True
+    assert _is_urgent_input(MouseEvent(x=1, y=1, action=MouseAction.DOWN, button=0)) is True
+    assert _is_urgent_input(MouseEvent(x=1, y=1, action=MouseAction.SCROLL_UP, button=4)) is True
+    assert _is_urgent_input(MouseEvent(x=1, y=1, action=MouseAction.MOVE, button=0)) is True  # drag
+    assert _is_urgent_input(MouseEvent(x=1, y=1, action=MouseAction.MOVE, button=3)) is False  # hover
+    assert _is_urgent_input(FocusEvent(focused=True)) is False

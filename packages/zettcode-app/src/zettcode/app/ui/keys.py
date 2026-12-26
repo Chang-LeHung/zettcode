@@ -1030,6 +1030,9 @@ class KeysMixin(ShellState):
 
     def _refresh_completions(self, *, keep_selection: bool = False) -> None:
         """Mirror the composer's slash-command candidates into the menu."""
+        cursor_state = (self.composer.text, self.composer.position)
+        if getattr(self, "_completions_dismissed_at", None) != cursor_state:
+            self._completions_dismissed_at: tuple[str, int] | None = None
         # Nothing is offered over an entry the reader is only walking past: the menu would own
         # Up and Down from then on, and the walk through the history would stop at the first
         # command it met. Editing the entry (or typing from scratch) ends the walk and brings it back.
@@ -1107,6 +1110,7 @@ class KeysMixin(ShellState):
 
     def _complete_dismiss(self, _event: AnyEvent, _host: Host) -> bool:
         """Hide the menu until the draft changes again."""
+        self._completions_dismissed_at = (self.composer.text, self.composer.position)
         self._dismiss_completions()
         return True
 

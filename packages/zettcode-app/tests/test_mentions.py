@@ -428,3 +428,29 @@ def test_the_menu_offers_a_path_while_it_is_being_typed(workspace: Path):
 
     assert [item.value for item in items] == ["@src/app/cli.py"]
     assert [item.type for item in items] == ["file"]
+
+
+def test_background_mention_warm_does_not_reopen_a_dismissed_menu(workspace: Path):
+    from test_zettcode_app import build_app
+
+    from zettcode.tui import KeyEvent
+
+    app = build_app()
+    app.mentions = MentionRegistry([_files(workspace)])
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.focus(app.composer)
+    app.composer.set_text("look at @src/app/cl")
+    app._refresh_completions()
+    assert app.completions.visible
+
+    # Pressing Escape dismisses the completion popup; a late warm callback must not reopen it.
+    app._complete_dismiss(KeyEvent(key="escape"), app.app)
+    assert not app.completions.visible
+    app._on_mentions_ready()
+    assert not app.completions.visible
+
+    # Typing another character ends the dismissal and allows background refresh again.
+    app.composer.set_text("look at @src/app/cli")
+    app._on_mentions_ready()
+    assert app.completions.visible

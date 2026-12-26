@@ -822,6 +822,26 @@ def _change_counts(added: int, removed: int, theme: Theme) -> list[Span]:
     return spans
 
 
+#: Most paired-diff computations kept across width changes. Pairing runs token-level
+#: ``SequenceMatcher`` and depends only on ``entry.diff``, never on width or theme; caching by
+#: tuple identity lets a panel resize or theme switch reuse the word-level diff in O(1).
+_PAIRED_DIFF_CACHE_LIMIT = 1024
+_PAIRED_DIFF_CACHE: dict[int, tuple[tuple[tuple[str, str], ...], list[tuple[str, tuple[object, ...]]]]] = {}
+
+
+def _paired_diff_rows(diff: tuple[tuple[str, str], ...]) -> list[tuple[str, tuple[Any, ...]]]:
+    """Return cached token-paired diff rows for ``diff``, computing once per diff tuple."""
+    key = id(diff)
+    cached = _PAIRED_DIFF_CACHE.get(key)
+    if cached is not None and cached[0] is diff:
+        return cached[1]
+    rows: list[tuple[str, tuple[Any, ...]]] = paired_rows([(sign, terminal_safe(text)) for sign, text in diff])
+    if len(_PAIRED_DIFF_CACHE) >= _PAIRED_DIFF_CACHE_LIMIT:
+        _PAIRED_DIFF_CACHE.pop(next(iter(_PAIRED_DIFF_CACHE)))
+    _PAIRED_DIFF_CACHE[key] = (diff, rows)
+    return rows
+
+
 class FileChangePresenter(NamedToolPresenter[F]):
     """A tool that changed a file: the lines it changed beside the name, and the change under it.
 
@@ -867,7 +887,7 @@ class FileChangePresenter(NamedToolPresenter[F]):
         # its own parameter bytes. Every row is paired and only then bounded, so a window that stops in the
         # middle of a block still marks the removals it shows: the change is capped at MAX_DIFF_ROWS, and
         # pairing it costs less than a frame.
-        rows = paired_rows([(sign, terminal_safe(text)) for sign, text in entry.diff])
+        rows = _paired_diff_rows(entry.diff)
         styles = {
             "+": Style(foreground=theme.addition, background=theme.addition_fill),
             "-": Style(foreground=theme.deletion, background=theme.deletion_fill),
