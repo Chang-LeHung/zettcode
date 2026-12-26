@@ -696,3 +696,55 @@ def test_read_and_user_presenters_render_inline_terminal_images(tmp_path):
     user_lines = UserPresenter().lines(user_entry, 80, DARK, 0)
     assert any("image #1" in line.text and "6×4" in line.text for line in user_lines)
     assert any("█" in line.text or "▀" in line.text for line in user_lines)
+
+
+def test_tool_viewport_edge_highlight_marks_boundary_row_scrollbar_and_footer():
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.presenters.presenters import ToolPresenter
+    from zettcode.presenters.text import TOOL_EXPANDED_VIEWPORT
+
+    body = "\n".join(f"row-{i:02d}" for i in range(40))
+    entry = ToolEntry(
+        id=99,
+        call_id="c99",
+        tool="bash",
+        title="Run seq",
+        text=body,
+        expanded=True,
+        status=EntryStatus.COMPLETED,
+    )
+    presenter = ToolPresenter()
+
+    # Resting at top: calm footer notes "top" without warning highlight.
+    resting = presenter.lines(entry, 72, DARK, 0)
+    assert "top" in resting[-1].text
+    assert "At top" not in resting[-1].text
+    assert all(span.style.background is None for span in resting[2].spans)
+
+    # Top edge hit: first viewport row highlighted, scrollbar capped with ▲, footer announces At top.
+    entry.scroll_edge = "top"
+    at_top = presenter.lines(entry, 72, DARK, 0)
+    assert "At top" in at_top[-1].text
+    assert any(span.style.foreground == DARK.warning for span in at_top[-1].spans)
+    assert at_top[2].spans[-1].text == "\u25b2"
+    assert at_top[2].spans[-1].style.foreground == DARK.warning
+    assert any(span.style.background is not None for span in at_top[2].spans[:-2])
+
+    # Stale "top" edge while scrolled into the middle must not misreport "At top".
+    entry.scroll_offset = 6
+    mid = presenter.lines(entry, 72, DARK, 0)
+    assert "At top" not in mid[-1].text
+
+    # Bottom edge hit: last viewport row highlighted, scrollbar capped with ▼, footer announces At bottom.
+    entry.scroll_offset = 40 - TOOL_EXPANDED_VIEWPORT
+    entry.scroll_edge = "bottom"
+    at_bottom = presenter.lines(entry, 72, DARK, 0)
+    assert "At bottom" in at_bottom[-1].text
+    last_body = at_bottom[-2]
+    assert last_body.spans[-1].text == "\u25bc"
+    assert last_body.spans[-1].style.foreground == DARK.warning
+    assert any(span.style.background is not None for span in last_body.spans[:-2])
+
+    # Narrow widths truncate cleanly without overflowing.
+    narrow = presenter.lines(entry, 20, DARK, 0)
+    assert all(line.width <= 20 for line in narrow)

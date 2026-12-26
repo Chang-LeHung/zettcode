@@ -817,7 +817,91 @@ def test_expanded_tool_scrolls_in_place_on_wheel_and_bubbles_at_edges():
     # Scroll to the very bottom of the tool's output so the final line is visible.
     for _ in range(30):
         harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
-    assert "out-line-79" in harness.render().text
+    bottom_snap = harness.render()
+    assert "out-line-79" in bottom_snap.text
+    assert "At bottom" in bottom_snap.text
+    assert tool.scroll_edge == "bottom"
+
+
+def test_expanded_tool_edge_highlight_detent_and_intentional_passthrough():
+    from zettcode.app.ui.widgets.transcript import (
+        TOOL_EDGE_GESTURE_GAP,
+        TranscriptView,
+    )
+    from zettcode.tui import MouseAction, MouseEvent
+    from zettcode.tui.testing import Harness
+
+    transcript = Transcript()
+    for idx in range(12):
+        transcript.user_message(f"above-msg-{idx}")
+    transcript.start_tool("b1", "bash", {"command": "seq 1 40", "description": "Print lines"})
+    transcript.complete_tool("b1", "\n".join(f"line-{i:02d}" for i in range(40)), wait=False)
+    for idx in range(12):
+        transcript.user_message(f"below-msg-{idx}")
+    tool = next(e for e in transcript.entries if isinstance(e, ToolEntry))
+    assert transcript.toggle(tool.id) is True
+
+    now = [10.0]
+    view = TranscriptView(transcript, theme=DARK)
+    view._clock = lambda: now[0]
+    harness = Harness(view, width=80, height=30)
+    harness.render()
+
+    # Position the expanded tool in view with scrollable conversation both above and below it.
+    tool_line = next(
+        i
+        for i in range(view.transcript_source.count(view.line_width))
+        if "line-00" in view.transcript_source.line(i, view.line_width).text
+    )
+    view.scroll_to(max(0, tool_line - 2))
+    snap = harness.render()
+    body_y = next(i for i, line in enumerate(snap.lines) if "line-05" in line)
+    initial_outer_top = view.top
+    assert initial_outer_top > 0
+
+    # Bumping the top edge immediately highlights "At top" and holds the outer transcript steady.
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_UP, button=0))
+    top_snap = harness.render()
+    assert tool.scroll_edge == "top"
+    assert view.top == initial_outer_top
+    assert "At top" in top_snap.text
+    assert "\u25b2" in top_snap.text
+
+    # Rapid momentum ticks within the detent window stay blocked (outer transcript does not fly away).
+    for _ in range(3):
+        now[0] += 0.03
+        harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_UP, button=0))
+    assert view.top == initial_outer_top
+    assert tool.scroll_edge == "top"
+
+    # Reversing direction scrolls inside the tool and immediately clears the top edge highlight.
+    now[0] += 0.05
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert tool.scroll_offset == 3
+    assert tool.scroll_edge is None
+
+    # Scrolling down to the bottom highlights "At bottom" and holds momentum ticks.
+    for _ in range(15):
+        now[0] += 0.02
+        harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    bottom_snap = harness.render()
+    assert tool.scroll_edge == "bottom"
+    assert view.top == initial_outer_top
+    assert "line-39" in bottom_snap.text
+    assert "At bottom" in bottom_snap.text
+    assert "\u25bc" in bottom_snap.text
+
+    # After a brief deliberate pause, scrolling down again clears the highlight and scrolls the outer transcript.
+    now[0] += TOOL_EDGE_GESTURE_GAP + 0.05
+    harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert tool.scroll_edge is None
+    assert view.top > initial_outer_top
+
+    # Collapsing the tool also resets any active edge highlight.
+    assert transcript.set_tool_scroll_edge(tool.id, "bottom") is True
+    assert transcript.toggle(tool.id) is True
+    assert tool.scroll_offset == 0
+    assert tool.scroll_edge is None
 
 
 def test_compact_mode_folds_consecutive_tools_separated_by_hidden_settled_thinking():

@@ -14,6 +14,7 @@ so has a status, a start, and a duration.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from zettcode._compat import StrEnum
 from zettcode.tui import LineSource, Markdown
@@ -237,6 +238,8 @@ class ToolEntry(TimedEntry):
     expanded: bool = False
     #: Vertical row offset inside an expanded tool's scrollable viewport (reset on collapse).
     scroll_offset: int = 0
+    #: Boundary highlight shown when scrolling hits the top or bottom of the viewport.
+    scroll_edge: Literal["top", "bottom"] | None = None
     #: Bounded raw arguments for an external call; ``None`` for a native call.
     external_arguments: str | None = None
     #: The native presentation family an external call can reuse, if any. ``tool`` stays the actual name.
