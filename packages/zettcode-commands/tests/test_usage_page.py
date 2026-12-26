@@ -1789,3 +1789,60 @@ def test_style_of_is_cached_per_role_and_rebuilt_when_the_theme_changes(monkeypa
     assert light.background == LIGHT.surface_alt
     assert page._style_cache[0] is LIGHT
     assert page.style_of("sel:heat2").foreground == light.foreground
+
+
+def test_usage_page_supports_current_session_scope_and_cycle():
+    from zettcode.sdk.translation import session_usage_for
+
+    day_a = DayTotals(TODAY, tally(500, 100), models=(ModelTotals("deepseek-v4", tally(500, 100)),))
+    day_b = DayTotals(TODAY, tally(2000, 400), models=(ModelTotals("claude-sonnet", tally(2000, 400)),))
+    sess_a = SessionTotals("sess-a", "Current fix", _t(0), _t(0), tally(500, 100), ("deepseek-v4",), 2, (day_a,))
+    sess_b = SessionTotals("sess-b", "Other work", _t(0), _t(0), tally(2000, 400), ("claude-sonnet",), 4, (day_b,))
+    ws = WorkspaceUsage(
+        sessions=(sess_a, sess_b),
+        models=(ModelTotals("claude-sonnet", tally(2000, 400)), ModelTotals("deepseek-v4", tally(500, 100))),
+        days=(
+            DayTotals(
+                TODAY,
+                tally(2500, 500),
+                models=(ModelTotals("claude-sonnet", tally(2000, 400)), ModelTotals("deepseek-v4", tally(500, 100))),
+            ),
+        ),
+        total=tally(2500, 500),
+    )
+    sess_ledger = session_usage_for(ws, "sess-a")
+    assert sess_ledger.total.total_tokens == 600
+    assert [m.model for m in sess_ledger.models] == ["deepseek-v4"]
+
+    global_usage = GlobalUsage(workspaces=(), sessions=(sess_a, sess_b), models=ws.models, days=ws.days, total=ws.total)
+    page = UsagePage(
+        ws,
+        workspace="~/proj",
+        session_ledger=sess_ledger,
+        session_label="Current fix",
+        global_ledger=global_usage,
+        scope="session",
+        today=TODAY,
+    )
+    harness = Harness(page, width=100, height=24)
+    snap = harness.render().text
+    assert "Session" in snap and "Current fix" in snap
+    assert "deepseek-v4" in snap
+    assert "claude-sonnet" not in snap
+
+    # Pressing 'g' from Session returns to Workspace, then Global, then back to Session.
+    harness.press("g")
+    assert page.scope == "workspace"
+    assert "claude-sonnet" in harness.render().text
+
+    harness.press("g")
+    assert page.tab_name == "All Models"
+
+    harness.press("g")
+    assert page.scope == "session" and page.tab_name == "Models"
+
+    # Pressing 'c' toggles directly between Workspace and Current Session.
+    harness.press("c")
+    assert page.scope == "workspace"
+    harness.press("c")
+    assert page.scope == "session"
