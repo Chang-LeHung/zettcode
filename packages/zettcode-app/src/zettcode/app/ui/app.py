@@ -329,6 +329,9 @@ class ZettCodeApp(
             else (SessionMentions(self.messenger.peers), *agent.plugin_mentions)
         )
         self._workspace_mentions: dict[Path, MentionRegistry] = {}
+        from zettcode.tui.render import set_inline_images_enabled
+
+        set_inline_images_enabled(bool(getattr(agent.runtime.config, "inline_images", True)))
         tool_display = ToolDisplayMode(getattr(agent.runtime.config, "tool_display", ToolDisplayMode.DETAILED))
         self._transcript = Transcript(
             presenters=agent.presenters.with_tool_display(tool_display),

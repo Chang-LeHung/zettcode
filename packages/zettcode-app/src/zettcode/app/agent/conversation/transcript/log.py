@@ -244,6 +244,41 @@ class EntryLog:
         self._turn_from = max(start, self._turn_from - dropped)
         self._touch(start)
 
+    def set_max_entries(self, max_entries: int) -> None:
+        """Update the display entry limit at runtime and trim immediately if over the new cap."""
+        if max_entries < 1:
+            raise ValueError("max_entries must be positive")
+        self.max_entries = max_entries
+        self._trim_threshold = max_entries + max(MIN_TRIM_SLACK, max_entries // TRIM_SLACK_SHARE)
+        start = self._history_entries
+        if len(self.entries) - start > self.max_entries:
+            dropped = len(self.entries) - start - self.max_entries
+            dropped_entries = self.entries[start : start + dropped]
+            del self.entries[start : start + dropped]
+            alive = {item.id for item in self.entries}
+            if self._foldable_ids:
+                self._foldable_ids.intersection_update(alive)
+            if self._open_thinking is not None and self._open_thinking.id not in alive:
+                self._open_thinking = None
+            if self._tools_by_call_id:
+                for item in dropped_entries:
+                    if (
+                        isinstance(item, ToolEntry)
+                        and item.call_id
+                        and self._tools_by_call_id.get(item.call_id) is item
+                    ):
+                        del self._tools_by_call_id[item.call_id]
+            if self.expanded_groups:
+                self.expanded_groups.intersection_update(alive)
+            self._turn_from = max(start, self._turn_from - dropped)
+            self._touch(start)
+            self.version += 1
+
+    def invalidate_all(self) -> None:
+        """Force every cached transcript row to re-present on the next render pass."""
+        self._touch(0)
+        self.version += 1
+
     # -- finding and replacing ------------------------------------------------
     def _last(self, entry_type: type[E]) -> E | None:
         """Return the newest entry of one type, or None when there is none."""

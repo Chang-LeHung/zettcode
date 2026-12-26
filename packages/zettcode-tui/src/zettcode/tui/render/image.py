@@ -79,6 +79,7 @@ class RenderedImage:
 
 
 _IMAGE_CACHE: OrderedDict[tuple[object, ...], RenderedImage] = OrderedDict()
+_INLINE_IMAGES_ENABLED: bool = True
 
 _KITTY_TERM_PROGRAMS = frozenset({"ghostty", "wezterm", "warpterminal", "kitty", "konsole"})
 _ITERM_TERM_PROGRAMS = frozenset({"iterm.app", "vscode", "tabby", "hyper", "mintty"})
@@ -100,20 +101,15 @@ _SEXTANT_TERM_PROGRAMS = frozenset(
 _SEXTANT_TERM_MARKERS = ("kitty", "ghostty", "wezterm", "alacritty", "foot")
 
 
-def _parse_version_tuple(raw: str) -> tuple[int, ...]:
-    """Extract leading dot-separated integer version parts (e.g. ``'3.7.3beta1' -> (3, 7, 3)``)."""
-    parts: list[int] = []
-    for token in raw.strip().split("."):
-        digits = ""
-        for ch in token:
-            if ch.isdigit():
-                digits += ch
-            else:
-                break
-        if not digits:
-            break
-        parts.append(int(digits))
-    return tuple(parts)
+def inline_images_enabled() -> bool:
+    """Return whether inline terminal image previews are currently enabled."""
+    return _INLINE_IMAGES_ENABLED
+
+
+def set_inline_images_enabled(enabled: bool) -> None:
+    """Enable or disable inline terminal image previews at runtime."""
+    global _INLINE_IMAGES_ENABLED
+    _INLINE_IMAGES_ENABLED = bool(enabled)
 
 
 def detect_graphics_protocol(output: object | None = None) -> str:
@@ -122,8 +118,9 @@ def detect_graphics_protocol(output: object | None = None) -> str:
     Honors ``ZETTCODE_IMAGE_PROTOCOL`` (``kitty``, ``iterm2``, ``unicode``/``none``, ``auto``).
     Non-TTY streams (tests, pipes, SVG renders) and multiplexers (``TMUX`` / ``STY``) default
     to ``"none"`` so escape sequences never leak into unsupported environments.
-    iTerm2 3.5.5+ supports the stateful Kitty Graphics Protocol natively (GPU upload once +
-    atomic in-place scroll updates with zero re-transmission flicker), so it prefers ``"kitty"``.
+    iTerm2 uses its native ``OSC 1337`` protocol (binding images directly to grid cells with
+    top-down Rust cropping, avoiding iTerm2's Kitty parser quirks such as inverted Y-crop,
+    stale placement overlap, and leaked ``Gi=0;OK`` replies).
     """
     override = os.environ.get("ZETTCODE_IMAGE_PROTOCOL", "").strip().lower()
     if override in ("none", "unicode", "off", "0", "false"):
@@ -153,13 +150,7 @@ def detect_graphics_protocol(output: object | None = None) -> str:
     term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
     if term_program in _KITTY_TERM_PROGRAMS:
         return "kitty"
-    lc_terminal = os.environ.get("LC_TERMINAL", "").strip().lower()
-    if term_program == "iterm.app" or lc_terminal == "iterm2":
-        ver_raw = os.environ.get("TERM_PROGRAM_VERSION") or os.environ.get("LC_TERMINAL_VERSION") or ""
-        if _parse_version_tuple(ver_raw) >= (3, 5, 5):
-            return "kitty"
-        return "iterm2"
-    if term_program in _ITERM_TERM_PROGRAMS:
+    if term_program in _ITERM_TERM_PROGRAMS or os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
         return "iterm2"
     if os.environ.get("KONSOLE_VERSION"):
         return "kitty"
@@ -283,7 +274,7 @@ def render_image_bytes(
     sextants: bool | None = None,
 ) -> RenderedImage | None:
     """Decode ``data`` (PNG/JPEG/GIF/WebP) in Rust and return cached preview lines (+ optional native PNG)."""
-    if not image_rendering_available() or not data or len(data) > MAX_IMAGE_BYTES:
+    if not _INLINE_IMAGES_ENABLED or not image_rendering_available() or not data or len(data) > MAX_IMAGE_BYTES:
         return None
     cols = max(1, int(max_cols))
     rows = max(1, int(max_rows))
@@ -340,7 +331,7 @@ def render_image_file(
     sextants: bool | None = None,
 ) -> RenderedImage | None:
     """Read an image file in Rust (capped at 10 MiB) and return cached preview lines (+ optional native PNG)."""
-    if not image_rendering_available():
+    if not _INLINE_IMAGES_ENABLED or not image_rendering_available():
         return None
     try:
         resolved = Path(path).expanduser()

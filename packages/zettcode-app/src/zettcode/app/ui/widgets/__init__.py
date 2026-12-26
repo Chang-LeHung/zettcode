@@ -19,6 +19,8 @@ _EXPORTS = {
     "BashPage": ".bash_page",
     "CommandCompleter": ".completer",
     "Composer": ".composer",
+    "CONFIG_PANEL_ROWS": ".config_tabs_page",
+    "ConfigTabsPage": ".config_tabs_page",
     "LOCK_CAPTIONS": ".composer",
     "UPDATING_CAPTIONS": ".composer",
     "ContextPage": ".context_page",
@@ -72,6 +74,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .bash_page import BashPage
     from .completer import CommandCompleter
     from .composer import LOCK_CAPTIONS, UPDATING_CAPTIONS, Composer
+    from .config_tabs_page import CONFIG_PANEL_ROWS, ConfigTabsPage
     from .context_page import ContextPage
     from .document_page import DocumentPage
     from .effort_page import EFFORT_ROWS, EffortPage
@@ -122,6 +125,8 @@ __all__ = [
     "BashPage",
     "CommandCompleter",
     "Composer",
+    "CONFIG_PANEL_ROWS",
+    "ConfigTabsPage",
     "ContextPage",
     "DocumentPage",
     "EFFORT_ROWS",

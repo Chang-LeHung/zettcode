@@ -48,7 +48,7 @@ def _encode_kitty_upload(image_id: int, png_bytes: bytes) -> str:
         if offset == 0:
             parts.append(f"\x1b_Ga=t,f=100,i={image_id},q=2,m={more};{chunk}\x1b\\")
         else:
-            parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+            parts.append(f"\x1b_Gm={more},q=2;{chunk}\x1b\\")
     return "".join(parts)
 
 
@@ -368,9 +368,6 @@ class DifferentialRenderer:
                 if old_key not in desired_set:
                     _, ox, oy, ocols, orows, _, _, _ = old_key
                     for sx0, sy0, sx1, sy1 in self._repaint_uncovered_rect(canvas, ox, oy, ocols, orows, desired_rects):
-                        strip = CanvasImage(image_id=0, x=sx0, y=sy0, cols=sx1 - sx0, rows=sy1 - sy0, png_bytes=b"")
-                        if painted and self._rect_repainted(canvas, strip, full=False):
-                            continue
                         cleared_rects.append((sx0, sy0, sx1, sy1))
                         chunks.append(self._repaint_rect(canvas, sx0, sy0, sx1 - sx0, sy1 - sy0))
         for key, img in zip(desired_keys, images, strict=True):

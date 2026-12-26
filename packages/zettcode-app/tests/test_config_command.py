@@ -2033,3 +2033,103 @@ async def test_an_export_without_a_model_says_the_page_has_none(shell, tmp_path)
     assert "none configured" in page, "the sidebar says there is no model"
     assert "no model" in page, "and so does the page's tag"
     assert fx.errors() == []
+
+
+# -- tabbed /config settings (Display, Agent, Features) -----------------------------------------------
+
+
+async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
+    """Display tab edits inline_images, max_entries, scroll_speed, and icons live and persists to config.toml."""
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.tui.render import inline_images_enabled, set_inline_images_enabled
+
+    fx = shell()
+    try:
+        await fx.command("/config")
+        tabs = fx.page(ConfigTabsPage)
+        assert tabs is not None and tabs.active_key == "models"
+
+        # Tab from Models switches to Display tab.
+        fx.harness.press("tab")
+        assert tabs.active_key == "display"
+        assert fx.panel is not None
+
+        # Toggle inline_images off (default is on -> Left flips it to off).
+        fx.go("inline_images")
+        fx.harness.press("left")
+        # Set Max entries to 256 and Scroll speed to 3.
+        fx.edit("transcript_max_entries", "256")
+        fx.edit("mouse_scroll_speed", "3")
+        fx.pick("icons", "unicode")
+        fx.act("save")
+
+        assert fx.errors() == []
+        parsed = tomllib.loads(fx.text)
+        assert parsed["ui"]["inline_images"] is False
+        assert parsed["ui"]["icons"] == "unicode"
+        assert parsed["transcript"]["max_entries"] == 256
+        assert parsed["transcript"]["mouse_scroll_speed"] == 3.0
+        # Applied immediately to running app & image runtime flag.
+        assert inline_images_enabled() is False
+        assert fx.app.transcript.max_entries == 256
+        assert fx.app.view.wheel_speed == 3.0
+        assert fx.app.agent.runtime.config.inline_images is False
+    finally:
+        set_inline_images_enabled(True)
+
+
+async def test_config_panel_display_rejects_invalid_numeric_bounds(shell):
+    """Out-of-range max_entries stays on the Display tab with a clear inline refusal."""
+    from zettcode.app.ui.widgets import ConfigTabsPage
+
+    fx = shell()
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.press("tab")
+    assert tabs.active_key == "display"
+
+    fx.edit("transcript_max_entries", "5")
+    fx.act("save")
+    assert fx.page(ConfigTabsPage) is not None
+    assert "between 16 and 100000" in (fx.panel.refusal or "")
+    assert "max_entries" not in tomllib.loads(fx.text).get("transcript", {})
+
+
+async def test_config_panel_agent_and_features_tabs_persist_to_toml(shell):
+    """Agent and Features tabs write subagent_max_iterations, jit, and skills_scope atomically."""
+    from zettcode.app.ui.widgets import ConfigTabsPage
+
+    fx = shell()
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+
+    # Switch to Agent tab via digit key 3 (not inside a text field on Models tab).
+    fx.harness.write("3")
+    assert tabs.active_key == "agent"
+    fx.edit("subagent_max_iterations", "200")
+    fx.go("shell_network")
+    fx.harness.press("right")
+    fx.act("save")
+
+    parsed = tomllib.loads(fx.text)
+    assert parsed["harness"]["subagent_max_iterations"] == 200
+    assert parsed["shell"]["network"] is True
+
+    # Reopen /config and switch to Features tab via digit key 4.
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.write("4")
+    assert tabs.active_key == "features"
+    fx.pick("skills_scope", "global")
+    fx.go("update_enabled")
+    fx.harness.press("left")
+    fx.act("save")
+
+    parsed = tomllib.loads(fx.text)
+    assert parsed["skills"]["scope"] == "global"
+    assert parsed["update"]["enabled"] is False
+    # Existing tables like [skills] enabled = false remain untouched.
+    assert parsed["skills"]["enabled"] is False

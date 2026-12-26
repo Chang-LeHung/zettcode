@@ -33,8 +33,10 @@ from .image import (
     fit_image_box,
     format_image_size,
     image_rendering_available,
+    inline_images_enabled,
     render_image_bytes,
     render_image_file,
+    set_inline_images_enabled,
     supports_unicode_sextants,
 )
 from .renderer import DifferentialRenderer
@@ -97,10 +99,12 @@ __all__ = [
     "format_image_size",
     "highlight",
     "image_rendering_available",
+    "inline_images_enabled",
     "inset_line",
     "layout_rich_lines",
     "render_image_bytes",
     "render_image_file",
+    "set_inline_images_enabled",
     "supports_unicode_sextants",
     "language_for",
     "language_for_path",
