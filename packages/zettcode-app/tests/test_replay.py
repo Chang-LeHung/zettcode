@@ -448,8 +448,8 @@ async def test_replay_equals_window_selection_plus_replay_window_on_a_representa
 
     for max_entries in (1, 5, 12, 64, 1024):
         replayed = replay(session, max_entries=max_entries)
-        start = window_start(branch, max_entries)
-        transcript = replay_window(branch[start:], max_entries=max_entries)
+        start = window_start(branch, max_entries, compactions=session.compactions)
+        transcript = replay_window(branch[start:], compactions=session.compactions, max_entries=max_entries)
 
         assert _shape(transcript) == _shape(replayed.transcript)
         assert len(transcript.entries) == len(replayed.transcript.entries)

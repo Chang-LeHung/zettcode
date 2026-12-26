@@ -482,9 +482,8 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
         return self if entry.kind is EntryKind.THINKING else next(entry)
 
     def look(self, entry: ThinkingEntry, frame: int) -> tuple[object, ...]:
-        """Invalidate when display mode changes or the live streaming pulse advances."""
-        pulse = frame % len(RUNNING_GLYPHS) if entry.running else 0
-        return (super().look(entry, frame), current_tool_display(), pulse)
+        """Invalidate when display mode changes without rebuilding on animation ticks."""
+        return (super().look(entry, frame), current_tool_display())
 
     def lines(self, entry: ThinkingEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Hide settled thinking in compact mode, stream a rolling live tail while running, or expand fully."""

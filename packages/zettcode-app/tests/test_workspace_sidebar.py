@@ -3473,7 +3473,7 @@ async def test_drain_respects_active_command_task_patch_binds_sid_pins_and_btw_r
     assert app.submit("/clear") is False
     assert ext.session_id == "e-clr"
     assert ext.key == "ext:codex:e-clr"
-    assert any("not available with codex" in getattr(e, "text", "") for e in ext.transcript.entries)
+    assert app._flash is not None and "not available with codex" in app._flash[0].lower()
 
     await app._stop_workbench()
 
