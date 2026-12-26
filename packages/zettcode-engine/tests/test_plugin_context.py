@@ -72,3 +72,49 @@ def test_one_host_cannot_offer_two_models_shown_by_one_name(tmp_path: Path):
     )
 
     assert [host.name for host in context.providers] == ["other"]
+
+
+def test_plugin_settings_describe_validate_apply_and_loader_collection(tmp_path: Path):
+    """Loader exposes declared plugin settings schemas, and PluginSettings validates and notifies live hooks."""
+    from zettcode.engine.plugins import Plugin, load_plugins
+
+    observed: list[dict[str, object]] = []
+
+    class SamplePlugin(Plugin[PluginContext]):
+        name = "sample-cfg"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.settings.declare(enabled=True, limit=10, mode="fast", api_key="")
+            ctx.settings.describe("limit", label="Limit", minimum=1, maximum=100, hint="Max items.")
+            ctx.settings.describe("mode", label="Mode", choices=("fast", "accurate"))
+            ctx.settings.describe("api_key", label="API key", secret=True)
+            ctx.settings.validate(
+                lambda vals: (
+                    "fast mode needs limit <= 50" if vals["mode"] == "fast" and int(vals["limit"]) > 50 else None
+                )
+            )
+            ctx.settings.on_change(lambda vals: observed.append(dict(vals)) or True)
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="file", token="t"),),
+        harness_dir=tmp_path / "harness",
+        plugin_settings={"sample-cfg": {"limit": 25}},
+    )
+    bundle = load_plugins(config, entry_points=(), builtins=(SamplePlugin,))
+
+    assert "sample-cfg" in bundle.plugin_settings
+    schema = bundle.plugin_settings["sample-cfg"]
+    assert schema.defaults() == {"enabled": True, "limit": 10, "mode": "fast", "api_key": ""}
+    assert [spec.key for spec in schema.specs()] == ["enabled", "limit", "mode", "api_key"]
+    assert schema.get("limit") == 25
+
+    with pytest.raises(ValueError, match="at least 1"):
+        schema.apply({"limit": 0})
+    with pytest.raises(ValueError, match="fast mode needs limit <= 50"):
+        schema.apply({"limit": 80, "mode": "fast"})
+
+    assert schema.apply({"limit": 80, "mode": "accurate", "enabled": False}) is True
+    assert observed[-1] == {"enabled": False, "limit": 80, "mode": "accurate", "api_key": ""}
+    assert schema.get("limit") == 80 and schema.get("mode") == "accurate" and schema.get("enabled") is False

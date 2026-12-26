@@ -296,6 +296,7 @@ class TerminalLoader(Loader):
             bot_roles=plain.bot_roles,
             taken=plain.taken,
             default_off=plain.default_off,
+            plugin_settings=plain.plugin_settings,
             commands=tuple(self.commands),
             themes=tuple(self.themes),
             pets=tuple(self.pets),

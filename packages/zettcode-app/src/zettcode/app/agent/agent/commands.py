@@ -8,9 +8,10 @@ agent is where the shell asks for everything the runtime loaded.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from zettcode.engine.agent.exports import ExportsMixin
+from zettcode.engine.plugins.settings import PluginSettings
 from zettcode.plugin_api.commands import Command, CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.host import HOST_LINK, HostLink
 from zettcode.plugin_api.pets import PetCatalog
@@ -126,6 +127,11 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
     def plugin_tips(self) -> tuple[str, ...]:
         """Return the unique hints contributed by successfully loaded plugins."""
         return self.terminal_plugins.tips
+
+    @property
+    def plugin_settings(self) -> Mapping[str, PluginSettings]:
+        """Return declared settings schemas for loaded plugins that called ``ctx.settings.declare()``."""
+        return self.terminal_plugins.plugin_settings
 
     @property
     def plugin_rows(self) -> tuple[UiRow, ...]:
