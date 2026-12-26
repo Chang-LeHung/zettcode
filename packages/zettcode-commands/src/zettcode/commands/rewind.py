@@ -162,7 +162,22 @@ class RewindPage(ListPage):
         text = f"{stamp}{full_text}"
         spare_rows = max(0, self.rect.height - 6 - len(self._nodes))
         max_lines = min(4, 2 + spare_rows) if self.rect.height >= 13 else 1
-        return wrap_words(text, room)[:max_lines]
+        wrapped = wrap_words(text, room)
+        if len(wrapped) > max_lines:
+            return [*wrapped[: max_lines - 1], truncate(" ".join(wrapped[max_lines - 1 :]), room)]
+        return wrapped
+
+    def _list_geometry(self, rect: Rect) -> tuple[int, list[str], bool]:
+        """Return ``(list_rows, preview_lines, has_bottom_rule)`` consistently for both layout and render."""
+        room = max(0, rect.width - 4)
+        footer_y = rect.bottom - 1
+        has_bottom_rule = rect.height >= 7 and footer_y - 1 > rect.y + 3
+        preview_lines = self._preview_lines(room)
+        list_avail = (footer_y - (1 if has_bottom_rule else 0)) - (rect.y + 4)
+        if preview_lines and list_avail <= len(preview_lines) + 1:
+            preview_lines = []
+        list_rows = max(0, list_avail - len(preview_lines))
+        return list_rows, preview_lines, has_bottom_rule
 
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
@@ -184,12 +199,7 @@ class RewindPage(ListPage):
         if rect.height > 3 and self.subtitle:
             canvas.draw_text(x, rect.y + 2, truncate(self.subtitle, room), sub_style, max_width=room)
         footer_y = rect.bottom - 1
-        has_bottom_rule = rect.height >= 7 and footer_y - 1 > rect.y + 3
-        preview_lines = self._preview_lines(room)
-        list_avail = (footer_y - (1 if has_bottom_rule else 0)) - (rect.y + 4)
-        if preview_lines and list_avail <= len(preview_lines) + 1:
-            preview_lines = []
-        list_rows = max(0, list_avail - len(preview_lines))
+        list_rows, preview_lines, has_bottom_rule = self._list_geometry(rect)
         if list_rows > 0:
             draw_rule(canvas, theme, x, rect.y + 3, room, background=surface)
             self.list.layout(Rect(x, rect.y + 4, room, list_rows))
@@ -200,6 +210,18 @@ class RewindPage(ListPage):
                 canvas.draw_text(x, preview_y + idx, truncate(line, room), sub_style, max_width=room)
         if has_bottom_rule:
             draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
+            if len(self.list.items) > list_rows > 0:
+                shown_end = min(len(self.list.items), self.list.top + list_rows)
+                pos_tag = f" {self.list.top + 1}-{shown_end}/{len(self.list.items)} "
+                tag_w = display_width(pos_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        x + room - tag_w,
+                        footer_y - 1,
+                        pos_tag,
+                        muted_style,
+                        max_width=tag_w,
+                    )
         draw_key_footer(canvas, theme, x, footer_y, room, self._footer_candidates(), background=surface)
 
     @property
@@ -288,12 +310,15 @@ class RewindPage(ListPage):
     def layout(self, rect: Rect) -> None:
         old_width = self.list.rect.width
         super().layout(rect)
+        room = max(0, rect.width - 4)
         bottom_chrome = 2 if rect.height >= 7 else 1
-        self.list.layout(Rect(rect.x + 2, rect.y + 4, max(0, rect.width - 4), max(0, rect.height - 4 - bottom_chrome)))
+        self.list.layout(Rect(rect.x + 2, rect.y + 4, room, max(0, rect.height - 4 - bottom_chrome)))
         if old_width != self.list.rect.width:
             selected, top = self.list.selected, self.list.top
             self.list.set_items(self._items(self._nodes))
             self.list.selected, self.list.top = selected, top
+        list_rows, _, _ = self._list_geometry(rect)
+        self.list.layout(Rect(rect.x + 2, rect.y + 4, room, list_rows))
         if self._initial_layout and self.list.rect.height > 0:
             bottom = max(0, len(self.list.items) - self.list.rect.height)
             self.list.top = min(bottom, self.list.selected) if self.list.selected >= 0 else bottom

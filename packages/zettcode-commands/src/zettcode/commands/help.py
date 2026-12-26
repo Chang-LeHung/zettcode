@@ -15,19 +15,22 @@ if TYPE_CHECKING:
 
     from zettcode.plugin_api import Command, CommandContext, PluginContext
 
-KEY_HELP = (
-    f"  Enter send {SEPARATOR} Shift-Enter or Alt-Enter newline {SEPARATOR} Ctrl-C stop or clear\n"
-    f"  Ctrl-T thinking {SEPARATOR} Ctrl-O fold tools {SEPARATOR} PgUp/PgDn scroll\n"
-    f"  {OPTION.capitalize()}-\u2191/\u2193 jump to a message {SEPARATOR} Ctrl-L redraw {SEPARATOR} Ctrl-D exit\n"
-    f"  While a request runs, Enter asks whether a message should steer it or follow up after it;\n"
-    f"  {OPTION.capitalize()}-\u2191/\u2193 select a follow-up {SEPARATOR} \u2191/\u2193 move the highlight "
-    f"{SEPARATOR} {OPTION.capitalize()}-\u2191/\u2193 reorder {SEPARATOR} Enter edit "
-    f"{SEPARATOR} Del remove {SEPARATOR} Esc done\n"
-    f"  Shift-Tab focus sidebar {SEPARATOR} Ctrl-\\ toggle sidebar (Click fold/open, Click [+] new, Drag edge resize)\n"
-    f"  Ctrl-X k quick switch {SEPARATOR} Ctrl-X n new {SEPARATOR} Ctrl-X ! next alert {SEPARATOR} Ctrl-X [/] prev/next\n"
-    f"  Sidebar focus: \u2191/\u2193 move {SEPARATOR} \u2190/\u2192 fold/open {SEPARATOR} c fold workspace {SEPARATOR} a fold all {SEPARATOR} "
-    f"i rename {SEPARATOR} Enter open {SEPARATOR} n new {SEPARATOR} p pin {SEPARATOR} x hide {SEPARATOR} [/] size\n"
-    f"  Use /keybinds to inspect or customize keyboard shortcuts."
+KEY_HELP = "\n".join(
+    (
+        f"- **Input**: `Enter` send {SEPARATOR} `Shift-Enter` / `Alt-Enter` newline {SEPARATOR} `Ctrl-C` stop or clear",
+        f"- **Transcript**: `Ctrl-T` thinking {SEPARATOR} `Ctrl-O` fold tools {SEPARATOR} `PgUp`/`PgDn` scroll "
+        f"{SEPARATOR} `{OPTION.capitalize()}-\u2191/\u2193` jump to a message {SEPARATOR} `Ctrl-L` redraw {SEPARATOR} `Ctrl-D` exit",
+        f"- **While busy**: `Enter` asks whether to steer or follow up; `{OPTION.capitalize()}-\u2191/\u2193` select a follow-up "
+        f"{SEPARATOR} `\u2191/\u2193` move highlight {SEPARATOR} `{OPTION.capitalize()}-\u2191/\u2193` reorder "
+        f"{SEPARATOR} `Enter` edit {SEPARATOR} `Del` remove {SEPARATOR} `Esc` done",
+        f"- **Sidebar**: `Shift-Tab` focus {SEPARATOR} `Ctrl-\\` toggle (Click fold/open, Click [+] new, Drag edge resize) "
+        f"{SEPARATOR} `Ctrl-X k` quick switch {SEPARATOR} `Ctrl-X n` new {SEPARATOR} `Ctrl-X !` next alert "
+        f"{SEPARATOR} `Ctrl-X [/]` prev/next",
+        f"- **Sidebar focus**: `\u2191/\u2193` move {SEPARATOR} `\u2190/\u2192` fold/open {SEPARATOR} `c` fold workspace "
+        f"{SEPARATOR} `a` fold all {SEPARATOR} `i` rename {SEPARATOR} `Enter` open {SEPARATOR} `n` new "
+        f"{SEPARATOR} `p` pin {SEPARATOR} `x` hide {SEPARATOR} `[/]` size",
+        "- **Customize**: run `/keybinds` to inspect or customize keyboard shortcuts.",
+    )
 )
 
 
@@ -39,7 +42,7 @@ def help_text(commands: Sequence[Command], notes: Mapping[str, Sequence[str]] | 
         if notes:
             for note in notes.get(command.name, ()):
                 rows.extend(("", *(f"  {line}" if line else "" for line in note.splitlines())))
-    return "\n".join([*rows, "", "**Keys**", "", KEY_HELP])
+    return "\n".join([*rows, "", "**Keys**", KEY_HELP])
 
 
 class _HelpNotes(HelpService):
