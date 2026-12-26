@@ -161,7 +161,7 @@ def _style_shell_part(
     if name == "handle":
         return (Span(text, Style(foreground=theme.tools.message)),)
     if name == "workspace":
-        return (Span(text, subtle),)
+        return (Span(text, muted),)
     if name == "model":
         return (Span(text, muted if text == labels.NO_MODEL else Style(foreground=theme.tools.shell)),)
     if name == "effort":

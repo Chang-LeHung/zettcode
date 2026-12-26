@@ -48,6 +48,7 @@ from zettcode.sdk import (
     ReasoningDelta,
     ToolStarted,
     SubagentActivity,
+    ToolProgress,
     ToolFinished,
     ServerToolStarted,
     ServerToolFinished,
@@ -389,6 +390,7 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 | `ReasoningFinished` | — |
 | `ToolStarted` | `call_id`、`name`、`arguments` |
 | `SubagentActivity` | 父级 `task` 调用的 `call_id`、`activity` —— 单行实时状态，不是工具结果 |
+| `ToolProgress` | `call_id`、`output` —— shell 工具运行期间发出的实时片段输出 |
 | `ToolFinished` | `call_id`、`name`、`output`、`ok`、`skipped=False` |
 | `ServerToolStarted` | `call_id`、`name`、`arguments` —— 由端点执行的工具，例如联网搜索 |
 | `ServerToolFinished` | `call_id`、`name`、`arguments`、`output`、`ok` —— 查询词、结果页面，以及是否成功 |

@@ -4212,8 +4212,8 @@ async def test_model_page_scrolls_many_entries_and_selects_offscreen_one():
     await asyncio.wait_for(app.task, 2.0)
     page = _presented_page(app)
     harness.render()
-    # The panel is 14 rows tall, so the list fills the nine it has room for.
-    assert page.list.rect.height == 9
+    # The panel is 14 rows tall: 1 row is the live search bar, leaving 8 rows for the list.
+    assert page.list.rect.height == 8
     for _ in range(12):
         harness.press("down")
     assert page.list.selected == 12

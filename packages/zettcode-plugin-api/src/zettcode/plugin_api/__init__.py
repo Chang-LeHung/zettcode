@@ -332,6 +332,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         CommandTranscript,
         CommandUi,
         Subcommand,
+        bot_command,
     )
     from .entries import (
         ChangesEntry,

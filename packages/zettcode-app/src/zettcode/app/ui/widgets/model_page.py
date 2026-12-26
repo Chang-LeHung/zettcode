@@ -183,7 +183,7 @@ class ModelPage(ListPage):
         self._all_items = tuple(rows)
         self._search_keys = tuple(keys)
         self._default_selected = selected
-        self._apply_filter(preferred_value=previous.value if (previous is not None and not previous.disabled) else None)
+        self._apply_filter(preferred_value=rows[selected].value if rows else None)
 
     @property
     def query(self) -> str:

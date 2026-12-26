@@ -112,7 +112,7 @@ def _style_boot_row(
         elif name == "session":
             spans.append(Span(text, Style(foreground=theme.text)))
         elif name == "workspace":
-            spans.append(Span(text, subtle))
+            spans.append(Span(text, muted))
         elif name == "model":
             spans.append(Span(text, muted if text == labels.NO_MODEL else Style(foreground=theme.tools.shell)))
         elif name == "permission":

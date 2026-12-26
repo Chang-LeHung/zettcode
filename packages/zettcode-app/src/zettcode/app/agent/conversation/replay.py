@@ -97,7 +97,7 @@ def entries_added_by(message: AnyMessage) -> int:
             return 0
 
 
-def window_start(lines: Sequence[MessageLine], entries: int) -> int:
+def window_start(lines: Sequence[MessageLine], entries: int, *, compactions: Sequence[Any] = ()) -> int:
     """Return the index of the line to start replaying from to end with ``entries`` rows.
 
     The branch is walked from its newest line, so the only messages looked inside are
@@ -109,13 +109,18 @@ def window_start(lines: Sequence[MessageLine], entries: int) -> int:
     Args:
         lines: The active branch, oldest first.
         entries: Rows the window has to hold.
+        compactions: Compaction checkpoints attached to lines on the branch.
     """
+    compaction_rows: dict[str, int] = {}
+    for compaction in compactions:
+        if getattr(compaction, "message", None):
+            compaction_rows[compaction.parent] = compaction_rows.get(compaction.parent, 0) + 2
     wanted = entries + WINDOW_SLACK
     seen = 0
     for index in range(len(lines) - 1, -1, -1):
         if is_side_line(lines[index]) and not is_watched_side_line(lines[index]):
             continue
-        seen += entries_added_by(lines[index].message[0])
+        seen += entries_added_by(lines[index].message[0]) + compaction_rows.get(lines[index].id, 0)
         if seen >= wanted:
             return index
     return 0
@@ -143,7 +148,9 @@ def replay(
     """
     lines = cast("Session", session).branch()
     compactions = cast("Session", session).compactions
-    start = window_start(lines, max_entries)
+    start = (
+        window_start(lines, max_entries, compactions=compactions) if compactions else window_start(lines, max_entries)
+    )
     transcript = replay_window(
         lines[start:],
         compactions=compactions,
