@@ -8,8 +8,10 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from zettcode.commands.external_history import HistoryView
+from zettcode.commands.help import help_text
 from zettcode.commands.rewind import RewindPage
 from zettcode.commands.usage_page import UsagePage
+from zettcode.plugin_api import Command
 from zettcode.sdk.history import NativeHistory
 from zettcode.sdk.session import TreeNode
 from zettcode.sdk.types import (
@@ -22,7 +24,7 @@ from zettcode.sdk.types import (
     WorkspaceTotals,
     WorkspaceUsage,
 )
-from zettcode.tui import DARK
+from zettcode.tui import DARK, Rect
 from zettcode.tui.render import display_width
 from zettcode.tui.testing import Harness
 from zettcode.wire import HARNESS_ZETTCODE
@@ -279,3 +281,100 @@ async def test_history_view_renders_clean_rule_and_progressive_footer(width: int
         assert display_width(line.rstrip()) <= width, (width, line)
     assert "\u2500" in lines[2]
     assert "Esc back" in lines[-1]
+
+
+# -- Second-pass refinements: short-name canyon, Sessions detail, Calendar trends, Rewind scroll, /help ---
+
+
+def test_usage_short_names_at_200w_avoid_blank_canyon() -> None:
+    short_models = (
+        ModelTotals(
+            "gpt-5", Totals(requests=12, input_tokens=500_000, output_tokens=50_000, cache_read_tokens=300_000)
+        ),
+        ModelTotals("o3-mini", Totals(requests=4, input_tokens=100_000, output_tokens=20_000)),
+    )
+    local = WorkspaceUsage(
+        sessions=(),
+        models=short_models,
+        days=(DayTotals(TODAY, short_models[0].tokens),),
+        total=short_models[0].tokens,
+    )
+    ws = (
+        WorkspaceTotals("/tmp/api", 2, NOW, NOW, short_models[0].tokens, ("gpt-5",), short_models[:1], local.days),
+        WorkspaceTotals("/tmp/web", 1, NOW, NOW, short_models[1].tokens, ("o3-mini",), short_models[1:], local.days),
+    )
+    global_u = GlobalUsage(
+        workspaces=ws, sessions=(), models=short_models, days=local.days, total=short_models[0].tokens
+    )
+    page = UsagePage(local, workspace="~/api", global_ledger=global_u, today=TODAY, tab="Models")
+    snap = Harness(page, width=200, height=22, theme=DARK).render()
+    model_row = next(line for line in snap.text.splitlines() if "gpt-5" in line and "\u2501" in line)
+    # No giant 40+ space canyon between short name and share bar, and share bar expands cleanly.
+    assert " " * 40 not in model_row
+    assert "\u2501" * 28 in model_row
+
+    page_ws = UsagePage(local, workspace="~/api", global_ledger=global_u, today=TODAY, tab="Workspaces")
+    ws_snap = Harness(page_ws, width=200, height=22, theme=DARK).render()
+    ws_row = next(line for line in ws_snap.text.splitlines() if "/tmp/api" in line and "\u2501" in line)
+    assert " " * 40 not in ws_row
+    assert "\u2501" * 28 in ws_row
+
+
+@pytest.mark.parametrize("width", (80, 60))
+def test_usage_sessions_tab_surfaces_clipped_session_details(width: int) -> None:
+    local, global_u = _rich_usage()
+    page = UsagePage(local, workspace="~/api", global_ledger=global_u, today=TODAY, tab="Sessions")
+    snap = Harness(page, width=width, height=20, theme=DARK).render()
+    for line in snap.text.splitlines():
+        assert display_width(line.rstrip()) <= width, (width, line)
+    joined = " ".join(snap.text.split())
+    # Pinned detail strip surfaces the clipped full CJK title and hidden metrics without breaking scrolling.
+    assert "\u4f18\u5316\u7ec8\u7aef\u8868\u683c\u5217\u5bbd\u4e0e\u7a7a\u95f4\u5229\u7528" in joined
+    if width == 60:
+        assert "cached" in joined
+
+
+@pytest.mark.parametrize("width", (200, 140, 80, 40))
+def test_usage_calendar_tab_scales_trends_cleanly(width: int) -> None:
+    local, global_u = _rich_usage()
+    page = UsagePage(local, workspace="~/api", global_ledger=global_u, today=TODAY, tab="Calendar")
+    snap = Harness(page, width=width, height=34, theme=DARK).render()
+    for line in snap.text.splitlines():
+        assert display_width(line.rstrip()) <= width, (width, line)
+    all_body = "\n".join("".join(t for t, _ in line) for line in page.lines(max(1, width - 4))[1])
+    assert "By day" in all_body
+    if width >= 140:
+        # Wide terminals stretch the 14-day / hourly / weekday sparkline micro-charts to chart_w = 60.
+        last_line = next(line for line in all_body.splitlines() if "Last 14d" in line)
+        assert display_width(last_line) >= 85
+
+
+def test_rewind_page_layout_matches_render_and_shows_scroll_position_tag() -> None:
+    nodes = [
+        TreeNode(
+            f"n{i}",
+            f"n{i - 1}" if i else None,
+            Message("user", f"Prompt number {i} asking to inspect command panel table layouts across widths"),
+            True,
+            True,
+            NOW - timedelta(minutes=20 - i),
+        )
+        for i in range(15)
+    ]
+    page = RewindPage(nodes, on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
+    page.layout(Rect(0, 0, 80, 14))
+    pre_height = page.list.rect.height
+    assert pre_height > 0
+    snap = Harness(page, width=80, height=14, theme=DARK).render()
+    assert page.list.rect.height == pre_height
+    assert "/15" in snap.text
+
+
+def test_help_text_formats_key_groups_as_markdown_bullets() -> None:
+    commands = (Command("/usage", "show token usage", None, "plugin"),)
+    text = help_text(commands)
+    assert "**Keys**\n- **Input**:" in text
+    assert "- **Transcript**:" in text
+    assert "- **While busy**:" in text
+    assert "- **Sidebar**:" in text
+    assert "- **Customize**:" in text
