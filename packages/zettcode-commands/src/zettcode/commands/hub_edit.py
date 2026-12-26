@@ -46,7 +46,7 @@ from zettcode.tui import (
     event_key,
 )
 from zettcode.tui.core.geometry import Point
-from zettcode.tui.render import blend, display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate, wrap_words
 from zettcode.tui.widgets.textarea import TextArea, layout_input
 from zettcode.wire import HARNESS_ZETTCODE
 
@@ -555,7 +555,7 @@ class DaemonEditPage(Widget):
         return 11 if width < 56 else _LABEL_WIDTH
 
     def _badge_reserve_for(self, key: _FieldKey, width: int, patch: DaemonPatch) -> int:
-        cap = 16 if width >= 62 else (10 if width >= 46 else 0)
+        cap = 22 if width >= 72 else (16 if width >= 62 else (10 if width >= 46 else 0))
         if not cap:
             return 0
         if key in ("name", "title", "system_prompt"):
@@ -1030,6 +1030,8 @@ class DaemonEditPage(Widget):
             if patch.restarts_when_live and self.target.is_live:
                 return "Stopping idle daemon and restarting with updated settings\u2026", True
             return "Saving daemon settings\u2026", False
+        if self._model_picker_open:
+            return "Filter configured models by name or model ID \u00b7 Enter selects, Esc returns.", False
         if not patch.empty:
             parts: list[str] = []
             warns = False
@@ -1414,14 +1416,32 @@ class DaemonEditPage(Widget):
                     if key == "title"
                     else (self._initial_role if key == "system_prompt" else self._initial_name)
                 )
-                shown = terminal_safe(raw.replace("\n", " ")) if raw else EMPTY_VALUE
-                canvas.draw_text(
-                    val_x + 2,
-                    y,
-                    truncate(shown, max(0, val_w - 2)),
-                    Style(foreground=theme.muted, background=bg),
-                    max_width=max(0, val_w - 2),
-                )
+                text_w = max(0, val_w - 2)
+                if key == "system_prompt" and height > 1 and raw and text_w > 0:
+                    wrapped: list[str] = []
+                    for para in raw.splitlines() or [""]:
+                        safe = terminal_safe(para)
+                        wrapped.extend(wrap_words(safe, text_w) if safe else [""])
+                    clipped = len(wrapped) > height
+                    for row_idx, line in enumerate(wrapped[:height]):
+                        if clipped and row_idx == height - 1 and text_w > 1:
+                            line = truncate(line, text_w - 1) + "\u2026"
+                        canvas.draw_text(
+                            val_x + 2,
+                            y + row_idx,
+                            truncate(line, text_w),
+                            Style(foreground=theme.muted, background=bg),
+                            max_width=text_w,
+                        )
+                else:
+                    shown = terminal_safe(raw.replace("\n", " ")) if raw else EMPTY_VALUE
+                    canvas.draw_text(
+                        val_x + 2,
+                        y,
+                        truncate(shown, text_w),
+                        Style(foreground=theme.muted, background=bg),
+                        max_width=text_w,
+                    )
             return
 
         if key == "model":
@@ -1690,7 +1710,8 @@ class DaemonEditPage(Widget):
             meta = " \u00b7 ".join(meta_bits)
             meta_w = display_width(meta)
 
-            name_w = max(8, width - 8 - (meta_w + 2 if meta_w else 0))
+            show_meta = bool(meta_w and width - 4 > meta_w + 16)
+            name_w = max(8, width - 6 - (meta_w + 2 if show_meta else 0))
             canvas.draw_text(
                 left + 4,
                 row_y,
@@ -1698,7 +1719,7 @@ class DaemonEditPage(Widget):
                 Style(foreground=theme.text, background=row_bg, bold=selected or is_current),
                 max_width=name_w,
             )
-            if meta_w and width - 4 > meta_w + 12:
+            if show_meta:
                 canvas.draw_text(
                     left + width - 2 - meta_w,
                     row_y,

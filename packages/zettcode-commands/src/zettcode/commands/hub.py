@@ -399,8 +399,8 @@ TABLE_TITLE_WIDTH = 32
 TABLE_WORKSPACE_WIDTH = 28
 
 #: Minimum readable widths when flexing a trailing TITLE or WORKSPACE column into unused right-hand room.
-_MIN_FLEX_TITLE = 14
-_MIN_FLEX_WORKSPACE = 14
+_MIN_FLEX_TITLE = 12
+_MIN_FLEX_WORKSPACE = 12
 
 #: Empty-state messages shown on table tabs when there are no rows and no active search filter.
 _EMPTY_TAB_MESSAGES = {
@@ -1568,24 +1568,50 @@ class HubPage(ListPage):
             while last < len(widths) and used + COLUMN_GAP + widths[last] <= detail:
                 used += COLUMN_GAP + widths[last]
                 last += 1
+            # When widened after scrolling right, pull earlier columns back into view rather than leaving blank void.
+            if first > 0 and last == len(widths):
+                while first > 0 and used + COLUMN_GAP + widths[first - 1] <= detail:
+                    first -= 1
+                    used += COLUMN_GAP + widths[first]
             # Fill trailing blank room when the next column is flexible prose/path (TITLE or WORKSPACE).
             if last < len(widths):
                 next_title = table.titles[last + 1]
                 if next_title in ("TITLE", "WORKSPACE"):
                     hidden_after = len(widths) - (last + 1)
-                    overflow_reserve = display_width(f" \u25b8 +{hidden_after}") if hidden_after > 0 else 0
-                    avail = detail - used - COLUMN_GAP - overflow_reserve
-                    min_flex = _MIN_FLEX_TITLE if next_title == "TITLE" else _MIN_FLEX_WORKSPACE
+                    overflow_w = display_width(f" \u25b8 +{hidden_after}") if hidden_after > 0 else 0
+                    avail = detail - used - COLUMN_GAP
+                    min_flex = max(
+                        _MIN_FLEX_TITLE if next_title == "TITLE" else _MIN_FLEX_WORKSPACE,
+                        display_width(next_title) + overflow_w,
+                    )
                     if avail >= min_flex:
                         full_widths = table.full_widths or table.widths
-                        flex_w = min(full_widths[last], avail)
+                        # Share excess trailing flex room above a comfortable floor with CTX's optional compaction hint.
+                        flex_budget = avail
+                        if table.ctx_usage_width:
+                            ctx_idx = table.titles.index("CTX") - 1
+                            floor = 20 if next_title == "TITLE" else 18
+                            if first <= ctx_idx < last:
+                                ctx_need = max(0, table.widths[ctx_idx] - widths[ctx_idx])
+                                if ctx_need > 0 and avail > floor:
+                                    flex_budget = max(floor, avail - ctx_need)
+                        flex_w = min(full_widths[last], flex_budget)
                         widths = (*widths[:last], flex_w, *widths[last + 1 :])
                         last += 1
         if table.ctx_usage_width:
             widths = _grown_into_spare(widths, table, "CTX", first, last, detail)
         if widths:
             hidden_right = len(widths) - last
-            reserve_right = display_width(f" \u25b8 +{hidden_right}") if hidden_right > 0 else 0
+            overflow_w = display_width(f" \u25b8 +{hidden_right}") if hidden_right > 0 else 0
+            # Left-aligned TITLE (header width 5) leaves room for ▸ +N on the header row without reserving trailing cells.
+            last_title = table.titles[last] if last > first else ""
+            reserve_right = (
+                0
+                if hidden_right > 0
+                and last_title == "TITLE"
+                and widths[last - 1] >= display_width(last_title) + overflow_w
+                else overflow_w
+            )
             all_visible = first == 0 and last == len(widths)
             widths = _expand_widths(
                 widths,
