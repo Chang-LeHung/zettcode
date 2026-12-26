@@ -311,3 +311,70 @@ def test_header_left_static_cache_invalidates_when_right_badge_changes():
     assert len(hdr_without_badge) == len(hdr_with_badge) == 120
     assert "session tree and stat" in hdr_without_badge
     assert "session tree" not in hdr_with_badge
+
+
+def test_session_tree_outlier_title_does_not_starve_model_and_workspace_on_wide_screens():
+    now = 1_700_000_000.0
+    sessions = [
+        TreeSession(
+            session_id="0194be61-95d8-7e80-9c1b-000000000001",
+            title=(
+                "Extremely long outlier session title that goes on and on describing a full migration "
+                "across thirty microservices and multiple repositories without stopping anytime soon"
+            ),
+            harness="zettcode",
+            workspace="/Users/dev/projects/zettcode-monorepo-workspace",
+            status="working",
+            active=True,
+            updated_at=now - 30,
+            telemetry=TreeTelemetry(
+                model="claude-opus-4-6-20250929",
+                effort="xhigh",
+                context_tokens=142_000,
+                context_window=200_000,
+            ),
+        ),
+        TreeSession(
+            session_id="0194be61-95d8-7e80-9c1b-000000000002",
+            daemon_parent_session_id="0194be61-95d8-7e80-9c1b-000000000001",
+            title="Short child task",
+            harness="claude-code",
+            workspace="/Users/dev/projects/other-very-long-workspace-name",
+            status="idle",
+            active=True,
+            updated_at=now - 600,
+            telemetry=TreeTelemetry(model="claude-sonnet-4-5-20250929", effort="medium"),
+        ),
+    ]
+    tree = project_tree(sessions, current_id="0194be61-95d8-7e80-9c1b-000000000002")
+
+    wide_200 = Harness(SessionTreePage(tree, on_cancel=lambda: None, now=now), width=200, height=20).render().text
+    assert "claude-opus-4-6-20250929 · xhigh" in wide_200
+    assert "claude-sonnet-4-5-20250929 · medium" in wide_200
+    assert "zettcode-monorepo-workspace" in wide_200
+    assert "other-very-long-workspace-name" in wide_200
+
+    wide_160 = Harness(SessionTreePage(tree, on_cancel=lambda: None, now=now), width=160, height=20).render().text
+    assert "claude-opus-4-6-20250929" in wide_160
+    assert "claude-sonnet-4-5-20250929" in wide_160
+
+
+def test_header_with_handle_avoids_dangling_stubs_across_medium_and_narrow_widths():
+    app = _rich_app()
+    app.messenger = type("Messenger", (), {"handle": "coord-main"})()
+
+    app.app.resize(120, 24)
+    app.app.mount()
+    hdr_120 = "".join(cell.character for cell in app.app.render().cells[0])
+    assert "@coord-main" in hdr_120
+    assert "/tmp/workspace" in hdr_120
+
+    app.app.resize(100, 24)
+    hdr_100 = "".join(cell.character for cell in app.app.render().cells[0])
+    assert "· …" not in hdr_100
+    assert "@coord-main" in hdr_100
+
+    app.app.resize(60, 24)
+    hdr_60 = "".join(cell.character for cell in app.app.render().cells[0])
+    assert "◈ zettcode …" not in hdr_60
+    assert "◈ zettcode" in hdr_60

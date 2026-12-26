@@ -130,3 +130,37 @@ def test_streamed_markdown_table_caches_closed_block_and_rewraps_cleanly():
     assert len(narrow) > len(wide)
     assert all(display_width(line.text) <= 160 for line in wide)
     assert all(display_width(line.text) <= 60 for line in narrow)
+
+
+def test_atx_headings_levels_four_to_six_render_bold_and_wrap_between_words():
+    lines = render_markdown("#### Section with multiple words\n\n##### Deep\n\n###### Deepest", 20, DARK)
+    nonempty = [line for line in lines if line.text]
+
+    assert all("#" not in line.text for line in nonempty)
+    assert all(span.style.bold for line in nonempty for span in line.spans)
+    assert [line.text for line in nonempty] == ["Section with", "multiple words", "Deep", "Deepest"]
+
+
+def test_list_items_wrap_between_words_and_keep_hanging_indent():
+    bullet = "- a long list item describing a complex optimization across multiple words"
+    lines = render_markdown(bullet, 32, DARK)
+    texts = [line.text for line in lines]
+
+    assert texts == [
+        "  \u00b7 a long list item describing",
+        "    a complex optimization",
+        "    across multiple words",
+    ]
+    assert all(display_width(text) <= 32 for text in texts)
+
+
+def test_wrapped_table_continuation_rows_omit_trailing_empty_gap_spaces():
+    lines = render_markdown(
+        "| Endpoint | Method | Status | Latency | Payload | Region | Retries | Owner |\n"
+        "| --- | :---: | :---: | ---: | ---: | --- | ---: | --- |\n"
+        "| `/api/v1/sessions` | POST | 201 | 14.2ms | 4.8KB | us-east | 0 | platform |",
+        40,
+        DARK,
+    )
+    continuation = next(line.text for line in lines if line.text.startswith("sessions"))
+    assert continuation == "sessions"

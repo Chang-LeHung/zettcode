@@ -380,11 +380,10 @@ class SessionTreePage(ListPage):
         self._row_session_body = {
             history: tuple(
                 (
+                    row.session.session_id,
                     row.depth,
-                    4
-                    + display_width(self._fields[row.session.session_id].title)
-                    + (2 if row.current else 0)
-                    + (
+                    4 + display_width(self._fields[row.session.session_id].title) + (2 if row.current else 0),
+                    (
                         display_width(f" (+{self._descendants[history].get(row.session.session_id, 0)})")
                         if row.has_children and self._descendants[history].get(row.session.session_id, 0) > 0
                         else 0
@@ -475,9 +474,11 @@ class SessionTreePage(ListPage):
         if not rows:
             return len("SESSION")
         widest = len("SESSION")
-        for depth, body_w in rows:
+        collapsed = self.collapsed
+        filtering = bool(self.query)
+        for sid, depth, body_w, badge_w in rows:
             branch_w = (min(2 * depth, prefix) + 1) if depth else 0
-            total = branch_w + body_w
+            total = branch_w + body_w + (badge_w if not filtering and sid in collapsed else 0)
             if total > widest:
                 widest = total
         return widest
@@ -532,9 +533,11 @@ class SessionTreePage(ListPage):
         used_extra = sum(size + _GAP for size in extra if size)
         session_col = max(0, width - used_extra)
 
-        # On wide terminals where SESSION already fits every title with room to spare,
-        # give surplus width to admitted columns that were capped below their natural content width.
-        surplus = max(0, session_col - max(min_session, session_natural))
+        # On wide terminals where SESSION already has generous width (capped so one outlier
+        # title cannot starve telemetry columns across the whole screen), give surplus width
+        # to admitted columns that were capped below their natural content width.
+        session_claim = min(session_natural, max(44, width * 38 // 100))
+        surplus = max(0, session_col - max(min_session, session_claim))
         if surplus > 0:
             for idx in (3, 5, 2, 0, 1):  # MODEL, WORKSPACE, HARNESS, STATE, UPDATED
                 if surplus <= 0:
@@ -946,7 +949,31 @@ class SessionTreePage(ListPage):
         sep_w = display_width(sep_text)
         sep = Span(sep_text, Style(foreground=theme.muted, background=fill))
 
-        head_title = truncate(fields.title, max(12, min(room - 4, room // 3)))
+        meta_items: list[tuple[str, Style, bool]] = []
+        if fields.harness != EMPTY_VALUE:
+            meta_items.append((fields.harness, subtle, False))
+        if fields.model_with_effort:
+            meta_items.append((fields.model_with_effort, Style(foreground=theme.text, background=fill), False))
+        if telemetry.context_tokens is not None and telemetry.context_window and telemetry.context_window > 0:
+            pct = 100.0 * telemetry.context_tokens / telemetry.context_window
+            ctx_label = f"ctx {pct:.0f}% ({compact(telemetry.context_tokens)}/{compact(telemetry.context_window)})"
+            meta_items.append((ctx_label, Style(foreground=context_colour(theme, pct), background=fill), False))
+        if (cache := telemetry.session_cache) is not None and (rate := cache.rate) is not None:
+            meta_items.append(
+                (f"cache {rate:.0%}", Style(foreground=cache_colour(theme, rate), background=fill), False)
+            )
+        if fields.updated_text:
+            meta_items.append(
+                (fields.updated_text, Style(foreground=_age_colour(theme, fields.age_seconds), background=fill), False)
+            )
+        ws_text = clean_title(session.workspace, max(60, room)) if session.workspace else ""
+        if ws_text:
+            meta_items.append((ws_text, muted, True))
+        if fields.short_id:
+            meta_items.append((fields.short_id, muted, False))
+        meta_full = sum(sep_w + display_width(text) for text, _, _ in meta_items)
+        title_budget = max(12, min(room - 4, max(room // 3, room - 2 - meta_full)))
+        head_title = truncate(fields.title, title_budget)
         spans: list[Span] = [
             Span(
                 state_glyph(fields.state),
@@ -992,8 +1019,8 @@ class SessionTreePage(ListPage):
             add(f"cache {rate:.0%}", Style(foreground=cache_colour(theme, rate), background=fill))
         if fields.updated_text:
             add(fields.updated_text, Style(foreground=_age_colour(theme, fields.age_seconds), background=fill))
-        if session.workspace:
-            add(clean_title(session.workspace, 60), muted, tail_clip=True)
+        if ws_text:
+            add(ws_text, muted, tail_clip=True)
         add(fields.short_id, muted)
         canvas.draw_spans(x, y, tuple(spans), max_width=room)
 
