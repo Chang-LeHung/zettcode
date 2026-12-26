@@ -2837,10 +2837,11 @@ class HubCommand(TuiPlugin):
         """Read the page again; History's branch counters and ledger stats are read while its tab is in front."""
         data = await self._read(client)
         if page.tab == HISTORY and page.history_requested:
-            history, stats = await asyncio.gather(
-                _history_caches(client, data.stored),
-                _history_stats(client, data.stored),
-            )
+            # Read branch caches before ledger stats sequentially: `_history_stats` may write
+            # `sessions.json` inside the workspace store folder, which changes `folder.lstat()`
+            # mtime and would invalidate a concurrent `BranchCacheReader` folder-stamp check.
+            history = await _history_caches(client, data.stored)
+            stats = await _history_stats(client, data.stored)
             stored = data.stored
             if history is not None:
                 stored = _history_cache_rows(stored, history)
@@ -2860,10 +2861,10 @@ class HubCommand(TuiPlugin):
             return
         version = page._reading_version
         ids = {row.session_id for row in page.data.stored}
-        history, stats = await asyncio.gather(
-            _history_caches(client, page.data.stored),
-            _history_stats(client, page.data.stored),
-        )
+        # Sequential order avoids racing `sessions.json` writes in `_history_stats` against
+        # `BranchCacheReader`'s workspace folder mtime verification in `_history_caches`.
+        history = await _history_caches(client, page.data.stored)
+        stats = await _history_stats(client, page.data.stored)
         if page.closed:
             return
         if page._reading_version == version or (
