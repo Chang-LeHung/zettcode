@@ -16,6 +16,7 @@ transcript view then stacks the cached rows into one virtualized line source.
 from __future__ import annotations
 
 from dataclasses import fields as dataclass_fields
+from dataclasses import replace
 from typing import Any, ClassVar, TypeVar
 
 from zettcode.plugin_api.entries import (
@@ -654,7 +655,14 @@ class ToolPresenter(Presenter[T]):
         return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
 
     @staticmethod
-    def _viewport_window(body: list[TextLine], offset: int, width: int, theme: Theme, muted: Style) -> list[TextLine]:
+    def _viewport_window(
+        body: list[TextLine],
+        offset: int,
+        width: int,
+        theme: Theme,
+        muted: Style,
+        edge: str | None = None,
+    ) -> list[TextLine]:
         """Slice a long expanded tool body into a scrollable in-place viewport with a mini scrollbar."""
         total = len(body)
         if total <= TOOL_EXPANDED_VIEWPORT:
@@ -663,12 +671,19 @@ class ToolPresenter(Presenter[T]):
         max_scroll = total - view_h
         top = max(0, min(offset, max_scroll))
         window = body[top : top + view_h]
+        active_edge = edge if (edge == "top" and top == 0) or (edge == "bottom" and top == max_scroll) else None
         thumb_h = max(1, min(view_h - 1, round(view_h * view_h / total)))
         travel = view_h - thumb_h
         thumb_y = round(travel * top / max_scroll) if travel > 0 else 0
         bar_room = max(1, width - 2)
         track = Style(foreground=theme.border)
-        thumb = Style(foreground=theme.accent_bright)
+        thumb = (
+            Style(foreground=theme.warning, bold=True)
+            if active_edge is not None
+            else Style(foreground=theme.accent_bright)
+        )
+        edge_fill = blend(theme.surface, theme.warning, 0.22)
+        edge_pill_bg = blend(theme.surface, theme.warning, 0.28)
         framed: list[TextLine] = []
         for idx, line in enumerate(window):
             # Drop full-row diff padding before clipping so a trailing space run never triggers an ellipsis.
@@ -678,26 +693,68 @@ class ToolPresenter(Presenter[T]):
                 pad_bg = spans[-1].style.background
                 spans = spans[:-1]
             clipped = list(truncate_spans(spans, bar_room))
+            is_hit_row = (active_edge == "top" and idx == 0) or (active_edge == "bottom" and idx == len(window) - 1)
+            if is_hit_row:
+                clipped = [
+                    Span(
+                        span.text,
+                        replace(
+                            span.style,
+                            background=(
+                                blend(span.style.background, theme.warning, 0.28)
+                                if span.style.background is not None
+                                else edge_fill
+                            ),
+                        ),
+                    )
+                    for span in clipped
+                ]
             used = sum(span.width for span in clipped)
             if used < bar_room:
-                pad_style = Style(background=pad_bg) if pad_bg is not None else Style()
+                if is_hit_row:
+                    pad_style = Style(
+                        background=blend(pad_bg, theme.warning, 0.28) if pad_bg is not None else edge_fill
+                    )
+                else:
+                    pad_style = Style(background=pad_bg) if pad_bg is not None else Style()
                 clipped.append(Span(" " * (bar_room - used), pad_style))
             in_thumb = thumb_y <= idx < thumb_y + thumb_h
             clipped.append(Span(" "))
-            clipped.append(Span("\u2503" if in_thumb else "\u2502", thumb if in_thumb else track))
+            if active_edge == "top" and idx == 0:
+                clipped.append(Span("\u25b2", thumb))
+            elif active_edge == "bottom" and idx == len(window) - 1:
+                clipped.append(Span("\u25bc", thumb))
+            else:
+                clipped.append(Span("\u2503" if in_thumb else "\u2502", thumb if in_thumb else track))
             row_meta = line.metadata if (isinstance(line.metadata, dict) and line.width <= bar_room) else None
             framed.append(TextLine(tuple(clipped), metadata=row_meta))
-        status = (
-            f"{' ' * CONTENT_INDENT}\u2514 \u2195 rows {top + 1}\u2013{top + len(window)} / {total}"
-            f"  {SEPARATOR}  scroll wheel"
-        )
-        framed.append(
-            layout_rich_lines(
-                (TextLine((Span(truncate(status, max(1, width)), Style(foreground=theme.accent_bright)),)),),
-                width,
-                wrap=False,
-            )[0]
-        )
+        if active_edge is not None:
+            badge_label = " \u25b2 At top " if active_edge == "top" else " \u25bc At bottom "
+            status_spans = truncate_spans(
+                (
+                    Span(f"{' ' * CONTENT_INDENT}\u2514 ", Style(foreground=theme.warning, bold=True)),
+                    Span(badge_label, Style(foreground=theme.warning, background=edge_pill_bg, bold=True)),
+                    Span(
+                        f" rows {top + 1}\u2013{top + len(window)} / {total}  {SEPARATOR}  scroll again to continue",
+                        Style(foreground=theme.warning),
+                    ),
+                ),
+                max(1, width),
+            )
+            framed.append(layout_rich_lines((TextLine(status_spans),), width, wrap=False)[0])
+        else:
+            edge_note = f"  {SEPARATOR}  top" if top == 0 else (f"  {SEPARATOR}  bottom" if top == max_scroll else "")
+            status = (
+                f"{' ' * CONTENT_INDENT}\u2514 \u2195 rows {top + 1}\u2013{top + len(window)} / {total}"
+                f"{edge_note}  {SEPARATOR}  scroll wheel"
+            )
+            framed.append(
+                layout_rich_lines(
+                    (TextLine((Span(truncate(status, max(1, width)), Style(foreground=theme.accent_bright)),)),),
+                    width,
+                    wrap=False,
+                )[0]
+            )
         return framed
 
     def expanded_body_total(self, entry: T, width: int, theme: Theme) -> int:
@@ -730,7 +787,10 @@ class ToolPresenter(Presenter[T]):
         if not running:
             raw = self._compute_body_lines(entry, width, theme, muted, compact, running, frame)
             if entry.expanded and not _has_picture_preview(raw) and len(raw) > TOOL_EXPANDED_VIEWPORT:
-                return self._fit_body_rows(self._viewport_window(raw, entry.scroll_offset, width, theme, muted), width)
+                return self._fit_body_rows(
+                    self._viewport_window(raw, entry.scroll_offset, width, theme, muted, edge=entry.scroll_edge),
+                    width,
+                )
             return self._fit_body_rows(raw, width)
         try:
             key = (
