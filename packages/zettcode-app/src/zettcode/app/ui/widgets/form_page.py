@@ -30,7 +30,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.core.geometry import Constraints, Point
 from zettcode.tui.layout import Slot
-from zettcode.tui.render import blend, character_width, display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate, wrap_words
 
 #: What stands in for each character of a secret, so the reader sees that something was typed.
 MASK = "\u2022"
@@ -96,57 +96,80 @@ class LineArea(TextArea):
         """Insert pasted text with its line breaks removed."""
         self._insert(text.replace("\r", "").replace("\n", ""))
 
+    def _cell_width(self, text: str) -> int:
+        """Return the columns ``text`` occupies when this editor paints it."""
+        return display_width(text)
+
     def render(self, canvas: Canvas) -> None:
         """Paint one horizontally scrolled line keeping the cursor and surrounding text visible."""
         if self.rect.empty:
             return
         theme = self.theme
         width = max(1, self.rect.width)
+        top = 1 if self.surface and self.rect.height >= 3 else 0
         background = theme.surface_alt if self.surface else None
         if self.surface:
             canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=background))
         body_style = Style(foreground=theme.text, background=background)
+        y = self.rect.y + top
+        prompt_width = self.prompt_width
+        if self.prompt:
+            canvas.draw_text(
+                self.rect.x,
+                y,
+                self.prompt,
+                Style(foreground=theme.accent_bright, background=background, bold=True),
+                max_width=width,
+            )
+        field_x = self.rect.x + prompt_width
+        room = width - prompt_width
+        if room <= 0:
+            self._cursor_screen = Point(self.rect.x + min(width - 1, prompt_width), y)
+            return
         if not self.text:
             if self.placeholder:
                 canvas.draw_text(
-                    self.rect.x,
-                    self.rect.y,
-                    truncate(self.placeholder, width),
+                    field_x,
+                    y,
+                    truncate(self.placeholder, room),
                     Style(foreground=theme.muted, background=background),
-                    max_width=width,
+                    max_width=room,
                 )
-            self._cursor_screen = Point(self.rect.x, self.rect.y)
+            self._cursor_screen = Point(field_x, y)
             return
 
         # Compute a horizontal window in character indices that keeps the cursor on screen.
         pos = max(0, min(self.position, len(self.text)))
-        # Keep room for the cursor cell at the right edge when focused at the end of a long value.
-        cursor_room = max(1, width - (1 if self.focused and pos == len(self.text) and width > 1 else 0))
+        # Keep a cell for the cursor whenever the editor is focused, including mid-line
+        # insertion points, so it is drawn on the character it precedes.
+        cursor_room = max(1, room - 1) if self.focused else room
         start = 0
-        before_w = display_width(self.text[:pos])
+        before_w = self._cell_width(self.text[:pos])
         if before_w > cursor_room:
             # Walk left from pos until the slice fits cursor_room.
             used = 0
             start = pos
             while start > 0:
-                step = character_width(self.text[start - 1])
+                step = self._cell_width(self.text[start - 1])
                 if used + step > cursor_room:
                     break
                 used += step
                 start -= 1
-        # Collect as many characters from start as fit in width.
+        # Collect as many characters from start as fit in room.
         end = start
         used = 0
         while end < len(self.text):
-            step = character_width(self.text[end])
-            if used + step > width:
+            step = self._cell_width(self.text[end])
+            if used + step > room:
                 break
             used += step
             end += 1
         visible = self.text[start:end]
-        canvas.draw_spans(self.rect.x, self.rect.y, self.spans_for(visible, start, body_style), max_width=width)
-        cursor_col = min(max(0, width - 1), display_width(self.text[start:pos]))
-        self._cursor_screen = Point(self.rect.x + cursor_col, self.rect.y)
+        if not self.expand_tabs:
+            visible = visible.replace("\t", "\u21e5")
+        canvas.draw_spans(field_x, y, self.spans_for(visible, start, body_style), max_width=room)
+        cursor_col = min(max(0, room - 1), self._cell_width(self.text[start:pos]))
+        self._cursor_screen = Point(field_x + cursor_col, y)
 
 
 class SecretLine(LineArea):
@@ -159,6 +182,10 @@ class SecretLine(LineArea):
     def spans_for(self, line: str, start: int, body: Style) -> tuple[Span, ...]:
         """Paint the row as bullets."""
         return (Span(MASK * len(line), body),)
+
+    def _cell_width(self, text: str) -> int:
+        """Return the columns ``text`` occupies as masked bullets, one per character."""
+        return display_width(MASK) * len(text)
 
 
 def _boxed_frame(canvas: Canvas, theme: Theme, rect: Rect, label: str, here: bool) -> None:
@@ -453,6 +480,8 @@ class FormPage(VBox):
         self.column = self._natural_column
         self._field_top = 0
         self._field_visible = len(self.fields)
+        #: Width the heading is laid out in while windowed, so its scroll counter never overlaps it.
+        self._heading_room: int | None = None
         self._heading = RichText(self._heading_lines, word_wrap=True)
         self._hint = RichText(self._hint_line, wrap=True, word_wrap=True)
         self._save_label = save_label
@@ -491,6 +520,7 @@ class FormPage(VBox):
 
     def layout(self, rect: Rect) -> None:
         """Choose boxes when the panel is tall enough, or window bare lines so the focused field stays visible."""
+        self._heading_room = None
         self.boxed = rect.height >= form_rows(len(self.fields), note=bool(self.note))
         if rect.width > 0:
             max_col = max(10, rect.width // 2) if rect.width >= 20 else max(4, rect.width // 2)
@@ -509,7 +539,21 @@ class FormPage(VBox):
         # Short terminal: even one row per field overflows. Keep heading, keys, optional hint,
         # and a scrolling window of bare fields centered around the currently focused field.
         Widget.layout(self, rect)
-        head_cap = 2 if (self.refusal or self.note) else 1
+        focused_idx = self._focused_index()
+        tag = f"{focused_idx + 1}/{len(self.fields)}"
+        tag_w = display_width(tag)
+        counter_w = tag_w + 1 if rect.width >= tag_w + 8 else 0
+        self._heading_room = max(1, rect.width - counter_w)
+        heading_h = self._heading.measure(Constraints(max_width=self._heading_room)).height
+        min_body = 2 if rect.height >= 3 else 1
+        if self.refusal:
+            # A refusal answers Enter, so show all of its rows before spending rows elsewhere.
+            head_cap = max(1, min(heading_h, rect.height - min_body))
+        elif self.note:
+            note_rows = len(wrap_words(self.note, self._heading_room))
+            head_cap = max(1, min(heading_h, 1 + note_rows, rect.height - min_body))
+        else:
+            head_cap = 1
         head_h = min(heading_h, head_cap, rect.height)
         keys_h = 1 if rect.height - head_h >= 2 else 0
         remaining = max(0, rect.height - head_h - keys_h)
@@ -517,8 +561,6 @@ class FormPage(VBox):
         hint_h = 1 if has_hint and remaining >= 3 else 0
         field_rows = max(0, remaining - hint_h)
         self._field_visible = min(len(self.fields), field_rows)
-
-        focused_idx = self._focused_index()
         if self._field_visible > 0:
             if focused_idx < self._field_top:
                 self._field_top = focused_idx
@@ -529,7 +571,7 @@ class FormPage(VBox):
             self._field_top = 0
 
         y = rect.y
-        self._heading.layout(Rect(rect.x, y, rect.width, head_h))
+        self._heading.layout(Rect(rect.x, y, self._heading_room, head_h))
         y += head_h
         visible_end = self._field_top + self._field_visible
         for idx, widget in enumerate(self._field_widgets):
@@ -578,12 +620,18 @@ class FormPage(VBox):
                 )
 
     def _heading_lines(self) -> tuple[TextLine, ...]:
-        """Return the title, how to use the form if it says, and the reason the last save was refused (a blank row if none)."""
+        """Return the title, the last refusal, the form's note, and a blank breathing row when there is neither."""
         theme = self.theme
-        lines = [TextLine((Span(self.title, Style(foreground=theme.text, bold=True)),))]
+        title = self.title
+        if self._heading_room is not None:
+            title = truncate(title, max(1, self._heading_room))
+        lines = [TextLine((Span(title, Style(foreground=theme.text, bold=True)),))]
+        if self.refusal:
+            lines.append(TextLine((Span(self.refusal, Style(foreground=theme.warning)),)))
         if self.note:
             lines.append(TextLine((Span(self.note, Style(foreground=theme.muted)),)))
-        lines.append(TextLine((Span(self.refusal, Style(foreground=theme.warning)),)) if self.refusal else TextLine())
+        if not self.refusal and not self.note:
+            lines.append(TextLine())
         return tuple(lines)
 
     def _hint_line(self) -> TextLine:

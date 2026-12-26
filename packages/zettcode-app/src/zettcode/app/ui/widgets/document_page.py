@@ -169,15 +169,20 @@ class DocumentPage(Widget):
 
         if self.title:
             title_room = room
+            title_w = display_width(self.title)
             if pos_tag and room >= pos_w + 10:
-                title_room = room - pos_w - 2
-                canvas.draw_text(
-                    x + room - pos_w,
-                    title_y,
-                    pos_tag,
-                    Style(foreground=theme.muted, background=bg),
-                    max_width=pos_w,
-                )
+                beside = room - pos_w - 1
+                if title_w > room or title_w <= beside:
+                    title_room = max(1, beside)
+                    canvas.draw_text(
+                        x + room - pos_w,
+                        title_y,
+                        pos_tag,
+                        Style(foreground=theme.muted, background=bg),
+                        max_width=pos_w,
+                    )
+                else:
+                    pos_tag = ""  # A title that fits the row whole is never cut for the badge.
             canvas.draw_text(
                 x,
                 title_y,

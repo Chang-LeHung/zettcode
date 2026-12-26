@@ -186,6 +186,13 @@ class _ChoicesView(Widget):
         height = announces + sum(len(self._option_visual_rows(idx, max(1, width))) for idx in range(start, stop))
         if total > 2:
             height = min(height, max(OPTION_ROWS, 10))
+        # Snap to the exact rows the window paints at that height so wrapped options and
+        # announcements never leave an allocatable blank row inside the choices block.
+        for _ in range(3):
+            painted = len(self._window_rows(max(1, width), max(1, height)))
+            if painted == height or painted <= 0:
+                break
+            height = painted
         return constraints.constrain(Size(width, height))
 
     def render(self, canvas: Canvas) -> None:

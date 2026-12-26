@@ -12,7 +12,7 @@ from ..core.theme import Theme
 from ..core.widget import Widget
 from ..glyphs import ELLIPSIS, RULE
 from ..render import Canvas, Span, Style, TextLine
-from ..render.text import display_width, truncate, wrap_styled_words
+from ..render.text import display_width, truncate, truncate_spans, wrap_styled_words
 from .markdown import inline_markdown, plain_inline
 
 ALIGNMENTS = ("left", "center", "right")
@@ -52,6 +52,12 @@ class Column:
             raise ValueError(f"Unknown alignment: {self.align!r}")
         if self.weight <= 0:
             raise ValueError(f"Column weight must be positive: {self.weight!r}")
+
+
+def _wrap_cell(spans: Sequence[Span], width: int) -> list[tuple[Span, ...]]:
+    """Wrap styled cell text, clamping a wide glyph that cannot fit a one-column budget."""
+    rows = wrap_styled_words(spans, width)
+    return [truncate_spans(row, width) if sum(span.width for span in row) > width else row for row in rows]
 
 
 def _raw_content_widths(columns: Sequence[Column], rows: Sequence[Sequence[str]]) -> list[int]:
@@ -303,7 +309,7 @@ class Table(Widget):
         header_lines: list[TextLine] = []
         if self.header:
             header_cells = [
-                wrap_styled_words(
+                _wrap_cell(
                     inline_markdown(col.title, base=Style(foreground=theme.text, bold=True), theme=theme),
                     widths[index],
                 )
@@ -316,7 +322,7 @@ class Table(Widget):
         body_lines: list[TextLine] = []
         for row in self.rows:
             cells = [
-                wrap_styled_words(
+                _wrap_cell(
                     inline_markdown(row[index] if index < len(row) else "", theme=theme),
                     widths[index],
                 )
