@@ -208,7 +208,10 @@ class SendKindPage(Widget):
             spare = footer_y - 1 - (after_options + 1)
             if detail_lines and spare >= 1:
                 muted = Style(foreground=theme.subtle, background=surface)
-                for idx, line in enumerate(detail_lines[:spare]):
+                shown = detail_lines[:spare]
+                if len(detail_lines) > spare:
+                    shown[-1] = truncate(" ".join(detail_lines[spare - 1 :]), room)
+                for idx, line in enumerate(shown):
                     canvas.draw_text(x, after_options + 1 + idx, truncate(line, room), muted, max_width=room)
             draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
         if footer_y > after_options:

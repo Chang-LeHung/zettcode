@@ -136,7 +136,7 @@ def _layout_for(height: int, *, detail_rows: int = 1) -> _Layout:
         list_top = LIST_TOP
         heading = 2 + BOX_ROWS
         footer = height - 1
-        extra = 1 if detail_rows >= 2 and height >= 16 else 0
+        extra = min(max(0, detail_rows - 1), max(0, height - 2 - list_top - 1)) if height >= 16 else 0
         description = height - 2 - extra if height - 2 - extra > list_top else None
         bottom_rule = description - 1 if description is not None and description - 1 > list_top else None
         end = bottom_rule if bottom_rule is not None else description if description is not None else footer
@@ -533,7 +533,9 @@ class PluginsPage(Widget):
         if self.rect.height >= 16 and self.rect.width >= 20 and self.rows and self._lines:
             _, wrapped = self._detail_lines(max(1, self.rect.width - 4))
             if len(wrapped) > 1:
-                detail_rows = 2
+                base = _layout_for(self.rect.height, detail_rows=1)
+                spare = max(0, base.view - len(self._lines))
+                detail_rows = min(len(wrapped), 2 + spare)
         return _layout_for(self.rect.height, detail_rows=detail_rows)
 
     def _in_search_box(self, event: MouseEvent, layout: _Layout) -> bool:
@@ -661,21 +663,12 @@ class PluginsPage(Widget):
             )
             description_y = self.rect.y + layout.description
             detail_rows = (layout.footer - layout.description) if layout.footer is not None else 1
-            if detail_rows >= 2 and len(wrapped_detail) > 1:
-                second_line = (
-                    truncate(" ".join(wrapped_detail[1:]), room) if len(wrapped_detail) > 2 else wrapped_detail[1]
-                )
-                canvas.draw_text(x, description_y, wrapped_detail[0], line_style, max_width=room)
-                canvas.draw_text(x, description_y, head, bold, max_width=min(room, display_width(head)))
-                canvas.draw_text(x, description_y + 1, second_line, line_style, max_width=room)
-            elif wrapped_detail:
-                canvas.draw_text(
-                    x,
-                    description_y,
-                    truncate(" ".join(wrapped_detail), room),
-                    line_style,
-                    max_width=room,
-                )
+            shown = wrapped_detail[:detail_rows]
+            if len(wrapped_detail) > detail_rows and shown:
+                shown[-1] = truncate(" ".join(wrapped_detail[detail_rows - 1 :]), room)
+            for idx, line in enumerate(shown):
+                canvas.draw_text(x, description_y + idx, truncate(line, room), line_style, max_width=room)
+            if shown:
                 canvas.draw_text(x, description_y, head, bold, max_width=min(room, display_width(head)))
         if layout.bottom_rule is not None:
             rule_y = self.rect.y + layout.bottom_rule

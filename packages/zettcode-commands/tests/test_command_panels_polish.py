@@ -12,6 +12,7 @@ from zettcode.commands.help import help_text
 from zettcode.commands.rewind import RewindPage
 from zettcode.commands.usage_page import UsagePage
 from zettcode.plugin_api import Command
+from zettcode.presenters import usage_charts as charts
 from zettcode.sdk.history import NativeHistory
 from zettcode.sdk.session import TreeNode
 from zettcode.sdk.types import (
@@ -378,3 +379,116 @@ def test_help_text_formats_key_groups_as_markdown_bullets() -> None:
     assert "- **While busy**:" in text
     assert "- **Sidebar**:" in text
     assert "- **Customize**:" in text
+
+
+# -- Third-pass regressions: narrow-width clipping, dropped detail lines, and header/footer fit ---------------
+
+WS_PATH = "/Users/dev/projects/very-long-workspace-name-organization/service-0-backend"
+
+
+def _usage_page(tab: str, *, width: int = 80, height: int = 24, window: str = "all"):
+    ws, gl = _rich_usage()
+    return UsagePage(
+        ws,
+        workspace="~/projects/very-long-workspace-name-organization/service-0-backend",
+        workspace_path=WS_PATH,
+        global_ledger=gl,
+        scope="global" if tab in ("Sessions", "Calendar") else "workspace",
+        window=window,
+        today=TODAY,
+        tab=tab,
+    )
+
+
+@pytest.mark.parametrize("tab", ["Models", "Sessions", "Calendar", "All Models", "Workspaces"])
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("window", ("all", "30d"))
+def test_usage_generated_lines_never_exceed_the_page_room(tab: str, width: int, window: str) -> None:
+    page = _usage_page(tab, window=window)
+    room = width - 4
+    head, body = page.lines(room)
+    for line in (*head, *body):
+        assert charts.line_width(line) <= room, (tab, width, window, "".join(text for text, _ in line))
+
+
+def test_usage_summary_keeps_total_visible_with_a_long_window_badge_at_40_columns() -> None:
+    snap = Harness(_usage_page("Models", window="30d"), width=40, height=24, theme=DARK).render()
+    joined = " ".join(snap.text.split())
+    assert "Workspace · 30d" in joined
+    assert "38.5M tokens" in joined
+
+
+def test_usage_calendar_narrow_wraps_breakdown_and_keeps_trend_stats_and_axis() -> None:
+    page = _usage_page("Calendar")
+    body_text = "\n".join("".join(text for text, _ in line) for line in page.lines(36)[1])
+    assert "Models" in body_text and "Workspaces" in body_text
+    assert "(47.0M)" in body_text and "(8.92M)" in body_text
+    assert "avg 2.75M/d" in body_text
+    assert "7d 2.40M/d (-23%)" in body_text
+    assert "Oct  3  Oct 16" in body_text
+    assert "Mo Tu We Th Fr Sa Su" in body_text
+    assert "peak Sat" in body_text
+
+
+def test_usage_calendar_narrow_renders_without_clipping_any_generated_line() -> None:
+    page = _usage_page("Calendar")
+    head, body = page.lines(36)
+    rendered = Harness(page, width=40, height=40, theme=DARK).render()
+    # The full generated set must fit the 36-column room so nothing is cut by the canvas edge.
+    assert all(charts.line_width(line) <= 36 for line in (*head, *body))
+    joined = " ".join(rendered.text.split())
+    assert "(-23%)" in joined
+
+
+def test_usage_sessions_detail_keeps_full_title_and_omitted_figures_at_40_columns() -> None:
+    snap = Harness(_usage_page("Sessions"), width=40, height=24, theme=DARK).render()
+    joined = " ".join(snap.text.split())
+    assert "优化终端表格列宽与空间利用" in joined
+    assert "began " in joined
+    assert "cached 70.00%" in joined
+    assert "service-0" in joined
+    for line in snap.text.splitlines():
+        assert display_width(line.rstrip()) <= 40
+
+
+def test_usage_sessions_detail_at_short_height_marks_the_cut_with_an_ellipsis() -> None:
+    snap = Harness(_usage_page("Sessions"), width=40, height=14, theme=DARK).render()
+    detail_row = next(
+        line for line in snap.text.splitlines() if "Refactor command panels table" in line.strip() and "▸" in line
+    )
+    assert detail_row.rstrip().endswith("…")
+
+
+def test_usage_workspaces_detail_wraps_the_full_path_and_figures_at_40_columns() -> None:
+    snap = Harness(_usage_page("Workspaces"), width=40, height=24, theme=DARK).render()
+    joined = " ".join(snap.text.split())
+    compact = "".join(snap.text.split())
+    assert "organization/service-0-backend" in compact
+    assert "in 15.0M" in joined and "out 600K" in joined
+    assert "cached 73.33%" in joined and "12 sess" in joined
+
+
+def test_usage_models_detail_wraps_full_model_names_at_40_columns() -> None:
+    page = _usage_page("Models")
+    head, body = page.lines(36)
+    detail = "".join(
+        "".join(text for text, _ in line).strip() for line in body if "".join(t for t, _ in line).startswith("     ")
+    )
+    assert "claude-opus-4-5-20251101-extended-thinking-preview" in detail
+    assert "deepseek-reasoner-v3-2-chinese-model-测试模型" in detail
+    assert all(charts.line_width(line) <= 36 for line in (*head, *body))
+
+
+@pytest.mark.parametrize("width", (120, 140, 160))
+def test_usage_header_keeps_the_scope_span_when_the_workspace_path_is_long(width: int) -> None:
+    page = _usage_page("Models")
+    snap = Harness(page, width=width, height=14, theme=DARK).render()
+    header = snap.text.splitlines()[1]
+    assert "Workspace" in header
+    assert "service-0-backend" in header
+    assert page._scope_hitbox is not None
+
+
+def test_usage_workspaces_footer_stays_readable_at_40_columns() -> None:
+    snap = Harness(_usage_page("Workspaces"), width=40, height=24, theme=DARK).render()
+    assert snap.text.splitlines()[-1].rstrip().endswith("Esc back")

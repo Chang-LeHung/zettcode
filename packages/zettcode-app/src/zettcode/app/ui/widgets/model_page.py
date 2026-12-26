@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import cast
 
 from zettcode.presenters.usage_charts import compact
@@ -184,7 +185,7 @@ class ModelPage(ListPage):
         else:
             return []
         free_rows = max(0, spare)
-        max_lines = min(4, (2 if truncated else 0) + free_rows) if self.rect.height >= 12 else 1
+        max_lines = min(8, (2 if truncated else 0) + free_rows) if self.rect.height >= 12 else 1
         if max_lines <= 0:
             return []
         wrapped = wrap_words(text, room)
@@ -219,7 +220,8 @@ class ModelPage(ListPage):
             # Keep metadata visible beside long model names rather than pushing it off the right edge.
             min_desc = min(natural_desc, max(16, (room - 4) * 38 // 100))
             return min(natural_label, max(18, room - 4 - min_desc))
-        return min(natural_label, max(1, room - 4))
+        # Leave the list four columns for its description so it falls back to a truncated label rather than clipping.
+        return min(natural_label, max(1, room - 8))
 
     def layout(self, rect: Rect) -> None:
         """Reserve top title + rule and bottom detail + rule + key footer around the scrollable list."""
@@ -270,7 +272,11 @@ class ModelPage(ListPage):
         list_rows, detail_lines, has_bottom_rule = self._list_geometry(self.rect)
         self.list.layout(Rect(x, self.rect.y + 3, room, list_rows))
         col = self._balanced_column(room)
-        self.list.render_rows(canvas, self.list.items, column=col)
+        rows = self.list.items
+        if room - (2 + col + 2) < 8:
+            # Too narrow for a readable description beside the name: the detail lines below carry it instead.
+            rows = tuple(replace(item, description="") for item in rows)
+        self.list.render_rows(canvas, rows, column=col)
 
         if detail_lines:
             detail_y = footer_y - (1 if has_bottom_rule else 0) - len(detail_lines)

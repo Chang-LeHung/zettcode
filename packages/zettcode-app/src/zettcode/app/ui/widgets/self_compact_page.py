@@ -314,7 +314,10 @@ class SelfCompactPage(Widget):
             remaining = text_limit - cursor_y
             wrapped = wrap_words(text, max(1, room))
             if len(wrapped) > 1 and remaining >= 2:
-                for piece in wrapped[:remaining]:
+                shown = wrapped[:remaining]
+                if len(wrapped) > remaining:
+                    shown[-1] = truncate(" ".join(wrapped[remaining - 1 :]), room)
+                for piece in shown:
                     canvas.draw_text(x, cursor_y, truncate(piece, room), muted, max_width=room)
                     cursor_y += 1
             else:

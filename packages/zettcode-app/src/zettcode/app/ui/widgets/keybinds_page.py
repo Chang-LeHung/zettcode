@@ -230,10 +230,12 @@ class KeybindsPage(Widget):
         note_text, _ = self._note_text()
         footer_rows = 1
         show_bottom_rule = height >= 9
-        show_tip = height >= 11
         urgent = self._capturing or bool(self._note)
+        show_tip = height >= 11 and not urgent
         if urgent:
-            max_note = 4 if height >= 16 else 3 if height >= 12 else 2 if height >= 9 else 1 if height >= 7 else 0
+            # A capture prompt or an error note wins over the tip, with at most five rows and two list rows kept.
+            available = height - LIST_TOP - footer_rows - (1 if show_bottom_rule else 0) - 2
+            max_note = max(0, min(5, available))
         else:
             max_note = 2 if height >= 13 else 1 if height >= 7 else 0
         all_lines = wrap_words(note_text, max(1, room)) if max_note else []

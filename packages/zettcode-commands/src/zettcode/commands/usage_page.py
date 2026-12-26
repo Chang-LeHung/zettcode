@@ -16,7 +16,16 @@ from zettcode.sdk.translation import (
 )
 from zettcode.sdk.types import GlobalUsage, SessionTotals, Totals, WorkspaceTotals, WorkspaceUsage
 from zettcode.tui import ELLIPSIS, KeyEvent, MouseAction, MouseEvent, Span, Style, Theme, Widget
-from zettcode.tui.render import blend, display_width, parse_hex, relative_luminance, truncate, wrap_columns, wrap_words
+from zettcode.tui.render import (
+    blend,
+    character_width,
+    display_width,
+    parse_hex,
+    relative_luminance,
+    truncate,
+    wrap_columns,
+    wrap_words,
+)
 from zettcode.tui.widgets.chrome import (
     KeyHint,
     TabHitbox,
@@ -81,6 +90,84 @@ def heat_colour(theme: Theme) -> str:
     return deepened_accent(blend(theme.warning, theme.tools.write, HEAT_ORANGE))
 
 
+def _split_line(line: charts.Line, width: int) -> list[charts.Line]:
+    """Split one styled line into rows of at most ``width`` columns, never mid-character."""
+    width = max(1, width)
+    rows: list[charts.Line] = []
+    row: charts.Line = []
+    used = 0
+    for text, role in line:
+        span_w = display_width(text)
+        if used + span_w <= width:
+            if row and row[-1][1] == role:
+                row[-1] = (row[-1][0] + text, role)
+            else:
+                row.append((text, role))
+            used += span_w
+            continue
+        for character in text:
+            step = character_width(character)
+            if used and used + step > width:
+                rows.append(row)
+                row = []
+                used = 0
+            if row and row[-1][1] == role:
+                row[-1] = (row[-1][0] + character, role)
+            else:
+                row.append((character, role))
+            used += step
+    if row or not rows:
+        rows.append(row)
+    return rows
+
+
+def _truncate_line(line: charts.Line, width: int) -> charts.Line:
+    """Clamp one styled line to ``width`` columns, marking the cut with an ellipsis."""
+    if width <= 0:
+        return []
+    if charts.line_width(line) <= width:
+        return list(line)
+    suffix = ELLIPSIS if display_width(ELLIPSIS) <= width else ""
+    remaining = width - display_width(suffix)
+    clipped: charts.Line = []
+    last_role = "muted"
+    for text, role in line:
+        kept: list[str] = []
+        used = 0
+        for character in text:
+            step = character_width(character)
+            if used + step > remaining:
+                break
+            kept.append(character)
+            used += step
+        piece = "".join(kept)
+        if piece:
+            clipped.append((piece, role))
+            last_role = role
+            remaining -= used
+        if len(piece) < len(text) or remaining <= 0:
+            break
+    if suffix:
+        clipped.append((suffix, last_role))
+    return clipped
+
+
+def _clip_lines(lines: Sequence[charts.Line], limit: int, width: int) -> list[charts.Line]:
+    """Keep at most ``limit`` lines, marking a cut after the last one with an ellipsis."""
+    if limit <= 0:
+        return []
+    if len(lines) <= limit:
+        return list(lines)
+    kept = list(lines[: limit - 1])
+    last = list(lines[limit - 1])
+    if charts.line_width(last) + display_width(ELLIPSIS) <= width:
+        last.append((ELLIPSIS, "muted"))
+    else:
+        last = _truncate_line(last, width)
+    kept.append(last)
+    return kept
+
+
 def _wrap_chunks(
     prefix: charts.Line,
     chunks: Sequence[charts.Line],
@@ -89,26 +176,60 @@ def _wrap_chunks(
     sep: Sequence[tuple[str, str]] = (("  ", "text"),),
     indent: str = "  ",
 ) -> list[charts.Line]:
-    """Flow ``chunks`` after ``prefix`` into one or more lines fitting ``width`` columns."""
+    """Flow ``chunks`` after ``prefix`` into lines fitting ``width`` columns.
+
+    A chunk too wide for a row after ``indent`` is split across rows instead of being clipped, so a
+    long model id or path stays readable at narrow widths.
+    """
+    width = max(1, width)
+    indent_text = indent if display_width(indent) < width else ""
+    indent_w = display_width(indent_text)
+    sep_w = charts.line_width(sep)
     lines: list[charts.Line] = []
     current: charts.Line = list(prefix)
     used = charts.line_width(current)
-    sep_w = charts.line_width(sep)
-    indent_w = display_width(indent)
     has_chunk = False
+
+    def flush() -> None:
+        nonlocal current, used, has_chunk
+        lines.append(current)
+        current, used, has_chunk = [], 0, False
+
+    def start_indented() -> None:
+        nonlocal current, used, has_chunk
+        current = [(indent_text, "text")] if indent_text else []
+        used = indent_w
+        has_chunk = False
+
     for chunk in chunks:
+        if charts.line_width(chunk) == 0:
+            continue
         chunk_w = charts.line_width(chunk)
-        needed = (sep_w if has_chunk else 0) + chunk_w
-        if has_chunk and used + needed > width:
-            lines.append(current)
-            current = [(indent, "text"), *chunk]
-            used = indent_w + chunk_w
-        else:
-            if has_chunk:
-                current.extend(sep)
-                used += sep_w
-            current.extend(chunk)
-            used += chunk_w
+        pieces = [chunk] if chunk_w <= width - indent_w else _split_line(chunk, max(1, width - indent_w))
+        for idx, piece in enumerate(pieces):
+            piece_w = charts.line_width(piece)
+            if idx == 0:
+                gap = sep_w if has_chunk else 0
+                if used + gap + piece_w <= width:
+                    if has_chunk:
+                        current.extend(sep)
+                        used += sep_w
+                    current.extend(piece)
+                    used += piece_w
+                    has_chunk = True
+                    continue
+                if current:
+                    flush()
+                start_indented()
+                current.extend(piece)
+                used += piece_w
+                has_chunk = True
+                continue
+            if current:
+                flush()
+            start_indented()
+            current.extend(piece)
+            used += piece_w
             has_chunk = True
     if current:
         lines.append(current)
@@ -134,19 +255,24 @@ def _responsive_summary(
         prefix.extend(((f" {scope_tag} ", badge_role), (" ", "text")))
     else:
         prefix.append(("\u25c6 ", "accent"))
-    label_cap = max(8, width - charts.line_width(prefix) - 16)
-    shown_label = tail_text(label, label_cap) if display_width(label) > label_cap else label
-    first: charts.Line = [
-        *prefix,
-        (shown_label, "heading"),
-        (f"  {charts.compact(total.total_tokens)} tokens", "value"),
-    ]
+    prefix_w = charts.line_width(prefix)
+    token_text = f"{charts.compact(total.total_tokens)} tokens"
     chunks: list[charts.Line] = [
         [(f"\u2191 in {charts.compact(total.input_tokens)}", "input")],
         [(f"\u2193 out {charts.compact(total.output_tokens)}", "output")],
         [(f"\u26a1 cached {charts.percent(total.cache_share)}", "cached")],
         [(f"{total.requests:,} req \u00b7 {len(ledger.sessions)} sessions", "subtle")],
     ]
+    label_cap = width - prefix_w - 2 - display_width(token_text)
+    if label_cap >= 4:
+        shown_label = tail_text(label, label_cap) if display_width(label) > label_cap else label
+        first: charts.Line = [*prefix, (shown_label, "heading"), (f"  {token_text}", "value")]
+    else:
+        # The badge leaves no room for label and total together: the total starts the wrapped figures.
+        label_cap = max(4, width - prefix_w)
+        shown_label = tail_text(label, label_cap) if display_width(label) > label_cap else label
+        first = [*prefix, (shown_label, "heading")]
+        chunks.insert(0, [(token_text, "value")])
     return [first, *_wrap_chunks([("  ", "text")], chunks, width, indent="  ")]
 
 
@@ -323,7 +449,7 @@ def _responsive_models_tab(
             if workspaces is not None
             else "No model replies have been recorded in this workspace yet."
         )
-        return head, [[(empty_msg, "muted")]]
+        return head, [[(row, "muted")] for row in wrap_words(empty_msg, max(12, width))]
 
     ranked = sorted(
         ((entry.model, entry.tokens) for entry in ledger.models),
@@ -578,7 +704,7 @@ def _responsive_sessions_tab(
             if workspaces is not None
             else "This workspace has no sessions yet."
         )
-        return head, [[(empty_msg, "muted")]], None
+        return head, [[(row, "muted")] for row in wrap_words(empty_msg, max(12, width))], None
 
     most_in = max(row.tokens.input_tokens for row in ledger.sessions)
     most_out = max(row.tokens.output_tokens for row in ledger.sessions)
@@ -693,7 +819,8 @@ def _responsive_workspaces_tab(
     ws_word = "workspace" if ws_count == 1 else "workspaces"
     head = _responsive_summary(ledger, width, label=f"{ws_count} {ws_word}", scope_tag=scope_tag, workspaces=ws_count)
     if not ledger.workspaces:
-        return head, [[("No model replies have been recorded in any workspace yet.", "muted")]], None
+        empty_msg = "No model replies have been recorded in any workspace yet."
+        return head, [[(row, "muted")] for row in wrap_words(empty_msg, max(12, width))], None
 
     ranked = charts.ranked_workspaces(ledger, sort_by)
     metric_mode = "tokens" if sort_by == "recent" else sort_by
@@ -925,37 +1052,53 @@ def _responsive_calendar_tab(
     entry = next((item for item in ledger.days if item.day == selected), None)
     if entry is not None and entry.tokens.total_tokens > 0:
         day_total = entry.tokens.total_tokens
-        label_cap = max(16, width - 34)
 
-        def breakdown_lines(prefix: str, items: Sequence[tuple[str, int]], *, tail: bool) -> list[charts.Line]:
-            chunks: list[charts.Line] = []
+        def breakdown_lines(label: str, items: Sequence[tuple[str, int]], *, tail: bool) -> list[charts.Line]:
+            prepared: list[tuple[int, str, str, str]] = []
             for idx, (raw_name, tokens) in enumerate(items[:3]):
-                pct = tokens / day_total * 100
-                shown = tail_text(raw_name, label_cap) if tail else truncate(raw_name, label_cap, ellipsis=ELLIPSIS)
+                pct_text = f" {tokens / day_total * 100:.1f}%"
+                token_text = f" ({charts.compact(tokens)})"
+                prepared.append((idx, raw_name, pct_text, token_text))
+            if not prepared:
+                return []
+            max_pct = max(display_width(pct) for _, _, pct, _ in prepared)
+            max_tok = max(display_width(tok) for _, _, _, tok in prepared)
+            aligned_prefix = f"  {label:<12}"
+            # Align the label column while a readable name fits after it; narrower, put a heading on its own row.
+            aligned = width >= display_width(aligned_prefix) + 2 + max_pct + max_tok + 8
+            if aligned:
+                budget = max(8, width - display_width(aligned_prefix) - 2 - max_pct - max_tok)
+                indent = " " * display_width(aligned_prefix)
+            else:
+                budget = max(8, width - 4 - 2 - max_pct - max_tok)
+                indent = "    "
+            chunks: list[charts.Line] = []
+            for idx, raw_name, pct_text, token_text in prepared:
+                shown = tail_text(raw_name, budget) if tail else truncate(raw_name, budget, ellipsis=ELLIPSIS)
                 chunks.append(
                     [
                         ("\u25cf ", f"pie{idx}"),
                         (shown, "text"),
-                        (f" {pct:.1f}%", "subtle"),
-                        (f" ({charts.compact(tokens)})", "muted"),
+                        (pct_text, "subtle"),
+                        (token_text, "muted"),
                     ]
                 )
-            return _wrap_chunks(
-                [(prefix, "muted")],
-                chunks,
-                width,
-                sep=[("  \u00b7  ", "muted")],
-                indent=" " * display_width(prefix),
-            )
+            if aligned:
+                return _wrap_chunks(
+                    [(aligned_prefix, "muted")], chunks, width, sep=[("  \u00b7  ", "muted")], indent=indent
+                )
+            heading: list[charts.Line] = [[(f"  {label}", "muted")]]
+            return [
+                *heading,
+                *_wrap_chunks([(indent, "text")], chunks, width, sep=[("  \u00b7  ", "muted")], indent=indent),
+            ]
 
         if entry.models:
-            body.extend(
-                breakdown_lines("  Models      ", [(m.model, m.tokens.total_tokens) for m in entry.models], tail=False)
-            )
+            body.extend(breakdown_lines("Models", [(m.model, m.tokens.total_tokens) for m in entry.models], tail=False))
         if entry.workspaces:
             body.extend(
                 breakdown_lines(
-                    "  Workspaces  ",
+                    "Workspaces",
                     [(charts.workspace_display_path(p), t.total_tokens) for p, t in entry.workspaces],
                     tail=True,
                 )
@@ -980,42 +1123,56 @@ def _responsive_calendar_trends(
         return []
     wide = width >= 104
     chart_w = 60 if wide else 30
+    avail = max(1, width - 10)
     lines: list[charts.Line] = [[]]
 
-    def append_with_stats(prefix_bar: charts.Line, used_w: int, stats: charts.Line) -> None:
+    def append_with_stats(prefix_bar: charts.Line, used_w: int, stats: Sequence[charts.Line]) -> None:
         if not stats:
             lines.append(prefix_bar)
             return
         pad = " " * max(2, chart_w - used_w + 2)
-        combined = [*prefix_bar, (pad, "text"), *stats]
+        combined = [*prefix_bar, (pad, "text")]
+        for index, chunk in enumerate(stats):
+            if index:
+                combined.append((" \u00b7 ", "muted"))
+            combined.extend(chunk)
         if charts.line_width(combined) <= width:
             lines.append(combined)
         else:
             lines.append(prefix_bar)
-            lines.append([(" " * 10, "text"), *stats])
+            lines.extend(_wrap_chunks([(" " * 10, "text")], stats, width, sep=[(" \u00b7 ", "muted")], indent=" " * 10))
+
+    def pick_bars(span: int, preferred: Sequence[tuple[int, int]]) -> tuple[int, int]:
+        for bar_w, bar_gap in (*preferred, (1, 0)):
+            if span * bar_w + max(0, span - 1) * bar_gap <= avail:
+                return bar_w, bar_gap
+        return 1, 0
 
     if window != "today":
         max_span = 7 if window == "7d" else 30
         min_day = today - timedelta(days=max_span - 1)
         active_in_span = [d for d, tally in days.items() if min_day <= d <= today and tally.total_tokens > 0]
         span = min(max_span, max(1, (today - min(active_in_span)).days + 1)) if active_in_span else max_span
+        # Keep every bar on screen: a narrow page shows the last days it has room for.
+        span = max(1, min(span, avail))
         window_days = [today - timedelta(days=span - 1 - i) for i in range(span)]
         series = [days[d].total_tokens if d in days else 0 for d in window_days]
         peak_day = max(series, default=0)
 
+        preferred: Sequence[tuple[int, int]]
         if wide:
-            if span <= 7:
-                bar_w, bar_gap = 6, 1
-            elif span <= 14:
-                bar_w, bar_gap = 3, 1
-            else:
-                bar_w, bar_gap = 2, 0
-        elif span <= 7:
-            bar_w, bar_gap = 3, 1
-        elif span <= 14:
-            bar_w, bar_gap = 2, 0
+            preferred = (
+                ((6, 1), (3, 1), (2, 0), (1, 0))
+                if span <= 7
+                else (((3, 1), (2, 1), (2, 0), (1, 0)) if span <= 14 else ((2, 0), (1, 1), (1, 0)))
+            )
         else:
-            bar_w, bar_gap = 1, 0
+            preferred = (
+                ((3, 1), (2, 1), (2, 0), (1, 0))
+                if span <= 7
+                else (((2, 1), (2, 0), (1, 1), (1, 0)) if span <= 14 else ((1, 1), (1, 0)))
+            )
+        bar_w, bar_gap = pick_bars(span, preferred)
 
         trend_bar: charts.Line = [(charts.fit(f"Last {span}d", 10), "muted")]
         used_w = 0
@@ -1028,15 +1185,16 @@ def _responsive_calendar_trends(
             used_w += bar_w
 
         avg_span = sum(series) // span
-        stats: charts.Line = [("avg ", "muted"), (f"{charts.compact(avg_span)}/d", "value")]
+        stats: list[charts.Line] = [[("avg ", "muted"), (f"{charts.compact(avg_span)}/d", "value")]]
         if span >= 14:
             last_7 = sum(series[-7:])
             prev_7 = sum(series[-14:-7])
-            stats.extend([(" \u00b7 7d ", "muted"), (f"{charts.compact(last_7 // 7)}/d", "subtle")])
+            week: charts.Line = [("7d ", "muted"), (f"{charts.compact(last_7 // 7)}/d", "subtle")]
             if prev_7 > 0:
                 delta = (last_7 - prev_7) / prev_7 * 100
                 sign = "+" if delta >= 0 else ""
-                stats.append((f" ({sign}{delta:.0f}%)", "input" if delta >= 0 else "output"))
+                week.append((f" ({sign}{delta:.0f}%)", "input" if delta >= 0 else "output"))
+            stats.append(week)
         append_with_stats(trend_bar, used_w, stats)
 
         start_lbl = charts._short_date(window_days[0])
@@ -1045,40 +1203,48 @@ def _responsive_calendar_trends(
             axis_text = end_lbl if span == 1 else f"{start_lbl} - {end_lbl}"
         else:
             axis_text = f"{start_lbl}{' ' * (used_w - len(start_lbl) - len(end_lbl))}{end_lbl}"
-        lines.append([(" " * 10 + axis_text, "muted")])
+        lines.append([(" " * 10 + truncate(axis_text, avail), "muted")])
 
     hour_totals = [0] * 24
     for entry in ledger.days:
         for hour, tokens in entry.hours:
             if 0 <= hour < 24:
                 hour_totals[hour] += tokens
-    if any(hour_totals):
+    if any(hour_totals) and avail >= 24:
         peak_hr = max(hour_totals)
         best_hr = hour_totals.index(peak_hr)
-        hr_cell = 2 if wide else 1
+        hr_cell = 2 if wide and 48 <= avail else 1
         hr_bar: charts.Line = [("By hour   ", "muted")]
         for val in hour_totals:
             hr_bar.append((charts._spark_char(val, peak_hr) * hr_cell, charts._spark_role(val, peak_hr, ramp="cool")))
-        append_with_stats(hr_bar, 24 * hr_cell, [("peak ", "muted"), (f"{best_hr:02d}:00", "accent")])
-        ticks = "00          06          12          18        23" if wide else "00    06    12    18  23"
+        append_with_stats(hr_bar, 24 * hr_cell, [[("peak ", "muted"), (f"{best_hr:02d}:00", "accent")]])
+        ticks = "00          06          12          18        23" if hr_cell == 2 else "00    06    12    18  23"
         lines.append([(" " * 10 + ticks, "muted")])
 
-    if window != "today":
+    if window != "today" and avail >= 20:
         weekday_totals = [0] * 7
         for day_dt, tally in days.items():
             weekday_totals[day_dt.weekday()] += tally.total_tokens
         peak_wd = max(weekday_totals, default=0)
-        wd_cell = 6 if wide else 3
+        if wide and 48 <= avail:
+            wd_cell = 6
+        elif avail >= 27:
+            wd_cell = 3
+        else:
+            wd_cell = 2
+        wd_labels = [day[:2] if wd_cell == 2 else day for day in charts.WEEKDAYS_MON]
         wd_bar: charts.Line = [("By day    ", "muted")]
         for wd_idx, val in enumerate(weekday_totals):
             if wd_idx:
                 wd_bar.append((" ", "text"))
             wd_bar.append((charts._spark_char(val, peak_wd) * wd_cell, charts._spark_role(val, peak_wd, ramp="cool")))
-        wd_stats: charts.Line = (
-            [("peak ", "muted"), (charts.WEEKDAYS_MON[weekday_totals.index(peak_wd)], "accent")] if peak_wd > 0 else []
+        wd_stats: list[charts.Line] = (
+            [[("peak ", "muted"), (charts.WEEKDAYS_MON[weekday_totals.index(peak_wd)], "accent")]]
+            if peak_wd > 0
+            else []
         )
         append_with_stats(wd_bar, 7 * wd_cell + 6, wd_stats)
-        wd_axis = " ".join(f"{day:<{wd_cell}}" for day in charts.WEEKDAYS_MON).rstrip()
+        wd_axis = " ".join(f"{day:<{wd_cell}}" for day in wd_labels).rstrip()
         lines.append([(" " * 10 + wd_axis, "muted")])
 
     return lines if len(lines) > 1 else []
@@ -1539,12 +1705,19 @@ class UsagePage(Widget):
         top = rect.y + 3 + len(head) + 1
         footer_y = rect.bottom - 1
         bottom_rule_y = footer_y - 1
-        detail_lines = self._active_detail_lines(room) if rect.height >= 12 else []
-        if detail_lines and bottom_rule_y - len(detail_lines) <= top + 2:
-            detail_lines = []
-        has_bottom_rule = bottom_rule_y - len(detail_lines) > top + 2
-        detail_top = (bottom_rule_y - len(detail_lines)) if detail_lines else bottom_rule_y
-        body_end = detail_top if detail_lines else (bottom_rule_y if has_bottom_rule else footer_y)
+        # Keep at least two rows for the scrolling body whenever a detail strip is pinned below it.
+        budget = max(0, bottom_rule_y - (top + 2))
+        detail_lines = self._active_detail_lines(room, budget) if rect.height >= 12 else []
+        if detail_lines and len(detail_lines) > budget:
+            detail_lines = detail_lines[:budget]
+        if detail_lines:
+            detail_top = bottom_rule_y - len(detail_lines)
+            has_bottom_rule = True
+            body_end = detail_top
+        else:
+            detail_top = bottom_rule_y
+            has_bottom_rule = bottom_rule_y > top + 2
+            body_end = bottom_rule_y if has_bottom_rule else footer_y
         return top, max(0, body_end - top), detail_lines, has_bottom_rule, detail_top
 
     def _ensure_workspace_visible(self) -> None:
@@ -1759,7 +1932,9 @@ class UsagePage(Widget):
             tab_items.append(TabItem("All Models", all_models_count))
             tab_items.append(TabItem("Workspaces", ws_count))
 
-        right_spans = self._right_header_spans(theme, surface, room)
+        strip_w = self._header_strip_width(tab_items, self.tab)
+        right_limit = max(0, room - strip_w - 2) if strip_w <= room else 0
+        right_spans = self._right_header_spans(theme, surface, room, max_width=right_limit) if right_limit > 0 else ()
         full_strip = draw_tab_bar(
             canvas,
             theme,
@@ -1792,14 +1967,13 @@ class UsagePage(Widget):
             self._draw(canvas, x, head_y + row, line, room)
         footer_y = rect.bottom - 1
         bottom_rule_y = footer_y - 1
-        top, body_rows, detail_lines, has_bottom_rule, detail_top = self._body_viewport(head, room)
-        self._body_rows = body_rows
-        self.offset = min(self.offset, max(0, len(body) - self._body_rows))
-        # Recompute top-visible session detail after clamping offset so the detail always matches row 0 on screen.
-        if self._sessions_detail_meta is not None and detail_lines:
-            detail_lines = self._session_detail_lines(room)
-            if len(detail_lines) > bottom_rule_y - detail_top:
-                detail_lines = detail_lines[: max(0, bottom_rule_y - detail_top)]
+        for _ in range(3):
+            top, body_rows, detail_lines, has_bottom_rule, detail_top = self._body_viewport(head, room)
+            self._body_rows = body_rows
+            clamped = min(self.offset, max(0, len(body) - self._body_rows))
+            if clamped == self.offset:
+                break
+            self.offset = clamped
         for row, line in enumerate(body[self.offset : self.offset + self._body_rows]):
             self._draw(canvas, x, top + row, line, room)
         if detail_lines:
@@ -1829,18 +2003,20 @@ class UsagePage(Widget):
             background=surface,
         )
 
-    def _active_detail_lines(self, room: int) -> list[charts.Line]:
+    def _active_detail_lines(self, room: int, max_lines: int) -> list[charts.Line]:
         """Return pinned detail lines for the active Workspaces or Sessions row when clipped."""
+        if max_lines <= 0:
+            return []
         if self._selected_workspace_detail is not None:
-            return self._workspace_detail_lines(room)
-        if self._sessions_detail_meta is not None and self.rect.height >= 15:
-            return self._session_detail_lines(room)
+            return self._workspace_detail_lines(room, max_lines)
+        if self._sessions_detail_meta is not None:
+            return self._session_detail_lines(room, max_lines)
         return []
 
-    def _session_detail_lines(self, room: int) -> list[charts.Line]:
+    def _session_detail_lines(self, room: int, max_lines: int) -> list[charts.Line]:
         """Return full title and omitted columns for the top visible session when any field was clipped."""
         meta = self._sessions_detail_meta
-        if meta is None or room < 20:
+        if meta is None or room < 20 or max_lines <= 0:
             return []
         sessions, title_room, dropped_ws, dropped_cache, dropped_began = meta
         if not sessions:
@@ -1851,7 +2027,6 @@ class UsagePage(Widget):
         title_truncated = display_width(title) > title_room
         if not (title_truncated or dropped_ws or dropped_cache or dropped_began):
             return []
-        max_lines = 3 if self.rect.height >= 20 else 2
         chunks: list[charts.Line] = []
         if dropped_ws and row.workspace:
             ws_disp = charts.workspace_display_path(row.workspace)
@@ -1863,33 +2038,28 @@ class UsagePage(Widget):
         lines: list[charts.Line] = []
         if title_truncated:
             title_w = max(8, room - 2)
-            wrapped = wrap_words(title, title_w)
-            title_budget = max(1, max_lines - (1 if chunks else 0))
-            for idx, part in enumerate(wrapped[:title_budget]):
-                if idx == title_budget - 1 and len(wrapped) > title_budget:
-                    part = truncate(" ".join(wrapped[idx:]), title_w)
+            for idx, part in enumerate(wrap_words(title, title_w)):
                 prefix = "\u25b8 " if idx == 0 else "  "
                 lines.append([(prefix, "accent" if idx == 0 else "text"), (part, "heading" if idx == 0 else "subtle")])
-        if chunks and len(lines) < max_lines:
+        if chunks:
             lead = "  " if lines else "\u25b8 "
             lead_role = "text" if lines else "accent"
             lines.extend(_wrap_chunks([(lead, lead_role)], chunks, room, sep=[(" \u00b7 ", "muted")], indent="  "))
-        return lines[:max_lines]
+        return _clip_lines(lines, max_lines, room)
 
-    def _workspace_detail_lines(self, room: int) -> list[charts.Line]:
+    def _workspace_detail_lines(self, room: int, max_lines: int) -> list[charts.Line]:
         """Return a compact detail strip for the selected workspace when its path or columns were clipped."""
         detail = self._selected_workspace_detail
-        if detail is None or room < 20:
+        if detail is None or room < 20 or max_lines <= 0:
             return []
         entry, path_truncated, dropped_cols = detail
         if not (path_truncated or dropped_cols):
             return []
         display = charts.workspace_display_path(entry.workspace)
-        max_lines = 3 if self.rect.height >= 20 else 2
         lines: list[charts.Line] = []
         if path_truncated:
             path_room = max(8, room - 2)
-            path_budget = max_lines - (1 if dropped_cols else 0)
+            path_budget = max(1, max_lines - (1 if dropped_cols else 0))
             wrapped_path = wrap_columns(display, path_room)
             if len(wrapped_path) > path_budget:
                 shown_tail = tail_text(display, path_room)
@@ -1898,7 +2068,7 @@ class UsagePage(Widget):
                 for idx, part in enumerate(wrapped_path):
                     prefix = "\u25b8 " if idx == 0 else "  "
                     lines.append([(prefix, "accent" if idx == 0 else "text"), (part, "heading")])
-        if dropped_cols and len(lines) < max_lines:
+        if dropped_cols:
             date_str = charts._stamp(entry.updated.astimezone(), 6).strip() if entry.updated is not None else "\u2014"
             chunks: list[charts.Line] = [
                 [(f"in {charts.compact(entry.tokens.input_tokens)}", "input")],
@@ -1918,36 +2088,73 @@ class UsagePage(Widget):
                     indent="  ",
                 )
             )
-        return lines[:max_lines]
+        return _clip_lines(lines, max_lines, room)
 
-    def _right_header_spans(self, theme: Theme, surface: str, room: int) -> tuple[Span, ...]:
-        ws_budget = max(12, min(72, room // 2))
+    @staticmethod
+    def _header_strip_width(tab_items: Sequence[TabItem], active: int) -> int:
+        """Return the columns the full title and tab strip with counts takes, as :func:`draw_tab_bar` lays it out."""
+        total = display_width("Usage") + 3
+        for index, tab in enumerate(tab_items):
+            suffix = f" {tab.count}" if tab.count is not None else ""
+            if index == active:
+                total += display_width(f" {tab.label}{suffix} ")
+            else:
+                total += display_width(tab.label) + display_width(suffix)
+        return total + 2 * max(0, len(tab_items) - 1)
+
+    def _right_header_spans(
+        self, theme: Theme, surface: str, room: int, *, max_width: int | None = None
+    ) -> tuple[Span, ...]:
+        limit = room if max_width is None else min(room, max_width)
+        if limit <= 0:
+            return ()
         win_suffix = f" \u00b7 {self.window_label}" if self.window != "all" else ""
         if self._has_global:
             if self.inspected_workspace is not None:
-                ws_label = tail_text(charts.workspace_display_path(self.inspected_workspace), max(8, ws_budget - 12))
+                tail = f"{win_suffix} \u00b7 esc"
+                fixed = display_width("Inspect ") + display_width(tail)
+                max_label = max(8, min(72, room // 2) - 12)
+                label_room = min(max_label, limit - fixed)
+                if label_room < 8:
+                    return ()
+                ws_label = tail_text(charts.workspace_display_path(self.inspected_workspace), label_room)
                 return (
                     Span("Inspect ", Style(foreground=theme.warning, background=surface, bold=True)),
                     Span(ws_label, Style(foreground=theme.text, background=surface)),
-                    Span(f"{win_suffix} \u00b7 esc", Style(foreground=theme.muted, background=surface)),
+                    Span(tail, Style(foreground=theme.muted, background=surface)),
                 )
             if self._is_global_view():
                 global_data = self._effective_global_ledger()
-                label = "Global"
+                tail = f"{win_suffix} \u00b7 g"
+                labels = ["Global"]
                 if global_data is not None:
-                    label = f"Global ({len(global_data.workspaces)} ws)"
-                return (
-                    Span(label, Style(foreground=theme.accent_bright, background=surface, bold=True)),
-                    Span(f"{win_suffix} \u00b7 g", Style(foreground=theme.muted, background=surface)),
-                )
-            ws_label = tail_text(self.workspace or "This workspace", max(8, ws_budget - 10))
+                    labels = [f"Global ({len(global_data.workspaces)} ws)", "Global"]
+                for label in labels:
+                    if display_width(label) + display_width(tail) <= limit:
+                        return (
+                            Span(label, Style(foreground=theme.accent_bright, background=surface, bold=True)),
+                            Span(tail, Style(foreground=theme.muted, background=surface)),
+                        )
+                return ()
+            tail = f"{win_suffix} \u00b7 g"
+            fixed = display_width("Workspace ") + display_width(tail)
+            max_label = max(8, min(72, room // 2) - 10)
+            label_room = min(max_label, limit - fixed)
+            if label_room < 8:
+                return ()
+            ws_label = tail_text(self.workspace or "This workspace", label_room)
             return (
                 Span("Workspace ", Style(foreground=theme.muted, background=surface)),
                 Span(ws_label, Style(foreground=theme.subtle, background=surface)),
-                Span(f"{win_suffix} \u00b7 g", Style(foreground=theme.muted, background=surface)),
+                Span(tail, Style(foreground=theme.muted, background=surface)),
             )
         if self.workspace:
-            text = tail_text(self.workspace, ws_budget) + win_suffix
+            tail = win_suffix
+            max_budget = max(12, min(72, room // 2))
+            budget = min(max_budget, limit - display_width(tail))
+            if budget < 4:
+                return ()
+            text = tail_text(self.workspace, budget) + tail
             return (Span(text, Style(foreground=theme.muted, background=surface)),)
         return ()
 
@@ -1965,6 +2172,8 @@ class UsagePage(Widget):
             if self._has_global
             else ()
         )
+        scroll_hint: tuple[KeyHint, ...] = (("\u2191\u2193", "scroll"),) if scrollable else ()
+        esc_only: tuple[KeyHint, ...] = (("Esc", esc_label),)
         if self.tab_name == "Workspaces":
             return (
                 (
@@ -1977,13 +2186,25 @@ class UsagePage(Widget):
                 ),
                 (("Tab", "switch"), ("Enter", "inspect"), ("s", "sort"), ("t", "range"), ("Esc", esc_label)),
                 (("Tab", "switch"), ("Enter", "inspect"), ("Esc", esc_label)),
+                (("Enter", "inspect"), *scroll_hint, ("Esc", esc_label)),
+                (("Enter", "inspect"), ("s", "sort"), ("Esc", esc_label)),
+                (("Enter", "inspect"), ("Esc", esc_label)),
+                esc_only,
             )
         if self.tab_name in ("Models", "All Models"):
-            scroll_hint: tuple[KeyHint, ...] = (("\u2191\u2193", "scroll"),) if scrollable else ()
+            scroll_or_scope = (
+                (("Tab", "switch"), *scroll_hint, ("Esc", esc_label))
+                if scrollable
+                else (("Tab", "switch"), *scope_hint, ("Esc", esc_label))
+            )
             return (
                 ((tab_key, "switch"), ("s", "sort"), window_hint, *scope_hint, *scroll_hint, ("Esc", esc_label)),
-                (("Tab", "switch"), ("s", "sort"), ("t", "range"), *scope_hint, ("Esc", esc_label)),
+                (("Tab", "switch"), ("s", "sort"), ("t", "range"), *scope_hint, *scroll_hint, ("Esc", esc_label)),
+                (("Tab", "switch"), ("s", "sort"), *scope_hint, *scroll_hint, ("Esc", esc_label)),
+                scroll_or_scope,
+                (("Tab", "switch"), *scope_hint, ("Esc", esc_label)),
                 (("Tab", "switch"), ("Esc", esc_label)),
+                esc_only,
             )
         if self.tab_name == "Calendar":
             return (
@@ -1995,17 +2216,25 @@ class UsagePage(Widget):
                     ("Esc", esc_label),
                 ),
                 (("Tab", "switch"), ("t", "range"), *scope_hint, ("arrows", "day"), ("Esc", esc_label)),
+                (("Tab", "switch"), ("arrows", "day"), ("Esc", esc_label)),
                 (("Tab", "switch"), ("Esc", esc_label)),
+                esc_only,
             )
         if scrollable:
             return (
                 ((tab_key, "switch"), window_hint, *scope_hint, ("\u2191\u2193", "scroll"), ("Esc", esc_label)),
+                (("Tab", "switch"), ("t", "range"), *scope_hint, ("\u2191\u2193", "scroll"), ("Esc", esc_label)),
                 (("Tab", "switch"), ("t", "range"), ("\u2191\u2193", "scroll"), ("Esc", esc_label)),
+                (("Tab", "switch"), *scope_hint, ("\u2191\u2193", "scroll"), ("Esc", esc_label)),
+                (("Tab", "switch"), *scope_hint, ("Esc", esc_label)),
                 (("Tab", "switch"), ("Esc", esc_label)),
+                esc_only,
             )
         return (
             ((tab_key, "switch"), window_hint, *scope_hint, ("Esc", esc_label)),
+            (("Tab", "switch"), *scope_hint, ("Esc", esc_label)),
             (("Tab", "switch"), ("Esc", esc_label)),
+            esc_only,
         )
 
     def _draw(self, canvas, x: int, y: int, line: charts.Line, room: int) -> None:
