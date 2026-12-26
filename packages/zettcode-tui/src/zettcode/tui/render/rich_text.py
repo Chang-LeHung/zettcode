@@ -56,9 +56,15 @@ def layout_rich_lines(
     if align not in ("left", "center", "right"):
         raise ValueError(f"Unknown alignment: {align!r}")
     if not wrap and align == "left":
-        # Truncation already keeps every row within ``width``; no wrapped row needs
-        # re-measuring or alignment, so skip the generic loop and its intermediate list.
-        return tuple(TextLine(truncate_spans(line.spans, width)) for line in lines)
+        # Truncation already keeps every row within ``width``; preserve non-indent dict metadata
+        # (such as native image placements) whenever the line was not truncated past its width.
+        return tuple(
+            TextLine(
+                truncate_spans(line.spans, width),
+                metadata=line.metadata if (isinstance(line.metadata, dict) and line.width <= width) else None,
+            )
+            for line in lines
+        )
     laid_out: list[TextLine] = []
     for line in lines:
         if align == "left" and line.width <= width:

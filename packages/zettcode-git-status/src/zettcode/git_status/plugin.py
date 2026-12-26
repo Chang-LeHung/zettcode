@@ -54,6 +54,7 @@ class GitStatusPlugin(TuiPlugin):
         self._position = "header"
         self._side = "left"
         self._branch_width = 20
+        self._explicit_branch_width = False
         self._icon = BRANCH_MARK
         self._show_diff = True
         self._cache = GitStatusCache()
@@ -97,6 +98,7 @@ class GitStatusPlugin(TuiPlugin):
         self._position = position
         self._side = side
         self._branch_width = branch_width
+        self._explicit_branch_width = "branch_width" in ctx.config.plugin_settings.get(ctx.settings.plugin, {})
         self._icon = str(given["icon"]).strip()
         self._show_diff = bool(given["show_diff"])
         self._cache.close()
@@ -133,13 +135,20 @@ class GitStatusPlugin(TuiPlugin):
         if link is not None and link.host is not None:
             link.host.request_layout()
 
+    def _effective_branch_width(self, display_width: int) -> int:
+        """Dynamically expand the branch column into spare terminal width unless explicitly pinned."""
+        if self._explicit_branch_width or display_width <= 100:
+            return self._branch_width
+        # Grow smoothly with extra viewport columns so long branch names render untruncated on wide screens.
+        return max(self._branch_width, min(80, self._branch_width + (display_width - 100) // 2))
+
     def render(self, context: ShellContext) -> TextLine | None:
         """Return the branch and line counts for the session's workspace, or nothing outside a repository."""
         status = self._cache.get(context.session.workspace, on_ready=self._notify_ready)
         if status is None:
             return None
         theme = context.display.theme
-        branch = truncate(status.branch, self._branch_width)
+        branch = truncate(status.branch, self._effective_branch_width(context.display.width))
         label = f"{self._icon} {branch}" if self._icon else branch
         spans = [Span(label, Style(foreground=theme.muted))]
         if self._show_diff and status.changed:

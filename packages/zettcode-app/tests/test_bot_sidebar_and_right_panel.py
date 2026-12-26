@@ -1741,6 +1741,56 @@ def test_sidebar_splitter_drags_freely_to_single_bot_row_without_revision_churn(
     assert sidebar._splitter_y == bots_body_y + 1
     assert wb.revision == rev_before, "dragging the splitter must not churn workbench row revision"
 
+    # Even on very tall terminals (160 rows), dragging BOTS to 1 row stays at 1 row without snapping back.
+    tall_h = Harness(sidebar, width=32, height=160)
+    tall_h.render()
+    assert sidebar._splitter_y is not None
+    tall_list_y, _ = sidebar._list_bounds()
+    tall_bots_body_y = tall_list_y + 1
+    tall_h.dispatch(MouseEvent(x=5, y=sidebar._splitter_y, action=MouseAction.DOWN, button=0))
+    tall_h.dispatch(MouseEvent(x=5, y=tall_bots_body_y + 1, action=MouseAction.MOVE, button=0))
+    tall_h.dispatch(MouseEvent(x=5, y=tall_bots_body_y + 1, action=MouseAction.UP, button=0))
+    tall_h.render()
+    assert sidebar._splitter_y == tall_bots_body_y + 1
+
+
+def test_read_entry_native_image_placement_survives_presenter_to_canvas(tmp_path: Path, monkeypatch):
+    """ReadEntry picture rows preserve image_placement metadata through block_for -> TranscriptSource -> Canvas.images."""
+    import struct
+    import zlib
+
+    import pytest
+
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.app.ui.widgets.transcript import TranscriptView
+    from zettcode.tui import DARK, Canvas, Rect
+    from zettcode.tui.render import image_rendering_available
+
+    if not image_rendering_available():
+        pytest.skip("Rust _tui_core not built")
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 8, 4, 8, 6, 0, 0, 0)
+    raw = b"".join(b"\x00" + bytes([200, 50, 80, 255] * 8) for _ in range(4))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    img_file = tmp_path / "shot.png"
+    img_file.write_bytes(png)
+
+    monkeypatch.setenv("ZETTCODE_IMAGE_PROTOCOL", "kitty")
+    transcript = Transcript(workspace=tmp_path)
+    transcript.start_tool("r1", "read_file", {"file_path": "shot.png"})
+    transcript.complete_tool("r1", "Image loaded", wait=False)
+
+    view = TranscriptView(transcript, theme=DARK)
+    view.layout(Rect(0, 0, 80, 24))
+    canvas = Canvas(80, 24)
+    view.render(canvas)
+    assert len(canvas.images) == 1
+    assert canvas.images[0].cols == 8 and canvas.images[0].rows == 2
+
 
 def test_pinned_tier4_session_is_not_displaced_by_unpinned_anchor(tmp_path: Path):
     """An unpinned anchored Tier 4 session never hides a pinned session or exceeds the Tier 4 cap."""

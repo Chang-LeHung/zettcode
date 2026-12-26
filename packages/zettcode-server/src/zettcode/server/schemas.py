@@ -851,6 +851,9 @@ class SessionStatsOut(BaseModel):
     reasoning_tokens: int = 0
     total_tokens: int = 0
     cache_share: float | None = None
+    timed_output_tokens: int = 0
+    timed_duration_ns: int = 0
+    tokens_per_second: float | None = None
 
 
 class SessionStatsListOut(BaseModel):

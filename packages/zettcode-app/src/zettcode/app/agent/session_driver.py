@@ -127,7 +127,9 @@ class SessionSink(ABC):
         """Notify that the active turn settled."""
 
     @abstractmethod
-    def on_commands(self, harness_id: str, commands: tuple[HarnessCommand, ...]) -> None:
+    def on_commands(
+        self, harness_id: str, commands: tuple[HarnessCommand, ...], *, workspace: Path | None = None
+    ) -> None:
         """Report dynamic slash commands announced by an external harness."""
 
     def on_tasks(self, session_key: str, tasks: tuple[tuple[str, str], ...]) -> None:
@@ -974,7 +976,7 @@ class ExternalSessionDriver(SessionDriver):
                 Prompt(text),
                 on_event=on_event,
                 on_preview=on_preview,
-                on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds),
+                on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds, workspace=self.workspace),
                 on_approval=on_approval,
                 on_question=on_question,
                 approval_timeout=None,

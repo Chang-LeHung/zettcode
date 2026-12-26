@@ -1017,7 +1017,7 @@ def _history(session: str, limit: int, as_json: bool) -> int:
             has_more = cursor is not None
             if cursor is None:
                 break
-        return collected[-max_cap:], (has_more or effective_limit > 1000)
+        return collected[-max_cap:], has_more
 
     try:
         events, truncated = asyncio.run(_collect_external())
@@ -1050,11 +1050,18 @@ def _history(session: str, limit: int, as_json: bool) -> int:
             summary = str(ev.payload.get("summary") or ev.payload.get("text") or "").splitlines()[:1]
             print(f"[tool] {name}{(' · ' + summary[0]) if summary else ''}")
         elif ev.kind == "plan":
-            steps = ev.payload.get("steps")
-            step_count = len(steps) if isinstance(steps, (list, tuple)) else 0
+            raw_items = ev.payload.get("items")
+            if not isinstance(raw_items, (list, tuple)):
+                raw_items = ev.payload.get("steps")
+            step_count = len(raw_items) if isinstance(raw_items, (list, tuple)) else 0
             print(f"[plan] {step_count} steps")
         elif ev.kind == "end":
-            turn_status = str(ev.payload.get("status") or "completed")
+            if ev.payload.get("interrupted"):
+                turn_status = "interrupted"
+            elif ev.payload.get("error"):
+                turn_status = f"failed: {ev.payload.get('error')}"
+            else:
+                turn_status = str(ev.payload.get("status") or "completed")
             print(f"[turn:{turn_status}]")
         else:
             print(f"[{ev.kind}] {ev.payload.get('text', '')}")

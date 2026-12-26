@@ -418,6 +418,9 @@ export interface SessionStatsInfo {
   reasoning_tokens: number;
   total_tokens: number;
   cache_share: number | null;
+  timed_output_tokens?: number;
+  timed_duration_ns?: number;
+  tokens_per_second?: number | null;
 }
 
 /** Whether the model may compact this session itself, and the session's own choice. */

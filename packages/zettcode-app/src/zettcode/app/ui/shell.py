@@ -513,7 +513,9 @@ class ShellState:
     def _ask_requested(self, event: QuestionAsked) -> None:
         """Open the question panel for one SDK question request."""
 
-    def _update_foreground_commands(self, harness: str, commands: tuple[HarnessCommand, ...]) -> None:
+    def _update_foreground_commands(
+        self, harness: str, commands: tuple[HarnessCommand, ...], *, workspace: Path | None = None
+    ) -> None:
         """Publish slash commands discovered from an active external harness."""
 
     def _visible_is_primary(self) -> bool:

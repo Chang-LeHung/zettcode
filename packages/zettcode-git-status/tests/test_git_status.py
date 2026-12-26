@@ -506,6 +506,23 @@ def test_render_shortens_a_long_branch_to_the_configured_width(repo: Path):
     assert line is not None and line.text == f"{BRANCH_MARK} {name[:11]}\u2026"
 
 
+@needs_git
+def test_render_expands_long_branch_on_wide_terminals_when_not_explicitly_pinned(repo: Path):
+    from dataclasses import replace
+
+    name = "feat/ux-sidebar-tools-images-bot-commands"
+    _git(repo, "checkout", "-q", "-b", name)
+    segment = _segment(_activate(repo)[1])
+
+    narrow_ctx = _context(repo)
+    narrow_line = segment.builder(narrow_ctx)
+    assert narrow_line is not None and narrow_line.text.endswith("\u2026")
+
+    wide_ctx = replace(narrow_ctx, display=replace(narrow_ctx.display, width=180))
+    wide_line = segment.builder(wide_ctx)
+    assert wide_line is not None and wide_line.text == f"{BRANCH_MARK} {name}"
+
+
 def test_the_default_branch_icon_is_the_nerd_font_git_branch():
     from zettcode.git_status.plugin import BRANCH_MARK as mark
 

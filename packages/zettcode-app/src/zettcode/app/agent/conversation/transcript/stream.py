@@ -216,7 +216,13 @@ class StreamMixin(TurnMixin):
     def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
         """Open a display-only row from a vendor call or its locally journaled payload."""
         self.complete_thinking()
-        self._add(open_external_tool(harness, name, arguments, id=self._next_id, call_id=call_id, now=self.clock()))
+        entry = open_external_tool(harness, name, arguments, id=self._next_id, call_id=call_id, now=self.clock())
+        workspace = getattr(self, "workspace", None)
+        if isinstance(entry, ReadEntry) and entry.path and workspace is not None:
+            raw_path = Path(entry.path).expanduser()
+            if not raw_path.is_absolute():
+                entry.path = str(workspace / raw_path)
+        self._add(entry)
 
     def restate_tool(self, call_id: str, arguments: Mapping[str, object]) -> None:
         """Phrase a row again with arguments that arrived after it opened.

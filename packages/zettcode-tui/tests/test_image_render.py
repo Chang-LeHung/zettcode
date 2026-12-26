@@ -135,15 +135,43 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     assert "\x1b_Ga=t,f=100,i=42,q=2;" in first_frame
     assert "\x1b[2;3H\x1b_Ga=p,i=42,p=1,c=4,r=2,C=1,q=2\x1b\\" in first_frame
 
-    # Clearing the image on the next frame emits Kitty placement delete.
+    # Clearing the image on the next frame emits Kitty placement delete (d=p, preserving uploaded image data).
     kitty_out.truncate(0)
     kitty_out.seek(0)
     c2 = Canvas(20, 10)
     kitty_renderer.render(c2)
-    assert "\x1b_Ga=d,d=i,i=42,p=1,q=2\x1b\\" in kitty_out.getvalue()
+    assert "\x1b_Ga=d,d=p,i=42,p=1,q=2\x1b\\" in kitty_out.getvalue()
 
-    # Verify iTerm2 OSC 1337 emission.
+    # Verify iTerm2 OSC 1337 emission happens once and does NOT re-emit on unrelated cell repaints.
     iterm_out = StringIO()
     iterm_renderer = DifferentialRenderer(iterm_out, image_protocol="iterm2")
     iterm_renderer.render(c1)
     assert "\x1b[2;3H\x1b]1337;File=inline=1;width=4;height=2;" in iterm_out.getvalue()
+    iterm_out.truncate(0)
+    iterm_out.seek(0)
+    c1_repainted = Canvas(20, 10)
+    c1_repainted.draw_text(0, 9, "typing...")
+    c1_repainted.add_image(CanvasImage(image_id=42, x=2, y=1, cols=4, rows=2, png_bytes=png))
+    iterm_renderer.render(c1_repainted)
+    assert "1337;File=" not in iterm_out.getvalue()
+
+
+def test_scrollview_tracks_duplicate_identical_image_placements_separately() -> None:
+    from zettcode.tui import Rect, ScrollView, Span, StaticLines, TextLine
+    from zettcode.tui.render import Canvas, ImagePlacement
+
+    png = _make_png(2, 2, [bytes([255, 0, 0, 255] * 2)] * 2)
+    shared = ImagePlacement(image_id=77, cols=4, rows=2, png_bytes=png)
+    lines = (
+        TextLine((Span("  ████"),), metadata={"image_placement": (shared, 0, 2)}),
+        TextLine((Span("  ████"),), metadata={"image_placement": (shared, 1, 2)}),
+        TextLine((Span("gap"),)),
+        TextLine((Span("  ████"),), metadata={"image_placement": (shared, 0, 2)}),
+        TextLine((Span("  ████"),), metadata={"image_placement": (shared, 1, 2)}),
+    )
+    view = ScrollView(StaticLines(lines))
+    view.layout(Rect(0, 0, 20, 10))
+    canvas = Canvas(20, 10)
+    view.render(canvas)
+    assert len(canvas.images) == 2
+    assert [img.y for img in canvas.images] == [0, 3]
