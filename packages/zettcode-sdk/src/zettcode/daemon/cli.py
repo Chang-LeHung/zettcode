@@ -313,6 +313,20 @@ def _build_parser(
         "-n", "--lines", type=_positive, default=200, metavar="N", help="how many last lines (default 200)"
     )
 
+    history = commands.add_parser(
+        "history",
+        help="show a daemon's conversation history, including compactions",
+        description=(
+            "Print the stored conversation history of a daemon (native or external), including "
+            "compaction summaries and tool calls."
+        ),
+    )
+    history.add_argument("session", metavar="SESSION", help="the session id `daemon list` shows")
+    history.add_argument(
+        "-n", "--limit", type=_positive, default=50, metavar="N", help="maximum items to print (default 50)"
+    )
+    history.add_argument("--json", action="store_true", help="print the history items as JSON")
+
     # Started by `spawn`, never by hand: it is the process a reader's shell would otherwise own.
     run = commands.add_parser(
         "run",
@@ -382,6 +396,8 @@ def daemon_program(argv: Sequence[str] | None = None) -> int:
         return _prompt(args)
     if args.command == "log":
         return _log(args.session, args.lines)
+    if args.command == "history":
+        return _history(args.session, args.limit, args.json)
     if args.command == "kill":
         return _kill(args.session, args.json, force=args.force, keep=False)
     if args.command == "stop":
@@ -912,6 +928,95 @@ def _log(session: str, lines: int) -> int:
         sys.stderr.write(f"no daemon with that session: {session}\n")
         return EXIT_FAILED
     print(text or "(nothing logged)")
+    return EXIT_OK
+
+
+def _history(session: str, limit: int, as_json: bool) -> int:
+    """Print a daemon's stored conversation history, including compaction checkpoints."""
+    import asyncio
+
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+    from zettcode.sdk.daemons import daemon_history_page
+    from zettcode.sdk.errors import SessionNotFoundError
+    from zettcode.sdk.session import messages_of
+    from zettcode.wire import HARNESS_ZETTCODE
+
+    from .state import Registry
+
+    record = Registry().find(session)
+    if record is None or record.state is None:
+        sys.stderr.write(f"no daemon with that session: {session}\n")
+        return EXIT_FAILED
+    state = record.state
+    if state.harness == HARNESS_ZETTCODE:
+        store = SessionPersistenceMixin(workspace=state.workspace, move=False)
+        try:
+            stored = store.read(record.session_id)
+        except (OSError, ValueError) as error:
+            sys.stderr.write(f"zettcode daemon: cannot read history: {error}\n")
+            return EXIT_FAILED
+        if stored.header is None:
+            print("(no history)")
+            return EXIT_OK
+        messages = messages_of(stored, full=True)[-limit:]
+        if as_json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            "role": "compaction" if msg.role == "summary" else msg.role,
+                            "text": msg.text,
+                            "tool_calls": [call.name for call in msg.tool_calls],
+                        }
+                        for msg in messages
+                    ],
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return EXIT_OK
+        for msg in messages:
+            if msg.role == "summary":
+                print(f"[compaction]\n{msg.text}\n")
+            elif msg.role == "user":
+                print(f"[user] {msg.text}")
+            elif msg.role == "assistant":
+                if msg.text:
+                    print(f"[assistant] {msg.text}")
+                for call in msg.tool_calls:
+                    print(f"[tool_call] {call.name}")
+            elif msg.role == "tool":
+                status = "ok" if msg.ok else "error"
+                preview = msg.text.splitlines()[0] if msg.text else ""
+                print(f"[tool:{status}] {preview}")
+        return EXIT_OK
+
+    try:
+        page = asyncio.run(
+            daemon_history_page(state.workspace, record.session_id, state.harness, limit=min(limit, 200))
+        )
+    except SessionNotFoundError as error:
+        sys.stderr.write(f"zettcode daemon: {error}\n")
+        return EXIT_FAILED
+    if as_json:
+        print(
+            json.dumps(
+                [{"turn": ev.turn, "kind": ev.kind, "payload": ev.payload} for ev in page.events],
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return EXIT_OK
+    for ev in page.events:
+        if ev.kind == "compaction":
+            print(f"[compaction]\n{ev.payload.get('text', '')}\n")
+        elif ev.kind in ("user", "assistant", "reasoning"):
+            print(f"[{ev.kind}] {ev.payload.get('text', '')}")
+        elif ev.kind == "tool_call":
+            print(f"[tool_call] {ev.payload.get('name', '')}")
+        elif ev.kind == "tool_result":
+            first_lines = str(ev.payload.get("text") or "").splitlines()[:1]
+            print(f"[tool_result] {first_lines[0] if first_lines else ''}")
     return EXIT_OK
 
 

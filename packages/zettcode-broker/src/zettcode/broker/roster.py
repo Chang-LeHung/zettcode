@@ -57,6 +57,10 @@ class Entry:
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
     branch_cache: BranchCache | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    output_rate: float | None = None
+    requests: int | None = None
 
     def public(self) -> PeerInfo:
         """Return the entry as the others see it."""
@@ -77,6 +81,10 @@ class Entry:
             self.cache_hit_rate,
             self.session_cache,
             self.branch_cache,
+            self.input_tokens,
+            self.output_tokens,
+            self.output_rate,
+            self.requests,
         )
 
 
@@ -139,6 +147,10 @@ class Roster:
             cache_hit_rate=update.cache_hit_rate,
             session_cache=update.session_cache,
             branch_cache=update.branch_cache,
+            input_tokens=update.input_tokens,
+            output_tokens=update.output_tokens,
+            output_rate=update.output_rate,
+            requests=update.requests,
             order=previous.order
             if previous is not None and previous.session_id == update.session_id
             else next(self._sequence),

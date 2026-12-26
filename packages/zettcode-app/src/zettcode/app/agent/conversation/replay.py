@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from zett_agent.messages import AnyMessage, AssistantMessage, SystemMessage, ToolMessage, UserMessage
 
@@ -134,9 +134,11 @@ def replay(
             the totals and nothing else.
     """
     lines = cast("Session", session).branch()
+    compactions = cast("Session", session).compactions
     start = window_start(lines, max_entries)
     transcript = replay_window(
         lines[start:],
+        compactions=compactions,
         renderers=renderers,
         presenters=presenters,
         frame=frame,
@@ -148,6 +150,7 @@ def replay(
 def replay_window(
     window: Sequence[MessageLine],
     *,
+    compactions: Sequence[Any] = (),
     renderers: Renderers = DEFAULT_RENDERERS,
     presenters: Presenters = DEFAULT_PRESENTERS,
     frame: int = 0,
@@ -171,6 +174,9 @@ def replay_window(
     """
     transcript = Transcript(renderers=renderers, presenters=presenters, max_entries=max_entries)
     transcript.frame = frame
+    by_parent: dict[str, list[Any]] = {}
+    for compaction in sorted(compactions, key=lambda item: item.version):
+        by_parent.setdefault(compaction.parent, []).append(compaction)
     for line in window:
         # A side question the reader watched is shown again — restoring the session restores the transcript they were
         # looking at — while staying out of ``history``, which is what the next request would carry. One nobody watched
@@ -231,5 +237,8 @@ def replay_window(
                 transcript.complete_tool(message.tool_call_id, message.text, status=status, wait=False)
             case _:
                 continue
+        for compaction in by_parent.get(line.id, ()):
+            if compaction.message:
+                transcript.restore_compaction(compaction.message[0].text)
     transcript.finish_restored_tools()
     return transcript

@@ -17,6 +17,7 @@ USER = "user"
 ASSISTANT = "assistant"
 REASONING = "reasoning"
 PLAN = "plan"
+COMPACTION = "compaction"
 TOOL_CALL = "tool_call"
 TOOL_RESULT = "tool_result"
 TURN_END = "end"
@@ -344,7 +345,9 @@ class ExternalHistory:
         self._append(turn, USER, payload)
         return turn
 
-    def append(self, turn: int, kind: Literal["assistant", "reasoning", "plan", "end"], **payload: object) -> None:
+    def append(
+        self, turn: int, kind: Literal["assistant", "reasoning", "plan", "compaction", "end"], **payload: object
+    ) -> None:
         self._append(turn, kind, payload)
 
     def append_tool(self, turn: int, event: ToolCall | ToolOutcome) -> None:

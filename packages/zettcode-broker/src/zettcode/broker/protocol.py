@@ -345,6 +345,10 @@ class PeerInfo(RosterPeer):
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
     branch_cache: BranchCache | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    output_rate: float | None = None
+    requests: int | None = None
 
     def to_wire(
         self, *, include_branch_cache: bool = True
@@ -367,6 +371,10 @@ class PeerInfo(RosterPeer):
             **({"cache_hit_rate": self.cache_hit_rate} if self.cache_hit_rate is not None else {}),
             **({"session_cache": self.session_cache.to_wire()} if self.session_cache is not None else {}),
             **({"branch_cache": self.branch_cache.to_wire()} if include_branch_cache and self.branch_cache else {}),
+            **({"input_tokens": self.input_tokens} if self.input_tokens is not None else {}),
+            **({"output_tokens": self.output_tokens} if self.output_tokens is not None else {}),
+            **({"output_rate": self.output_rate} if self.output_rate is not None else {}),
+            **({"requests": self.requests} if self.requests is not None else {}),
         }
 
     @classmethod
@@ -396,12 +404,24 @@ class PeerInfo(RosterPeer):
             cache_hit_fraction(raw.get("cache_hit_rate")),
             SessionCache.from_wire(raw.get("session_cache")),
             BranchCache.from_wire(raw.get("branch_cache")) if _harness(raw) == HARNESS_ZETTCODE else None,
+            _context_count(raw.get("input_tokens"), allow_zero=True),
+            _context_count(raw.get("output_tokens"), allow_zero=True),
+            _rate_value(raw.get("output_rate")),
+            _context_count(raw.get("requests"), allow_zero=True),
         )
 
 
 def _context_count(value: object, *, allow_zero: bool = False) -> int | None:
     """Report a bounded count; only external occupancy can attest a measured zero."""
     return value if type(value) is int and (0 if allow_zero else 1) <= value <= 2**53 - 1 else None
+
+
+def _rate_value(value: object) -> float | None:
+    """Report a bounded positive token-per-second measurement."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    rate = float(value)
+    return rate if math.isfinite(rate) and 0.0 <= rate <= 1e9 else None
 
 
 def work_start(raw: Mapping[str, Any]) -> float | None:
@@ -531,6 +551,10 @@ class SessionUpdate:
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
     branch_cache: BranchCache | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    output_rate: float | None = None
+    requests: int | None = None
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> SessionUpdate:
@@ -552,6 +576,10 @@ class SessionUpdate:
             cache_hit_fraction(raw.get("cache_hit_rate")),
             SessionCache.from_wire(raw.get("session_cache")),
             BranchCache.from_wire(raw.get("branch_cache")) if _harness(raw) == HARNESS_ZETTCODE else None,
+            _context_count(raw.get("input_tokens"), allow_zero=True),
+            _context_count(raw.get("output_tokens"), allow_zero=True),
+            _rate_value(raw.get("output_rate")),
+            _context_count(raw.get("requests"), allow_zero=True),
         )
 
 

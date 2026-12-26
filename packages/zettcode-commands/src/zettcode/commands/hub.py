@@ -177,6 +177,10 @@ class Peer:
     context_window: int | None = None
     branch_cache: BranchCache | None = None
     session_cache: SessionCache | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    output_rate: float | None = None
+    requests: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2479,7 +2483,15 @@ class HubPage(ListPage):
             CTX=_unpad_context(_context_parts(_unmarked(fields["CTX"]))[0]),
             CACHE_COVERAGE=_row_cache_coverage(row),
         )
-        if self.tab in DAEMON_TABS and daemon is not None:
+        if self.tab == SESSIONS and isinstance(row, Peer):
+            fields["TOKENS"] = _tokens_text(row.input_tokens, row.output_tokens)
+            fields["SPEED"] = _speed_text(row.output_rate)
+            fields["REQUESTS"] = _requests_text(row.requests)
+        elif self.tab == HISTORY and daemon is not None:
+            fields["TOKENS"] = _tokens_text(daemon.input_tokens, daemon.output_tokens)
+            fields["SPEED"] = _speed_text(daemon.output_rate)
+            fields["REQUESTS"] = _requests_text(daemon.requests)
+        elif self.tab in DAEMON_TABS and daemon is not None:
             fields["CTX_SOURCE"] = daemon.context_source or (
                 "Daemon report" if daemon.context_tokens is not None else "Not reported by the daemon"
             )
@@ -2573,9 +2585,9 @@ class HubPage(ListPage):
                     pending = _pending_change(record)
                     if pending:
                         fields["PENDING"] = pending
-                    fields["TOKENS"] = _tokens_text(record.input_tokens, record.output_tokens)
-                    fields["SPEED"] = _speed_text(record.output_rate)
-                    fields["REQUESTS"] = _requests_text(record.requests)
+                fields["TOKENS"] = _tokens_text(record.input_tokens, record.output_tokens)
+                fields["SPEED"] = _speed_text(record.output_rate)
+                fields["REQUESTS"] = _requests_text(record.requests)
             else:
                 state = hub_graph.state_of(record.status, record.kind)
                 fields = {
@@ -2594,6 +2606,9 @@ class HubPage(ListPage):
                     "CTX": context_size(record.context_tokens, record.context_window) or NEVER,
                     "CACHE": _cache_cell(_row_cache(record)),
                     "CACHE_COVERAGE": _row_cache_coverage(record),
+                    "TOKENS": _tokens_text(record.input_tokens, record.output_tokens),
+                    "SPEED": _speed_text(record.output_rate),
+                    "REQUESTS": _requests_text(record.requests),
                 }
             self.app.push_screen(Screen(_row_details_page("Graph", fields), name=PAGE_SCREEN, modal=True))
             return
@@ -3185,6 +3200,10 @@ class HubCommand(TuiPlugin):
                 context_window=getattr(peer, "context_window", None),
                 branch_cache=getattr(peer, "branch_cache", None),
                 session_cache=getattr(peer, "session_cache", None),
+                input_tokens=getattr(peer, "input_tokens", None),
+                output_tokens=getattr(peer, "output_tokens", None),
+                output_rate=getattr(peer, "output_rate", None),
+                requests=getattr(peer, "requests", None),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
         )
@@ -3322,6 +3341,10 @@ class HubCommand(TuiPlugin):
                     context_window=entry.get("context_window"),
                     branch_cache=BranchCache.from_wire(entry.get("branch_cache")),
                     session_cache=SessionCache.from_wire(entry.get("session_cache")),
+                    input_tokens=entry.get("input_tokens"),
+                    output_tokens=entry.get("output_tokens"),
+                    output_rate=entry.get("output_rate"),
+                    requests=entry.get("requests"),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me
@@ -3348,6 +3371,15 @@ class HubCommand(TuiPlugin):
             if peer.harness == HARNESS_ZETTCODE and (not peer.workspace or _is_in(peer.workspace, here))
         }
         accounted = {me, *roster, *(row.session_id for row in ours if row.harness == HARNESS_ZETTCODE)}
+        offline_ids = [info.id for info in listed if info.id not in accounted]
+        offline_stats: dict[str, Any] = {}
+        stats_fn = getattr(client, "session_stats", None)
+        if offline_ids and callable(stats_fn):
+            try:
+                fetched = await stats_fn(offline_ids)
+                offline_stats = {row.session_id: row for row in fetched}
+            except Exception:  # noqa: BLE001 - optional ledger stats must not block Hub loading
+                offline_stats = {}
         offline = tuple(
             Daemon(
                 session_id=info.id,
@@ -3359,6 +3391,10 @@ class HubCommand(TuiPlugin):
                 workspace=str(here),
                 title=info.title or "",
                 activity=moments.get(info.id, 0.0),
+                input_tokens=stat.input_tokens if (stat := offline_stats.get(info.id)) is not None else None,
+                output_tokens=stat.output_tokens if stat is not None else None,
+                output_rate=stat.tokens_per_second if stat is not None else None,
+                requests=stat.requests if stat is not None else None,
             )
             for info in listed
             if info.id not in accounted
