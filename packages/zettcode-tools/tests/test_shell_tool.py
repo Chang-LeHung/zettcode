@@ -243,3 +243,18 @@ async def test_the_tool_takes_its_arguments_by_name_and_validates_them(here: Pat
         await tool.handler(command="echo hi", timeout_seconds=601)
     with pytest.raises(ValidationError):
         await tool.handler(command="")
+
+
+@posix
+async def test_shell_output_sink_streams_live_tail_while_running(here: Path):
+    from zettcode.tools.shell import run_command, shell_output_sink
+
+    chunks: list[str] = []
+
+    async def sink(tail: str) -> None:
+        chunks.append(tail)
+
+    with shell_output_sink(sink):
+        output = await run_command("echo first-live; sleep 0.25; echo second-live", 10, here)
+    assert "first-live" in output and "second-live" in output
+    assert any("first-live" in chunk for chunk in chunks)

@@ -51,6 +51,7 @@ __all__ = [
     "SubagentActivity",
     "TextDelta",
     "ToolFinished",
+    "ToolProgress",
     "ToolStarted",
     "UsageUpdated",
 ]
@@ -143,6 +144,14 @@ class SubagentActivity(Event):
 
     call_id: str
     activity: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProgress(Event):
+    """A bounded live output tail preview emitted while a long-running tool (such as ``bash``) executes."""
+
+    call_id: str
+    output: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +433,7 @@ AnyEvent: TypeAlias = (
     | ReasoningFinished
     | ToolStarted
     | SubagentActivity
+    | ToolProgress
     | ToolFinished
     | ServerToolStarted
     | ServerToolFinished

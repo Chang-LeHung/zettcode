@@ -68,6 +68,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers and editors; at runtim
         SubagentActivity,
         TextDelta,
         ToolFinished,
+        ToolProgress,
         ToolStarted,
     )
     from .handlers import approve_all, approve_commands, deny_all
@@ -134,6 +135,7 @@ _EXPORTS: dict[str, str] = {
     "TextDelta": ".events",
     "ReasoningDelta": ".events",
     "SubagentActivity": ".events",
+    "ToolProgress": ".events",
     "ToolStarted": ".events",
     "ServerToolStarted": ".events",
     "ServerToolFinished": ".events",
@@ -208,6 +210,7 @@ __all__ = [
     "TaskInfo",
     "TextDelta",
     "ToolFinished",
+    "ToolProgress",
     "ToolStarted",
     "Totals",
     "TreeNode",

@@ -22,20 +22,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from zett_agent.agent import AgentRunContext
+from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.base import AgentExtension
 from zett_agent.messages import SystemMessage
 from zett_agent.tools.base import AgentTool
 
 from zettcode.tools.boundary import Boundary
 from zettcode.tools.files import edit, glob, grep, read, write_file
-from zettcode.tools.shell import SESSION_ENV, shell_environment, shell_tool
+from zettcode.tools.shell import SESSION_ENV, shell_environment, shell_output_sink, shell_tool
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zett_agent.extensions.base import ToolCallNext
     from zett_agent.messages import ToolCall
     from zett_agent.tools.base import ToolResult
 
-__all__ = ["CodingBundle", "FileTools", "file_tools"]
+#: Custom event name for bounded live tool output previews while a shell command runs.
+TOOL_PROGRESS = "zettcode.tool_progress"
+#: Upper bound on one live tool-progress payload in characters.
+MAX_TOOL_PROGRESS = 2048
+
+__all__ = ["CodingBundle", "FileTools", "MAX_TOOL_PROGRESS", "TOOL_PROGRESS", "file_tools"]
 
 
 def file_tools(*, read_only: bool, search: bool = True) -> tuple[AgentTool, ...]:
@@ -79,7 +85,20 @@ class FileTools(AgentExtension):
         """
         if call.name != "bash":
             return await call_next()
-        with shell_environment({SESSION_ENV: context.session_id}):
+
+        async def emit_progress(output: str) -> None:
+            bounded = output[-MAX_TOOL_PROGRESS:] if len(output) > MAX_TOOL_PROGRESS else output
+            if bounded:
+                await context.emit(
+                    AgentEvent(
+                        AgentEventType.CUSTOM,
+                        context.session_id,
+                        name=TOOL_PROGRESS,
+                        payload={"call_id": call.id, "output": bounded},
+                    )
+                )
+
+        with shell_environment({SESSION_ENV: context.session_id}), shell_output_sink(emit_progress):
             return await call_next()
 
     def _environment(self, directory: Path) -> str:

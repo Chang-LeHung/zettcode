@@ -15,7 +15,7 @@ from time import perf_counter
 
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.plugin_api.entries import Entry, EntryKind, MarkdownEntry, RelayEntry, ToolEntry
-from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode, right_margin
+from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode, content_width, right_margin
 from zettcode.presenters.groups import (
     CompactItem,
     StripLeadingBlank,
@@ -25,6 +25,7 @@ from zettcode.presenters.groups import (
     tool_group_block,
 )
 from zettcode.presenters.presenters import block_for
+from zettcode.presenters.text import TOOL_EXPANDED_VIEWPORT
 from zettcode.tui import (
     ARROW_DOWN,
     SEPARATOR,
@@ -1331,6 +1332,21 @@ class TranscriptView(ScrollView):
                 self._pointer_cursor_active = want_pointer
                 host.set_pointer_shape("pointer" if want_pointer else None)
             return super().handle(event, host)
+        if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN) and self.rect.contains(event.x, event.y):
+            index = self.top + event.y - self.rect.y
+            target = self.transcript_source.target_at(index, self.line_width)
+            if isinstance(target, ToolEntry) and target.expanded and not target.running:
+                presenter = self.transcript.presenters.for_entry(target)
+                total_fn = getattr(presenter, "expanded_body_total", None)
+                if callable(total_fn):
+                    total_rows = int(total_fn(target, content_width(self.line_width), self.theme))
+                    max_scroll = max(0, total_rows - TOOL_EXPANDED_VIEWPORT)
+                    if max_scroll > 0:
+                        step = -3 if event.action is MouseAction.SCROLL_UP else 3
+                        next_offset = max(0, min(max_scroll, target.scroll_offset + step))
+                        if next_offset != target.scroll_offset and self.transcript.scroll_tool(target.id, next_offset):
+                            host.invalidate()
+                            return True
         if (
             event.action is MouseAction.SCROLL_UP
             and self.top == 0

@@ -83,8 +83,12 @@ from zettcode.tui.widgets.markdown import MarkdownSource
 from .pulse import RUNNING_GLYPHS, WAIT_RAMP, moving, sweep_column
 from .text import (
     COMPACTING_LABEL,
+    LIVE_SHELL_ROWS,
+    LIVE_THINKING_ROWS,
     STOP_HINT,
+    TOOL_EXPANDED_DIFF_ROWS,
     TOOL_EXPANDED_ROWS,
+    TOOL_EXPANDED_VIEWPORT,
     TOOL_PREVIEW_ROWS,
     bounded_highlighted_rows,
     bounded_rows,
@@ -448,7 +452,7 @@ class WaitPresenter(Presenter[WaitEntry]):
 
 
 class ThinkingPresenter(Presenter[ThinkingEntry]):
-    """Draw reasoning in the "model" hue, apart from the tool rows' green."""
+    """Draw reasoning in the "model" hue, with a live rolling stream while thinking and clean hiding in compact mode."""
 
     gutter = True
 
@@ -456,11 +460,18 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
         """Claim a reasoning row, and nothing else."""
         return self if entry.kind is EntryKind.THINKING else next(entry)
 
+    def look(self, entry: ThinkingEntry, frame: int) -> tuple[object, ...]:
+        """Invalidate when display mode changes or the live streaming pulse advances."""
+        pulse = frame % len(RUNNING_GLYPHS) if entry.running else 0
+        return (super().look(entry, frame), current_tool_display(), pulse)
+
     def lines(self, entry: ThinkingEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
-        """Show the heading, plus the indented body when expanded."""
+        """Hide settled thinking in compact mode, stream a rolling live tail while running, or expand fully."""
+        compact = current_tool_display() is ToolDisplayMode.COMPACT
+        if compact and not entry.running and not entry.expanded and entry.title != COMPACTING_LABEL:
+            return []
         header = Style(foreground=theme.accent_bright if entry.running else theme.subtle)
         marker = EXPANDED if entry.expanded else MARKER
-        # The disclosure marker stays visible while reasoning or compaction streams.
         timing = "  working" if entry.running else ""
         if entry.duration is not None:
             timing = f"  {duration_text(entry.duration)}"
@@ -474,6 +485,35 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
             lines.extend(
                 self.text_lines(source, width, Style(foreground=theme.subtle, italic=True), indent=CONTENT_INDENT)
             )
+            return lines
+        if entry.running and entry.text:
+            inner = max(1, width - CONTENT_INDENT * 2 - 2)
+            wrapped: list[str] = []
+            for raw in terminal_safe(entry.text).splitlines():
+                stripped = raw.rstrip()
+                if stripped:
+                    wrapped.extend(bounded_rows(stripped, inner, LIVE_THINKING_ROWS * 2)[0])
+            tail = wrapped[-LIVE_THINKING_ROWS:]
+            total = len(tail)
+            for idx, row_text in enumerate(tail):
+                ratio = (idx + 1) / max(1, total)
+                rail_fg = blend(theme.muted, theme.accent_bright, 0.35 + 0.65 * ratio)
+                text_fg = (
+                    blend(theme.subtle, theme.accent_bright, 0.28)
+                    if idx == total - 1
+                    else blend(theme.muted, theme.subtle, 0.45 + 0.55 * ratio)
+                )
+                rail = f"{' ' * CONTENT_INDENT}\u2506 "
+                spans: list[Span] = [
+                    Span(rail, Style(foreground=rail_fg)),
+                    Span(
+                        truncate(row_text, max(1, inner - (1 if idx == total - 1 else 0))),
+                        Style(foreground=text_fg, italic=True),
+                    ),
+                ]
+                if idx == total - 1:
+                    spans.append(Span("\u258d", Style(foreground=theme.accent_bright)))
+                lines.append(layout_rich_lines((TextLine(tuple(spans)),), width, wrap=False)[0])
         return lines
 
 
@@ -520,11 +560,18 @@ class ToolPresenter(Presenter[T]):
         """Claim any tool row that no more specific presenter took first."""
         return self if entry.kind is EntryKind.TOOL else next(entry)
 
+    def look(self, entry: T, frame: int) -> tuple[object, ...]:
+        """Include pulse frame only for running shell rows that render a live animated stream."""
+        pulse = frame % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) and entry.running else 0
+        return (super().look(entry, frame), pulse)
+
     def lines(self, entry: T, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Show the call, elapsed time, and whatever body the tool's entry has."""
         running = entry.running
         symbol = (
-            RUNNING_GLYPHS[0]
+            RUNNING_GLYPHS[frame % len(RUNNING_GLYPHS)]
+            if running and isinstance(entry, ShellEntry)
+            else RUNNING_GLYPHS[0]
             if running
             else {
                 EntryStatus.COMPLETED: DONE,
@@ -565,13 +612,66 @@ class ToolPresenter(Presenter[T]):
         if disclosure:
             heading.append(Span(disclosure, Style(foreground=theme.subtle)))
         lines = [TextLine(), layout_rich_lines((TextLine(tuple(heading)),), width, wrap=False)[0]]
-        lines.extend(self._body_lines(entry, width, theme, muted, compact, running))
+        lines.extend(self._body_lines(entry, width, theme, muted, compact, running, frame))
         return lines
 
     @staticmethod
     def _fit_body_rows(lines: list[TextLine], width: int) -> list[TextLine]:
         """Clamp the body rows to the width they are drawn in."""
         return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
+
+    @staticmethod
+    def _viewport_window(body: list[TextLine], offset: int, width: int, theme: Theme, muted: Style) -> list[TextLine]:
+        """Slice a long expanded tool body into a scrollable in-place viewport with a mini scrollbar."""
+        total = len(body)
+        if total <= TOOL_EXPANDED_VIEWPORT:
+            return body
+        view_h = TOOL_EXPANDED_VIEWPORT
+        max_scroll = total - view_h
+        top = max(0, min(offset, max_scroll))
+        window = body[top : top + view_h]
+        thumb_h = max(1, min(view_h - 1, round(view_h * view_h / total)))
+        travel = view_h - thumb_h
+        thumb_y = round(travel * top / max_scroll) if travel > 0 else 0
+        bar_room = max(1, width - 2)
+        track = Style(foreground=theme.border)
+        thumb = Style(foreground=theme.accent_bright)
+        framed: list[TextLine] = []
+        for idx, line in enumerate(window):
+            # Drop full-row diff padding before clipping so a trailing space run never triggers an ellipsis.
+            spans = line.spans
+            pad_bg: str | None = None
+            if spans and spans[-1].text and not spans[-1].text.strip():
+                pad_bg = spans[-1].style.background
+                spans = spans[:-1]
+            clipped = list(truncate_spans(spans, bar_room))
+            used = sum(span.width for span in clipped)
+            if used < bar_room:
+                pad_style = Style(background=pad_bg) if pad_bg is not None else Style()
+                clipped.append(Span(" " * (bar_room - used), pad_style))
+            in_thumb = thumb_y <= idx < thumb_y + thumb_h
+            clipped.append(Span(" "))
+            clipped.append(Span("\u2503" if in_thumb else "\u2502", thumb if in_thumb else track))
+            framed.append(TextLine(tuple(clipped)))
+        status = (
+            f"{' ' * CONTENT_INDENT}\u2514 \u2195 rows {top + 1}\u2013{top + len(window)} / {total}"
+            f"  {SEPARATOR}  scroll wheel"
+        )
+        framed.append(
+            layout_rich_lines(
+                (TextLine((Span(truncate(status, max(1, width)), Style(foreground=theme.accent_bright)),)),),
+                width,
+                wrap=False,
+            )[0]
+        )
+        return framed
+
+    def expanded_body_total(self, entry: T, width: int, theme: Theme) -> int:
+        """Return total expanded body rows for ``entry`` before in-place viewport slicing."""
+        if not entry.expanded or entry.running:
+            return 0
+        muted = Style(foreground=theme.muted)
+        return len(self._compute_body_lines(entry, width, theme, muted, compact=False, running=False, frame=0))
 
     def _body_lines(
         self,
@@ -581,6 +681,7 @@ class ToolPresenter(Presenter[T]):
         muted: Style,
         compact: bool,
         running: bool,
+        frame: int = 0,
     ) -> list[TextLine]:
         """Return the rows under the heading, reusing a running tool's body while only its timer changes.
 
@@ -590,7 +691,11 @@ class ToolPresenter(Presenter[T]):
         clock fields, already fitted to the width they are drawn in.
         """
         if not running:
-            return self._fit_body_rows(self._compute_body_lines(entry, width, theme, muted, compact, running), width)
+            raw = self._compute_body_lines(entry, width, theme, muted, compact, running, frame)
+            if entry.expanded and len(raw) > TOOL_EXPANDED_VIEWPORT:
+                return self._fit_body_rows(self._viewport_window(raw, entry.scroll_offset, width, theme, muted), width)
+            return self._fit_body_rows(raw, width)
+        pulse = frame % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) else 0
         try:
             key = (
                 type(self),
@@ -600,15 +705,18 @@ class ToolPresenter(Presenter[T]):
                 theme,
                 muted,
                 compact,
+                pulse,
                 tuple(getattr(entry, name) for name in _body_key_fields(type(entry))),
             )
             cached = _RUNNING_BODY_CACHE.get(key)
         except TypeError:
             # An entry a plugin defined may carry an unhashable field: draw it fresh.
-            return self._fit_body_rows(self._compute_body_lines(entry, width, theme, muted, compact, running), width)
+            return self._fit_body_rows(
+                self._compute_body_lines(entry, width, theme, muted, compact, running, frame), width
+            )
         if cached is not None:
             return cached
-        body = self._fit_body_rows(self._compute_body_lines(entry, width, theme, muted, compact, running), width)
+        body = self._fit_body_rows(self._compute_body_lines(entry, width, theme, muted, compact, running, frame), width)
         if len(_RUNNING_BODY_CACHE) >= _RUNNING_BODY_CACHE_LIMIT:
             _RUNNING_BODY_CACHE.clear()
         _RUNNING_BODY_CACHE[key] = body
@@ -622,9 +730,10 @@ class ToolPresenter(Presenter[T]):
         muted: Style,
         compact: bool,
         running: bool,
+        frame: int = 0,
     ) -> list[TextLine]:
         """Build the rows under the heading: live activity, compact summary, or the bounded body."""
-        live = self.live_lines(entry, width, muted) if running else []
+        live = self.live_body_lines(entry, width, theme, muted, frame) if running else []
         if live:
             return live
         if compact and not entry.expanded:
@@ -651,6 +760,11 @@ class ToolPresenter(Presenter[T]):
                 )
             )
         return lines
+
+    def live_body_lines(self, entry: T, width: int, theme: Theme, muted: Style, frame: int) -> list[TextLine]:
+        """Return live streaming rows shown while running (even in compact mode); defaults to ``live_lines``."""
+        del theme, frame
+        return self.live_lines(entry, width, muted)
 
     @staticmethod
     def error_summary_lines(entry: ToolEntry, width: int, theme: Theme, muted: Style) -> list[TextLine]:
@@ -887,7 +1001,7 @@ class FileChangePresenter(NamedToolPresenter[F]):
         Only the band changes, the way delta and GitHub's diff view mark a word: the text keeps the
         colour its line has, and nothing is set in bold.
         """
-        limit = TOOL_EXPANDED_ROWS if entry.expanded else TOOL_PREVIEW_ROWS
+        limit = TOOL_EXPANDED_DIFF_ROWS if entry.expanded else TOOL_PREVIEW_ROWS
         # The transcript's right margin is already reserved around this row, so the band runs the
         # whole room the row has left past its hook rather than keeping a second margin of its own.
         room = max(1, width - CONTENT_INDENT * 2)
@@ -953,6 +1067,59 @@ class ShellPresenter(NamedToolPresenter[ToolEntry]):
     """A shell command: the description (or command) is the title, and the command + output are the body."""
 
     names = frozenset({"bash"})
+
+    def live_body_lines(self, entry: ToolEntry, width: int, theme: Theme, muted: Style, frame: int) -> list[TextLine]:
+        """Render a live rolling terminal stream while a bash command runs (including in compact mode)."""
+        if not isinstance(entry, ShellEntry) or not entry.running:
+            return []
+        inner = max(1, width - CONTENT_INDENT * 2)
+        compact = current_tool_display() is ToolDisplayMode.COMPACT
+        if compact and not entry.live_output:
+            # Stay single-line in compact mode until live stdout/stderr bytes begin streaming.
+            return []
+        shell_hue = tool_color("bash", theme)
+        pulse = RUNNING_GLYPHS[frame % len(RUNNING_GLYPHS)]
+        lines: list[TextLine] = []
+        if entry.description and entry.command:
+            cmd_limit = 1 if compact else 2
+            cmd_rows, _ = bounded_highlighted_rows(entry.command, max(1, inner - 2), cmd_limit, "bash", theme.code)
+            for idx, spans in enumerate(cmd_rows):
+                lead = _hook(idx, len(cmd_rows), True)
+                prefix = "$ " if idx == 0 else "  "
+                lines.append(TextLine((Span(lead, muted), Span(prefix, muted), *spans)))
+        if entry.live_output:
+            cleaned = terminal_safe(entry.live_output)
+            all_raw = [line for line in cleaned.splitlines() if line.strip()]
+            wrapped: list[str] = []
+            for raw in all_raw[-LIVE_SHELL_ROWS * 3 :]:
+                wrapped.extend(bounded_rows(raw, max(1, inner - 2), LIVE_SHELL_ROWS * 2)[0])
+            tail = wrapped[-LIVE_SHELL_ROWS:]
+            total = len(tail)
+            for idx, row_text in enumerate(tail):
+                ratio = (idx + 1) / max(1, total)
+                rail_fg = blend(theme.muted, shell_hue, 0.4 + 0.6 * ratio)
+                text_fg = theme.text if idx == total - 1 else blend(theme.muted, theme.subtle, 0.45 + 0.55 * ratio)
+                rail = f"{' ' * CONTENT_INDENT}\u2506 "
+                lines.append(
+                    TextLine(
+                        (
+                            Span(rail, Style(foreground=rail_fg)),
+                            Span(truncate(row_text, inner), Style(foreground=text_fg)),
+                        )
+                    )
+                )
+            footer = f"{' ' * CONTENT_INDENT}\u2514 {pulse} live {SEPARATOR} {len(all_raw)} lines"
+            lines.append(TextLine((Span(truncate(footer, width), Style(foreground=shell_hue)),)))
+        elif not compact:
+            lines.append(
+                TextLine(
+                    (
+                        Span(f"{' ' * CONTENT_INDENT}\u2514 ", muted),
+                        Span(f"{pulse} Running{ELLIPSIS}", Style(foreground=shell_hue)),
+                    )
+                )
+            )
+        return lines
 
     def body_lines(self, entry: ToolEntry, width: int, theme: Theme, muted: Style) -> list[TextLine]:
         """Show the highlighted command above its output when a description took the title slot."""

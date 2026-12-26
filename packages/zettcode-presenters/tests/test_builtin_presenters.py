@@ -596,7 +596,7 @@ def test_output_lines_keeps_the_preview_and_expanded_row_limits():
         call_id="c",
         tool="t",
         title="Ran t",
-        text="\n".join(f"row {index}" for index in range(60)),
+        text="\n".join(f"row {index}" for index in range(TOOL_EXPANDED_ROWS + 20)),
         status=EntryStatus.COMPLETED,
     )
     muted = Style(foreground=DARK.muted)

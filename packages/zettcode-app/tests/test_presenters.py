@@ -856,11 +856,18 @@ def test_a_sent_message_is_folded_to_a_few_lines_and_expands_to_all_of_them():
 
     assert transcript.toggle(entry.id) is True
     opened = _plain(render_entry(entry, 60, DARK, 0))
-    assert "▾" in opened[1] and "line 29" in "".join(opened)
+    assert "▾" in opened[1] and "line 0" in "".join(opened)
+    assert any("scroll wheel" in row for row in opened)
     assert not any("more rows" in row for row in opened)
-    assert "Follow in /hub \u2192 Sessions or Subdaemons" in "".join(opened)
+
+    # Scrolling the in-place tool viewport reveals the tail and outcome without leaving the row.
+    assert transcript.scroll_tool(entry.id, 12) is True
+    scrolled = _plain(render_entry(entry, 60, DARK, 0))
+    assert "line 29" in "".join(scrolled)
+    assert "Follow in /hub \u2192 Sessions or Subdaemons" in "".join(scrolled)
 
     assert transcript.toggle(entry.id) is True
+    assert entry.scroll_offset == 0
     assert _plain(render_entry(entry, 60, DARK, 0)) == folded
 
 

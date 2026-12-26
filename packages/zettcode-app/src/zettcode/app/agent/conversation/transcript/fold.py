@@ -37,7 +37,25 @@ class FoldMixin(EntryLog):
         if not self.can_toggle(entry):
             return False
         entry.expanded = not entry.expanded
+        if isinstance(entry, ToolEntry) and not entry.expanded:
+            entry.scroll_offset = 0
         self._changed(entry)
+        return True
+
+    def scroll_tool(self, entry_id: int, offset: int) -> bool:
+        """Scroll an expanded tool block's in-place viewport to ``offset``."""
+        entry = self.entry(entry_id)
+        if not isinstance(entry, ToolEntry) or not entry.expanded or entry.running:
+            return False
+        clamped = max(0, offset)
+        if clamped == entry.scroll_offset:
+            return False
+        entry.scroll_offset = clamped
+        for index, candidate in enumerate(self.entries):
+            if candidate.id == entry_id:
+                self._touch(index, in_place=True)
+                break
+        self.version += 1
         return True
 
     def toggle_latest_thinking(self) -> bool:
@@ -87,6 +105,7 @@ class FoldMixin(EntryLog):
             for entry in self.entries:
                 if isinstance(entry, ToolEntry) and entry.expanded:
                     entry.expanded = False
+                    entry.scroll_offset = 0
         self.version += 1
         return True
 
