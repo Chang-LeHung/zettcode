@@ -314,6 +314,12 @@ def test_rich_text_word_wrap_keeps_hanging_indent_and_word_breaks():
     assert [row.strip() for row in lines] == ["prefix alpha", "beta gamma", "delta"]
     assert lines[1].startswith("    ") and lines[2].startswith("    ")
 
+    # Overlong tokens hard-wrap without gaining a space at their row break.
+    rt = RichText([TextLine((Span("x 0123456789abcdef"),), metadata=4)], word_wrap=True)
+    lines = [row for row in Harness(rt, width=14, height=4).render().text.splitlines() if row.strip()]
+    assert [row.strip() for row in lines] == ["x", "0123456789", "abcdef"]
+    assert lines[1].startswith("    ") and lines[2].startswith("    ")
+
 
 def test_misc_shared_widget_polish_cjk_narrow_and_large_diff_numbers():
     # RichText word_wrap breaks at word boundaries.

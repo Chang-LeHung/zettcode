@@ -335,14 +335,27 @@ def wrap_spans(spans: Sequence[Span], width: int) -> list[tuple[Span, ...]]:
     return rows
 
 
-def wrap_styled_words(spans: Sequence[Span], width: int) -> list[tuple[Span, ...]]:
+def wrap_styled_words(
+    spans: Sequence[Span],
+    width: int,
+    *,
+    continuation_width: int | None = None,
+) -> list[tuple[Span, ...]]:
     """Wrap styled text between words, keeping each fragment's style.
 
     When wrapping is needed, keep the first row's indent if it fits with its
     first word. Collapse interior spaces to one and drop spaces at row breaks.
     Only words wider than a row are hard-wrapped.
+
+    Args:
+        spans: Styled fragments forming one logical line.
+        width: Column budget for the first row, floored at 1.
+        continuation_width: Column budget for rows after the first, floored at
+            1; defaults to ``width``. A hanging indent gives the continuation
+            rows the narrower budget left after the indent.
     """
     width = max(1, width)
+    continuation = width if continuation_width is None else max(1, continuation_width)
     if sum(span.width for span in spans) <= width:
         return [tuple(spans)]
     rows: list[tuple[Span, ...]] = []
@@ -363,11 +376,20 @@ def wrap_styled_words(spans: Sequence[Span], width: int) -> list[tuple[Span, ...
                 row.extend(indent)
                 used = leading
             indent.clear()
-        if row and used + (1 if gap else 0) + size > width:
+        budget = width if not rows else continuation
+        if row and used + (1 if gap else 0) + size > budget:
             rows.append(tuple(row))
             row, used = [], 0
-        if size > width:
-            pieces = wrap_spans(word, width)
+            budget = continuation
+        if size > budget:
+            pieces = wrap_spans(word, budget)
+            if continuation != budget and len(pieces) > 1:
+                # An overlong word starting on the first row: its first piece
+                # claims that row, and the rest wraps against the continuation
+                # budget rather than holding a first-row width on later rows.
+                rows.append(pieces[0])
+                rest = tuple(span for piece in pieces[1:] for span in piece)
+                pieces = wrap_spans(rest, continuation)
             rows.extend(pieces[:-1])
             row = list(pieces[-1])
             used = sum(span.width for span in row)
