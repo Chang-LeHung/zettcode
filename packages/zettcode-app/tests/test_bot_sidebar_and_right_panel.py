@@ -1503,7 +1503,7 @@ async def test_round8_tui_submit_blocks_mode_restricted_commands_and_filters_dae
     assert getattr(cold_sess.driver, "mode", None) == MODE_BOT
     assert getattr(cold_sess.driver, "bot_id", None) == cold_bot.bot_id
 
-    # 5. Round 9 #2: Secondary external session blocks mode-restricted Bot commands too.
+    # 5. Round 9 #2: Secondary external session uses ExternalInputSurface and blocks Bot/host commands.
     ext_sess = TuiSessionState(
         "ext:codex:ext-1",
         ws2,
@@ -1517,10 +1517,11 @@ async def test_round8_tui_submit_blocks_mode_restricted_commands_and_filters_dae
     )
     wb.add_session(ext_sess)
     wb.active_session_key = ext_sess.key
+    assert "/tasks" not in {c.name for c in app._input_surface().help_commands()}
     for restricted in ("/tasks", "/dispatch Fix :: details", "/cancel t-1"):
         flashed.clear()
         assert app.submit(restricted) is False
-        assert flashed and flashed[-1][1] == "error" and "only available in bot sessions" in flashed[-1][0]
+        assert flashed and flashed[-1][1] == "error" and "not available with Codex" in flashed[-1][0]
 
     # 6. Round 9 #3: `open_bot_session` primary-workspace resume landing on a secondary session updates its driver mode.
     app.client.workspace = disc_ws

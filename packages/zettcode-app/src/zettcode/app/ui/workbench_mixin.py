@@ -21,7 +21,7 @@ from zettcode.presenters.text import terminal_safe
 from zettcode.prompt import PromptPart, carries_image, mention_parts
 from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.sdk.types import Usage
-from zettcode.session_mode import MODE_GENERAL
+from zettcode.session_mode import MODE_BOT, MODE_GENERAL
 from zettcode.tui import (
     SEPARATOR,
     Anchor,
@@ -3419,6 +3419,15 @@ class WorkbenchMixin(ShellState):
 
         # Secondary-session lifecycle commands owned by the workbench rather than the primary engine.
         if name == "/new":
+            if session.mode == MODE_BOT:
+                if session.is_working or session.is_attention:
+                    self.flash("Stop or finish the current turn before /new.", level="error")
+                    return False
+                if session.locked:
+                    self.flash("Session is open in another ZettCode process (read-only)", level="error")
+                    return False
+                asyncio.ensure_future(self._workbench_reset_bot_context(session))
+                return True
             self._workbench_new_session(session.workspace)
             return True
         if name == "/harness":
@@ -3482,7 +3491,11 @@ class WorkbenchMixin(ShellState):
         if session.runtime_kind == "external":
             from .input_surface import EXTERNAL_BLOCKED_COMMANDS, HOST_RESERVED_COMMANDS
 
-            if name not in HOST_RESERVED_COMMANDS and name not in EXTERNAL_BLOCKED_COMMANDS:
+            ext_cmd, _ = self._lookup(raw)
+            host_opted_in = (
+                ext_cmd is not None and ext_cmd.external_visible and ext_cmd.matches_mode(session.mode or MODE_GENERAL)
+            )
+            if name not in HOST_RESERVED_COMMANDS and name not in EXTERNAL_BLOCKED_COMMANDS and not host_opted_in:
                 # A vendor command (Codex's /compact, /review, ...) belongs to the harness, not to the host.
                 from zettcode.sdk.harnesses import external_backends
 
@@ -3645,6 +3658,45 @@ class WorkbenchMixin(ShellState):
                 and (session.run_task is None or session.run_task.done())
             ):
                 self._drain_secondary_after_work(session)
+
+    async def _workbench_reset_bot_context(self, session: TuiSessionState) -> None:
+        """Reset a secondary Bot session's context in place without changing its session ID."""
+        from zettcode.sdk.types import Usage
+
+        from .secondary_host import SecondaryCommandHost
+        from .widgets.welcome import WELCOME
+
+        try:
+            if session.session_id and session.runtime_kind == "native":
+                host = SecondaryCommandHost(self, session)
+                try:
+                    await host.client.session.rewind(None)
+                except Exception as error:  # noqa: BLE001 - tolerate an unpersisted brand-new Bot session
+                    if "Unknown session" not in str(error) and "404" not in str(error):
+                        raise
+            session.transcript.clear()
+            session.transcript.welcome(WELCOME)
+            session.usage = Usage()
+            session.follow_tail = True
+            session.scroll_top = 0
+            if session.follow_ups:
+                texts = [item.text for item in session.follow_ups]
+                session.follow_ups.clear()
+                session.follow_up_selected = None
+                session.editing_slot = None
+                restored = "\n\n".join(texts)
+                session.draft = f"{session.draft}\n\n{restored}" if session.draft.strip() else restored
+            if self._workbench is not None and self._workbench.active_session_key == session.key:
+                self.view.scroll_end()
+                self.view.clear_selection()
+                self._usage = session.usage
+            sid_hint = session.session_id[:8] if session.session_id else "draft"
+            self.notify(f"reset context for Bot session {sid_hint} (session ID kept)", level="success")
+        except Exception as error:  # noqa: BLE001 - report rewind failures without leaving the Bot
+            session.transcript.error(f"/new: {describe_error(error)}")
+        finally:
+            self._invalidate_workbench()
+            self.app.request_layout()
 
     async def _reload_secondary_native_session(self, session: TuiSessionState) -> None:
         """Reload a secondary native session's transcript (e.g. after ``/rewind``)."""

@@ -402,6 +402,8 @@ class Command:
     background: bool = False
     #: Session modes in which this command is visible and executable (empty = all modes; e.g. ``("bot",)``).
     modes: tuple[str, ...] = ()
+    #: Whether this command is also exposed while talking to an external harness (default False: vendor commands only).
+    external_visible: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "modes", _normalized_modes(self.modes))
@@ -443,3 +445,42 @@ class CommandList(CommandProvider):
     def items(self) -> Sequence[Command]:
         """Return the stored commands."""
         return self._commands
+
+
+def bot_command(
+    name: str,
+    description: str,
+    handler: CommandHandler,
+    *,
+    when_busy: BusyPolicy | Callable[[str], BusyPolicy] = "refuse",
+    subcommands: Subcommands = (),
+    preview: Callable[[str | None], None] | None = None,
+    build_prompt: Callable[[CommandContext], TurnCommandResult] | None = None,
+    background: bool = False,
+    external_visible: bool = False,
+) -> Command:
+    """Build a plugin slash command scoped exclusively to ``mode="bot"`` sessions.
+
+    By default ``external_visible`` is ``False``, so the command is hidden while an external harness
+    (Claude Code, Codex, AGY) owns the conversation.
+    """
+    from zettcode.session_mode import MODE_BOT
+
+    cleaned = name.strip()
+    if not cleaned or cleaned == "/":
+        raise ValueError("Command name cannot be empty")
+    if not cleaned.startswith("/"):
+        cleaned = f"/{cleaned}"
+    return Command(
+        name=cleaned,
+        description=description,
+        type="plugin",
+        handler=handler,
+        when_busy=when_busy,
+        subcommands=subcommands,
+        preview=preview,
+        build_prompt=build_prompt,
+        background=background,
+        modes=(MODE_BOT,),
+        external_visible=external_visible,
+    )
