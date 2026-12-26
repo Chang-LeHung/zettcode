@@ -13,7 +13,7 @@ from zettcode.app.ui.widgets.approval_page import ApprovalChoice, ApprovalPage
 from zettcode.app.ui.widgets.ask_page import AskUserPage
 from zettcode.app.ui.widgets.chrome import DetailPage
 from zettcode.app.ui.widgets.document_page import DocumentPage
-from zettcode.app.ui.widgets.form_page import Field, FormPage
+from zettcode.app.ui.widgets.form_page import Field, FormPage, LineArea, SecretLine
 from zettcode.app.ui.widgets.harness_approval_page import HarnessApprovalPage
 from zettcode.app.ui.widgets.live_question_page import LiveQuestionPage
 from zettcode.app.ui.widgets.pet_page import PetPage
@@ -23,7 +23,7 @@ from zettcode.broker.choices import HARNESS_APPROVAL_OPTIONS, Choice
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.pets import PetCatalog, PetSource, bundled_pets
 from zettcode.sdk.events import QuestionAsked
-from zettcode.tui import DARK, Canvas
+from zettcode.tui import DARK, Canvas, Rect
 from zettcode.tui.render import display_width
 from zettcode.tui.testing import Harness
 
@@ -420,3 +420,95 @@ def test_short_approval_document_and_inbox_empty_loading_states():
     loading_text = Harness(inbox, width=60, height=10).render().text
     assert "Loading approval history…" in loading_text
     assert "No approval receipts" not in loading_text
+
+
+@pytest.mark.parametrize("height", [8, 9])
+def test_approval_page_keeps_command_visible_and_scrollable_on_tight_heights(height: int):
+    command = "\n".join(f"echo step_{i:02d} --arg=/long/path/segment/{i}" for i in range(16))
+    page = ApprovalPage(
+        command,
+        on_choice=lambda _: None,
+        work_dir="/Users/dev/projects/zettcode/packages/zettcode-tui/src/zettcode/tui/widgets",
+    )
+    harness = Harness(page, width=60, height=height)
+    first = harness.render().text
+    assert "step_00" in first, "the command itself is shown, never replaced by a broken line-range row"
+    assert "1–0" not in first
+    assert "No, and say what to do differently" in first, "every numbered option still owns a row"
+    assert ("Would you like to run the following command?" in first) == (height >= 9)
+
+    harness.press("page_down")
+    assert page._command_offset == 1
+    assert "step_01" in harness.render().text
+    _assert_wide_cells_clean(harness.app.render())
+
+
+def test_form_page_windowed_layout_keeps_refusal_and_counter_clear_of_the_title():
+    fields = [
+        Field(
+            f"f{i}",
+            f"Field {i} Label",
+            initial="" if i == 0 else f"value-{i}",
+            required=i == 0,
+            hint=f"Hint {i}",
+        )
+        for i in range(8)
+    ]
+    form = FormPage(
+        "A very long form title that wraps across a narrow forty column terminal width",
+        fields,
+        on_submit=lambda _: None,
+        on_cancel=lambda: None,
+        note="Fill in every required field before saving this form.",
+    )
+    harness = Harness(form, width=40, height=10)
+    harness.render()
+    first = harness.render().text.splitlines()
+    assert "… 1/8" in first[0], "the counter never overwrites the wrapped title"
+    assert "value-1" in "\n".join(first)
+
+    harness.press("enter")
+    text = harness.render().text
+    assert form.refusal == "field 0 label is required"
+    assert form.refusal in text, "the refusal stays visible on a short terminal"
+    assert "esc back" in text
+    _assert_wide_cells_clean(harness.app.render())
+
+
+def test_line_area_scrolls_horizontally_keeping_midline_cursor_and_masked_wide_text_aligned():
+    secret = SecretLine(prompt="", max_height=1)
+    secret.set_text("秘密令牌一二三四五六七八九十")
+    secret.layout(Rect(0, 0, 10, 1))
+    secret.focused = True
+    canvas = Canvas(10, 1)
+    secret.render(canvas)
+    row = "".join(cell.character for cell in canvas.cells[0] if not cell.continuation)
+    assert row == "••••••••• ", "wide secret characters each paint one bullet with the cursor cell reserved"
+    assert secret.cursor() is not None and secret.cursor().x == 9
+
+    line = LineArea(prompt="", max_height=1)
+    line.set_text("abcdefghijklmno")
+    line.position = 12
+    line.layout(Rect(0, 0, 10, 1))
+    line.focused = True
+    canvas = Canvas(10, 1)
+    line.render(canvas)
+    row = "".join(cell.character for cell in canvas.cells[0] if not cell.continuation)
+    assert row == "defghijklm"
+    assert line.cursor() is not None and line.cursor().x == 9, "the cursor sits on the character it precedes"
+
+
+def test_ask_user_page_wrapped_options_fill_the_allocated_choices_rows():
+    question = QuestionAsked(
+        session_id="s1",
+        call_id="c1",
+        question="Which components should we optimize first?",
+        options=tuple(f"Option {i:02d}: Detailed explanation of trade-offs for item {i:02d}" for i in range(12)),
+        allow_multiple=True,
+    )
+    page = AskUserPage(question, on_answer=lambda _: None, on_cancel=lambda _: None)
+    harness = Harness(page, width=40, height=24)
+    lines = harness.render().text.splitlines()
+    choices = page._choices.rect
+    block = lines[choices.y : choices.y + choices.height]
+    assert block and all(line.strip() for line in block), "wrapping never leaves a blank allocatable row in the choices"

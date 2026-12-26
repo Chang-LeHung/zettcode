@@ -375,3 +375,36 @@ def test_draw_tab_bar_compact_mode_keeps_short_title_count_and_tab_position():
         assert full is False
         assert len(hits) == 1
         assert "Hub" in row and "Daemons 6" in row and "3/4" in row
+
+
+def test_confirm_dialog_scroll_badge_reserves_space_instead_of_overwriting_title():
+    dialog = ConfirmDialog(
+        "\n".join(f"Line {i:02d}: detailed confirmation context" for i in range(14)),
+        title="Delete session with a fairly long title that keeps going on and on forever",
+        tone="danger",
+        actions=(ConfirmAction("Keep", lambda: None, tone="primary"),),
+    )
+    app = TuiApp(Text("bg"), width=60, height=13)
+    app.mount()
+    app.push_screen(Screen(centered(dialog, scrim=True), modal=True))
+    frame = app.render()
+
+    assert dialog._body_total > dialog._body_visible > 0
+    row = frame.cells[dialog.rect.y + 1][dialog.rect.x + 1 : dialog.rect.right - 1]
+    header = "".join(cell.character for cell in row if not cell.continuation)
+    badge = f"1-{dialog._body_visible}/{dialog._body_total}"
+    badge_start = header.index(badge)
+    assert header[badge_start - 1] == " ", "the scroll badge never touches the title"
+    assert "…" in header[:badge_start], "the title is ellipsized to make room for the badge"
+    assert header[badge_start + len(badge) :].strip() == ""
+
+
+def test_table_clamps_wide_glyph_inside_one_column_budget():
+    table = Table([Column("列", align="right")], [["中文"]])
+    lines = table.rendered_lines(1)
+    assert lines and all(line.width <= 1 for line in lines)
+
+    table.layout(Rect(0, 0, 1, len(lines)))
+    canvas = Canvas(1, len(lines))
+    table.render(canvas)
+    _assert_wide_cells_clean(canvas)

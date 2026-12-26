@@ -292,9 +292,38 @@ class ApprovalPage(Widget):
         self._command_offset = updated
         return True
 
-    def _compact_layout(self, work_dir_count: int) -> bool:
-        """Tighten blank separator rows only when normal spacing would leave zero rows for the command."""
-        return self.rect.height < len(self.options) + self.FIXED_ROWS + work_dir_count + 1
+    def _layout_plan(self, work_dir_count: int) -> tuple[bool, bool, bool, int, int, int]:
+        """Return how the page fits its content into the current rectangle.
+
+        The plan keeps the command visible and scrollable at every height where the numbered
+        options fit, dropping separator rows, then the question and meta lines, before it would
+        ever spend the command's only row on a status line.
+
+        Returns:
+            ``(compact, show_question, show_meta, command_offset, command_budget, work_dir_rows)``
+            where ``command_offset`` is measured from the top of the page and
+            ``work_dir_rows`` is how many of the computed work-dir rows are drawn.
+        """
+        height = self.rect.height
+        options = len(self.options)
+        if height >= options + self.FIXED_ROWS + work_dir_count + 1:
+            budget = height - options - self.FIXED_ROWS - work_dir_count
+            return False, True, True, 5, budget, work_dir_count
+        shown_dir = work_dir_count
+        extras = height - options - shown_dir - 1
+        if extras < 0:
+            # Drop wrapped work-dir continuation rows before sacrificing the command row.
+            shown_dir = max(0, min(work_dir_count, height - options - 1))
+            extras = height - options - shown_dir - 1
+        if extras >= 2:
+            show_question = show_meta = True
+        elif extras == 1:
+            show_question, show_meta = False, True
+        else:
+            show_question = show_meta = False
+        headers = int(show_question) + int(show_meta)
+        budget = max(1, height - options - shown_dir - headers)
+        return True, show_question, show_meta, headers, budget, shown_dir
 
     def _handle_mouse(self, event: MouseEvent) -> bool:
         """Commit a clicked option row, or scroll the command preview with the wheel."""
@@ -306,10 +335,9 @@ class ApprovalPage(Widget):
             return False
         room = max(0, self.rect.width - 4)
         work_dir_rows = self._work_dir_rows(room)
-        compact = self._compact_layout(len(work_dir_rows))
-        rows = self._command_rows(room, work_dir_count=len(work_dir_rows), compact=compact)
-        cmd_y = self.rect.y + (2 if compact else 5)
-        top = cmd_y + len(rows) + (0 if compact else 1) + len(work_dir_rows)
+        compact, _show_question, _show_meta, cmd_offset, budget, shown_dir = self._layout_plan(len(work_dir_rows))
+        rows = self._command_rows(room, budget=budget)
+        top = self.rect.y + cmd_offset + len(rows) + (0 if compact else 1) + shown_dir
         index = event.y - top
         if not 0 <= index < len(self.options):
             return False
@@ -366,20 +394,28 @@ class ApprovalPage(Widget):
         if display_width(meta) > room:
             meta = truncate(f"Env: {self.environment} {SEPARATOR} Perm: {self.permission}", room)
         work_dir_rows = self._work_dir_rows(room)
-        compact = self._compact_layout(len(work_dir_rows))
+        compact, show_question, show_meta, cmd_offset, budget, shown_dir = self._layout_plan(len(work_dir_rows))
         if compact:
-            canvas.draw_text(x, self.rect.y, question, heading, max_width=room)
-            canvas.draw_text(x, self.rect.y + 1, meta, hint, max_width=room)
-            cmd_y = self.rect.y + 2
+            header_y = self.rect.y
+            if show_question:
+                canvas.draw_text(x, header_y, question, heading, max_width=room)
+                header_y += 1
+            if show_meta:
+                canvas.draw_text(x, header_y, meta, hint, max_width=room)
+                header_y += 1
         else:
             canvas.draw_text(x, self.rect.y + 1, question, heading, max_width=room)
             canvas.draw_text(x, self.rect.y + 3, meta, hint, max_width=room)
-            cmd_y = self.rect.y + 5
-        rows = self._command_rows(room, work_dir_count=len(work_dir_rows), compact=compact)
+        cmd_y = self.rect.y + cmd_offset
+        rows = self._command_rows(room, budget=budget)
         for offset, spans in enumerate(rows):
             canvas.draw_spans(x, cmd_y + offset, spans, max_width=room)
         top = cmd_y + len(rows) + (0 if compact else 1)
-        for line in work_dir_rows:
+        if shown_dir < len(work_dir_rows):
+            dir_lines = [f"in {tail_text(self.work_dir or '', max(1, room - 3))}"] if shown_dir else []
+        else:
+            dir_lines = work_dir_rows[:shown_dir]
+        for line in dir_lines:
             canvas.draw_text(x, top, line, hint, max_width=room)
             top += 1
         tier = self._row_tier(room)
@@ -407,15 +443,14 @@ class ApprovalPage(Widget):
         """Return the key hint drawn after one row's label."""
         return f" ({_KEY_HINTS.get(option.key, option.key)})"
 
-    def _command_rows(
-        self, width: int, *, work_dir_count: int | None = None, compact: bool = False
-    ) -> list[tuple[Span, ...]]:
-        """Return the highlighted command, wrapped and scrollable when longer than the panel.
+    def _command_rows(self, width: int, *, budget: int) -> list[tuple[Span, ...]]:
+        """Return the highlighted command, wrapped and scrollable when longer than ``budget`` rows.
 
         The first row carries a ``$`` prompt and continuation rows are indented,
         the way a shell transcript reads. A command longer than the panel shows a
-        scrollable window and a status line naming the visible line range and
-        ``PgUp/PgDn`` so the full command is always inspectable before approving.
+        scrollable window; when two rows are available the last carries a status
+        line naming the visible line range and ``PgUp/PgDn``. A one-row budget
+        keeps that row for the command itself so it stays inspectable at any size.
         """
         code = self.theme.code
         prompt = Span("$ ", Style(foreground=self.theme.accent, bold=True))
@@ -424,19 +459,23 @@ class ApprovalPage(Widget):
         for line in self.command.splitlines() or [""]:
             for chunk in wrap_spans(highlight(line, SHELL, code), max(1, width - 2)):
                 rows.append((prompt if not rows else indent, *chunk))
-        dir_rows = (1 if self.work_dir else 0) if work_dir_count is None else work_dir_count
-        chrome = 2 if compact else self.FIXED_ROWS
-        budget = max(0, self.rect.height - len(self.options) - chrome - dir_rows)
+        budget = max(0, budget)
         self._command_total = len(rows)
         if len(rows) <= budget:
             self._command_visible = len(rows)
             self._command_offset = 0
             return rows
-        visible = max(0, budget - 1)
+        if budget <= 0:
+            self._command_visible = 0
+            self._command_offset = 0
+            return []
+        visible = budget if budget == 1 else budget - 1
         self._command_visible = visible
         max_offset = max(0, len(rows) - visible)
         self._command_offset = min(max(0, self._command_offset), max_offset)
         window = rows[self._command_offset : self._command_offset + visible]
+        if budget == 1:
+            return list(window)
         start = self._command_offset + 1
         end = self._command_offset + len(window)
         status = f"{ELLIPSIS} lines {start}\u2013{end}/{len(rows)} {SEPARATOR} PgUp/PgDn to scroll"

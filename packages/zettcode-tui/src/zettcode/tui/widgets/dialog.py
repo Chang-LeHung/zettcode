@@ -80,7 +80,8 @@ class _ActionRow(Widget):
             for by, bx0, bx1, index in self.hitboxes:
                 if event.y == by and bx0 <= event.x < bx1:
                     self.dialog.action_index = index
-                    return self.dialog.activate()
+                    self.dialog.activate()
+                    return True
         return False
 
 
@@ -370,29 +371,10 @@ class ConfirmDialog(Widget):
             canvas.draw_text(x + w - 1, row_y, "│", border_style, max_width=1)
         canvas.draw_text(x, y + h - 1, f"╰{horiz}╯", border_style, max_width=w)
 
-        # Row 1: Header band on surface_alt with semantic icon + bold title.
-        header_y = y + 1
-        header_bg = blend(theme.surface_alt, tone_fg, 0.12)
-        canvas.fill(x + 1, header_y, inner_w, 1, Style(background=header_bg))
-        canvas.draw_spans(
-            x + 1,
-            header_y,
-            (
-                Span("  ", Style(background=header_bg)),
-                Span(icon, Style(foreground=tone_fg, background=header_bg, bold=True)),
-                Span("  ", Style(background=header_bg)),
-                Span(
-                    truncate(self.title or "Confirm", max(1, inner_w - 6), ellipsis=ELLIPSIS),
-                    Style(foreground=theme.text, background=header_bg, bold=True),
-                ),
-            ),
-            max_width=inner_w,
-        )
-
         # Row 2: Header separator.
         cur_y = y + 2
-        if cur_y < y + h - 3:
-            canvas.draw_text(x, cur_y, f"├{horiz}┤", border_style, max_width=w)
+        draw_separator = cur_y < y + h - 3
+        if draw_separator:
             cur_y += 1
 
         # Reserve footer rows from bottom up: bottom border(1) + hints(1 if room) + footer rule(1 if room).
@@ -416,18 +398,42 @@ class ConfirmDialog(Widget):
         max_offset = max(0, self._body_total - visible_body)
         self._body_offset = min(max(0, self._body_offset), max_offset)
 
-        # Show scroll position in the header right edge when body overflows short terminals.
+        # Plan the header's scroll badge before painting so the title is truncated to make
+        # room for it instead of being overwritten at the right edge.
+        header_y = y + 1
+        header_bg = blend(theme.surface_alt, tone_fg, 0.12)
+        scroll_tag = ""
         if self._body_total > visible_body > 0:
-            scroll_tag = f"{self._body_offset + 1}-{self._body_offset + visible_body}/{self._body_total}"
-            tag_w = display_width(scroll_tag)
-            if inner_w > tag_w + 10:
-                canvas.draw_text(
-                    x + 1 + inner_w - tag_w - 2,
-                    header_y,
-                    scroll_tag,
-                    Style(foreground=theme.muted, background=header_bg),
-                    max_width=tag_w,
-                )
+            candidate = f"{self._body_offset + 1}-{self._body_offset + visible_body}/{self._body_total}"
+            if inner_w > display_width(candidate) + 10:
+                scroll_tag = candidate
+        tag_w = display_width(scroll_tag)
+        title_room = max(1, inner_w - 6 - (tag_w + 2 if scroll_tag else 0))
+        canvas.fill(x + 1, header_y, inner_w, 1, Style(background=header_bg))
+        canvas.draw_spans(
+            x + 1,
+            header_y,
+            (
+                Span("  ", Style(background=header_bg)),
+                Span(icon, Style(foreground=tone_fg, background=header_bg, bold=True)),
+                Span("  ", Style(background=header_bg)),
+                Span(
+                    truncate(self.title or "Confirm", title_room, ellipsis=ELLIPSIS),
+                    Style(foreground=theme.text, background=header_bg, bold=True),
+                ),
+            ),
+            max_width=inner_w,
+        )
+        if scroll_tag:
+            canvas.draw_text(
+                x + 1 + inner_w - tag_w - 2,
+                header_y,
+                scroll_tag,
+                Style(foreground=theme.muted, background=header_bg),
+                max_width=tag_w,
+            )
+        if draw_separator:
+            canvas.draw_text(x, y + 2, f"├{horiz}┤", border_style, max_width=w)
 
         for idx, line in enumerate(body_lines[self._body_offset : self._body_offset + visible_body]):
             ly = cur_y + top_pad + idx
