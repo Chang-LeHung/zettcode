@@ -111,8 +111,17 @@ def _style_boot_row(
             spans.append(Span(text[len(HEADER) :], subtle))
         elif name == "session":
             spans.append(Span(text, Style(foreground=theme.text)))
+        elif name == "workspace":
+            spans.append(Span(text, subtle))
         elif name == "model":
-            spans.append(Span(text, muted if text == labels.NO_MODEL else subtle))
+            spans.append(Span(text, muted if text == labels.NO_MODEL else Style(foreground=theme.tools.shell)))
+        elif name == "permission":
+            if text in ("full", "bypass"):
+                spans.append(Span(text, Style(foreground=theme.warning, bold=True)))
+            elif text == "safe":
+                spans.append(Span(text, Style(foreground=theme.accent)))
+            else:
+                spans.append(Span(text, subtle))
         elif name == "effort":
             if text in _HIGH_EFFORTS:
                 scale = efforts if (text in efforts and len(efforts) > 1) else _DEFAULT_EFFORTS

@@ -1053,10 +1053,10 @@
 <rect x="960" y="440" width="10" height="10" fill="#3d4f6b"/>
 <rect x="970" y="440" width="10" height="20" fill="#3d4f6b"/>
 <text x="0" y="476" fill="#a7c080">✓</text>
-<text x="20" y="476" fill="#b4befe" font-weight="700">B</text>
-<text x="30" y="476" fill="#b4befe" font-weight="700">a</text>
-<text x="40" y="476" fill="#b4befe" font-weight="700">s</text>
-<text x="50" y="476" fill="#b4befe" font-weight="700">h</text>
+<text x="20" y="476" fill="#7dc4e4" font-weight="700">B</text>
+<text x="30" y="476" fill="#7dc4e4" font-weight="700">a</text>
+<text x="40" y="476" fill="#7dc4e4" font-weight="700">s</text>
+<text x="50" y="476" fill="#7dc4e4" font-weight="700">h</text>
 <text x="70" y="476" fill="#f2f5f3">p</text>
 <text x="80" y="476" fill="#f2f5f3">y</text>
 <text x="90" y="476" fill="#f2f5f3">t</text>

@@ -260,3 +260,45 @@ def test_boot_and_live_style_state_dot_keycaps_and_high_effort(tmp_path: Path, m
     header_text = "".join(cell.character for cell in ultra_cells[0])
     ultra_idx = header_text.index("ultra")
     assert ultra_cells[0][ultra_idx].style.foreground == heat_colour(DARK, 1.0)
+
+
+def test_context_bar_shows_filled_meter_compaction_marker_and_numbers(tmp_path: Path):
+    from zettcode.app.ui.bars import _context_bar_spans
+    from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.plugin_api.state import ActivityState, DisplayState, ModelState, SessionState, ShellContext
+    from zettcode.sdk.types import Usage
+    from zettcode.tui import DARK
+
+    model = ModelConfig(model="m", token="t", context_window=200_000, compact_percent=80.0)
+    cfg = ZettCodeConfig(workspace=tmp_path, models=(model,))
+    ctx = ShellContext(
+        config=cfg,
+        session=SessionState(id="s1", title="Test", name="Test", workspace=tmp_path, handle="", harness=""),
+        model=ModelState(name="m", effort="", efforts=(), config=model),
+        activity=ActivityState(
+            busy=False,
+            status="ready",
+            note=None,
+            auto_shell=False,
+            usage=Usage(context_tokens=68_000, requests=1),
+            tasks=(),
+            frame=0,
+        ),
+        display=DisplayState(theme=DARK, width=120, height=30, screen="main", scrolled_up=False),
+    )
+
+    spans = _context_bar_spans("ctx 34.0% (68.0k)", ctx, DARK)
+    rendered = "".join(span.text for span in spans)
+    assert "ctx 34.0%" in rendered
+    assert "\u2588" in rendered and "\u2591" in rendered
+    assert "\u2502" in rendered  # unreached compaction point marker
+    assert "68.0k/200.0k" in rendered
+
+    # Crossing the compaction threshold highlights the marker in error red.
+    hot_spans = _context_bar_spans("ctx 85.0% (170.0k)", ctx, DARK)
+    marker = next(span for span in hot_spans if span.text == "\u2503")
+    assert marker.style.foreground == DARK.error and marker.style.bold is True
+
+    # Narrow fallback keeps compact numeric form.
+    short = "".join(span.text for span in _context_bar_spans("ctx 34.0% (68.0k)", ctx, DARK, short_context=True))
+    assert short == "ctx 34.0%"
