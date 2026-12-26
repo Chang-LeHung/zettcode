@@ -1090,10 +1090,11 @@ class BarsMixin(ShellState):
             ]
             other_width = sum(line.width for line in other_lines) + len(other_lines) * sep_width
             builtin_room = max(0, header_room - other_width)
-            fitted_row, effective_hidden = _fit_header_left_row(context, raw_row, hidden, builtin_room)
-            line = _style_shell_row(fitted_row, effective_hidden, context, self.app.theme)
-            if line.width:
-                converted[deferred_header_idx] = line
+            if builtin_room > 0:
+                fitted_row, effective_hidden = _fit_header_left_row(context, raw_row, hidden, builtin_room)
+                line = _style_shell_row(fitted_row, effective_hidden, context, self.app.theme)
+                if line.width:
+                    converted[deferred_header_idx] = line
 
         spans: list[Span] = []
         for line in converted:

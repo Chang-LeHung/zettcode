@@ -3623,6 +3623,30 @@ async def test_read_populates_history_row_usage_and_speed_from_session_stats_inf
     assert loaded.requests == 4
     assert loaded.output_rate == pytest.approx(60.0)
 
+    # Refreshing while on another tab (Graph) must preserve previously fetched History ledger stats.
+    page._show(GRAPH)
+    refreshed = await cmd._reading(page, client)
+    page.set_data(refreshed)
+    kept = next(item for item in page.data.stored if item.session_id == "old-9")
+    assert kept.input_tokens == 18_000
+    assert kept.output_tokens == 2_400
+    assert kept.requests == 4
+    assert kept.output_rate == pytest.approx(60.0)
+
+    # Graph-first _read(history=False) hydrates ledger stats for offline sessions referenced by graph nodes.
+    graph_client = _FakeClient(
+        tmp_path,
+        {
+            "sessions": [{"session_id": "self-1", "handle": "main", "title": "Main", "status": "idle"}],
+            "edges": [{"a": "self-1", "b": "old-9", "a_to_b": 1, "b_to_a": 0, "last": NOW}],
+        },
+    )
+    graph_client.session_stats = _session_stats  # type: ignore[attr-defined]
+    graph_read = await cmd._read(graph_client, history=False)
+    graph_stored = next(item for item in graph_read.stored if item.session_id == "old-9")
+    assert graph_stored.input_tokens == 18_000
+    assert graph_stored.output_rate == pytest.approx(60.0)
+
 
 def test_graph_node_details_show_usage_and_speed_for_daemons_and_stored_rows():
     from zettcode.tui.testing import Harness
