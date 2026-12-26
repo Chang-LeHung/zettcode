@@ -83,7 +83,7 @@ _COMPACT_LABELS: dict[str, str] = {
 #: recomputed. Decay is slow (a two-day half-life) but a workspace crossing the score floor changes
 #: its place and warmth, and an idle shell repaints on its own timer, so a bounded refresh keeps the
 #: sidebar agreeing with ``ordered_workspaces`` without rebuilding on every scroll or spinner frame.
-_ROWS_MODEL_TTL = 5.0
+_ROWS_MODEL_TTL = 60.0
 
 #: Most off-screen session-row canvases kept between frames; a full cache is cleared so a long
 #: session with many renaming/selection states cannot grow without bound.
@@ -756,7 +756,9 @@ class WorkspaceSidebar(Widget):
                     bg = theme.surface_alt if is_hovered else section_bg
                 elif row.kind == "workspace":
                     bg = theme.surface_alt if is_hovered else theme.surface
-                elif is_active or is_hovered:
+                elif is_active:
+                    bg = blend(theme.surface, theme.accent, 0.12)
+                elif is_hovered:
                     bg = theme.surface
                 else:
                     bg = None
@@ -818,7 +820,8 @@ class WorkspaceSidebar(Widget):
         icons = self.icons
         x = self.rect.x
         width = self.rect.width
-        fill = theme.surface_alt
+        focused = self._focused
+        fill = blend(theme.surface_alt, theme.accent, 0.24) if focused else theme.surface_alt
         canvas.fill(x, y, width, 1, Style(background=fill))
 
         right_end = x + width
@@ -872,8 +875,15 @@ class WorkspaceSidebar(Widget):
             right_end = sum_x - 1
 
         left_budget = max(1, right_end - x)
+        if focused and width >= 2:
+            lead_spans: tuple[Span, ...] = (
+                Span("\u258c", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+                Span(f"{icons.workspaces} ", Style(foreground=theme.accent, background=fill, bold=True)),
+            )
+        else:
+            lead_spans = (Span(lead, Style(foreground=theme.accent, background=fill, bold=True)),)
         title_spans = (
-            Span(lead, Style(foreground=theme.accent, background=fill, bold=True)),
+            *lead_spans,
             Span(
                 truncate(title_text, max(0, left_budget - lead_w), ellipsis=ELLIPSIS),
                 Style(foreground=theme.text, background=fill, bold=True),

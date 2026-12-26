@@ -258,7 +258,22 @@ class TextArea(Widget):
         lines, (cursor_row, cursor_column) = layout_input(self.text, self.position, inner_width, self.prompt_width)
         first_visible = max(0, cursor_row - inner_height + 1)
         body_style = Style(foreground=theme.text, background=background)
-        prompt_style = Style(foreground=theme.accent_bright, background=background, bold=True)
+        prompt_style = (
+            Style(foreground=theme.focus, background=background, bold=True)
+            if self.focused
+            else Style(foreground=theme.muted, background=background)
+        )
+        if self.surface and top > 0 and len(lines) > inner_height:
+            overflow = f"{cursor_row + 1}/{len(lines)} \u2191\u2193"
+            overflow_w = display_width(overflow)
+            if overflow_w + 2 < inner_width:
+                canvas.draw_text(
+                    self.rect.x + inner_width - overflow_w - 2,
+                    self.rect.y,
+                    overflow,
+                    Style(foreground=theme.muted, background=background),
+                    max_width=overflow_w,
+                )
         row_starts = self._row_starts(lines)
         for local_row, line in enumerate(lines[first_visible : first_visible + inner_height]):
             source_row = first_visible + local_row

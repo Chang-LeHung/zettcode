@@ -9,6 +9,8 @@ for longer than :data:`GIT_TIMEOUT`.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import stat
 import subprocess
@@ -388,7 +390,11 @@ class GitStatusCache:
         self._workspace: Path | None = None
         self._value: GitStatus | None = None
         self._checked: float | None = None
+        self._generation = 0
         self._untracked_cache: _UntrackedReadings = {}
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._refresh_workspace: Path | None = None
+        self._refresh_generation = 0
 
     def _read(self, workspace: Path) -> GitStatus | None:
         return read_git_status(
@@ -398,8 +404,60 @@ class GitStatusCache:
             untracked_cache=self._untracked_cache,
         )
 
-    def get(self, workspace: Path) -> GitStatus | None:
-        """Return the status for ``workspace``, asking git again once the reading is no longer fresh."""
+    def _refresh_sync(self, workspace: Path, generation: int) -> tuple[bool, GitStatus | None]:
+        """Run ``self._reader(workspace)`` and commit only if ``generation`` is still current."""
+        local_untracked: _UntrackedReadings | None = None
+        if self._reader == self._read:
+            with self._lock:
+                local_untracked = dict(self._untracked_cache)
+        try:
+            if local_untracked is not None:
+                value = read_git_status(
+                    workspace,
+                    timeout=self._timeout,
+                    show_diff=self._show_diff,
+                    untracked_cache=local_untracked,
+                )
+            else:
+                value = self._reader(workspace)
+        except GitStatusError:
+            with self._lock:
+                if self._generation != generation:
+                    return False, (self._value if self._workspace == workspace else None)
+                self._checked = self._clock()
+                if self._workspace == workspace:
+                    return False, self._value
+                prev = self._value
+                self._workspace = workspace
+                self._value = None
+                return prev is not None, None
+        checked = self._clock()
+        with self._lock:
+            if self._generation != generation:
+                return False, value
+            if local_untracked is not None:
+                self._untracked_cache = local_untracked
+            changed = self._workspace != workspace or self._value != value
+            self._workspace = workspace
+            self._value = value
+            self._checked = checked
+            return changed, value
+
+    def get(
+        self,
+        workspace: Path,
+        *,
+        on_ready: Callable[[], None] | None = None,
+    ) -> GitStatus | None:
+        """Return the status for ``workspace``, refreshing asynchronously when an event loop is active.
+
+        When ``on_ready`` is provided and an asyncio event loop is running, stale or cold reads never
+        block the UI thread: the last known status for ``workspace`` (or ``None`` on cold start) is
+        returned immediately while a single coalesced background thread refresh runs and invokes
+        ``on_ready()`` once updated. When no event loop is running (or ``on_ready`` is omitted),
+        reads synchronously.
+        """
+        stale_task: asyncio.Task[None] | None = None
         with self._lock:
             now = self._clock()
             fresh = (
@@ -408,24 +466,103 @@ class GitStatusCache:
                 and now - self._checked < self._refresh_seconds
             )
             if fresh:
-                return self._value
-            same_workspace = self._workspace == workspace
+                if (
+                    self._refresh_task is not None
+                    and not self._refresh_task.done()
+                    and self._refresh_workspace != workspace
+                ):
+                    self._generation += 1
+                    stale_task = self._refresh_task
+                    self._refresh_task = None
+                    self._refresh_workspace = None
+                fresh_value = self._value
+            else:
+                cached = self._value if self._workspace == workspace else None
+        if stale_task is not None:
+            stale_task.cancel()
+        if fresh:
+            return fresh_value
+
+        if on_ready is not None:
             try:
-                value = self._reader(workspace)
-            except GitStatusError:
-                self._checked = self._clock()
-                if same_workspace:
-                    return self._value
-                self._workspace = workspace
-                self._value = None
-                return None
-            checked = self._clock()
-            self._workspace = workspace
-            self._value = value
-            self._checked = checked
-            return value
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._schedule_refresh(loop, workspace, on_ready)
+                return cached
+
+        with self._lock:
+            self._generation += 1
+            generation = self._generation
+        _, value = self._refresh_sync(workspace, generation)
+        return value
+
+    def _schedule_refresh(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        workspace: Path,
+        on_ready: Callable[[], None],
+    ) -> None:
+        with self._lock:
+            if (
+                self._refresh_task is not None
+                and not self._refresh_task.done()
+                and self._refresh_workspace == workspace
+                and self._refresh_generation == self._generation
+            ):
+                return
+            previous = self._refresh_task
+            self._generation += 1
+            generation = self._generation
+            self._refresh_workspace = workspace
+            self._refresh_generation = generation
+        if previous is not None and not previous.done():
+            previous.cancel()
+
+        async def _run() -> None:
+            current = asyncio.current_task()
+            try:
+                changed, _ = await asyncio.to_thread(self._refresh_sync, workspace, generation)
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001 - background refresh must never crash the loop
+                return
+            finally:
+                with self._lock:
+                    if self._refresh_task is current:
+                        self._refresh_task = None
+                        self._refresh_workspace = None
+            with self._lock:
+                still_current = self._generation == generation
+            if changed and still_current:
+                with contextlib.suppress(Exception):
+                    on_ready()
+
+        task = loop.create_task(_run())
+        with self._lock:
+            if self._generation == generation:
+                self._refresh_task = task
+            else:
+                task.cancel()
+
+    def close(self) -> None:
+        """Cancel any pending background git refresh and discard any in-flight worker result."""
+        with self._lock:
+            self._generation += 1
+            task = self._refresh_task
+            self._refresh_task = None
+            self._refresh_workspace = None
+        if task is not None and not task.done():
+            task.cancel()
 
     def invalidate(self) -> None:
-        """Make the next :meth:`get` ask git again."""
+        """Make the next :meth:`get` ask git again and discard any in-flight refresh."""
         with self._lock:
             self._checked = None
+            self._generation += 1
+            task = self._refresh_task
+            self._refresh_task = None
+            self._refresh_workspace = None
+        if task is not None and not task.done():
+            task.cancel()

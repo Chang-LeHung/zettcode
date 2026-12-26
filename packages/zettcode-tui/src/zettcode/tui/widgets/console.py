@@ -278,13 +278,25 @@ class ConsolePanel(Widget):
     def _text_width(self) -> int:
         return max(1, self.rect.width - 2 * MARGIN)
 
-    def _lines(self) -> list:
-        """Return the lines to show: the newest is left out while it is still empty, so no blank row trails."""
+    def _iter_lines_reversed(self):
+        """Yield visible lines newest-first without copying the scrollback deque."""
         lines = self.buffer.lines
-        return lines[:-1] if lines and not lines[-1].chars else lines
+        skip_last = bool(lines and not lines[-1].chars)
+        it = reversed(lines)
+        if skip_last:
+            next(it, None)
+        return it
 
     def _total_rows(self, width: int) -> int:
-        return sum(len(line.rows(width)) for line in self._lines())
+        lines = self.buffer.lines
+        skip_last = bool(lines and not lines[-1].chars)
+        total = 0
+        limit = len(lines) - 1 if skip_last else len(lines)
+        for index, line in enumerate(lines):
+            if index >= limit:
+                break
+            total += len(line.rows(width))
+        return total
 
     def layout(self, rect: Rect) -> None:
         """Put the line to type on at the bottom, above the key hints."""
@@ -339,7 +351,8 @@ class ConsolePanel(Widget):
         # Output, newest at the bottom of its region.
         first, last = (title_y + 2 if has_header_rule else title_y + 1), separator - 1
         self._output_rows = max(0, last - first + 1)
-        self.offset = min(self.offset, self._furthest())
+        if self.offset > 0:
+            self.offset = min(self.offset, self._furthest())
         for row, (line, start, end) in enumerate(self._visible(room, self._output_rows)):
             used = 0
             for span in line.spans(start, end):
@@ -432,9 +445,11 @@ class ConsolePanel(Widget):
 
     def _visible(self, width: int, height: int) -> list:
         """Return the rows to draw, top to bottom, as ``(line, start, end)``, counting up from the newest by ``offset``."""
+        if height <= 0:
+            return []
         skip = self.offset
         rows: list = []
-        for line in reversed(self._lines()):
+        for line in self._iter_lines_reversed():
             for start, end in reversed(line.rows(width)):
                 if skip:
                     skip -= 1

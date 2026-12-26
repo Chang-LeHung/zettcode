@@ -17,7 +17,7 @@ from zettcode.prompt import MentionPart, PromptPart, plain_text_part
 from zettcode.tui import Canvas, KeyEvent, Point, Span, Style, TextArea
 from zettcode.tui.core.events import AnyEvent
 from zettcode.tui.core.host import Host
-from zettcode.tui.render import display_width
+from zettcode.tui.render import blend, display_width
 
 from ..clipboard import image_from_paste
 
@@ -390,9 +390,12 @@ class Composer(TextArea):
         The tokens are found in the draft, so a chip that was edited away simply
         stops being painted, and a mention or command is styled wherever it sits.
         """
-        chip = Style(foreground=self.theme.warning, background=body.background, bold=True)
+        base_bg = body.background or self.theme.surface_alt
+        chip_bg = blend(base_bg, self.theme.warning, 0.18) if body.background else None
+        mention_bg = blend(base_bg, self.theme.accent, 0.14) if body.background else None
+        chip = Style(foreground=self.theme.warning, background=chip_bg, bold=True)
         styles = {
-            "mention": Style(foreground=self.theme.accent_bright, background=body.background),
+            "mention": Style(foreground=self.theme.accent_bright, background=mention_bg),
             "command": Style(foreground=self.theme.accent, background=body.background),
         }
         ranges = [(begin, end, chip) for begin, end, _ in self._chip_ranges()]

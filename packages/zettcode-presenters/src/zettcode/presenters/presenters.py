@@ -164,6 +164,7 @@ class WelcomePresenter(Presenter[TextEntry]):
         name, gap, version = title.partition("  ")
         quiet = Style(foreground=theme.subtle)
         accent = Style(foreground=theme.accent)
+        keycap = Style(foreground=theme.accent_bright)
         heading = TextLine(
             (
                 Span(f"  {HEADER} ", accent),
@@ -182,7 +183,11 @@ class WelcomePresenter(Presenter[TextEntry]):
                         command, space, description = part.partition(" ")
                         spans.extend((Span(command, accent), Span(space + description, quiet)))
                     else:
-                        spans.append(Span(part, quiet))
+                        head, sep, tail = part.rpartition(" ")
+                        if sep and any(token in head for token in ("Ctrl", "Shift", "Alt", "Esc", "Tab", "+")):
+                            spans.extend((Span(head, keycap), Span(sep + tail, quiet)))
+                        else:
+                            spans.append(Span(part, quiet))
                 lines.append(TextLine(tuple(spans)))
             else:
                 style = Style(foreground=theme.text) if line.startswith("Finish tasks") else quiet
@@ -325,7 +330,7 @@ class RelayPresenter(Presenter[RelayEntry]):
         if entry.outgoing:
             tone = theme.accent
         elif entry.external:
-            tone = theme.warning
+            tone = theme.tools.subagent
         elif entry.by_agent:
             tone = theme.tools.message
         else:
@@ -453,7 +458,7 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
 
     def lines(self, entry: ThinkingEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Show the heading, plus the indented body when expanded."""
-        header = Style(foreground=theme.accent_bright)
+        header = Style(foreground=theme.accent_bright if entry.running else theme.subtle)
         marker = EXPANDED if entry.expanded else MARKER
         # The disclosure marker stays visible while reasoning or compaction streams.
         timing = "  working" if entry.running else ""
@@ -558,7 +563,7 @@ class ToolPresenter(Presenter[T]):
         if timing:
             heading.append(Span(timing, muted))
         if disclosure:
-            heading.append(Span(disclosure, muted))
+            heading.append(Span(disclosure, Style(foreground=theme.subtle)))
         lines = [TextLine(), layout_rich_lines((TextLine(tuple(heading)),), width, wrap=False)[0]]
         lines.extend(self._body_lines(entry, width, theme, muted, compact, running))
         return lines

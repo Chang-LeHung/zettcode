@@ -42,9 +42,9 @@ def test_markdown_rerenders_when_the_theme_changes():
     light_heading = document.line_at(0, 44)
     light_code = [span for span in document.line_at(3, 44).spans if span.text == "code"][0]
 
-    assert dark_heading.spans[0].style.foreground == DARK.text
+    assert dark_heading.spans[0].style.foreground == DARK.accent_bright
     assert dark_code.style.foreground == DARK.code.inline
-    assert light_heading.spans[0].style.foreground == LIGHT.text
+    assert light_heading.spans[0].style.foreground == LIGHT.accent_bright
     assert light_code.style.foreground == LIGHT.code.inline
 
 
@@ -463,6 +463,56 @@ def test_streamed_markdown_is_invariant_to_chunking_including_blank_and_whitespa
         fresh_other = Markdown(full)
         assert [line.text for line in streamed.lines(other)] == [line.text for line in fresh_other.lines(other)]
         assert streamed.stable_line_count == fresh_other.stable_line_count
+
+
+def test_open_code_fence_streams_incrementally_with_exact_parity():
+    from zettcode.tui.core.theme import DARK
+    from zettcode.tui.widgets.markdown import render_markdown
+
+    doc = Markdown()
+    chunks = [
+        "Intro\n\n```python\n",
+        "def fib(n):\n",
+        "    if n < 2:\n",
+        "        return n\n",
+        "\n",
+        "    return fib(n - 1) + fib(n - 2)\n",
+        "``",
+        "`\n",
+        "\nDone.",
+    ]
+    built = ""
+    for chunk in chunks:
+        doc.append(chunk)
+        built += chunk
+        for width in (28, 60):
+            fresh = Markdown(built)
+            assert doc.lines(width) == fresh.lines(width)
+            assert doc.stable_line_count == fresh.stable_line_count
+
+    # Single-block open-fence streaming must match render_markdown() directly at every chunk.
+    fence_doc = Markdown()
+    fence_chunks = ["```python\n", "x = 1\n", "y = 2", "\n", "```\n", "after **bold**\n"]
+    fence_built = ""
+    for chunk in fence_chunks:
+        fence_doc.append(chunk)
+        fence_built += chunk
+        for width in (28, 60):
+            assert fence_doc.lines(width) == render_markdown(fence_built, width, DARK)
+
+    # A GFM table row starting with backticks must not be misclassified as an open fence.
+    table_doc = Markdown()
+    table_chunks = [
+        "| a | b |\n| --- | --- |\n",
+        "```` x | y\n",
+        "plain **bold**\n",
+        "## Next **bold**\n",
+    ]
+    table_built = ""
+    for chunk in table_chunks:
+        table_doc.append(chunk)
+        table_built += chunk
+        assert table_doc.lines(60) == render_markdown(table_built, 60, DARK)
 
 
 def test_markdown_source_serves_a_virtualized_window():

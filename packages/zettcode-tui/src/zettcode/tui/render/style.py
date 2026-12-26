@@ -37,6 +37,7 @@ class Style:
     strike: bool = False
     reverse: bool = False
     _hash_cache: int | None = field(default=None, init=False, repr=False, compare=False)
+    _rust_id: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def __new__(
         cls,
@@ -65,6 +66,7 @@ class Style:
         object.__setattr__(style, "strike", fields[5])
         object.__setattr__(style, "reverse", fields[6])
         object.__setattr__(style, "_hash_cache", hash(fields))
+        object.__setattr__(style, "_rust_id", None)
         if cls is Style:
             _STYLE_CACHE[fields] = style
         return style
@@ -171,11 +173,16 @@ class TextLine:
     spans: tuple[Span, ...] = ()
     metadata: object | None = None
     _width: int | None = field(default=None, init=False, repr=False, compare=False)
+    _text: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def text(self) -> str:
         """Return the concatenated text of every span."""
-        return "".join(span.text for span in self.spans)
+        cached = self._text
+        if cached is None:
+            cached = "".join(span.text for span in self.spans)
+            object.__setattr__(self, "_text", cached)
+        return cached
 
     @property
     def width(self) -> int:

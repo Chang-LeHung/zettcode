@@ -77,7 +77,7 @@ def _cached_theme_style(theme: CodeTheme, kind: str) -> Style:
 
 DEFAULT_CODE_THEME = CodeTheme()
 
-_PYTHON_TOKENS = re.compile(
+_PYTHON_PATTERN = (
     r"(?P<space>\s+)"
     r"|(?P<comment>#[^\n]*)"
     r"|(?P<string>[rbfuRBFU]{0,2}(?:'''[^\n]*|'''|\"\"\"[^\n]*|\"\"\"|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"))"
@@ -87,7 +87,7 @@ _PYTHON_TOKENS = re.compile(
     r"|(?P<other>.)"
 )
 
-_GENERIC_TOKENS = re.compile(
+_GENERIC_PATTERN = (
     r"(?P<space>\s+)"
     r"|(?P<comment>//[^\n]*|#[^\n]*|--[^\n]*)"
     r"|(?P<string>'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")"
@@ -96,7 +96,7 @@ _GENERIC_TOKENS = re.compile(
     r"|(?P<other>.)"
 )
 
-_SHELL_TOKENS = re.compile(
+_SHELL_PATTERN = (
     r"(?P<space>\s+)"
     r"|(?P<comment>#[^\n]*)"
     r"|(?P<string>'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")"
@@ -107,7 +107,7 @@ _SHELL_TOKENS = re.compile(
     r"|(?P<other>.)"
 )
 
-_LATEX_TOKENS = re.compile(
+_LATEX_PATTERN = (
     r"(?P<space>\s+)"
     r"|(?P<comment>%[^\n]*)"
     r"|(?P<string>\$\$[^\n]*?\$\$|\$[^$\n]*\$)"
@@ -321,47 +321,97 @@ def _language(
     )
 
 
-_SPECS: dict[str, Language] = {
-    PYTHON: Language(
-        name=PYTHON,
-        pattern=_PYTHON_TOKENS,
-        keywords=frozenset(keyword.kwlist) | {"match", "case"},
-        builtins=_BUILTINS | {"True", "False", "None"},
-    ),
-    SHELL: Language(name=SHELL, pattern=_SHELL_TOKENS, segments=True),
-    LATEX: Language(name=LATEX, pattern=_LATEX_TOKENS),
-    "javascript": _language("javascript", comments=("//",), block=("/*", "*/"), quotes="\"'`"),
-    "typescript": _language("typescript", comments=("//",), block=("/*", "*/"), quotes="\"'`"),
-    "rust": _language("rust", comments=("//",), block=("/*", "*/")),
-    "go": _language("go", comments=("//",), block=("/*", "*/"), quotes="\"'`"),
-    "java": _language("java", comments=("//",), block=("/*", "*/")),
-    "c": _language("c", comments=("//",), block=("/*", "*/")),
-    "cpp": _language("cpp", comments=("//",), block=("/*", "*/")),
-    "csharp": _language("csharp", comments=("//",), block=("/*", "*/")),
-    "ruby": _language("ruby", comments=("#",)),
-    "php": _language("php", comments=("#", "//"), block=("/*", "*/")),
-    "sql": _language("sql", comments=("--",), block=("/*", "*/"), fold_case=True),
-    "lua": _language("lua", comments=("--",), block=("--[[", "]]")),
-    "haskell": _language("haskell", comments=("--",), block=("{-", "-}")),
-    "swift": _language("swift", comments=("//",), block=("/*", "*/")),
-    "kotlin": _language("kotlin", comments=("//",), block=("/*", "*/")),
-    "yaml": _language("yaml", comments=("#",)),
-    "toml": _language("toml", comments=("#",)),
-    "ini": _language("ini", comments=("#", ";")),
-    "json": _language("json", quotes='"', block=("/*", "*/")),
-    "css": _language("css", block=("/*", "*/")),
-    "dart": _language("dart", comments=("//",), block=("/*", "*/")),
-    "scala": _language("scala", comments=("//",), block=("/*", "*/")),
-    "r": _language("r", comments=("#",)),
-    "elixir": _language("elixir", comments=("#",)),
-    "powershell": _language("powershell", comments=("#",), block=("<#", "#>"), fold_case=True),
-    "graphql": _language("graphql", comments=("#",)),
-    "hcl": _language("hcl", comments=("#", "//"), block=("/*", "*/")),
-    "protobuf": _language("protobuf", comments=("//",), block=("/*", "*/")),
-    "jsonc": _language("jsonc", comments=("//",), block=("/*", "*/"), quotes='"', keyword_source="json"),
-    "scss": _language("scss", comments=("//",), block=("/*", "*/")),
-    "sass": _language("sass", comments=("//",), block=("/*", "*/")),
+@dataclass(frozen=True, slots=True)
+class _LanguageSpec:
+    """Uncompiled description of one scanner-backed language, compiled on first highlight."""
+
+    comments: tuple[str, ...] = ()
+    block: tuple[str, str] | None = None
+    quotes: str = "\"'"
+    fold_case: bool = False
+    keyword_source: str | None = None
+
+
+# Declarative per-language specs compiled lazily on first use so importing ``code.py``
+# does not pay to compile 35+ regular expressions before the first frame paints.
+_LANGUAGE_SPECS: dict[str, _LanguageSpec] = {
+    "javascript": _LanguageSpec(comments=("//",), block=("/*", "*/"), quotes="\"'`"),
+    "typescript": _LanguageSpec(comments=("//",), block=("/*", "*/"), quotes="\"'`"),
+    "rust": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "go": _LanguageSpec(comments=("//",), block=("/*", "*/"), quotes="\"'`"),
+    "java": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "c": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "cpp": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "csharp": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "ruby": _LanguageSpec(comments=("#",)),
+    "php": _LanguageSpec(comments=("#", "//"), block=("/*", "*/")),
+    "sql": _LanguageSpec(comments=("--",), block=("/*", "*/"), fold_case=True),
+    "lua": _LanguageSpec(comments=("--",), block=("--[[", "]]")),
+    "haskell": _LanguageSpec(comments=("--",), block=("{-", "-}")),
+    "swift": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "kotlin": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "yaml": _LanguageSpec(comments=("#",)),
+    "toml": _LanguageSpec(comments=("#",)),
+    "ini": _LanguageSpec(comments=("#", ";")),
+    "json": _LanguageSpec(quotes='"', block=("/*", "*/")),
+    "css": _LanguageSpec(block=("/*", "*/")),
+    "dart": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "scala": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "r": _LanguageSpec(comments=("#",)),
+    "elixir": _LanguageSpec(comments=("#",)),
+    "powershell": _LanguageSpec(comments=("#",), block=("<#", "#>"), fold_case=True),
+    "graphql": _LanguageSpec(comments=("#",)),
+    "hcl": _LanguageSpec(comments=("#", "//"), block=("/*", "*/")),
+    "protobuf": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "jsonc": _LanguageSpec(comments=("//",), block=("/*", "*/"), quotes='"', keyword_source="json"),
+    "scss": _LanguageSpec(comments=("//",), block=("/*", "*/")),
+    "sass": _LanguageSpec(comments=("//",), block=("/*", "*/")),
 }
+
+_BUILTIN_SPEC_NAMES = frozenset({PYTHON, SHELL, LATEX}) | frozenset(_LANGUAGE_SPECS)
+_SPECS: dict[str, Language] = {}
+_GENERIC_TOKENS_CACHE: re.Pattern[str] | None = None
+
+
+def _generic_tokens() -> re.Pattern[str]:
+    """Return the lazily compiled generic fallback scanner."""
+    global _GENERIC_TOKENS_CACHE
+    if _GENERIC_TOKENS_CACHE is None:
+        _GENERIC_TOKENS_CACHE = re.compile(_GENERIC_PATTERN)
+    return _GENERIC_TOKENS_CACHE
+
+
+def _get_spec(language: str) -> Language | None:
+    """Return the compiled :class:`Language` scanner for ``language``, compiling it on first use."""
+    cached = _SPECS.get(language)
+    if cached is not None:
+        return cached
+    if language == PYTHON:
+        built = Language(
+            name=PYTHON,
+            pattern=re.compile(_PYTHON_PATTERN),
+            keywords=frozenset(keyword.kwlist) | {"match", "case"},
+            builtins=_BUILTINS | {"True", "False", "None"},
+        )
+    elif language == SHELL:
+        built = Language(name=SHELL, pattern=re.compile(_SHELL_PATTERN), segments=True)
+    elif language == LATEX:
+        built = Language(name=LATEX, pattern=re.compile(_LATEX_PATTERN))
+    else:
+        desc = _LANGUAGE_SPECS.get(language)
+        if desc is None:
+            return None
+        built = _language(
+            language,
+            comments=desc.comments,
+            block=desc.block,
+            quotes=desc.quotes,
+            fold_case=desc.fold_case,
+            keyword_source=desc.keyword_source,
+        )
+    _SPECS[language] = built
+    return built
+
 
 #: Fence labels that resolve to one of the scanners above; anything else is
 #: generic. Aliases exist because fences name a language in whatever way its
@@ -440,7 +490,7 @@ def language_for(label: str) -> str:
             ignored, and an unknown label falls back to ``GENERIC``.
     """
     key = label.strip().lower()
-    if key in _SPECS or key in _MARKUP_LANGUAGES:
+    if key in _BUILTIN_SPEC_NAMES or key in _MARKUP_LANGUAGES:
         return key
     return _LABELS.get(key, GENERIC)
 
@@ -472,7 +522,7 @@ def language_for_path(path: str) -> str | None:
 
 def languages() -> tuple[str, ...]:
     """Return every language name a fence can select, in a stable order."""
-    return tuple(sorted(set(_SPECS) | _MARKUP_LANGUAGES))
+    return tuple(sorted(_BUILTIN_SPEC_NAMES | _MARKUP_LANGUAGES))
 
 
 # No cross-line state: previews may begin inside a file. Brace expressions are
@@ -692,8 +742,8 @@ def _highlight_markup(line: str, language: str, theme: CodeTheme) -> list[Span]:
 
 def _highlight_code(line: str, language: str, theme: CodeTheme) -> list[Span]:
     """Apply a scanner to a non-markup segment."""
-    spec = _SPECS.get(language)
-    pattern = spec.pattern if spec is not None else _GENERIC_TOKENS
+    spec = _get_spec(language)
+    pattern = spec.pattern if spec is not None else _generic_tokens()
     matches = list(pattern.finditer(line))
     spans: list[Span] = []
     for index, match in enumerate(matches):

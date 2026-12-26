@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
-from zettcode.tui import SEPARATOR
+from zettcode.tui import RULE, SEPARATOR
 
 from ..core.events import KeyEvent
 from ..core.geometry import Rect
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, Style, display_width, truncate
+from ..render import Canvas, Span, Style, display_width, truncate, truncate_spans
 from .list import ListItem, ListView, Parts, draw_parts
 
 
@@ -115,6 +115,14 @@ class ListPage(Widget):
         hint = Style(foreground=theme.muted, background=theme.surface_alt)
         room = max(0, self.rect.width - 4)
         compact = self._compact_chrome(self.rect.height)
+        if not compact:
+            canvas.draw_text(
+                self.rect.x,
+                self.rect.y,
+                RULE * self.rect.width,
+                Style(foreground=theme.border, background=theme.surface_alt),
+                max_width=self.rect.width,
+            )
         title_y = self.rect.y if compact else self.rect.y + 1
         title_room = room
         total = len(self.list.items)
@@ -145,7 +153,30 @@ class ListPage(Widget):
                 )
         self.list.render(canvas)
         if self.rect.height >= 2:
-            canvas.draw_text(self.rect.x + 2, self.rect.bottom - 1, truncate(self.footer, room), hint, max_width=room)
+            self._draw_footer(canvas, self.rect.x + 2, self.rect.bottom - 1, room, hint)
+
+    def _draw_footer(self, canvas: Canvas, x: int, y: int, room: int, hint: Style) -> None:
+        """Draw the footer with bold ``accent_bright`` keycaps when formatted as ``key label · ...``."""
+        if not self.footer or room <= 0:
+            return
+        sep = f" {SEPARATOR} "
+        if sep not in self.footer:
+            canvas.draw_text(x, y, truncate(self.footer, room), hint, max_width=room)
+            return
+        theme = self.theme
+        key_style = Style(foreground=theme.accent_bright, background=theme.surface_alt, bold=True)
+        label_style = Style(foreground=theme.subtle, background=theme.surface_alt)
+        spans: list[Span] = []
+        for index, chunk in enumerate(self.footer.split(sep)):
+            if index:
+                spans.append(Span(sep, hint))
+            key, space, desc = chunk.partition(" ")
+            if space and key:
+                spans.append(Span(key, key_style))
+                spans.append(Span(space + desc, label_style))
+            else:
+                spans.append(Span(chunk, hint))
+        canvas.draw_spans(x, y, truncate_spans(tuple(spans), room), max_width=room)
 
     def capture_event(self, event, host: Host) -> bool:
         """Close on Escape before the focused list can see the key."""

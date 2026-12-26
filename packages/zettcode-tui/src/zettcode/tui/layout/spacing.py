@@ -112,23 +112,33 @@ class Border(Widget):
             self.child.layout(rect.inset(1))
 
     def render(self, canvas: Canvas) -> None:
-        """Clear the panel, then draw the frame, the title, and the child."""
+        """Clear the panel with the theme surface, then draw the rounded frame, title, and child."""
         if self.rect.empty:
             return
+        theme = self.theme
+        surface = Style(background=theme.surface)
+        frame_style = (
+            Style(foreground=theme.border, background=theme.surface) if self.style == DEFAULT_STYLE else self.style
+        )
         # A framed panel is a surface, not a frame drawn over someone else's
-        # text: clear its own rectangle so no earlier screen shows through.
-        canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, DEFAULT_STYLE, " ")
+        # text: clear its own rectangle with the theme surface so no earlier screen shows through.
+        canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, surface, " ")
         width = self.rect.width
         rule = self.HORIZONTAL * max(0, width - 2)
-        canvas.draw_text(self.rect.x, self.rect.y, f"\u250c{rule}\u2510", self.style)
+        canvas.draw_text(self.rect.x, self.rect.y, f"\u256d{rule}\u256e", frame_style)
         for row in range(1, max(1, self.rect.height - 1)):
             y = self.rect.y + row
-            canvas.draw_text(self.rect.x, y, self.VERTICAL, self.style)
-            canvas.draw_text(self.rect.x + width - 1, y, self.VERTICAL, self.style)
+            canvas.draw_text(self.rect.x, y, self.VERTICAL, frame_style)
+            canvas.draw_text(self.rect.x + width - 1, y, self.VERTICAL, frame_style)
         if self.rect.height > 1:
-            canvas.draw_text(self.rect.x, self.rect.y + self.rect.height - 1, f"\u2514{rule}\u2518", self.style)
+            canvas.draw_text(self.rect.x, self.rect.y + self.rect.height - 1, f"\u2570{rule}\u256f", frame_style)
         if self.title and width > 4:
-            canvas.draw_text(self.rect.x + 2, self.rect.y, f" {self.title} ", self.style, max_width=width - 4)
+            title_style = (
+                Style(foreground=theme.text, background=theme.surface, bold=True)
+                if self.style == DEFAULT_STYLE
+                else frame_style
+            )
+            canvas.draw_text(self.rect.x + 2, self.rect.y, f" {self.title} ", title_style, max_width=width - 4)
         if self.child is not None:
             self.child.render(canvas)
 

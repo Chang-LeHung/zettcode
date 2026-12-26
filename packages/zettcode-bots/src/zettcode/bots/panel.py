@@ -1469,6 +1469,7 @@ class BotTasksWidget(Widget):
         self._collapsed: set[str] = set()
         self._row_hitboxes: dict[int, _TaskRow] = {}
         self._pointer: tuple[int, int] | None = None
+        self._hover_target: _TaskRow | None = None
         self._pointer_cursor_active = False
         self._scrollbar_visible = False
         self._scrollbar_grab: int | None = None
@@ -1650,10 +1651,13 @@ class BotTasksWidget(Widget):
 
     def clear_hover(self, host: Host) -> None:
         """Clear row hover highlight and pointer cursor when the pointer leaves the panel."""
-        if self._pointer is not None or self._pointer_cursor_active:
+        if self._pointer is not None or self._hover_target is not None or self._pointer_cursor_active:
+            had_visual = self._hover_target is not None or self._pointer_cursor_active
             self._pointer = None
+            self._hover_target = None
             self._clear_pointer_cursor(host)
-            host.invalidate()
+            if had_visual:
+                host.invalidate()
 
     def on_unmount(self) -> None:
         self._unmounted = True
@@ -1662,6 +1666,7 @@ class BotTasksWidget(Widget):
             self._refresh_task.cancel()
         self._detail_widgets.clear()
         self._pointer = None
+        self._hover_target = None
         self._scrollbar_grab = None
         self._clear_pointer_cursor()
         if self._unsubscribe is not None:
@@ -2589,15 +2594,16 @@ class BotTasksWidget(Widget):
 
     def _update_hover(self, event: MouseEvent, host: Host) -> None:
         inside = self.rect.contains(event.x, event.y)
-        prev = self._pointer
         self._pointer = (event.x, event.y) if inside else None
         on_sb = self._scrollbar_visible and event.x >= self.rect.right - 2
         row = self._row_hitboxes.get(event.y) if (inside and not on_sb) else None
         clickable = row is not None and row.kind in ("section", "task")
+        target = row if clickable else None
         if clickable != self._pointer_cursor_active:
             self._pointer_cursor_active = clickable
             host.set_pointer_shape("pointer" if clickable else None)
-        if prev != self._pointer:
+        if target != self._hover_target:
+            self._hover_target = target
             host.invalidate()
 
     def handle(self, event: AnyEvent, host: Host) -> bool:

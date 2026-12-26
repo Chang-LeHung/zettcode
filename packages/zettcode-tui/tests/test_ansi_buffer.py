@@ -180,3 +180,16 @@ def test_the_palette_is_the_xterm_one():
     assert xterm_color(1) == ANSI_COLORS[1]
     assert xterm_color(16) == "#000000" and xterm_color(231) == "#ffffff"
     assert xterm_color(232) == "#080808" and xterm_color(255) == "#eeeeee"
+
+
+def test_ansi_buffer_handles_large_scrollback_and_caches_wrapped_rows():
+    buffer = AnsiBuffer(max_lines=100)
+    buffer.write("".join(f"line-{i:04d} some output text\n" for i in range(500)))
+    assert len(buffer.lines) == 100
+    assert buffer.dropped == 401
+    assert buffer.lines[0].text.startswith("line-0401")
+    first_rows = buffer.lines[0].rows(12)
+    assert buffer.lines[0].rows(12) is first_rows
+    buffer.lines[0].put_run(0, "OVER", buffer.lines[0].styles[0])
+    assert buffer.lines[0].text.startswith("OVER-0401")
+    assert buffer.lines[0].rows(12) is not first_rows

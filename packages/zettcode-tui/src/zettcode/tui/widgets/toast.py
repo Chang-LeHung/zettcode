@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from time import monotonic
 
@@ -28,9 +29,10 @@ class Toast(Widget):
     The frame carries the level's colour; the message stays in the primary
     foreground so a one-line notice reads as text rather than as a warning.
 
-    Mount registers a scheduler token so the frame loop keeps running for the
-    countdown; ``on_tick`` dismisses it once the deadline passes, either by
-    popping its own screen or by calling ``on_expire``.
+    Mount schedules a one-shot event-loop timer when using the default wall
+    clock so static toasts do not wake a 60 fps loop; ``on_tick`` also checks
+    ``expired`` so headless and injected-clock tests dismiss deterministically,
+    either by popping the toast's own screen or by calling ``on_expire``.
     """
 
     def __init__(
@@ -63,6 +65,8 @@ class Toast(Widget):
         self.on_expire = on_expire
         self._token = f"toast:{id(self)}"
         self._deadline = 0.0
+        self._timer: asyncio.TimerHandle | None = None
+        self._dismissed = False
 
     @property
     def remaining(self) -> float:
@@ -74,26 +78,66 @@ class Toast(Widget):
         """Return whether the countdown has run out."""
         return self.clock() >= self._deadline
 
-    def on_mount(self) -> None:
-        """Start the countdown and keep the frame loop alive while it runs."""
-        self._deadline = self.clock() + self.duration
-        if self.app is not None:
-            self.app.scheduler.animate(self._token)
+    def _cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
 
-    def on_unmount(self) -> None:
-        """Release the animation token when the toast is removed."""
-        if self.app is not None:
-            self.app.scheduler.animate(self._token, active=False)
-
-    def on_tick(self) -> None:
-        """Dismiss once the countdown reaches zero."""
-        if not self.expired:
+    def _dismiss(self) -> None:
+        if self._dismissed:
             return
         if self.on_expire is not None:
+            self._dismissed = True
+            self._cancel_timer()
             self.on_expire()
             return
         if self.app is not None and any(widget is self for widget in walk(self.app.screens.top.widget)):
+            self._dismissed = True
+            self._cancel_timer()
             self.app.pop_screen()
+
+    def _expire_from_timer(self) -> None:
+        self._timer = None
+        if self.app is None or self._dismissed:
+            return
+        if not self.expired:
+            if self.clock is monotonic:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                self._timer = loop.call_later(self.remaining, self._expire_from_timer)
+            return
+        self._dismiss()
+        if self.app is not None:
+            self.app.invalidate()
+
+    def on_mount(self) -> None:
+        """Start the countdown via a one-shot timer instead of continuous 60fps polling."""
+        self._dismissed = False
+        self._deadline = self.clock() + self.duration
+        self._cancel_timer()
+        if self.clock is not monotonic:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            self._timer = loop.call_later(self.duration, self._expire_from_timer)
+
+    def on_unmount(self) -> None:
+        """Cancel any pending dismissal timer when the toast is removed."""
+        self._cancel_timer()
+        if self.app is not None:
+            self.app.scheduler.animate(self._token, active=False)
+
+    def on_tick(self) -> bool:
+        """Dismiss once the countdown reaches zero, returning ``False`` while still waiting."""
+        if not self.expired:
+            return False
+        self._dismiss()
+        return True
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the frame plus one row of message."""
@@ -104,45 +148,43 @@ class Toast(Widget):
         if self.rect.empty:
             return
         theme = self.theme
-        # Clear to the page colour rather than to the terminal's default: the
-        # toast floats over the shell, so "no style" would punch a hole through
-        # whatever palette is active.
+        # Fill with the raised surface so the toast floats crisply above the shell.
+        bg = theme.surface
         canvas.fill(
             self.rect.x,
             self.rect.y,
             self.rect.width,
             self.rect.height,
-            Style(background=theme.background),
+            Style(background=bg),
             " ",
         )
         color = {
-            "info": theme.text,
-            "success": theme.accent,
+            "info": theme.accent,
+            "success": theme.accent_bright,
             "warning": theme.warning,
             "error": theme.error,
         }[self.level]
+        frame = Style(foreground=color, background=bg)
         width = self.rect.width
         if width < 4 or self.rect.height < 2:
             canvas.draw_text(
                 self.rect.x,
                 self.rect.y,
                 truncate(self.message, width),
-                Style(foreground=color),
+                frame,
                 max_width=width,
             )
             return
         rule = RULE * max(0, width - 2)
-        canvas.draw_text(self.rect.x, self.rect.y, f"\u250c{rule}\u2510", Style(foreground=color), max_width=width)
-        canvas.draw_text(self.rect.x, self.rect.y + 1, "\u2502", Style(foreground=color), max_width=1)
+        canvas.draw_text(self.rect.x, self.rect.y, f"\u256d{rule}\u256e", frame, max_width=width)
+        canvas.draw_text(self.rect.x, self.rect.y + 1, "\u2502", frame, max_width=1)
         canvas.draw_text(
             self.rect.x + 2,
             self.rect.y + 1,
             truncate(self.message, max(0, width - 4)),
-            Style(foreground=theme.text),
+            Style(foreground=theme.text, background=bg),
             max_width=max(0, width - 4),
         )
-        canvas.draw_text(self.rect.x + width - 1, self.rect.y + 1, "\u2502", Style(foreground=color), max_width=1)
+        canvas.draw_text(self.rect.x + width - 1, self.rect.y + 1, "\u2502", frame, max_width=1)
         if self.rect.height > 2:
-            canvas.draw_text(
-                self.rect.x, self.rect.y + 2, f"\u2514{rule}\u2518", Style(foreground=color), max_width=width
-            )
+            canvas.draw_text(self.rect.x, self.rect.y + 2, f"\u2570{rule}\u256f", frame, max_width=width)

@@ -313,8 +313,10 @@ class WorkbenchMixin(ShellState):
         return Transcript(**kwargs)
 
     def _sync_pointer_hover_tracking(self) -> None:
-        """Keep terminal hover tracking on while either sidebar is shown, and release it once both hide."""
-        want_hover = self._sidebar_shown_now() or self._right_panel_shown_now()
+        """Keep terminal hover tracking on while a sidebar or scrolled-up transcript controls are active."""
+        view = getattr(self, "view", None)
+        scrolled_up = bool(view is not None and view.scrolled_up)
+        want_hover = self._sidebar_shown_now() or self._right_panel_shown_now() or scrolled_up
         if want_hover:
             if not self._sidebar_pointer_enabled:
                 self._sidebar_pointer_enabled = True
@@ -912,6 +914,11 @@ class WorkbenchMixin(ShellState):
             right_divider = self._right_vrule.child
             if right_divider is not None and not right_divider.rect.contains(event.x, event.y):
                 clear = getattr(right_divider, "clear_hover", None)
+                if clear is not None:
+                    clear(host)
+            view = getattr(self, "view", None)
+            if view is not None and not view.rect.contains(event.x, event.y):
+                clear = getattr(view, "clear_hover", None)
                 if clear is not None:
                     clear(host)
 

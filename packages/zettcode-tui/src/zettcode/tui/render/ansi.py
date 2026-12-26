@@ -14,11 +14,16 @@ The buffer takes text in pieces of any size: a sequence cut in half by a read is
 
 from __future__ import annotations
 
+import re
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import replace
 
 from .style import DEFAULT_STYLE, Span, Style
 from .text import character_width
+
+#: Contiguous printable text run without control characters or DEL, batched in one list extend.
+_PRINTABLE_RUN = re.compile(r"[^\x00-\x1f\x7f]+")
 
 #: The sixteen colours, in the order the SGR codes 30-37 and 90-97 name them. Mid tones, chosen to stay legible on
 #: both a dark and a light page: a program that prints "white" or "black" must not vanish into the background.
@@ -71,12 +76,14 @@ class AnsiLine:
     drawn or wrapped.
     """
 
-    __slots__ = ("chars", "styles", "_width")
+    __slots__ = ("chars", "styles", "_width", "_version", "_rows_cache")
 
     def __init__(self) -> None:
         self.chars: list[str] = []
         self.styles: list[Style] = []
         self._width: int | None = None
+        self._version = 0
+        self._rows_cache: tuple[int, int, list[tuple[int, int]]] | None = None
 
     def __len__(self) -> int:
         return len(self.chars)
@@ -96,6 +103,7 @@ class AnsiLine:
     def put(self, column: int, character: str, style: Style) -> None:
         """Write one character at ``column``: over what is there, or after it (padding a gap with spaces)."""
         self._width = None
+        self._version += 1
         if column < len(self.chars):
             self.chars[column] = character
             self.styles[column] = style
@@ -107,19 +115,54 @@ class AnsiLine:
         self.chars.append(character)
         self.styles.append(style)
 
+    def put_run(self, column: int, text: str, style: Style) -> None:
+        """Write a contiguous printable string starting at ``column`` in one batch."""
+        count = len(text)
+        if not count:
+            return
+        self._width = None
+        self._version += 1
+        current = len(self.chars)
+        if column == current:
+            self.chars.extend(text)
+            self.styles.extend([style] * count)
+            return
+        if column > current:
+            gap = column - current
+            self.chars.extend(" " * gap)
+            self.styles.extend([DEFAULT_STYLE] * gap)
+            self.chars.extend(text)
+            self.styles.extend([style] * count)
+            return
+        end = column + count
+        if end <= current:
+            self.chars[column:end] = list(text)
+            self.styles[column:end] = [style] * count
+        else:
+            overlap = current - column
+            self.chars[column:current] = list(text[:overlap])
+            self.styles[column:current] = [style] * overlap
+            self.chars.extend(text[overlap:])
+            self.styles.extend([style] * (count - overlap))
+
     def truncate(self, column: int) -> None:
         """Erase from ``column`` to the end of the line."""
         if column < len(self.chars):
             del self.chars[column:]
             del self.styles[column:]
             self._width = None
+            self._version += 1
 
     def blank(self, column: int) -> None:
         """Replace everything before ``column`` with spaces, keeping the line's length."""
-        for index in range(min(column, len(self.chars))):
+        limit = min(column, len(self.chars))
+        if limit <= 0:
+            return
+        for index in range(limit):
             self.chars[index] = " "
             self.styles[index] = DEFAULT_STYLE
         self._width = None
+        self._version += 1
 
     def spans(self, start: int = 0, end: int | None = None) -> tuple[Span, ...]:
         """Return characters ``start`` to ``end`` as runs of one style."""
@@ -140,8 +183,13 @@ class AnsiLine:
         cut in half.
         """
         width = max(1, width)
+        cached = self._rows_cache
+        if cached is not None and cached[0] == self._version and cached[1] == width:
+            return cached[2]
         if self.width <= width:
-            return [(0, len(self.chars))]
+            result = [(0, len(self.chars))]
+            self._rows_cache = (self._version, width, result)
+            return result
         rows: list[tuple[int, int]] = []
         start = used = 0
         for index, character in enumerate(self.chars):
@@ -151,6 +199,7 @@ class AnsiLine:
                 start, used = index, 0
             used += cells
         rows.append((start, len(self.chars)))
+        self._rows_cache = (self._version, width, rows)
         return rows
 
 
@@ -165,7 +214,7 @@ class AnsiBuffer:
     def __init__(self, max_lines: int = 5000, colors: Sequence[str] = ANSI_COLORS) -> None:
         self.max_lines = max(1, max_lines)
         self.colors = tuple(colors)
-        self.lines: list[AnsiLine] = [AnsiLine()]
+        self.lines: deque[AnsiLine] = deque((AnsiLine(),))
         #: Lines dropped from the front since the buffer began, so a reader can tell the log was cut.
         self.dropped = 0
         self._column = 0
@@ -184,7 +233,7 @@ class AnsiBuffer:
     def clear(self) -> None:
         """Forget every line and put the pen back to the default style."""
         self.dropped += len(self.lines) - 1
-        self.lines = [AnsiLine()]
+        self.lines = deque((AnsiLine(),))
         self._column = 0
         self._pen = DEFAULT_STYLE
         self._pending = ""
@@ -205,6 +254,13 @@ class AnsiBuffer:
         self._pending = ""
         index, size = 0, len(text)
         while index < size:
+            run = _PRINTABLE_RUN.match(text, index)
+            if run is not None:
+                chunk = run.group()
+                self.lines[-1].put_run(self._column, chunk, self._pen)
+                self._column += len(chunk)
+                index = run.end()
+                continue
             character = text[index]
             if character == "\x1b":
                 end = self._escape(text, index)
@@ -221,10 +277,9 @@ class AnsiBuffer:
             elif character == "\b":
                 self._column = max(0, self._column - 1)
             elif character == "\t":
-                for _ in range(TAB_WIDTH - self._column % TAB_WIDTH):
-                    self._put(" ")
-            elif character >= " " and character != "\x7f":
-                self._put(character)
+                spaces = " " * (TAB_WIDTH - self._column % TAB_WIDTH)
+                self.lines[-1].put_run(self._column, spaces, self._pen)
+                self._column += len(spaces)
         if style is not None:
             self._pen = saved
         return self._started - started
@@ -239,7 +294,7 @@ class AnsiBuffer:
         self._started += 1
         self._column = 0
         if len(self.lines) > self.max_lines:
-            del self.lines[0]
+            self.lines.popleft()
             self.dropped += 1
 
     # -- escape sequences ---------------------------------------------------

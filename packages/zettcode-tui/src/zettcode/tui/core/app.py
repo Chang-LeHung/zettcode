@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Callable
 from time import monotonic
 
@@ -22,6 +23,20 @@ from .widget import Widget
 #: A runner normally paints in milliseconds; the bound is insurance against a
 #: future paint path that forgets to report one, which would wedge a command.
 FRAME_WAIT = 5.0
+
+
+def _unique_refcount() -> int:
+    """Return ``sys.getrefcount`` of a uniquely owned local object on this interpreter.
+
+    CPython 3.10–3.13 reports 2 (local + argument); CPython 3.14+ with borrowed stack
+    references may report 1. Measuring once keeps double-buffer ownership checks exact
+    across all supported Python versions.
+    """
+    probe = object()
+    return sys.getrefcount(probe)
+
+
+_UNIQUE_REFCOUNT = _unique_refcount()
 
 
 class TuiApp(Host):
@@ -99,6 +114,10 @@ class TuiApp(Host):
         self._hover_tracking: bool = False
         self._mouse_capture: Widget | None = None
         self._frame: Canvas | None = None
+        #: Double-buffered render canvases reused across frames when size matches and no external
+        #: caller or renderer still holds the inactive buffer.
+        self._back_buffers: list[Canvas | None] = [None, None]
+        self._back_index = 0
         #: Counter of render passes started so far, and whether one is in progress. Components
         #: that cache per-frame values key them on the epoch and only hit inside this window.
         self._render_epoch = 0
@@ -470,9 +489,7 @@ class TuiApp(Host):
         try:
             if self._layout_dirty:
                 self.layout()
-            canvas = Canvas(self.width, self.height)
-            if self.theme.background is not None:
-                canvas.fill(0, 0, self.width, self.height, Style(background=self.theme.background))
+            canvas = self._acquire_canvas()
             with use_icons(self._icons):
                 for screen in self.screens:
                     screen.widget.render(canvas)
@@ -481,6 +498,31 @@ class TuiApp(Host):
             return canvas
         finally:
             self._rendering = False
+
+    def _acquire_canvas(self) -> Canvas:
+        """Return a cleared canvas for this frame, reusing the inactive back buffer when safe."""
+        idx = self._back_index
+        self._back_index = 1 - idx
+        candidate = self._back_buffers[idx]
+        self._back_buffers[idx] = None
+        if (
+            candidate is not None
+            and candidate is not self._frame
+            and candidate.width == self.width
+            and candidate.height == self.height
+            and sys.getrefcount(candidate) == _UNIQUE_REFCOUNT
+        ):
+            canvas = candidate
+            if self.theme.background is not None:
+                canvas.clear(Style(background=self.theme.background))
+            else:
+                canvas.clear()
+        else:
+            canvas = Canvas(self.width, self.height)
+            if self.theme.background is not None:
+                canvas.fill(0, 0, self.width, self.height, Style(background=self.theme.background))
+        self._back_buffers[idx] = canvas
+        return canvas
 
     def _paint_selection(self, canvas: Canvas) -> None:
         """Mark the cells a screen selection covers, leaving their glyphs alone."""

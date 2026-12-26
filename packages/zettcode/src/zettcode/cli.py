@@ -614,7 +614,7 @@ def chosen_theme(agent: TerminalAgent) -> Theme | None:
     return named
 
 
-def boot_theme() -> Theme | None:
+def boot_theme(*, settings: dict[str, object] | None = None) -> Theme | None:
     """Return the palette the configured start paints, read without building the application.
 
     The frame that goes up before the application exists should already be in the reader's palette: a start that
@@ -624,6 +624,9 @@ def boot_theme() -> Theme | None:
     unreadable file, and any other mistake are left to the real application, which knows the plugins and reports
     the error; the boot frame is not the place for either.
 
+    Args:
+        settings: Already-parsed config TOML dictionary when the caller read ``config.toml`` once.
+
     Returns:
         The chosen palette, or ``None`` when the terminal's own light or dark should pick.
     """
@@ -631,17 +634,22 @@ def boot_theme() -> Theme | None:
     from zettcode.paths import DEFAULT_THEME_FILE, DEFAULT_THEMES_DIR, config_path
     from zettcode.tui import ThemeCatalog, ThemeFileError, bundled_themes, load_theme
 
-    path = config_path()
-    if not path.is_file():
-        # Only a file can be read for a palette: a FIFO would block the frame this is read for, and a path that
-        # exists and is not a file is refused before the terminal is taken.
-        return None
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+    data: dict[str, object] | None = settings
+    if data is None:
+        path = config_path()
+        if not path.is_file():
+            # Only a file can be read for a palette: a FIFO would block the frame this is read for, and a path that
+            # exists and is not a file is refused before the terminal is taken.
+            return None
+        try:
+            parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+            return None
+        data = parsed if isinstance(parsed, dict) else None
+    if data is None:
         return None
     ui = data.get("ui")
-    requested = ui.get("theme") if isinstance(ui, dict) else None
+    requested = ui.get("theme") if isinstance(ui, dict) and isinstance(ui.get("theme"), str) else None
     try:
         named = ThemeCatalog(bundled_themes(), DEFAULT_THEMES_DIR).load(requested) if requested else None
         if DEFAULT_THEME_FILE.is_file():
@@ -881,14 +889,15 @@ async def launch(options: Options) -> None:
     # and the colours they chose, on the first frame. A file that cannot be read leaves a row empty or a palette
     # unset, and the application corrects either on the swap. A palette only a plugin offers cannot be named this
     # early, so that one still arrives with the application.
-    picked = boot_theme()
+    boot_settings = labels.read_boot_settings(config_path())
+    picked = boot_theme(settings=boot_settings) if boot_settings is not None else boot_theme()
     tui = TerminalApp(
         boot_tree(
             Path(options.workspace).expanduser().resolve(),
             resuming=options.resume is not None,
-            model=labels.model_name(config_path()),
-            hidden=labels.hidden_parts(config_path()),
-            tools_compact=labels.tools_compact(config_path()),
+            model=labels.model_name_from(boot_settings),
+            hidden=labels.hidden_parts_from(boot_settings),
+            tools_compact=labels.tools_compact_from(boot_settings),
         ),
         theme=picked or DARK,
         auto_theme=picked is None,

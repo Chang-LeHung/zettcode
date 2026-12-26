@@ -159,6 +159,37 @@ def header_right(model: str, effort: str) -> Row:
     return row
 
 
+def read_boot_settings(config_file: Path) -> dict[str, object] | None:
+    """Read and parse ``config_file`` once for pre-first-frame boot hints.
+
+    Returns ``None`` when the file is absent, not a regular file, or unreadable,
+    avoiding multiple redundant TOML parses before the first frame paints.
+    """
+    from zettcode._compat import tomllib
+
+    if not config_file.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def model_name_from(settings: dict[str, object] | None) -> str | None:
+    """Return the configured first model display name from already-parsed TOML settings."""
+    if not settings:
+        return None
+    models = settings.get("models")
+    if not isinstance(models, list) or not models or not isinstance(models[0], dict):
+        return None
+    for key in ("display_model", "model"):
+        value = models[0].get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
 def model_name(config_file: Path) -> str | None:
     """Return the model the header will name, read from the config file alone.
 
@@ -174,24 +205,19 @@ def model_name(config_file: Path) -> str | None:
         config_file: The file the settings will be read from, which is
             ``$ZETTCODE_CONFIG`` or the conventional path.
     """
-    from zettcode._compat import tomllib
+    return model_name_from(read_boot_settings(config_file))
 
-    if not config_file.is_file():
-        # Not a file is not a file to open: a FIFO here would block the very frame this answers for, and a
-        # directory would raise where the caller only wants the name.
-        return None
-    try:
-        settings = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    models = settings.get("models")
-    if not isinstance(models, list) or not models or not isinstance(models[0], dict):
-        return None
-    for key in ("display_model", "model"):
-        value = models[0].get(key)
-        if isinstance(value, str) and value.strip():
-            return value
-    return None
+
+def hidden_parts_from(settings: dict[str, object] | None) -> tuple[str, ...]:
+    """Return disabled header/statusline part names from already-parsed TOML settings."""
+    from .statusline import NAMES
+
+    if not settings:
+        return ()
+    table = settings.get("statusline")
+    if not isinstance(table, dict):
+        return ()
+    return tuple(name for name in NAMES if table.get(name) is False)
 
 
 def hidden_parts(config_file: Path) -> tuple[str, ...]:
@@ -201,32 +227,20 @@ def hidden_parts(config_file: Path) -> tuple[str, ...]:
     table and trusts nothing: anything unreadable, a name that is no part, or a value that is not ``false``
     answers "nothing hidden" for that entry, and the application reports the mistake when it arrives.
     """
-    from zettcode._compat import tomllib
+    return hidden_parts_from(read_boot_settings(config_file))
 
-    from .statusline import NAMES
 
-    if not config_file.is_file():
-        return ()
-    try:
-        table = tomllib.loads(config_file.read_text(encoding="utf-8")).get("statusline")
-    except (OSError, ValueError):
-        return ()
-    if not isinstance(table, dict):
-        return ()
-    return tuple(name for name in NAMES if table.get(name) is False)
+def tools_compact_from(settings: dict[str, object] | None) -> bool:
+    """Return whether compact tool mode is configured from already-parsed TOML settings."""
+    if not settings:
+        return False
+    table = settings.get("transcript")
+    return isinstance(table, dict) and table.get("tool_display") == "compact"
 
 
 def tools_compact(config_file: Path) -> bool:
     """Return whether ``[transcript] tool_display = "compact"`` is set, read from the file alone."""
-    from zettcode._compat import tomllib
-
-    if not config_file.is_file():
-        return False
-    try:
-        table = tomllib.loads(config_file.read_text(encoding="utf-8")).get("transcript")
-    except (OSError, ValueError):
-        return False
-    return isinstance(table, dict) and table.get("tool_display") == "compact"
+    return tools_compact_from(read_boot_settings(config_file))
 
 
 def status_left(

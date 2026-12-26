@@ -262,3 +262,33 @@ async def test_inbox_restores_selection_per_tab_across_non_empty_tabs(tmp_path, 
     assert page.list.selected == 1
     drive.press("right")
     assert page.list.selected == 1
+
+
+def test_inbox_store_stat_cache_avoids_reopening_unchanged_db_and_invalidates_on_write(tmp_path, monkeypatch):
+    import sqlite3
+
+    db_path = tmp_path / "inbox.db"
+    store = InboxStore(db_path)
+    store.post("Pending one", "detail")
+
+    opens = 0
+    real_connect = sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counting_connect)
+    assert store.pending_count() == 1
+    first_opens = opens
+    assert first_opens >= 1
+
+    # Repeated polls while DB and WAL are unchanged must not open SQLite again.
+    assert store.pending_count() == 1
+    assert store.pending_count() == 1
+    assert opens == first_opens
+
+    # A new write updates the DB/WAL stat signature and refreshes the cached count.
+    store.post("Pending two", "detail")
+    assert store.pending_count() == 2

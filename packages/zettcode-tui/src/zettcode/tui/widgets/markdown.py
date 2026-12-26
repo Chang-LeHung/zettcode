@@ -262,10 +262,10 @@ def _layout_table_block(
     return lines
 
 
-def _parse_markdown_blocks(text: str, theme: Theme) -> list[_ParsedBlock]:
-    """Parse Markdown into width-independent blocks so a resize only rewraps them."""
+def _parse_markdown_blocks_with_state(text: str, theme: Theme) -> tuple[list[_ParsedBlock], str | None]:
+    """Parse Markdown into width-independent blocks and report any trailing open code-fence language."""
     if not text:
-        return []
+        return [], None
     source = text.split("\n")
     blocks: list[_ParsedBlock] = []
     index = 0
@@ -336,7 +336,9 @@ def _parse_markdown_blocks(text: str, theme: Theme) -> list[_ParsedBlock]:
             continue
         heading = _HEADING.match(line)
         if heading:
-            base = Style(foreground=theme.text, bold=True)
+            level = len(heading.group(1))
+            fg = theme.text if level == 1 else theme.accent_bright if level == 2 else theme.subtle
+            base = Style(foreground=fg, bold=True)
             blocks.append(_HeadingBlock(tuple(inline_markdown(heading.group(2), base=base, theme=theme))))
             index += 1
             continue
@@ -368,7 +370,12 @@ def _parse_markdown_blocks(text: str, theme: Theme) -> list[_ParsedBlock]:
         if rendered is not None:
             blocks.append(rendered)
         index += 1
-    return blocks
+    return blocks, (language if in_code else None)
+
+
+def _parse_markdown_blocks(text: str, theme: Theme) -> list[_ParsedBlock]:
+    """Parse Markdown into width-independent blocks so a resize only rewraps them."""
+    return _parse_markdown_blocks_with_state(text, theme)[0]
 
 
 def _layout_markdown_blocks(blocks: Sequence[_ParsedBlock], width: int, theme: Theme) -> list[TextLine]:
@@ -439,11 +446,9 @@ def markdown_line(line: str, *, theme: Theme) -> TextLine | None:
     """
     heading = _HEADING.match(line)
     if heading:
-        # Every level keeps the body colour: a dimmed heading read as washed-out
-        # text in the answer, and the blank line around it already separates it.
-        return TextLine(
-            tuple(inline_markdown(heading.group(2), base=Style(foreground=theme.text, bold=True), theme=theme))
-        )
+        level = len(heading.group(1))
+        fg = theme.text if level == 1 else theme.accent_bright if level == 2 else theme.subtle
+        return TextLine(tuple(inline_markdown(heading.group(2), base=Style(foreground=fg, bold=True), theme=theme)))
 
     bullet = _BULLET.match(line)
     if bullet:
@@ -1013,6 +1018,12 @@ class Markdown:
         self._parsed_stable: list[_ParsedBlock] = []
         self._parsed_tail: list[_ParsedBlock] = []
         self._parse_key: tuple[int, int, Theme] | None = None
+        # Incremental cache for an unclosed fenced code block inside the trailing tail:
+        # (stable_source, language, consumed_chars_in_tail, parsed_prefix_blocks)
+        self._open_fence: tuple[int, str, int, list[_ParsedBlock]] | None = None
+        # Cached wrapped lines for the prefix of ``_open_fence`` at ``(width, theme)``:
+        # (wrapped_block_count, wrapped_lines)
+        self._wrapped_fence: tuple[int, list[TextLine]] | None = None
         self._wrapped_stable = 0
         self._stable_has_boundary = False
         self._stable: list[TextLine] = []
@@ -1035,6 +1046,8 @@ class Markdown:
         self._parsed_stable = []
         self._parsed_tail = []
         self._parse_key = None
+        self._open_fence = None
+        self._wrapped_fence = None
         self._wrapped_stable = 0
         self._stable_has_boundary = False
         self._stable = []
@@ -1085,6 +1098,8 @@ class Markdown:
             self._parsed_stable = []
             self._parsed_tail = []
             self._parse_key = None
+            self._open_fence = None
+            self._wrapped_fence = None
             self._wrapped_stable = 0
             self._stable_has_boundary = False
             self._stable = []
@@ -1092,6 +1107,7 @@ class Markdown:
             self._tail_key = None
         if width != self._width:
             self._width = width
+            self._wrapped_fence = None
             self._wrapped_stable = 0
             self._stable_has_boundary = False
             self._stable = []
@@ -1121,7 +1137,10 @@ class Markdown:
                 elif closed:
                     self._parsed_stable.append(TextLine())
                 self._stable_source += cut
-            self._parsed_tail = _parse_markdown_blocks(tail[cut:], self.theme)
+                self._open_fence = None
+                self._wrapped_fence = None
+            tail_rem = tail[cut:]
+            self._sync_tail_blocks(tail_rem)
             self._parse_key = (len(self._text), self._stable_source, self.theme)
         if self._wrapped_stable < len(self._parsed_stable):
             if self._stable_has_boundary:
@@ -1134,8 +1153,75 @@ class Markdown:
         if self._stable_source > 0 and not self._stable_has_boundary:
             self._stable.append(TextLine())
             self._stable_has_boundary = True
-        self._tail = _layout_markdown_blocks(self._parsed_tail, self._width, self.theme)
+        if self._open_fence is not None:
+            prefix_blocks = self._open_fence[3]
+            prefix_len = len(prefix_blocks)
+            if self._wrapped_fence is None:
+                wrapped_prefix = _layout_markdown_blocks(prefix_blocks, self._width, self.theme)
+                self._wrapped_fence = (prefix_len, wrapped_prefix)
+            else:
+                wrapped_count, wrapped_prefix = self._wrapped_fence
+                if wrapped_count < prefix_len:
+                    wrapped_prefix.extend(
+                        _layout_markdown_blocks(prefix_blocks[wrapped_count:prefix_len], self._width, self.theme)
+                    )
+                    self._wrapped_fence = (prefix_len, wrapped_prefix)
+            suffix_blocks = self._parsed_tail[prefix_len:]
+            if suffix_blocks:
+                self._tail = [*wrapped_prefix, *_layout_markdown_blocks(suffix_blocks, self._width, self.theme)]
+            else:
+                self._tail = list(wrapped_prefix)
+        else:
+            self._tail = _layout_markdown_blocks(self._parsed_tail, self._width, self.theme)
         self._tail_key = (len(self._text), self._stable_source, self._width, self.theme)
+
+    def _sync_tail_blocks(self, tail_rem: str) -> None:
+        """Parse ``tail_rem``, incrementally extending an open fenced code block in O(1) per line."""
+        fence = self._open_fence
+        if fence is not None and fence[0] == self._stable_source and len(tail_rem) >= fence[2]:
+            _, language, consumed, prefix_blocks = fence
+            added = tail_rem[consumed:]
+            last_nl = added.rfind("\n")
+            if last_nl >= 0:
+                completed = added[:last_nl].split("\n")
+                if any(line.strip().startswith(FENCE) for line in completed):
+                    self._open_fence = None
+                    self._wrapped_fence = None
+                else:
+                    for code_line in completed:
+                        prefix_blocks.append(TextLine(tuple(code_spans(code_line, language, self.theme)), metadata=2))
+                    consumed += last_nl + 1
+                    self._open_fence = (self._stable_source, language, consumed, prefix_blocks)
+                    last_line = added[last_nl + 1 :]
+                    if last_line.strip().startswith(FENCE):
+                        self._parsed_tail = list(prefix_blocks)
+                    else:
+                        self._parsed_tail = [
+                            *prefix_blocks,
+                            TextLine(tuple(code_spans(last_line, language, self.theme)), metadata=2),
+                        ]
+                    return
+            else:
+                if added.strip().startswith(FENCE):
+                    self._parsed_tail = list(prefix_blocks)
+                else:
+                    self._parsed_tail = [
+                        *prefix_blocks,
+                        TextLine(tuple(code_spans(added, language, self.theme)), metadata=2),
+                    ]
+                return
+
+        self._open_fence = None
+        self._wrapped_fence = None
+        blocks, open_lang = _parse_markdown_blocks_with_state(tail_rem, self.theme)
+        self._parsed_tail = blocks
+        last_nl = tail_rem.rfind("\n")
+        if open_lang is not None and last_nl >= 0:
+            last_line = tail_rem[last_nl + 1 :]
+            # Only cache when the opening fence line itself is already terminated by '\n';
+            # otherwise subsequent characters could still extend the language tag.
+            if not last_line.strip().startswith(FENCE) and blocks:
+                self._open_fence = (self._stable_source, open_lang, last_nl + 1, blocks[:-1])
 
 
 class MarkdownSource(LineSource):

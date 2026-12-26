@@ -134,9 +134,9 @@ def test_border_draws_a_frame_around_its_child():
     border.render(canvas)
 
     assert child.rect == Rect(1, 1, 4, 1)
-    assert row_text(canvas, 0) == "\u250c\u2500\u2500\u2500\u2500\u2510"
+    assert row_text(canvas, 0) == "\u256d\u2500\u2500\u2500\u2500\u256e"
     assert row_text(canvas, 1) == "\u2502x   \u2502"
-    assert row_text(canvas, 2) == "\u2514\u2500\u2500\u2500\u2500\u2518"
+    assert row_text(canvas, 2) == "\u2570\u2500\u2500\u2500\u2500\u256f"
     assert border.measure(Constraints.loose(Size(20, 10))) == Size(3, 3)
 
 

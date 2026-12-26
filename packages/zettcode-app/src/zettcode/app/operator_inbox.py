@@ -78,6 +78,21 @@ class InboxStore:
             override = os.getenv("ZETTCODE_INBOX_DB")
             path = Path(override) if override else Path.home() / ".zettcode" / "inbox.sqlite3"
         self.path = path.expanduser().absolute()
+        self._pending_cache: tuple[tuple[int, int, int, int] | None, int] | None = None
+
+    def _stat_key(self) -> tuple[int, int, int, int] | None:
+        """Return ``(db_mtime_ns, db_size, wal_mtime_ns, wal_size)`` or ``None`` if absent."""
+        try:
+            db_st = self.path.stat()
+        except FileNotFoundError:
+            return None
+        wal_path = Path(f"{self.path}-wal")
+        try:
+            wal_st = wal_path.stat()
+            wal_key = (wal_st.st_mtime_ns, wal_st.st_size)
+        except FileNotFoundError:
+            wal_key = (0, 0)
+        return (db_st.st_mtime_ns, db_st.st_size, wal_key[0], wal_key[1])
 
     @contextmanager
     def _read(self, table: str) -> Iterator[sqlite3.Connection | None]:
@@ -113,9 +128,18 @@ class InboxStore:
                     db.execute("COMMIT")
 
     def pending_count(self) -> int:
-        """Count pending items without creating an inbox."""
+        """Count pending items without creating an inbox or opening SQLite when files are unchanged."""
+        key = self._stat_key()
+        if key is None:
+            self._pending_cache = (None, 0)
+            return 0
+        cached = self._pending_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         with self._read("inbox") as db:
-            return int(db.execute("SELECT count(*) FROM inbox WHERE status = 'pending'").fetchone()[0]) if db else 0
+            count = int(db.execute("SELECT count(*) FROM inbox WHERE status = 'pending'").fetchone()[0]) if db else 0
+        self._pending_cache = (key, count)
+        return count
 
     def items(self) -> tuple[InboxItem, ...]:
         """Read pending first, newest first within each status."""

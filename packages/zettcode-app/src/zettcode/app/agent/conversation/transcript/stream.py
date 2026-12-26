@@ -52,7 +52,7 @@ class StreamMixin(TurnMixin):
         The wait row is not turned into this one: it stays where it is, saying
         that a model call is still running, and the reasoning grows above it.
         """
-        current = self._last(ThinkingEntry)
+        current = self._open_thinking
         if current is not None and current.running:
             return current
         return self._add(ThinkingEntry(id=self._next_id, started_at=self.clock()))
@@ -65,8 +65,11 @@ class StreamMixin(TurnMixin):
 
     def complete_thinking(self) -> None:
         """Close the running thinking block and stamp its elapsed time."""
-        entry = self._last(ThinkingEntry)
-        if entry is None or not entry.running:
+        entry = self._open_thinking
+        if entry is None:
+            return
+        self._open_thinking = None
+        if not entry.running:
             return
         entry.finish(EntryStatus.COMPLETED, self.clock())
         self._changed(entry)
@@ -80,7 +83,7 @@ class StreamMixin(TurnMixin):
         label. The two never borrow each other's row: a compaction that happens
         between reasoning spans keeps its text out of the thinking one.
         """
-        current = self._last(ThinkingEntry)
+        current = self._open_thinking
         if current is not None and current.running and current.title == COMPACTING_LABEL:
             return current
         return self._add(
@@ -105,9 +108,10 @@ class StreamMixin(TurnMixin):
                 ended before writing one — a stop, for example. The row is
                 expanded so the note is on its face rather than in a fold.
         """
-        row = self._last(ThinkingEntry)
+        row = self._open_thinking
         if row is None or row.title != COMPACTING_LABEL or not row.running:
             return
+        self._open_thinking = None
         if text:
             row.text = text
             row.expanded = True
@@ -192,9 +196,7 @@ class StreamMixin(TurnMixin):
             call_id: Identifier the matching result will carry.
             arguments: What the call turned out to be, which the chain phrases.
         """
-        entry = next(
-            (item for item in reversed(self.entries) if isinstance(item, ToolEntry) and item.call_id == call_id), None
-        )
+        entry = self._find_tool(call_id)
         if entry is None:
             return
         entry.title = self.renderers.describe(entry.tool, arguments).title
@@ -215,9 +217,7 @@ class StreamMixin(TurnMixin):
             status: Final status, normally ``completed``, ``failed``, or
                 ``skipped``.
         """
-        entry = next(
-            (item for item in reversed(self.entries) if isinstance(item, ToolEntry) and item.call_id == call_id), None
-        )
+        entry = self._find_tool(call_id)
         if entry is None:
             return
         # An unknown status is refused before the row is touched at all.

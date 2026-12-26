@@ -432,3 +432,37 @@ def test_a_tool_row_rebuilds_for_every_field_the_renderer_reads():
 
     entry = ReadEntry(id=6, call_id="c6", tool="read_file", title="Read app.py", started_at=0.0)
     assert _painted(entry, frame=1) == _painted(entry, frame=0)
+
+
+def test_entry_log_indices_stay_consistent_across_remove_trim_replace_history_and_replace():
+    transcript = Transcript(max_entries=4, clock=lambda: 1.0)
+    thinking = transcript.start_thinking()
+    assert transcript._open_thinking is thinking
+    transcript._remove(thinking)
+    assert transcript._open_thinking is None
+
+    # Tool index updates on add, remove, trim, and replace_history.
+    transcript.start_tool("c1", "bash", {"command": "echo 1"})
+    t1 = transcript._find_tool("c1")
+    assert t1 is not None
+    transcript._remove(t1)
+    assert transcript._find_tool("c1") is None
+
+    for i in range(16):
+        transcript.start_tool(f"k{i}", "bash", {"command": f"echo {i}"})
+        transcript.complete_tool(f"k{i}", "ok", wait=False)
+    assert transcript._find_tool("k0") is None
+    assert transcript._find_tool("k15") is not None
+
+    # replace_history refreshes _open_thinking and _tools_by_call_id.
+    live_think = ThinkingEntry(id=99, text="still thinking", status=EntryStatus.RUNNING)
+    hist_tool = ReadEntry(id=100, call_id="hist-1", tool="read_file", title="Read a.py")
+    transcript.replace_history([hist_tool, live_think])
+    assert transcript._open_thinking is live_think
+    assert transcript._find_tool("hist-1") is hist_tool
+
+    # replace rebuilds both indices cleanly.
+    transcript.replace([ReadEntry(id=1, call_id="only", tool="read_file", title="Read b.py")])
+    assert transcript._open_thinking is None
+    assert transcript._find_tool("hist-1") is None
+    assert transcript._find_tool("only") is not None

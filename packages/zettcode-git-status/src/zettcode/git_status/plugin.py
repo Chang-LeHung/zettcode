@@ -6,6 +6,8 @@ import math
 from typing import cast
 
 from zettcode.plugin_api import (
+    HOST_LINK,
+    HostLink,
     PluginContext,
     ShellContext,
     Span,
@@ -55,6 +57,7 @@ class GitStatusPlugin(TuiPlugin):
         self._icon = BRANCH_MARK
         self._show_diff = True
         self._cache = GitStatusCache()
+        self._host_link: HostLink | None = None
 
     def activate(self, ctx: PluginContext) -> None:
         """Read the placement settings and register the row segment when a screen is attached."""
@@ -96,9 +99,14 @@ class GitStatusPlugin(TuiPlugin):
         self._branch_width = branch_width
         self._icon = str(given["icon"]).strip()
         self._show_diff = bool(given["show_diff"])
+        self._cache.close()
         self._cache = GitStatusCache(
             refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
         )
+        try:
+            self._host_link = ctx.service(HOST_LINK, HostLink)
+        except LookupError:
+            self._host_link = None
         ctx.tui.register_turn_end_handler(lambda _completed: self._cache.invalidate())
         ctx.tui.register_focus_handler(self._focus)
         register = {
@@ -109,14 +117,25 @@ class GitStatusPlugin(TuiPlugin):
         }[(self._position, self._side)]
         register(self.render, name="git-status")
 
+    async def aclose(self) -> None:
+        """Cancel any pending background git refresh when the runtime closes."""
+        self._cache.close()
+        self._host_link = None
+
     def _focus(self, focused: bool) -> None:
         """Refresh the reading when the terminal window comes back into focus."""
         if focused:
             self._cache.invalidate()
 
+    def _notify_ready(self) -> None:
+        """Request a shell repaint once a background git refresh finishes."""
+        link = self._host_link
+        if link is not None and link.host is not None:
+            link.host.request_layout()
+
     def render(self, context: ShellContext) -> TextLine | None:
         """Return the branch and line counts for the session's workspace, or nothing outside a repository."""
-        status = self._cache.get(context.session.workspace)
+        status = self._cache.get(context.session.workspace, on_ready=self._notify_ready)
         if status is None:
             return None
         theme = context.display.theme

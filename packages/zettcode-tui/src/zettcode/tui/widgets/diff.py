@@ -263,8 +263,8 @@ class DiffView(Widget):
             return
         theme = self.theme
         styles = {
-            "add": Style(foreground=theme.addition, bold=True),
-            "remove": Style(foreground=theme.deletion, bold=True),
+            "add": Style(foreground=theme.addition, background=theme.addition_fill),
+            "remove": Style(foreground=theme.deletion, background=theme.deletion_fill),
             "hunk": Style(foreground=theme.accent_bright, dim=True),
             "meta": Style(foreground=theme.muted, dim=True),
             "context": Style(foreground=theme.subtle),
@@ -282,6 +282,8 @@ class DiffView(Widget):
             y = self.rect.y + row
             x = self.rect.x
             style = styles.get(line.kind, styles["context"])
+            if style.background is not None:
+                canvas.fill(self.rect.x, y, self.rect.width, 1, Style(background=style.background), " ")
             if gutter:
                 old = "" if line.old_number is None else str(line.old_number)
                 new = "" if line.new_number is None else str(line.new_number)
@@ -289,7 +291,7 @@ class DiffView(Widget):
                     x,
                     y,
                     f"{old:>{num_w}} {new:>{num_w}} ",
-                    Style(foreground=theme.muted, dim=True),
+                    Style(foreground=theme.muted, background=style.background, dim=True),
                     max_width=gutter,
                 )
             sign = {"add": "+", "remove": "-", "context": " "}.get(line.kind, " ")

@@ -14,7 +14,7 @@ from collections.abc import Sequence
 
 from zettcode.plugin_api.presenters import CONTENT_INDENT
 from zettcode.tui import MARKER, OPTION, SEPARATOR, Canvas, Constraints, Size, Style, Widget
-from zettcode.tui.render import ELLIPSIS, display_width, truncate
+from zettcode.tui.render import ELLIPSIS, blend, display_width, truncate
 
 #: Right-aligned badge that says a row is a follow-up.
 FOLLOW_UP_BADGE = "follow-up"
@@ -133,10 +133,12 @@ class FollowUpQueue(Widget):
         width = self.rect.width
         badge = display_width(FOLLOW_UP_BADGE)
         left = INDENT + MARKER_COLUMNS
-        reserved = left + badge + BADGE_GAP
+        right_margin = INDENT
+        reserved = left + badge + BADGE_GAP + right_margin
         # A row too narrow for both drops the badge rather than the message.
         show_badge = width >= reserved + 4
         text_width = max(0, width - (reserved if show_badge else left))
+        selected_quiet = blend(theme.subtle, theme.text, 0.5)
         for row, message in enumerate(self.messages):
             y = self.rect.y + row
             if y >= self.rect.y + self.rect.height:
@@ -145,17 +147,17 @@ class FollowUpQueue(Widget):
             if chosen:
                 band = Style(foreground=theme.text, background=theme.selection, bold=True)
                 canvas.fill(self.rect.x, y, width, 1, band, " ")
-                marker, body, badge_style = MARKER, band, Style(foreground=theme.muted, background=theme.selection)
+                marker, body, badge_style = MARKER, band, Style(foreground=selected_quiet, background=theme.selection)
             else:
                 marker = BULLET
-                body = Style(foreground=theme.text)
-                badge_style = Style(foreground=theme.muted)
+                body = Style(foreground=theme.text, background=theme.surface)
+                badge_style = Style(foreground=theme.muted, background=theme.surface)
             canvas.draw_text(
                 self.rect.x + INDENT, y, marker, Style(foreground=theme.accent, background=body.background, bold=chosen)
             )
             canvas.draw_text(self.rect.x + left, y, truncate(one_line(message), text_width), body, max_width=text_width)
             if show_badge:
-                canvas.draw_text(self.rect.x + width - badge, y, FOLLOW_UP_BADGE, badge_style)
+                canvas.draw_text(self.rect.x + width - badge - right_margin, y, FOLLOW_UP_BADGE, badge_style)
         note_y = self.rect.y + len(self.messages)
         if note_y < self.rect.y + self.rect.height:
             note_width = max(0, width - INDENT)
