@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from ..core.events import AnyEvent, KeyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Size
+from ..core.host import Host
 from ..core.theme import Theme
 from ..core.widget import Widget
 from ..glyphs import ELLIPSIS, RULE
 from ..render import Canvas, Span, Style, TextLine
-from ..render.text import display_width, wrap_styled_words
+from ..render.text import display_width, truncate, wrap_styled_words
 from .markdown import inline_markdown, plain_inline
 
 ALIGNMENTS = ("left", "center", "right")
@@ -52,14 +54,23 @@ class Column:
             raise ValueError(f"Column weight must be positive: {self.weight!r}")
 
 
-def _natural_widths(columns: Sequence[Column], rows: Sequence[Sequence[str]]) -> list[int]:
-    """Measure each column's unwrapped display width from its header and cells."""
+def _raw_content_widths(columns: Sequence[Column], rows: Sequence[Sequence[str]]) -> list[int]:
+    """Measure the exact unwrapped display width of each column's header and cells."""
     widths: list[int] = []
     for index, column in enumerate(columns):
         widest = display_width(plain_inline(column.title)) if column.title else 0
         for row in rows:
             if index < len(row):
                 widest = max(widest, display_width(plain_inline(row[index])))
+        widths.append(widest)
+    return widths
+
+
+def _natural_widths(columns: Sequence[Column], rows: Sequence[Sequence[str]]) -> list[int]:
+    """Measure each column's unwrapped display width from its header and cells."""
+    raw = _raw_content_widths(columns, rows)
+    widths: list[int] = []
+    for column, widest in zip(columns, raw, strict=True):
         floor = max(HARD_MIN_COLUMN, column.min_width) if column.min_width is not None else MIN_COLUMN
         natural = max(floor, widest)
         if column.width is not None:
@@ -112,13 +123,18 @@ def _allocate_widths(
     usable = max(1, width - overflow_reserve)
 
     kept_cols = columns[:count]
+    raw_kept = _raw_content_widths(kept_cols, rows)
     widths = list(natural_all[:count])
     gap = _choose_gap(count, widths, usable)
     budget = max(count, usable - gap * max(0, count - 1))
 
-    # Floors: respect explicit min_width when possible, relaxing gracefully on ultra-narrow screens.
+    # Floors: respect explicit min_width when possible; allow naturally tiny columns
+    # (e.g., 2-char IDs) to tighten down to their actual content width before squeezing wider columns.
     floors = [
-        max(HARD_MIN_COLUMN, col.min_width if col.min_width is not None else min(MIN_COLUMN, widths[i]))
+        max(
+            HARD_MIN_COLUMN,
+            col.min_width if col.min_width is not None else min(MIN_COLUMN, max(HARD_MIN_COLUMN, raw_kept[i])),
+        )
         for i, col in enumerate(kept_cols)
     ]
     if sum(floors) > budget:
@@ -127,6 +143,12 @@ def _allocate_widths(
             floors = [1] * count
 
     # Shrink widest columns first (water-filling) while preserving short columns.
+    if sum(widths) > budget:
+        # Reclaim artificial padding on naturally tiny columns first when space is tight.
+        for i in range(count):
+            if kept_cols[i].width is None and kept_cols[i].min_width is None and widths[i] > floors[i]:
+                if raw_kept[i] < MIN_COLUMN:
+                    widths[i] = max(HARD_MIN_COLUMN, raw_kept[i])
     while sum(widths) > budget:
         shrinkable = [i for i in range(count) if widths[i] > floors[i]]
         if not shrinkable:
@@ -146,6 +168,11 @@ def _allocate_widths(
             # compact right-aligned metric/status columns stay flush at the right edge.
             preferred = [i for i in flex if kept_cols[i].align != "right"]
             targets = preferred or flex
+            # On wide tables with both tiny code/ID columns (<= 8 chars) and wider text columns,
+            # send extra width primarily to the wider text columns so short IDs do not bloat into blank deserts.
+            substantive = [i for i in targets if raw_kept[i] > 8]
+            if substantive:
+                targets = substantive
             weights = [kept_cols[i].weight * max(widths[i], 4) for i in targets]
             total_weight = sum(weights)
             if total_weight > 0:
@@ -250,6 +277,9 @@ class Table(Widget):
         self.header = header and any(column.title for column in self.columns)
         self.expand = expand
         self.row_rules = row_rules
+        self.scroll_offset = 0
+        self._last_body_total = 0
+        self._last_body_visible = 0
 
     @property
     def body_height(self) -> int:
@@ -260,17 +290,17 @@ class Table(Widget):
         """Return ``(widths, gap, dropped)`` resolved for ``width`` columns."""
         return _allocate_widths(self.columns, self.rows, width, expand=self.expand)
 
-    def rendered_lines(self, width: int) -> list[TextLine]:
-        """Render the table into wrapped :class:`TextLine` rows for ``width`` columns."""
+    def _render_parts(self, width: int) -> tuple[list[TextLine], list[TextLine]]:
+        """Render ``(header_lines, body_lines)`` separately so scrolling keeps the header pinned."""
         if not self.columns or width <= 0:
-            return []
+            return [], []
         theme = self.theme
         widths, gap, dropped = self.column_widths(width)
         count = len(widths)
         overflow = dropped > 0 and width >= 4
         kept = self.columns[:count]
         alignments = [col.align for col in kept]
-        lines: list[TextLine] = []
+        header_lines: list[TextLine] = []
         if self.header:
             header_cells = [
                 wrap_styled_words(
@@ -279,8 +309,11 @@ class Table(Widget):
                 )
                 for index, col in enumerate(kept)
             ]
-            lines.extend(_table_row(header_cells, widths, alignments, gap, theme, header=True, overflow=overflow))
-            lines.append(_table_rule(widths, gap, theme, overflow=overflow))
+            header_lines.extend(
+                _table_row(header_cells, widths, alignments, gap, theme, header=True, overflow=overflow)
+            )
+            header_lines.append(_table_rule(widths, gap, theme, overflow=overflow))
+        body_lines: list[TextLine] = []
         for row in self.rows:
             cells = [
                 wrap_styled_words(
@@ -289,10 +322,41 @@ class Table(Widget):
                 )
                 for index in range(count)
             ]
-            lines.extend(_table_row(cells, widths, alignments, gap, theme, overflow=overflow))
+            body_lines.extend(_table_row(cells, widths, alignments, gap, theme, overflow=overflow))
             if self.row_rules:
-                lines.append(_table_rule(widths, gap, theme, overflow=overflow))
-        return lines
+                body_lines.append(_table_rule(widths, gap, theme, overflow=overflow))
+        return header_lines, body_lines
+
+    def rendered_lines(self, width: int) -> list[TextLine]:
+        """Render the table into wrapped :class:`TextLine` rows for ``width`` columns."""
+        header_lines, body_lines = self._render_parts(width)
+        return [*header_lines, *body_lines]
+
+    def scroll_by(self, delta: int) -> bool:
+        """Scroll overflowing body rows vertically while keeping the header pinned."""
+        if delta == 0 or self._last_body_total <= self._last_body_visible or self._last_body_visible <= 0:
+            return False
+        limit = max(0, self._last_body_total - self._last_body_visible)
+        updated = min(limit, max(0, self.scroll_offset + delta))
+        if updated == self.scroll_offset:
+            return False
+        self.scroll_offset = updated
+        return True
+
+    def handle(self, event: AnyEvent, host: Host) -> bool:
+        """Scroll overflowing tables with the mouse wheel or PageUp/PageDown."""
+        if isinstance(event, MouseEvent) and self.rect.contains(event.x, event.y):
+            if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+                if self.scroll_by(-3 if event.action is MouseAction.SCROLL_UP else 3):
+                    host.invalidate()
+                    return True
+            return False
+        if isinstance(event, KeyEvent) and event.key in ("page_up", "page_down"):
+            page = max(1, self._last_body_visible - 1)
+            if self.scroll_by(-page if event.key == "page_up" else page):
+                host.invalidate()
+                return True
+        return False
 
     def measure(self, constraints: Constraints) -> Size:
         """Measure natural width from headers and cells, and wrapped height at the offered width."""
@@ -305,9 +369,42 @@ class Table(Widget):
         return constraints.constrain(Size(width, height))
 
     def render(self, canvas: Canvas) -> None:
-        """Paint the table rows into the assigned rectangle."""
+        """Paint the table rows into the assigned rectangle, pinning the header when scrolling."""
         if not self.columns or self.rect.empty:
             return
-        lines = self.rendered_lines(self.rect.width)
-        for index, line in enumerate(lines[: self.rect.height]):
-            canvas.draw_spans(self.rect.x, self.rect.y + index, line.spans, max_width=self.rect.width)
+        header_lines, body_lines = self._render_parts(self.rect.width)
+        total = len(header_lines) + len(body_lines)
+        if total <= self.rect.height or self.rect.height < len(header_lines) + 2:
+            self._last_body_total = len(body_lines)
+            self._last_body_visible = len(body_lines)
+            self.scroll_offset = 0
+            lines = [*header_lines, *body_lines]
+            for index, line in enumerate(lines[: self.rect.height]):
+                canvas.draw_spans(self.rect.x, self.rect.y + index, line.spans, max_width=self.rect.width)
+            return
+        # Body overflows: pin the header, show a scrollable window, and draw an overflow indicator on the last row.
+        visible_body = max(1, self.rect.height - len(header_lines) - 1)
+        self._last_body_total = len(body_lines)
+        self._last_body_visible = visible_body
+        max_offset = max(0, len(body_lines) - visible_body)
+        self.scroll_offset = min(max(0, self.scroll_offset), max_offset)
+        y = self.rect.y
+        for line in header_lines:
+            canvas.draw_spans(self.rect.x, y, line.spans, max_width=self.rect.width)
+            y += 1
+        window = body_lines[self.scroll_offset : self.scroll_offset + visible_body]
+        for line in window:
+            canvas.draw_spans(self.rect.x, y, line.spans, max_width=self.rect.width)
+            y += 1
+        start = self.scroll_offset + 1
+        end = self.scroll_offset + len(window)
+        status = f"{ELLIPSIS} lines {start}\u2013{end}/{len(body_lines)} ({len(self.rows)} rows)"
+        if display_width(status) > self.rect.width:
+            status = f"{ELLIPSIS} {start}\u2013{end}/{len(body_lines)}"
+        canvas.draw_text(
+            self.rect.x,
+            y,
+            truncate(status, self.rect.width),
+            Style(foreground=self.theme.muted),
+            max_width=self.rect.width,
+        )

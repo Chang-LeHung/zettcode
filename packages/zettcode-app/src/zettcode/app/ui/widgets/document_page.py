@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from zettcode.tui import SEPARATOR, KeyEvent, Markdown, MouseAction, MouseEvent, Span, Style, TextLine, Widget
-from zettcode.tui.render import display_width, layout_rich_lines, truncate
+from zettcode.tui.render import display_width, layout_rich_lines, truncate, wrap_words
 from zettcode.tui.widgets.chrome import draw_rule
 
 #: Rows a wheel notch moves the document.
@@ -141,6 +141,8 @@ class DocumentPage(Widget):
             self.document.theme = self.theme
             return self.document.lines(width)
         style = Style(foreground=self.theme.text)
+        if width >= 24:
+            return tuple(TextLine((Span(row, style),)) for line in self._plain for row in wrap_words(line, width))
         return layout_rich_lines([TextLine((Span(line, style),)) for line in self._plain], width)
 
     def render(self, canvas) -> None:
@@ -153,10 +155,11 @@ class DocumentPage(Widget):
         canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=bg))
         room = self._width()
         x = rect.x + 2
-        top = rect.y + 1
-        if self.title:
-            top = rect.y + 3
-        self._body_rows = max(0, rect.bottom - 2 - top)
+        compact = rect.height < 6
+        title_y = rect.y if compact else rect.y + 1
+        top = (rect.y + 1 if self.title else rect.y) if compact else (rect.y + 3 if self.title else rect.y + 1)
+        footer_reserve = 1 if compact else 2
+        self._body_rows = max(0, rect.bottom - footer_reserve - top)
         lines = self._lines(room)
         total = len(lines)
         self.offset = min(self.offset, max(0, total - self._body_rows))
@@ -170,25 +173,25 @@ class DocumentPage(Widget):
                 title_room = room - pos_w - 2
                 canvas.draw_text(
                     x + room - pos_w,
-                    rect.y + 1,
+                    title_y,
                     pos_tag,
                     Style(foreground=theme.muted, background=bg),
                     max_width=pos_w,
                 )
             canvas.draw_text(
                 x,
-                rect.y + 1,
+                title_y,
                 truncate(self.title, title_room),
                 Style(foreground=theme.text, background=bg, bold=True),
                 max_width=title_room,
             )
-            if rect.height >= 7 and rect.y + 2 < rect.bottom - 2:
+            if not compact and rect.height >= 7 and rect.y + 2 < rect.bottom - 2:
                 draw_rule(canvas, theme, x, rect.y + 2, room, background=bg)
 
         for row, line in enumerate(lines[self.offset : self.offset + self._body_rows]):
             canvas.draw_spans(x, top + row, line.spans, max_width=room)
 
-        if rect.height >= 7 and rect.bottom - 2 >= top:
+        if not compact and rect.height >= 7 and rect.bottom - 2 >= top:
             draw_rule(canvas, theme, x, rect.bottom - 2, room, background=bg)
 
         hint = self.scroll_hint if total > self._body_rows else SHORT_HINT

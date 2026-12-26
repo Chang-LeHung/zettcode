@@ -30,7 +30,7 @@ from zettcode.tui import (
     event_key,
 )
 from zettcode.tui.core.geometry import Constraints, Rect, Size
-from zettcode.tui.layout import Slot, resolve_tracks
+from zettcode.tui.layout import Slot
 from zettcode.tui.render import display_width, wrap_styled_words
 
 #: Options drawn at once; a longer list scrolls around the highlight, because
@@ -179,10 +179,13 @@ class _ChoicesView(Widget):
             view = self.page._option_view
             rows = self._window_rows(max(1, width), view)
             return constraints.constrain(Size(width, len(rows)))
-        # Natural measurement: show up to VISIBLE_OPTIONS options fully wrapped (capped so huge options stay bounded).
+        # Natural measurement: show up to VISIBLE_OPTIONS options fully wrapped, capped at 10 rows
+        # when many multi-line options exist so the question panel stays compact over the transcript.
         start, stop = self.page._window(OPTION_ROWS)
         announces = (1 if start > 0 else 0) + (1 if stop < total else 0)
         height = announces + sum(len(self._option_visual_rows(idx, max(1, width))) for idx in range(start, stop))
+        if total > 2:
+            height = min(height, max(OPTION_ROWS, 10))
         return constraints.constrain(Size(width, height))
 
     def render(self, canvas: Canvas) -> None:
@@ -331,35 +334,53 @@ class AskUserPage(VBox):
         if self.preferred_height(rect.width) <= rect.height:
             super().layout(rect)
         else:
-            # VBox can shrink even a minimum-sized slot to zero. Budget for the editor first.
+            # Priority-budget rows so the question heading and keys hint are never clipped
+            # while the choices viewport still has rows to spare.
             Widget.layout(self, rect)
-            remaining = rect.height - min(rect.height, 1)
-            other = [slot for slot in self.slots if slot.widget is not self.answer]
-            tracks = [slot.track() for slot in other]
-            sizes = resolve_tracks(remaining, tracks, cross=rect.width)
-            # The track solver shrinks every size proportionally, so a block can
-            # lose its last row. The choices and the send row are selectable and
-            # the heading says what is being asked, so they keep a row; the keys
-            # line yields first, because a hint for a row that is not drawn helps
-            # nobody.
-            keys = next((index for index, slot in enumerate(other) if slot.widget is self._keys), None)
-            for index, slot in enumerate(other):
-                if index == keys or sizes[index] or not slot.track().fixed(remaining, rect.width):
-                    continue
-                donors = [i for i in range(len(sizes)) if i != keys]
-                donor = max(donors, key=sizes.__getitem__) if donors else index
-                if sizes[donor] > 1:
-                    sizes[donor] -= 1
-                    sizes[index] = 1
-                elif keys is not None and sizes[keys]:
-                    sizes[keys] -= 1
-                    sizes[index] = 1
-            # If the other slots fit, give the leftover rows back to the editor.
-            answer_rows = rect.height - sum(sizes)
-            heights = iter(sizes)
+            width = max(1, rect.width)
+            room = rect.height
+
+            def take(wanted: int) -> int:
+                nonlocal room
+                used = min(max(0, wanted), room)
+                room -= used
+                return used
+
+            answer_wanted = self.answer.preferred_height(width)
+            heading_wanted = self._heading.measure(Constraints(max_width=width)).height
+            keys_wanted = self._keys.measure(Constraints(max_width=width)).height
+            choices_wanted = self._choices.measure(Constraints(max_width=width)).height if self.question.options else 0
+
+            # Guarantee one row for the editor, one for heading, one for choices, and one for send when present.
+            answer_h = take(min(1, answer_wanted))
+            heading_h = take(min(1, heading_wanted))
+            choices_h = take(min(1, choices_wanted)) if self.question.options else 0
+            send_h = take(1) if self._send is not None else 0
+            # Give the heading its full wrapped height (up to 1/3 of the panel) before expanding choices.
+            heading_cap = min(heading_wanted, max(1, rect.height // 3))
+            heading_h += take(heading_cap - heading_h)
+            keys_h = take(min(1, keys_wanted))
+            if self.question.options:
+                choices_h += take(choices_wanted - choices_h)
+            answer_h += take(answer_wanted - answer_h)
+            keys_h += take(keys_wanted - keys_h)
+            heading_h += take(heading_wanted - heading_h)
+            if self.question.options and room > 0:
+                choices_h += take(room)
+
+            heights: dict[Widget, int] = {
+                self._heading: heading_h,
+                self.answer: answer_h,
+                self._keys: keys_h,
+            }
+            if self.question.options:
+                heights[self._choices] = choices_h
+            if self._send is not None:
+                heights[self._send] = send_h
+
             y = rect.y
             for slot in self.slots:
-                height = answer_rows if slot.widget is self.answer else next(heights)
+                height = heights.get(slot.widget, 0)
                 slot.widget.layout(Rect(rect.x, y, rect.width, height))
                 y += height
         if self.question.options:
@@ -451,17 +472,26 @@ class AskUserPage(VBox):
         return TextLine((Span(self._keys_line(), Style(foreground=self.theme.muted)),))
 
     def _keys_line(self) -> str:
-        """Return the keys this question answers to, in the state it is in."""
+        """Return the keys this question answers to, adapting cleanly to narrow viewports."""
+        width = self.rect.width or 80
         if not self.question.options:
             return f"Enter to send {SEPARATOR} Esc to cancel"
         if self._typing:
             sent = "ticks + yours" if self.question.allow_multiple else "yours"
-            return f"enter sends {sent} {SEPARATOR} shift-tab for choices {SEPARATOR} esc"
+            full = f"enter sends {sent} {SEPARATOR} shift-tab for choices {SEPARATOR} esc"
+            return full if display_width(full) <= width else f"enter send {SEPARATOR} shift-tab choices {SEPARATOR} esc"
         if self.question.allow_multiple:
             if self._on_send_row:
-                return f"enter sends {SEPARATOR} up/down moves {SEPARATOR} esc"
-            return f"up/down move {SEPARATOR} enter ticks {SEPARATOR} down to send {SEPARATOR} esc"
-        return f"up/down choose, enter sends {SEPARATOR} type or tab to edit {SEPARATOR} esc"
+                full = f"enter sends {SEPARATOR} up/down moves {SEPARATOR} esc"
+                return full if display_width(full) <= width else f"enter send {SEPARATOR} ↑↓ {SEPARATOR} esc"
+            full = f"up/down move {SEPARATOR} enter ticks {SEPARATOR} down to send {SEPARATOR} esc"
+            return full if display_width(full) <= width else f"↑↓ move {SEPARATOR} enter tick {SEPARATOR} esc"
+        full = f"up/down choose, enter sends {SEPARATOR} type or tab to edit {SEPARATOR} esc"
+        return (
+            full
+            if display_width(full) <= width
+            else f"↑↓ choose {SEPARATOR} enter {SEPARATOR} tab edit {SEPARATOR} esc"
+        )
 
     def _sync_input(self) -> None:
         """Point the answer line's prompt at whichever block has the focus.
@@ -572,6 +602,11 @@ class AskUserPage(VBox):
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         """Take the list keys and leave the editor everything else."""
+        if isinstance(event, MouseEvent) and event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+            if self.question.options and self._row_count() > 0 and self.rect.contains(event.x, event.y):
+                self._leave_typing()
+                self._move(-1 if event.action is MouseAction.SCROLL_UP else 1, host)
+                return True
         key = event_key(event)
         if key == "escape":
             self.on_cancel()

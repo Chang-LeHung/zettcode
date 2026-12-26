@@ -136,6 +136,11 @@ class _InboxPage(ListPage):
         (("Tab", "switch"), ("Enter", "open"), ("Esc", "back")),
         (("Enter", "open"), ("Esc", "back")),
     )
+    _EMPTY_FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+        (("Tab/\u2190\u2192", "switch"), ("Esc", "back")),
+        (("Tab", "switch"), ("Esc", "back")),
+        (("Esc", "back"),),
+    )
 
     def __init__(
         self,
@@ -309,7 +314,7 @@ class _InboxPage(ListPage):
 
         if self.list.items:
             self.list.render(canvas)
-        elif self.list.rect.height > 0 and room > 0:
+        elif self.list.rect.height > 0 and room > 0 and not (self.history_active and self.history_status):
             empty = (
                 "No approval receipts or handled notes yet." if self.history_active else "Nothing pending right now."
             )
@@ -324,7 +329,8 @@ class _InboxPage(ListPage):
         if self.rect.height >= 6:
             draw_rule(canvas, theme, x, self.rect.bottom - 2, room, background=bg)
         if self.rect.height >= 4:
-            draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, self._FOOTER_CANDIDATES, background=bg)
+            footer = self._FOOTER_CANDIDATES if self.list.items else self._EMPTY_FOOTER_CANDIDATES
+            draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, footer, background=bg)
 
     def _switch_tab(self, history: bool) -> None:
         if history == self.history_active:

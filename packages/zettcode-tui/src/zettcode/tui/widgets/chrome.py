@@ -165,23 +165,41 @@ def draw_tab_bar(
             break
 
     compact = chosen_entries is None
+    compact_pos_text = ""
     if chosen_entries is None:
-        chosen_entries = (
-            (
-                active,
-                _tab_spans(
-                    tabs[active],
-                    is_active=True,
-                    show_count=False,
-                    active_style=active_style,
-                    inactive_style=inactive_style,
-                    count_style=count_style,
-                ),
-            ),
+        active_with_count = _tab_spans(
+            tabs[active],
+            is_active=True,
+            show_count=True,
+            active_style=active_style,
+            inactive_style=inactive_style,
+            count_style=count_style,
         )
+        active_plain = _tab_spans(
+            tabs[active],
+            is_active=True,
+            show_count=False,
+            active_style=active_style,
+            inactive_style=inactive_style,
+            count_style=count_style,
+        )
+        active_spans = active_with_count if _spans_width(active_with_count) <= room else active_plain
+        active_w = _spans_width(active_spans)
+        pos_label = f" {active + 1}/{len(tabs)}" if len(tabs) > 1 else ""
+        pos_w = display_width(pos_label)
+        # Keep the short page title when room allows alongside the active tab pill.
         chosen_title = ""
-        chosen_gap = 0
         title_gap = 0
+        for candidate_title in tuple(dict.fromkeys(t for t in (short_title, title) if t)):
+            t_w = display_width(candidate_title)
+            if t_w + 2 + active_w + pos_w <= room:
+                chosen_title = candidate_title
+                title_gap = 2
+                break
+        if display_width(chosen_title) + title_gap + active_w + pos_w <= room:
+            compact_pos_text = pos_label
+        chosen_entries = ((active, active_spans),)
+        chosen_gap = 0
 
     right_edge = x + room
     cursor = x
@@ -207,7 +225,10 @@ def draw_tab_bar(
         if hitboxes is not None and used > 0:
             hitboxes.append((start, start + used, idx))
 
-    if right_spans and not compact:
+    if compact_pos_text and cursor < right_edge:
+        cursor += canvas.draw_text(cursor, y, compact_pos_text, count_style, max_width=right_edge - cursor)
+
+    if right_spans:
         right_width = _spans_width(right_spans)
         if cursor + 2 + right_width <= right_edge:
             canvas.draw_spans(right_edge - right_width, y, tuple(right_spans), max_width=right_width)
