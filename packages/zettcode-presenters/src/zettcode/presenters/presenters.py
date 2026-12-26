@@ -73,7 +73,11 @@ from zettcode.tui.render import (
     SweepSpan,
     blend,
     display_width,
+    fit_image_box,
+    format_image_size,
     layout_rich_lines,
+    render_image_bytes,
+    render_image_file,
     sweep_spans,
     truncate,
     truncate_spans,
@@ -294,6 +298,23 @@ class UserPresenter(Presenter[TextEntry]):
             else:
                 lines.append(TextLine((Span(body + padding, style),)))
         lines.append(background)
+        if entry.images:
+            img_bg = theme.background or theme.surface
+            img_cols, img_rows = fit_image_box(max(8, width - CONTENT_INDENT * 2), expanded=False)
+            img_rows = min(img_rows, 10)
+            for idx, (raw_bytes, _media) in enumerate(entry.images[:4], start=1):
+                rendered = render_image_bytes(raw_bytes, max_cols=img_cols, max_rows=img_rows, background=img_bg)
+                if rendered is None:
+                    continue
+                cap = (
+                    f"{' ' * CONTENT_INDENT}\u250c image #{idx} "
+                    f"{SEPARATOR} {rendered.orig_width}\u00d7{rendered.orig_height} "
+                    f"{SEPARATOR} {format_image_size(rendered.byte_size)}"
+                )
+                lines.append(TextLine((Span(truncate(cap, width), Style(foreground=theme.tools.image)),)))
+                for row_idx, img_line in enumerate(rendered.lines):
+                    img_lead = _hook(row_idx, len(rendered.lines), False)
+                    lines.append(TextLine((Span(img_lead, Style(foreground=theme.muted)), *img_line.spans)))
         return lines
 
 
@@ -931,7 +952,24 @@ class ReadPresenter(NamedToolPresenter[ReadEntry]):
         return [Span(f" \u00b7 {entry.lines} line" + ("" if entry.lines == 1 else "s"), Style(foreground=theme.subtle))]
 
     def body_lines(self, entry: ReadEntry, width: int, theme: Theme, muted: Style) -> list[TextLine]:
-        """Show the output as source code when the file is."""
+        """Show inline terminal image preview for picture reads, or highlighted source code."""
+        if entry.picture and entry.status is EntryStatus.COMPLETED and entry.path:
+            inner = max(8, width - CONTENT_INDENT * 2)
+            max_cols, max_rows = fit_image_box(inner, expanded=entry.expanded)
+            img_bg = theme.background or theme.surface
+            rendered = render_image_file(entry.path, max_cols=max_cols, max_rows=max_rows, background=img_bg)
+            if rendered is not None:
+                lines: list[TextLine] = []
+                for idx, img_line in enumerate(rendered.lines):
+                    lead = _hook(idx, len(rendered.lines), True)
+                    lines.append(TextLine((Span(lead, muted), *img_line.spans)))
+                hint = "click to shrink" if entry.expanded else "click to enlarge"
+                caption = (
+                    f"{' ' * CONTENT_INDENT}\u2514 {rendered.orig_width}\u00d7{rendered.orig_height} "
+                    f"{SEPARATOR} {format_image_size(rendered.byte_size)} {SEPARATOR} {hint}"
+                )
+                lines.append(TextLine((Span(truncate(caption, width), Style(foreground=theme.tools.image)),)))
+                return lines
         return self.output_lines(entry, width, theme, muted, language=entry.language)
 
 

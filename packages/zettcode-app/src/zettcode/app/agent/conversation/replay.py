@@ -16,7 +16,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from zett_agent.messages import AnyMessage, AssistantMessage, SystemMessage, ToolMessage, UserMessage
+from zett_agent.messages import (
+    AnyMessage,
+    AssistantMessage,
+    ImageBytesSource,
+    ImageContent,
+    SystemMessage,
+    ToolMessage,
+    UserMessage,
+)
 
 from zettcode.config import DEFAULT_TRANSCRIPT_MAX_ENTRIES
 from zettcode.engine.dialogue.ask import declined_answer
@@ -200,7 +208,14 @@ def replay_window(
                 if relayed is not None and not side:
                     transcript.relayed_message(relayed)
                 else:
-                    transcript.user_message(shown, side=side)
+                    attached = tuple(
+                        (part.source.data, part.source.media_type)
+                        for part in message.parts
+                        if isinstance(part, ImageContent)
+                        and isinstance(part.source, ImageBytesSource)
+                        and part.source.data
+                    )[:4]
+                    transcript.user_message(shown, side=side, images=attached)
             case AssistantMessage():
                 if message.reasoning:
                     transcript.restore_thinking(message.reasoning, line.timing.reasoning_duration_ns)

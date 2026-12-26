@@ -463,6 +463,7 @@ class ReadTool(ToolHandler):
             title=row.title,
             language=row.language,
             picture=is_picture_path(path),
+            path=path,
             started_at=started_at,
         )
 

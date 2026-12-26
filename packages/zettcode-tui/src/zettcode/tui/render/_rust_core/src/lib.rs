@@ -1,3 +1,5 @@
+mod image_render;
+
 use pyo3::prelude::*;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1641,6 +1643,11 @@ fn _tui_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_style, m)?)?;
     m.add_function(wrap_pyfunction!(register_wcwidth, m)?)?;
     m.add_function(wrap_pyfunction!(render_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(image_render::render_image_halfblocks, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        image_render::render_image_file_halfblocks,
+        m
+    )?)?;
     Ok(())
 }
 

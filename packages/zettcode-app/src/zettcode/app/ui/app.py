@@ -2579,8 +2579,9 @@ class ZettCodeApp(
         if self._harness_draft:
             self._harness_draft = False
             self._refresh_completions()
+        attached_images = tuple(part for part in parts if isinstance(part, tuple))[:4]
         if relayed is None:
-            self.projector.begin_turn(prompt)
+            self.projector.begin_turn(prompt, images=attached_images)
         else:
             self.projector.begin_turn(prompt, relayed=relayed)
         # Before the request goes out: a plugin that waits for the reader to stop asking cancels that wait here.
