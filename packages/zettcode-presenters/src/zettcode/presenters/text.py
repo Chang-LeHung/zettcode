@@ -14,12 +14,13 @@ from datetime import datetime
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING
 
-from zettcode.tui import ELLIPSIS
+from zettcode.tui import ELLIPSIS, Span
 from zettcode.tui.glyphs import ARROW_DOWN, ARROW_UP, SEPARATOR
-from zettcode.tui.render import count_wrapped_rows, display_width, truncate, wrap_columns
+from zettcode.tui.render import count_wrapped_rows, display_width, highlight, truncate, wrap_columns, wrap_spans
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only; the wording reads figures, it does not need the SDK
     from zettcode.sdk.types import Usage
+    from zettcode.tui.render.code import CodeTheme
 
 #: Left margin of every transcript row: the width of the composer's ``\u203a ``
 #: prompt, so text lines up under what the user types and never starts left of
@@ -108,6 +109,32 @@ def bounded_rows(value: str, width: int, limit: int) -> tuple[list[str], int]:
             # Past the rows that are shown only the count is wanted, and counting
             # a line's rows does not need the rows: a 900-line test log is wrapped
             # for five of them.
+            hidden += count_wrapped_rows(source, width)
+    omitted = max(0, len(rows) - limit) + hidden
+    return rows[:limit], omitted
+
+
+def bounded_highlighted_rows(
+    value: str,
+    width: int,
+    limit: int,
+    language: str,
+    code_theme: CodeTheme,
+) -> tuple[list[tuple[Span, ...]], int]:
+    """Highlight each logical line before wrapping so continuation rows keep token context.
+
+    Highlighting wrapped fragments independently resets per-line lexical state — for
+    instance, a long shell path split across rows would start row 2 at column 0 and be
+    misclassified as a new command name. Highlighting the logical line first and wrapping
+    its styled spans keeps every split token's colour intact across wrapped rows.
+    """
+    rows: list[tuple[Span, ...]] = []
+    hidden = 0
+    for source in terminal_safe(value).splitlines() or [""]:
+        if len(rows) < limit:
+            wrapped = wrap_spans(highlight(source, language, code_theme), width)
+            rows.extend(wrapped or [()])
+        else:
             hidden += count_wrapped_rows(source, width)
     omitted = max(0, len(rows) - limit) + hidden
     return rows[:limit], omitted
