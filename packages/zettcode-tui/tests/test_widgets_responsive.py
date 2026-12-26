@@ -217,6 +217,42 @@ def test_dialog_measures_action_row_width_and_handles_mouse_click():
     assert calls == ["always"]
 
 
+def test_dialog_clicking_non_runnable_action_consumes_moves_highlight_and_invalidates():
+    calls: list[str] = []
+    cancelled: list[bool] = []
+    dialog = Dialog(
+        Text("OK?"),
+        title="Confirm",
+        actions=(
+            DialogAction("Proceed", lambda: calls.append("proceed")),
+            DialogAction("Disabled"),
+            DialogAction("Cancel", lambda: calls.append("cancel")),
+        ),
+        on_cancel=lambda: cancelled.append(True),
+    )
+    app = TuiApp(Text("bg"), width=40, height=10)
+    app.mount()
+    app.push_screen(Screen(centered(dialog), name="dialog", modal=True))
+    app.render()
+    app.scheduler.poll()
+    assert app.scheduler.pending is False
+
+    by, bx0, _bx1, idx = dialog._action_row.hitboxes[1]
+    assert idx == 1
+    assert dialog.action_index == 0
+
+    handled = app.dispatch(MouseEvent(action=MouseAction.DOWN, x=bx0 + 1, y=by, button=0))
+
+    assert handled is True
+    assert dialog.action_index == 1
+    assert app.scheduler.pending is True
+    assert calls == [] and cancelled == []
+    assert len(app.screens) == 2
+
+    canvas = app.render()
+    assert canvas.cell_at(bx0 + 1, by).style.background == DARK.accent
+
+
 def test_confirm_dialog_expands_on_wide_screens_and_scrolls_long_body_on_short_screens():
     message = "\n".join(f"Line {i:02d}: detailed confirmation context for /very/long/path/{i}" for i in range(14))
     dialog = ConfirmDialog(
