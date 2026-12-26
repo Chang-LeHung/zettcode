@@ -1816,6 +1816,27 @@ def test_read_entry_native_image_placement_survives_presenter_to_canvas(tmp_path
     assert len(canvas2.images) == 1
     assert canvas2.images[0].src_row_count == canvas2.images[0].total_rows
 
+    # Wheel over an expanded picture must NOT be swallowed by in-place tool scrolling.
+    from zettcode.presenters.presenters import ReadPresenter
+
+    read_entry = transcript2.entries[-1]
+    assert ReadPresenter().expanded_body_total(read_entry, 120, DARK) == 0
+
+    # A corrupt .png file that falls back to long text output STILL uses the 24-row tool viewport.
+    corrupt = tmp_path / "broken.png"
+    corrupt.write_text("not a png")
+    transcript3 = Transcript(workspace=tmp_path)
+    transcript3.start_tool("r3", "read_file", {"file_path": "broken.png"})
+    transcript3.complete_tool("r3", "\n".join(f"line {i}" for i in range(40)), wait=False)
+    transcript3.toggle(transcript3.entries[-1].id)
+    view3 = TranscriptView(transcript3, theme=DARK)
+    view3.layout(Rect(0, 0, 100, 35))
+    canvas3 = Canvas(100, 35)
+    view3.render(canvas3)
+    broken_text = "\n".join(canvas3.row_text(y, 0, 100) for y in range(35))
+    assert "scroll wheel" in broken_text
+    assert ReadPresenter().expanded_body_total(transcript3.entries[-1], 100, DARK) == 40
+
 
 def test_pinned_tier4_session_is_not_displaced_by_unpinned_anchor(tmp_path: Path):
     """An unpinned anchored Tier 4 session never hides a pinned session or exceeds the Tier 4 cap."""

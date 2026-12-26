@@ -705,7 +705,10 @@ class ToolPresenter(Presenter[T]):
         if not entry.expanded or entry.running:
             return 0
         muted = Style(foreground=theme.muted)
-        return len(self._compute_body_lines(entry, width, theme, muted, compact=False, running=False, frame=0))
+        raw = self._compute_body_lines(entry, width, theme, muted, compact=False, running=False, frame=0)
+        if _has_picture_preview(raw):
+            return 0
+        return len(raw)
 
     def _body_lines(
         self,
@@ -726,8 +729,7 @@ class ToolPresenter(Presenter[T]):
         """
         if not running:
             raw = self._compute_body_lines(entry, width, theme, muted, compact, running, frame)
-            is_picture = isinstance(entry, ReadEntry) and entry.picture
-            if entry.expanded and not is_picture and len(raw) > TOOL_EXPANDED_VIEWPORT:
+            if entry.expanded and not _has_picture_preview(raw) and len(raw) > TOOL_EXPANDED_VIEWPORT:
                 return self._fit_body_rows(self._viewport_window(raw, entry.scroll_offset, width, theme, muted), width)
             return self._fit_body_rows(raw, width)
         pulse = frame % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) else 0
@@ -976,11 +978,9 @@ class ReadPresenter(NamedToolPresenter[ReadEntry]):
                 lines: list[TextLine] = []
                 for idx, img_line in enumerate(rendered.lines):
                     lead = _hook(idx, len(rendered.lines), True)
-                    meta = (
-                        {"image_placement": (rendered.placement, idx, display_width(lead))}
-                        if rendered.placement is not None
-                        else {}
-                    )
+                    meta: dict[str, object] = {"picture_preview": True}
+                    if rendered.placement is not None:
+                        meta["image_placement"] = (rendered.placement, idx, display_width(lead))
                     lines.append(TextLine((Span(lead, muted), *img_line.spans), metadata=meta))
                 hint = "click to shrink" if entry.expanded else "click to enlarge"
                 caption = (
@@ -990,6 +990,11 @@ class ReadPresenter(NamedToolPresenter[ReadEntry]):
                 lines.append(TextLine((Span(truncate(caption, width), Style(foreground=theme.tools.image)),)))
                 return lines
         return self.output_lines(entry, width, theme, muted, language=entry.language)
+
+
+def _has_picture_preview(lines: list[TextLine]) -> bool:
+    """Return whether ``lines`` carry a rendered terminal picture preview (never viewport-sliced)."""
+    return any(isinstance(line.metadata, dict) and bool(line.metadata.get("picture_preview")) for line in lines)
 
 
 def _change_counts(added: int, removed: int, theme: Theme) -> list[Span]:
