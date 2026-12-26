@@ -3645,95 +3645,158 @@
 <rect x="0" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="10" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="20" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="20" y="816" fill="#7a8478">●</text>
+<text x="20" y="816" fill="#a7c080">●</text>
 <rect x="30" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="40" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="40" y="816" fill="#7a8478">r</text>
+<text x="40" y="816" fill="#9da9a0">r</text>
 <rect x="50" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="50" y="816" fill="#7a8478">e</text>
+<text x="50" y="816" fill="#9da9a0">e</text>
 <rect x="60" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="60" y="816" fill="#7a8478">a</text>
+<text x="60" y="816" fill="#9da9a0">a</text>
 <rect x="70" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="70" y="816" fill="#7a8478">d</text>
+<text x="70" y="816" fill="#9da9a0">d</text>
 <rect x="80" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="80" y="816" fill="#7a8478">y</text>
+<text x="80" y="816" fill="#9da9a0">y</text>
 <rect x="90" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="100" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="110" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="110" y="816" fill="#8aadf4">↑</text>
 <rect x="120" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="120" y="816" fill="#9da9a0">4</text>
 <rect x="130" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="130" y="816" fill="#9da9a0">8</text>
 <rect x="140" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="140" y="816" fill="#9da9a0">.</text>
 <rect x="150" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="150" y="816" fill="#9da9a0">2</text>
 <rect x="160" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="160" y="816" fill="#9da9a0">k</text>
 <rect x="170" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="180" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="180" y="816" fill="#94e2d5">↓</text>
 <rect x="190" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="190" y="816" fill="#9da9a0">1</text>
 <rect x="200" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="200" y="816" fill="#9da9a0">.</text>
 <rect x="210" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="210" y="816" fill="#9da9a0">9</text>
 <rect x="220" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="220" y="816" fill="#9da9a0">k</text>
 <rect x="230" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="240" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="240" y="816" fill="#7a8478">·</text>
 <rect x="250" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="260" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="260" y="816" fill="#a6be83">8</text>
 <rect x="270" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="270" y="816" fill="#a6be83">6</text>
 <rect x="280" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="280" y="816" fill="#a6be83">.</text>
 <rect x="290" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="290" y="816" fill="#a6be83">1</text>
 <rect x="300" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="300" y="816" fill="#a6be83">%</text>
 <rect x="310" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="320" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="320" y="816" fill="#a6be83">c</text>
 <rect x="330" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="330" y="816" fill="#a6be83">a</text>
 <rect x="340" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="340" y="816" fill="#a6be83">c</text>
 <rect x="350" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="350" y="816" fill="#a6be83">h</text>
 <rect x="360" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="360" y="816" fill="#a6be83">e</text>
 <rect x="370" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="370" y="816" fill="#a6be83">d</text>
 <rect x="380" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="390" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="390" y="816" fill="#7a8478">·</text>
 <rect x="400" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="410" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="410" y="816" fill="#83c092">1</text>
 <rect x="420" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="420" y="816" fill="#83c092">2</text>
 <rect x="430" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="430" y="816" fill="#83c092">6</text>
 <rect x="440" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="450" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="450" y="816" fill="#83c092">t</text>
 <rect x="460" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="460" y="816" fill="#83c092">o</text>
 <rect x="470" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="470" y="816" fill="#83c092">k</text>
 <rect x="480" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="480" y="816" fill="#83c092">/</text>
 <rect x="490" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="490" y="816" fill="#83c092">s</text>
 <rect x="500" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="510" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="510" y="816" fill="#7a8478">·</text>
 <rect x="520" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="530" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="530" y="816" fill="#7a8478">c</text>
 <rect x="540" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="540" y="816" fill="#7a8478">t</text>
 <rect x="550" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="550" y="816" fill="#7a8478">x</text>
 <rect x="560" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="570" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="570" y="816" fill="#a7c080">3</text>
 <rect x="580" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="580" y="816" fill="#a7c080">8</text>
 <rect x="590" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="590" y="816" fill="#a7c080">.</text>
 <rect x="600" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="600" y="816" fill="#a7c080">6</text>
 <rect x="610" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="610" y="816" fill="#a7c080">%</text>
 <rect x="620" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="630" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="630" y="800" width="10" height="20" fill="#a7c080"/>
 <rect x="640" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="640" y="800" width="10" height="20" fill="#a7c080"/>
 <rect x="650" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="650" y="800" width="10" height="20" fill="#a7c080"/>
 <rect x="660" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="660" y="800" width="10" height="20" fill="#a7c080"/>
 <rect x="670" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="670" y="800" width="10" height="20" fill="#3d484d" fill-opacity="0.25"/>
 <rect x="680" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="680" y="800" width="10" height="20" fill="#3d484d" fill-opacity="0.25"/>
 <rect x="690" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="690" y="800" width="10" height="20" fill="#3d484d" fill-opacity="0.25"/>
 <rect x="700" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="700" y="816" fill="#dbbc7f">│</text>
 <rect x="710" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="710" y="800" width="10" height="20" fill="#3d484d" fill-opacity="0.25"/>
 <rect x="720" y="800" width="10" height="20" fill="#2d353b"/>
+<rect x="720" y="800" width="10" height="20" fill="#3d484d" fill-opacity="0.25"/>
 <rect x="730" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="740" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="740" y="816" fill="#9da9a0">4</text>
 <rect x="750" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="750" y="816" fill="#9da9a0">9</text>
 <rect x="760" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="760" y="816" fill="#9da9a0">.</text>
 <rect x="770" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="770" y="816" fill="#9da9a0">4</text>
 <rect x="780" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="780" y="816" fill="#9da9a0">k</text>
 <rect x="790" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="790" y="816" fill="#9da9a0">/</text>
 <rect x="800" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="800" y="816" fill="#9da9a0">1</text>
 <rect x="810" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="810" y="816" fill="#9da9a0">2</text>
 <rect x="820" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="820" y="816" fill="#9da9a0">8</text>
 <rect x="830" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="830" y="816" fill="#9da9a0">.</text>
 <rect x="840" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="840" y="816" fill="#9da9a0">0</text>
 <rect x="850" y="800" width="10" height="20" fill="#2d353b"/>
+<text x="850" y="816" fill="#9da9a0">k</text>
 <rect x="860" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="870" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="880" y="800" width="10" height="20" fill="#2d353b"/>
@@ -3786,17 +3849,17 @@
 <rect x="1350" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="1360" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="1370" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="1370" y="816" fill="#7a8478">C</text>
+<text x="1370" y="816" fill="#83c092">C</text>
 <rect x="1380" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="1380" y="816" fill="#7a8478">t</text>
+<text x="1380" y="816" fill="#83c092">t</text>
 <rect x="1390" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="1390" y="816" fill="#7a8478">r</text>
+<text x="1390" y="816" fill="#83c092">r</text>
 <rect x="1400" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="1400" y="816" fill="#7a8478">l</text>
+<text x="1400" y="816" fill="#83c092">l</text>
 <rect x="1410" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="1410" y="816" fill="#7a8478">+</text>
+<text x="1410" y="816" fill="#83c092">+</text>
 <rect x="1420" y="800" width="10" height="20" fill="#2d353b"/>
-<text x="1420" y="816" fill="#7a8478">O</text>
+<text x="1420" y="816" fill="#83c092">O</text>
 <rect x="1430" y="800" width="10" height="20" fill="#2d353b"/>
 <rect x="1440" y="800" width="10" height="20" fill="#2d353b"/>
 <text x="1440" y="816" fill="#7a8478">f</text>
@@ -3827,19 +3890,19 @@
 <text x="20" y="16" fill="#f2f5f3" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#6e3f6f"/>
 <rect x="40" y="0" width="10" height="20" fill="#633c5e"/>
-<text x="40" y="16" fill="#dab2ce" font-weight="700">z</text>
+<text x="40" y="16" fill="#deb5d1" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#54394f"/>
-<text x="50" y="16" fill="#c78aa8">e</text>
+<text x="50" y="16" fill="#d095b3">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#483746"/>
-<text x="60" y="16" fill="#b27a8d">t</text>
+<text x="60" y="16" fill="#c38ba0">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#413641"/>
-<text x="70" y="16" fill="#a37c81">t</text>
+<text x="70" y="16" fill="#ba949b">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#39363d"/>
-<text x="80" y="16" fill="#947f7b">c</text>
+<text x="80" y="16" fill="#af9c9a">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#33363c"/>
-<text x="90" y="16" fill="#868278">o</text>
-<text x="100" y="16" fill="#7d8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="90" y="16" fill="#a5a49d">o</text>
+<text x="100" y="16" fill="#9fa89f">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -3943,15 +4006,15 @@
 <g class="zc-animated">
 <g class="zc-show" style="animation-delay:0.0000s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4005,15 +4068,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.0650s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4105,15 +4168,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.1300s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4206,15 +4269,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.1950s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4309,15 +4372,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.2600s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4392,15 +4455,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.3250s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4477,15 +4540,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.3900s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4561,15 +4624,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.4550s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4644,15 +4707,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.5200s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4724,15 +4787,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.5850s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4813,15 +4876,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.6500s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4901,15 +4964,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.7150s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -4989,15 +5052,15 @@
 </g>
 <g class="zc-show" style="animation-delay:0.7800s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -5081,16 +5144,16 @@
 <rect x="0" y="0" width="10" height="20" fill="#504535"/>
 <rect x="10" y="0" width="10" height="20" fill="#454235"/>
 <rect x="20" y="0" width="10" height="20" fill="#3b3d39"/>
-<text x="20" y="16" fill="#97926f">◈</text>
+<text x="20" y="16" fill="#b8be75" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#333a3b"/>
-<text x="40" y="16" fill="#7d8778">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="40" y="16" fill="#9faa9e">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -5178,20 +5241,20 @@
 <text x="20" y="16" fill="#f0f3ee" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#5b6b50"/>
 <rect x="40" y="0" width="10" height="20" fill="#516d5a"/>
-<text x="40" y="16" fill="#dee9df" font-weight="700">z</text>
+<text x="40" y="16" fill="#deeae0" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#41615b"/>
-<text x="50" y="16" fill="#b5d6c8" font-weight="700">e</text>
+<text x="50" y="16" fill="#b9dacc" font-weight="700">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#355456"/>
-<text x="60" y="16" fill="#89bfb5">t</text>
+<text x="60" y="16" fill="#94cac1">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#2f4b51"/>
-<text x="70" y="16" fill="#72aea9">t</text>
+<text x="70" y="16" fill="#83c0bd">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#2c454c"/>
-<text x="80" y="16" fill="#6ea2a1">c</text>
+<text x="80" y="16" fill="#85babb">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#2d3d45"/>
-<text x="90" y="16" fill="#759390">o</text>
+<text x="90" y="16" fill="#91b1b0">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#2d383f"/>
-<text x="100" y="16" fill="#798a82">d</text>
-<text x="110" y="16" fill="#7a857a">e</text>
+<text x="100" y="16" fill="#99aca7">d</text>
+<text x="110" y="16" fill="#9ca9a1">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -5276,24 +5339,24 @@
 </g>
 <g class="zc-show" style="animation-delay:0.9750s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7b8679">◈</text>
+<text x="20" y="16" fill="#a7c081" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#2f393e"/>
 <rect x="40" y="0" width="10" height="20" fill="#303e43"/>
-<text x="40" y="16" fill="#7a958a">z</text>
+<text x="40" y="16" fill="#96b2a9">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#2f454b"/>
-<text x="50" y="16" fill="#74a39d">e</text>
+<text x="50" y="16" fill="#8abab6">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#2c4d56"/>
-<text x="60" y="16" fill="#69b3b7">t</text>
+<text x="60" y="16" fill="#78c4c9">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#2d5765"/>
-<text x="70" y="16" fill="#7fc4d2">t</text>
+<text x="70" y="16" fill="#88cddc">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#336178"/>
-<text x="80" y="16" fill="#afd7e7" font-weight="700">c</text>
+<text x="80" y="16" fill="#b2dbea" font-weight="700">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#3a6687"/>
-<text x="90" y="16" fill="#dceaf1" font-weight="700">o</text>
+<text x="90" y="16" fill="#dcebf2" font-weight="700">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#416088"/>
 <text x="100" y="16" fill="#f1f5f3" font-weight="700">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#475a88"/>
-<text x="110" y="16" fill="#eaeff2" font-weight="700">e</text>
+<text x="110" y="16" fill="#ebeff3" font-weight="700">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#4b5282"/>
 <rect x="130" y="0" width="10" height="20" fill="#47466f"/>
 <rect x="140" y="0" width="10" height="20" fill="#413e5e"/>
@@ -5391,15 +5454,15 @@
 </g>
 <g class="zc-show" style="animation-delay:1.0400s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7c857e">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da8a4">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#313743"/>
 <rect x="130" y="0" width="10" height="20" fill="#37384a"/>
 <rect x="140" y="0" width="10" height="20" fill="#3d3950"/>
@@ -5508,15 +5571,15 @@
 </g>
 <g class="zc-show" style="animation-delay:1.1050s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -5617,15 +5680,15 @@
 </g>
 <g class="zc-show" style="animation-delay:1.1700s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -5729,15 +5792,15 @@
 </g>
 <g class="zc-show" style="animation-delay:1.2350s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <rect x="130" y="0" width="10" height="20" fill="#35363f"/>
 <rect x="140" y="0" width="10" height="20" fill="#3d3641"/>
 <text x="140" y="16" fill="#9c7e84">~</text>
@@ -5850,19 +5913,19 @@
 </g>
 <g class="zc-show" style="animation-delay:1.2999s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7c847c">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9ea8a3">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#323642"/>
-<text x="60" y="16" fill="#848388">t</text>
+<text x="60" y="16" fill="#a2a3aa">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#393748"/>
-<text x="70" y="16" fill="#908196">t</text>
+<text x="70" y="16" fill="#a99bb2">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#41384e"/>
-<text x="80" y="16" fill="#a17ea2">c</text>
+<text x="80" y="16" fill="#b392b8">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#4f3a56"/>
-<text x="90" y="16" fill="#bd8cb4">o</text>
+<text x="90" y="16" fill="#c798c0">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#643c5e"/>
-<text x="100" y="16" fill="#dcb5cf" font-weight="700">d</text>
+<text x="100" y="16" fill="#e0b9d3" font-weight="700">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#763d60"/>
 <text x="110" y="16" fill="#eee2e8" font-weight="700">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#793b59"/>
@@ -5976,24 +6039,24 @@
 <rect x="0" y="0" width="10" height="20" fill="#313944"/>
 <rect x="10" y="0" width="10" height="20" fill="#363b4d"/>
 <rect x="20" y="0" width="10" height="20" fill="#3d3c58"/>
-<text x="20" y="16" fill="#9688ba">◈</text>
+<text x="20" y="16" fill="#aba5be" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#4b3e6a"/>
 <rect x="40" y="0" width="10" height="20" fill="#5d407b"/>
-<text x="40" y="16" fill="#dac5e9" font-weight="700">z</text>
+<text x="40" y="16" fill="#dcc8eb" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#67417d"/>
 <text x="50" y="16" fill="#eeebf1" font-weight="700">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#6b4076"/>
 <text x="60" y="16" fill="#f2f4f3" font-weight="700">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#6e3f6f"/>
-<text x="70" y="16" fill="#e9d9e7" font-weight="700">t</text>
+<text x="70" y="16" fill="#e9dae8" font-weight="700">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#5f3b5b"/>
-<text x="80" y="16" fill="#d6aac7">c</text>
+<text x="80" y="16" fill="#dbafcd">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#4e384c"/>
-<text x="90" y="16" fill="#bd839f">o</text>
+<text x="90" y="16" fill="#c990ad">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#433744"/>
-<text x="100" y="16" fill="#a87b89">d</text>
+<text x="100" y="16" fill="#bc91a0">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#3b363f"/>
-<text x="110" y="16" fill="#967f7e">e</text>
+<text x="110" y="16" fill="#b19b9d">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#33353c"/>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
@@ -6094,19 +6157,19 @@
 <rect x="0" y="0" width="10" height="20" fill="#594a8a"/>
 <rect x="10" y="0" width="10" height="20" fill="#5f448a"/>
 <rect x="20" y="0" width="10" height="20" fill="#5e407d"/>
-<text x="20" y="16" fill="#dccaea" font-weight="700">◈</text>
+<text x="20" y="16" fill="#decdeb" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#4d3c60"/>
 <rect x="40" y="0" width="10" height="20" fill="#42394f"/>
-<text x="40" y="16" fill="#a37ea5">z</text>
+<text x="40" y="16" fill="#b491b9">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#3b3746"/>
-<text x="50" y="16" fill="#968090">e</text>
+<text x="50" y="16" fill="#ae99ac">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#343640"/>
-<text x="60" y="16" fill="#898182">t</text>
-<text x="70" y="16" fill="#7f837a">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="60" y="16" fill="#a6a1a4">t</text>
+<text x="70" y="16" fill="#a0a6a1">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -6210,19 +6273,19 @@
 <text x="20" y="16" fill="#f2f5f3" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#6e3f6f"/>
 <rect x="40" y="0" width="10" height="20" fill="#633c5e"/>
-<text x="40" y="16" fill="#dab2ce" font-weight="700">z</text>
+<text x="40" y="16" fill="#deb5d1" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#54394f"/>
-<text x="50" y="16" fill="#c78aa8">e</text>
+<text x="50" y="16" fill="#d095b3">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#483746"/>
-<text x="60" y="16" fill="#b27a8d">t</text>
+<text x="60" y="16" fill="#c38ba0">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#413641"/>
-<text x="70" y="16" fill="#a37c81">t</text>
+<text x="70" y="16" fill="#ba949b">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#39363d"/>
-<text x="80" y="16" fill="#947f7b">c</text>
+<text x="80" y="16" fill="#af9c9a">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#33363c"/>
-<text x="90" y="16" fill="#868278">o</text>
-<text x="100" y="16" fill="#7d8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="90" y="16" fill="#a5a49d">o</text>
+<text x="100" y="16" fill="#9fa89f">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -6325,19 +6388,19 @@
 </g>
 <g class="zc-show" style="animation-delay:1.5599s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
 <rect x="40" y="0" width="10" height="20" fill="#34363e"/>
-<text x="40" y="16" fill="#88817d">z</text>
+<text x="40" y="16" fill="#a7a1a0">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#3b363f"/>
-<text x="50" y="16" fill="#987e7f">e</text>
+<text x="50" y="16" fill="#b29a9d">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#453640"/>
-<text x="60" y="16" fill="#ac7a7e">t</text>
+<text x="60" y="16" fill="#c09095">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#4f3840"/>
-<text x="70" y="16" fill="#c27d7e">t</text>
+<text x="70" y="16" fill="#d08c8f">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#613d40"/>
-<text x="80" y="16" fill="#da9a95">c</text>
+<text x="80" y="16" fill="#e1a29d">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#76443e"/>
-<text x="90" y="16" fill="#ebc6bd" font-weight="700">o</text>
+<text x="90" y="16" fill="#edc8c0" font-weight="700">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#814a3b"/>
 <text x="100" y="16" fill="#f1e9e4" font-weight="700">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#814f37"/>
@@ -6457,15 +6520,15 @@
 </g>
 <g class="zc-show" style="animation-delay:1.6249s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <rect x="140" y="0" width="10" height="20" fill="#30373b"/>
 <text x="140" y="16" fill="#818776">~</text>
 <rect x="150" y="0" width="10" height="20" fill="#353b3b"/>
@@ -6584,15 +6647,15 @@
 </g>
 <g class="zc-show" style="animation-delay:1.6899s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -6697,15 +6760,15 @@
 </g>
 <g class="zc-show" style="animation-delay:1.7549s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7b8578">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9ea99f">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#30383c"/>
 <rect x="130" y="0" width="10" height="20" fill="#343d3e"/>
 <rect x="140" y="0" width="10" height="20" fill="#374443"/>
@@ -6832,23 +6895,23 @@
 </g>
 <g class="zc-show" style="animation-delay:1.8199s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
 <rect x="40" y="0" width="10" height="20" fill="#36383a"/>
-<text x="40" y="16" fill="#8d8774">z</text>
+<text x="40" y="16" fill="#aaa796">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#3f3c39"/>
-<text x="50" y="16" fill="#a08d6d">e</text>
+<text x="50" y="16" fill="#b8a789">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#4a4236"/>
-<text x="60" y="16" fill="#b69763">t</text>
+<text x="60" y="16" fill="#c8a977">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#5b4d30"/>
-<text x="70" y="16" fill="#d3b272">t</text>
+<text x="70" y="16" fill="#ddbb7d">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#6d5b31"/>
-<text x="80" y="16" fill="#e4d5ad" font-weight="700">c</text>
+<text x="80" y="16" fill="#e7d8b0" font-weight="700">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#706539"/>
 <text x="90" y="16" fill="#eeeee3" font-weight="700">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#666844"/>
 <text x="100" y="16" fill="#f2f5f3" font-weight="700">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#5c6a4f"/>
-<text x="110" y="16" fill="#e6ebe0" font-weight="700">e</text>
+<text x="110" y="16" fill="#e6ece1" font-weight="700">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#4a6053"/>
 <rect x="130" y="0" width="10" height="20" fill="#3a524f"/>
 <rect x="140" y="0" width="10" height="20" fill="#32484b"/>
@@ -6972,19 +7035,19 @@
 <text x="20" y="16" fill="#f2f4f1" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#815730"/>
 <rect x="40" y="0" width="10" height="20" fill="#77572e"/>
-<text x="40" y="16" fill="#ebd5b5" font-weight="700">z</text>
+<text x="40" y="16" fill="#eed8b8" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#5f4f30"/>
-<text x="50" y="16" fill="#d8b77a">e</text>
+<text x="50" y="16" fill="#e0bf83">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#494636"/>
-<text x="60" y="16" fill="#b5a066">t</text>
+<text x="60" y="16" fill="#c6b179">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#3d403b"/>
-<text x="70" y="16" fill="#9a9772">t</text>
+<text x="70" y="16" fill="#b1af8c">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#343b3c"/>
-<text x="80" y="16" fill="#878f78">c</text>
+<text x="80" y="16" fill="#a4ad99">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#2f373c"/>
-<text x="90" y="16" fill="#7d8879">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="90" y="16" fill="#9eab9f">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -7083,17 +7146,17 @@
 <rect x="0" y="0" width="10" height="20" fill="#7a5034"/>
 <rect x="10" y="0" width="10" height="20" fill="#594735"/>
 <rect x="20" y="0" width="10" height="20" fill="#454037"/>
-<text x="20" y="16" fill="#ac9975">◈</text>
+<text x="20" y="16" fill="#c7bd79" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#393b38"/>
 <rect x="40" y="0" width="10" height="20" fill="#31383a"/>
-<text x="40" y="16" fill="#838875">z</text>
-<text x="50" y="16" fill="#7b8578">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="40" y="16" fill="#a3aa99">z</text>
+<text x="50" y="16" fill="#9ea99f">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -7196,24 +7259,24 @@
 <rect x="0" y="0" width="10" height="20" fill="#393a39"/>
 <rect x="10" y="0" width="10" height="20" fill="#413f36"/>
 <rect x="20" y="0" width="10" height="20" fill="#484536"/>
-<text x="20" y="16" fill="#b39e64">◈</text>
+<text x="20" y="16" fill="#c8bb68" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#514e3a"/>
 <rect x="40" y="0" width="10" height="20" fill="#5a5c41"/>
-<text x="40" y="16" fill="#d1d1af" font-weight="700">z</text>
+<text x="40" y="16" fill="#d5d5b3" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#5c6a4e"/>
-<text x="50" y="16" fill="#e3e9dc" font-weight="700">e</text>
+<text x="50" y="16" fill="#e4eadd" font-weight="700">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#536d59"/>
 <text x="60" y="16" fill="#f1f4f2" font-weight="700">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#496f63"/>
 <text x="70" y="16" fill="#edf3ef" font-weight="700">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#3e6f6b"/>
-<text x="80" y="16" fill="#cee7e2" font-weight="700">c</text>
+<text x="80" y="16" fill="#d0e9e3" font-weight="700">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#336166"/>
-<text x="90" y="16" fill="#9cd4d2">o</text>
+<text x="90" y="16" fill="#a1dad8">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#2c535d"/>
-<text x="100" y="16" fill="#70bec3">d</text>
+<text x="100" y="16" fill="#7ccbd1">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#2d4953"/>
-<text x="110" y="16" fill="#6da9b0">e</text>
+<text x="110" y="16" fill="#80bdc5">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#2e414b"/>
 <rect x="130" y="0" width="10" height="20" fill="#2e3b44"/>
 <rect x="140" y="0" width="10" height="20" fill="#2e373e"/>
@@ -7325,16 +7388,16 @@
 </g>
 <g class="zc-show" style="animation-delay:2.0799s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a867b">d</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9caaa2">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#2e3840"/>
-<text x="110" y="16" fill="#7a8a84">e</text>
+<text x="110" y="16" fill="#99aba8">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#303b46"/>
 <rect x="130" y="0" width="10" height="20" fill="#333f4e"/>
 <rect x="140" y="0" width="10" height="20" fill="#384157"/>
@@ -7454,15 +7517,15 @@
 </g>
 <g class="zc-show" style="animation-delay:2.1449s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -7566,17 +7629,17 @@
 </g>
 <g class="zc-show" style="animation-delay:2.2099s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a847a">o</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a1">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#2f3740"/>
-<text x="100" y="16" fill="#7c8683">d</text>
+<text x="100" y="16" fill="#9ca8a7">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#333947"/>
-<text x="110" y="16" fill="#838894">e</text>
+<text x="110" y="16" fill="#9ea5b3">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#393b50"/>
 <rect x="130" y="0" width="10" height="20" fill="#423b5d"/>
 <rect x="140" y="0" width="10" height="20" fill="#523e6e"/>
@@ -7701,24 +7764,24 @@
 <rect x="0" y="0" width="10" height="20" fill="#2e393e"/>
 <rect x="10" y="0" width="10" height="20" fill="#2e3f45"/>
 <rect x="20" y="0" width="10" height="20" fill="#2d474f"/>
-<text x="20" y="16" fill="#6ea7a6">◈</text>
+<text x="20" y="16" fill="#89cbaa" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#2d505c"/>
 <rect x="40" y="0" width="10" height="20" fill="#315d70"/>
-<text x="40" y="16" fill="#9ccedf">z</text>
+<text x="40" y="16" fill="#a2d4e5">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#386685"/>
-<text x="50" y="16" fill="#d1e5ef" font-weight="700">e</text>
+<text x="50" y="16" fill="#d2e6f0" font-weight="700">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#3f6288"/>
 <text x="60" y="16" fill="#f0f4f3" font-weight="700">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#465c88"/>
-<text x="70" y="16" fill="#ecf0f3" font-weight="700">t</text>
+<text x="70" y="16" fill="#ecf1f3" font-weight="700">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#495381"/>
-<text x="80" y="16" fill="#d0d5ed" font-weight="700">c</text>
+<text x="80" y="16" fill="#d1d7ef" font-weight="700">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#44466c"/>
-<text x="90" y="16" fill="#aeaada">o</text>
+<text x="90" y="16" fill="#b5b3e2">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#3e3d59"/>
-<text x="100" y="16" fill="#9789bd">d</text>
+<text x="100" y="16" fill="#a79acf">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#39394e"/>
-<text x="110" y="16" fill="#9083a5">e</text>
+<text x="110" y="16" fill="#a79abf">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#343745"/>
 <rect x="130" y="0" width="10" height="20" fill="#30363e"/>
 <text x="140" y="16" fill="#7a8478">~</text>
@@ -7832,17 +7895,17 @@
 <rect x="0" y="0" width="10" height="20" fill="#2c6a75"/>
 <rect x="10" y="0" width="10" height="20" fill="#2d5460"/>
 <rect x="20" y="0" width="10" height="20" fill="#2f4753"/>
-<text x="20" y="16" fill="#72a4af">◈</text>
+<text x="20" y="16" fill="#8ac5b3" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#2f3f49"/>
 <rect x="40" y="0" width="10" height="20" fill="#2f3942"/>
-<text x="40" y="16" fill="#7a8a87">z</text>
-<text x="50" y="16" fill="#7a857c">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="40" y="16" fill="#99aaaa">z</text>
+<text x="50" y="16" fill="#9ca9a2">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -7933,22 +7996,22 @@
 <rect x="0" y="0" width="10" height="20" fill="#326b82"/>
 <rect x="10" y="0" width="10" height="20" fill="#396887"/>
 <rect x="20" y="0" width="10" height="20" fill="#3f6288"/>
-<text x="20" y="16" fill="#f0f4f3" font-weight="700">◈</text>
+<text x="20" y="16" fill="#f1f4f3" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#455c88"/>
 <rect x="40" y="0" width="10" height="20" fill="#454f78"/>
-<text x="40" y="16" fill="#bdc4e7" font-weight="700">z</text>
+<text x="40" y="16" fill="#c1c8eb" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#414465"/>
-<text x="50" y="16" fill="#a19ed2">e</text>
+<text x="50" y="16" fill="#aba9dd">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#3c3d57"/>
-<text x="60" y="16" fill="#9488b9">t</text>
+<text x="60" y="16" fill="#a599cc">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#39394e"/>
-<text x="70" y="16" fill="#9083a5">t</text>
+<text x="70" y="16" fill="#a69bbf">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#353746"/>
-<text x="80" y="16" fill="#898291">c</text>
+<text x="80" y="16" fill="#a49fb1">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#31363f"/>
-<text x="90" y="16" fill="#818382">o</text>
-<text x="100" y="16" fill="#7c847a">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="90" y="16" fill="#a1a5a6">o</text>
+<text x="100" y="16" fill="#9ea8a1">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -8049,20 +8112,20 @@
 </g>
 <g class="zc-show" style="animation-delay:2.4699s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7b8479">t</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da8a1">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#30363e"/>
-<text x="70" y="16" fill="#7f8380">t</text>
+<text x="70" y="16" fill="#a0a6a5">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#353642"/>
-<text x="80" y="16" fill="#898289">c</text>
+<text x="80" y="16" fill="#a5a0a9">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#3b3747"/>
-<text x="90" y="16" fill="#967f92">o</text>
+<text x="90" y="16" fill="#ae99ad">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#43384a"/>
-<text x="100" y="16" fill="#a77d98">d</text>
+<text x="100" y="16" fill="#b990ad">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#50394e"/>
-<text x="110" y="16" fill="#bf83a3">e</text>
+<text x="110" y="16" fill="#cb90b0">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#633a52"/>
 <rect x="130" y="0" width="10" height="20" fill="#793a52"/>
 <rect x="140" y="0" width="10" height="20" fill="#7f3a4c"/>
@@ -8182,15 +8245,15 @@
 </g>
 <g class="zc-show" style="animation-delay:2.5349s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -8289,18 +8352,18 @@
 </g>
 <g class="zc-show" style="animation-delay:2.5999s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7c8479">c</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9fa8a0">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#33353d"/>
-<text x="90" y="16" fill="#86827b">o</text>
+<text x="90" y="16" fill="#a6a39f">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#3b363e"/>
-<text x="100" y="16" fill="#987e7c">d</text>
+<text x="100" y="16" fill="#b29a9a">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#46373f"/>
-<text x="110" y="16" fill="#af7c7b">e</text>
+<text x="110" y="16" fill="#c39192">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#543a3f"/>
 <rect x="130" y="0" width="10" height="20" fill="#6b413e"/>
 <rect x="140" y="0" width="10" height="20" fill="#814a3b"/>
@@ -8423,23 +8486,23 @@
 <rect x="0" y="0" width="10" height="20" fill="#403a56"/>
 <rect x="10" y="0" width="10" height="20" fill="#4f3c63"/>
 <rect x="20" y="0" width="10" height="20" fill="#623f70"/>
-<text x="20" y="16" fill="#ddc3e1" font-weight="700">◈</text>
+<text x="20" y="16" fill="#e0c7e2" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#6d3f70"/>
 <rect x="40" y="0" width="10" height="20" fill="#713e69"/>
 <text x="40" y="16" fill="#f2f4f2" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#743d62"/>
-<text x="50" y="16" fill="#ebd8e3" font-weight="700">e</text>
+<text x="50" y="16" fill="#ecd9e3" font-weight="700">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#643a52"/>
-<text x="60" y="16" fill="#dba9bd">t</text>
+<text x="60" y="16" fill="#e0aec3">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#513846"/>
-<text x="70" y="16" fill="#c38293">t</text>
+<text x="70" y="16" fill="#cf8ea1">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#453640"/>
-<text x="80" y="16" fill="#ad7a7f">c</text>
+<text x="80" y="16" fill="#c18f96">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#3b363d"/>
-<text x="90" y="16" fill="#997f7a">o</text>
+<text x="90" y="16" fill="#b39b98">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#33363c"/>
-<text x="100" y="16" fill="#878378">d</text>
-<text x="110" y="16" fill="#7c8478">e</text>
+<text x="100" y="16" fill="#a6a49c">d</text>
+<text x="110" y="16" fill="#9fa89f">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -8548,15 +8611,15 @@
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
 <rect x="0" y="0" width="10" height="20" fill="#363744"/>
 <rect x="10" y="0" width="10" height="20" fill="#31363e"/>
-<text x="20" y="16" fill="#7b8479">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a8bf81" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -8655,15 +8718,15 @@
 </g>
 <g class="zc-show" style="animation-delay:2.7949s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -8764,15 +8827,15 @@
 </g>
 <g class="zc-show" style="animation-delay:2.8599s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -8864,15 +8927,15 @@
 </g>
 <g class="zc-show" style="animation-delay:2.9249s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7b8578">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9ea99f">e</text>
 <rect x="120" y="0" width="10" height="20" fill="#31383b"/>
 <rect x="130" y="0" width="10" height="20" fill="#353d3e"/>
 <rect x="140" y="0" width="10" height="20" fill="#384443"/>
@@ -8968,24 +9031,24 @@
 <rect x="0" y="0" width="10" height="20" fill="#40373d"/>
 <rect x="10" y="0" width="10" height="20" fill="#4b3a3d"/>
 <rect x="20" y="0" width="10" height="20" fill="#5e413c"/>
-<text x="20" y="16" fill="#d79f8b">◈</text>
+<text x="20" y="16" fill="#e2ad8d" font-weight="700">◈</text>
 <rect x="30" y="0" width="10" height="20" fill="#764a38"/>
 <rect x="40" y="0" width="10" height="20" fill="#815234"/>
-<text x="40" y="16" fill="#f1ede6" font-weight="700">z</text>
+<text x="40" y="16" fill="#f2ede6" font-weight="700">z</text>
 <rect x="50" y="0" width="10" height="20" fill="#815630"/>
 <text x="50" y="16" fill="#f2f4f2" font-weight="700">e</text>
 <rect x="60" y="0" width="10" height="20" fill="#815b2c"/>
-<text x="60" y="16" fill="#f0e4d1" font-weight="700">t</text>
+<text x="60" y="16" fill="#f0e4d2" font-weight="700">t</text>
 <rect x="70" y="0" width="10" height="20" fill="#6b542d"/>
-<text x="70" y="16" fill="#e3c795">t</text>
+<text x="70" y="16" fill="#e8cb9a">t</text>
 <rect x="80" y="0" width="10" height="20" fill="#524a34"/>
-<text x="80" y="16" fill="#c4aa6c">c</text>
+<text x="80" y="16" fill="#d0b77b">c</text>
 <rect x="90" y="0" width="10" height="20" fill="#41433a"/>
-<text x="90" y="16" fill="#a39b6e">o</text>
+<text x="90" y="16" fill="#b7b085">o</text>
 <rect x="100" y="0" width="10" height="20" fill="#373e3c"/>
-<text x="100" y="16" fill="#8e9377">d</text>
+<text x="100" y="16" fill="#a8af95">d</text>
 <rect x="110" y="0" width="10" height="20" fill="#31393c"/>
-<text x="110" y="16" fill="#818b7a">e</text>
+<text x="110" y="16" fill="#a0ac9d">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9056,15 +9119,15 @@
 <g class="zc-show" style="animation-delay:3.0549s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
 <rect x="0" y="0" width="10" height="20" fill="#36373b"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9128,15 +9191,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.1199s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9199,15 +9262,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.1849s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9270,15 +9333,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.2499s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9341,15 +9404,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.3149s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9412,15 +9475,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.3799s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9483,15 +9546,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.4449s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9554,15 +9617,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.5099s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9625,15 +9688,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.5749s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9696,15 +9759,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.6399s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9767,15 +9830,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.7049s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9838,15 +9901,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.7698s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9909,15 +9972,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.8348s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -9980,15 +10043,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.8998s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10051,15 +10114,15 @@
 </g>
 <g class="zc-show" style="animation-delay:3.9648s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10122,15 +10185,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.0298s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10193,15 +10256,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.0948s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10264,15 +10327,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.1598s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10335,15 +10398,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.2248s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10406,15 +10469,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.2898s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10477,15 +10540,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.3548s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10548,15 +10611,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.4198s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10619,15 +10682,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.4848s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10690,15 +10753,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.5498s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10754,15 +10817,15 @@
 </g>
 <g class="zc-show" style="animation-delay:4.6148s">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10818,15 +10881,15 @@
 </g>
 <g class="zc-rest">
 <rect x="0" y="0" width="1560" height="20" fill="#232a2e"/>
-<text x="20" y="16" fill="#7a8478">◈</text>
-<text x="40" y="16" fill="#7a8478">z</text>
-<text x="50" y="16" fill="#7a8478">e</text>
-<text x="60" y="16" fill="#7a8478">t</text>
-<text x="70" y="16" fill="#7a8478">t</text>
-<text x="80" y="16" fill="#7a8478">c</text>
-<text x="90" y="16" fill="#7a8478">o</text>
-<text x="100" y="16" fill="#7a8478">d</text>
-<text x="110" y="16" fill="#7a8478">e</text>
+<text x="20" y="16" fill="#a7c080" font-weight="700">◈</text>
+<text x="40" y="16" fill="#9da9a0">z</text>
+<text x="50" y="16" fill="#9da9a0">e</text>
+<text x="60" y="16" fill="#9da9a0">t</text>
+<text x="70" y="16" fill="#9da9a0">t</text>
+<text x="80" y="16" fill="#9da9a0">c</text>
+<text x="90" y="16" fill="#9da9a0">o</text>
+<text x="100" y="16" fill="#9da9a0">d</text>
+<text x="110" y="16" fill="#9da9a0">e</text>
 <text x="140" y="16" fill="#7a8478">~</text>
 <text x="150" y="16" fill="#7a8478">/</text>
 <text x="160" y="16" fill="#7a8478">p</text>
@@ -10844,31 +10907,31 @@
 <text x="1220" y="16" fill="#a7c080" font-weight="700">2</text>
 <text x="1230" y="16" fill="#a7c080" font-weight="700">✦</text>
 <text x="1250" y="16" fill="#7a8478">·</text>
-<text x="1270" y="16" fill="#7a8478">D</text>
-<text x="1280" y="16" fill="#7a8478">e</text>
-<text x="1290" y="16" fill="#7a8478">e</text>
-<text x="1300" y="16" fill="#7a8478">p</text>
-<text x="1310" y="16" fill="#7a8478">S</text>
-<text x="1320" y="16" fill="#7a8478">e</text>
-<text x="1330" y="16" fill="#7a8478">e</text>
-<text x="1340" y="16" fill="#7a8478">k</text>
-<text x="1350" y="16" fill="#7a8478">-</text>
-<text x="1360" y="16" fill="#7a8478">V</text>
-<text x="1370" y="16" fill="#7a8478">4</text>
-<text x="1380" y="16" fill="#7a8478">.</text>
-<text x="1390" y="16" fill="#7a8478">1</text>
-<text x="1400" y="16" fill="#7a8478">-</text>
-<text x="1410" y="16" fill="#7a8478">F</text>
-<text x="1420" y="16" fill="#7a8478">l</text>
-<text x="1430" y="16" fill="#7a8478">a</text>
-<text x="1440" y="16" fill="#7a8478">s</text>
-<text x="1450" y="16" fill="#7a8478">h</text>
+<text x="1270" y="16" fill="#7dc4e4">D</text>
+<text x="1280" y="16" fill="#7dc4e4">e</text>
+<text x="1290" y="16" fill="#7dc4e4">e</text>
+<text x="1300" y="16" fill="#7dc4e4">p</text>
+<text x="1310" y="16" fill="#7dc4e4">S</text>
+<text x="1320" y="16" fill="#7dc4e4">e</text>
+<text x="1330" y="16" fill="#7dc4e4">e</text>
+<text x="1340" y="16" fill="#7dc4e4">k</text>
+<text x="1350" y="16" fill="#7dc4e4">-</text>
+<text x="1360" y="16" fill="#7dc4e4">V</text>
+<text x="1370" y="16" fill="#7dc4e4">4</text>
+<text x="1380" y="16" fill="#7dc4e4">.</text>
+<text x="1390" y="16" fill="#7dc4e4">1</text>
+<text x="1400" y="16" fill="#7dc4e4">-</text>
+<text x="1410" y="16" fill="#7dc4e4">F</text>
+<text x="1420" y="16" fill="#7dc4e4">l</text>
+<text x="1430" y="16" fill="#7dc4e4">a</text>
+<text x="1440" y="16" fill="#7dc4e4">s</text>
+<text x="1450" y="16" fill="#7dc4e4">h</text>
 <text x="1470" y="16" fill="#7a8478">·</text>
-<text x="1490" y="16" fill="#6c9edd" font-weight="700">u</text>
-<text x="1500" y="16" fill="#907bdf" font-weight="700">l</text>
-<text x="1510" y="16" fill="#ae64cf" font-weight="700">t</text>
-<text x="1520" y="16" fill="#c360a4" font-weight="700">r</text>
-<text x="1530" y="16" fill="#d8597a" font-weight="700">a</text>
+<text x="1490" y="16" fill="#7e9cde" font-weight="700">u</text>
+<text x="1500" y="16" fill="#a37ae0" font-weight="700">l</text>
+<text x="1510" y="16" fill="#c163d0" font-weight="700">t</text>
+<text x="1520" y="16" fill="#d65fa6" font-weight="700">r</text>
+<text x="1530" y="16" fill="#eb587b" font-weight="700">a</text>
 </g>
 </g>
 <g class="zc-animated">

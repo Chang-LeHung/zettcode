@@ -36,11 +36,13 @@ from zettcode.engine.core import ZettCodeEngine
 from zettcode.engine.plugins.loader import screen_entry_points
 from zettcode.plugin_api.pets import WORKING
 from zettcode.plugin_api.right_panel import RightPanelContext
+from zettcode.plugin_api.rows import Row
 from zettcode.plugin_api.state import ShellContext
 from zettcode.presenters.brand import LOGO_PALETTE, LOGO_PIXELS
 from zettcode.presenters.rows import ShellRows
 from zettcode.sdk.bot_tasks import BotTask
 from zettcode.sdk.bots import BotRecord
+from zettcode.sdk.types import Usage
 from zettcode.tui import DARK, HEADER, SEPARATOR, Canvas
 from zettcode.tui.render import display_width
 from zettcode.tui.render.style import Cell
@@ -313,9 +315,12 @@ def seed_sidebar(app: ZettCodeApp) -> None:
 class PreviewRows(ShellRows):
     """Keep the real header presentation but never expose a temporary path."""
 
-    def render_header_left(self, context: ShellContext) -> str:
+    def render_header_left(self, context: ShellContext) -> Row:
         """Show the illustrative workspace instead of its temporary directory."""
-        return f"  {HEADER} zettcode  ~/projects/api"
+        row = Row(lead="  ")
+        row.add("app", "", f"{HEADER} zettcode").gap()
+        row.add("workspace", "", "~/projects/api")
+        return row
 
 
 def preview_plugins() -> tuple[object, ...]:
@@ -412,6 +417,17 @@ def preview_app(
                 "All six tests pass, including the new pagination checks."
             )
             transcript.settle_wait("Processed for 12s · 09:41")
+            app._usage = Usage(
+                input_tokens=48_200,
+                output_tokens=1_860,
+                cache_read_tokens=41_500,
+                cache_write_tokens=1_200,
+                reasoning_tokens=640,
+                seconds=14.8,
+                requests=4,
+                context_tokens=49_400,
+                cache_reported=True,
+            )
             if hero:
                 app.app.resize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
             else:
