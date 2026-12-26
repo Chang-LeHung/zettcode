@@ -319,7 +319,7 @@ def test_chafa_sextants_and_symbol_detection(monkeypatch) -> None:
     assert not any("\U0001fb00" <= ch <= "\U0001fb6b" for ch in quad_chars)
 
 
-def test_scrollview_tracks_duplicate_identical_image_placements_separately() -> None:
+def test_scrollview_tracks_duplicate_identical_image_placements_separately(monkeypatch) -> None:
     from zettcode.tui import Rect, ScrollView, Span, StaticLines, TextLine
     from zettcode.tui.render import Canvas, ImagePlacement
 
@@ -332,14 +332,22 @@ def test_scrollview_tracks_duplicate_identical_image_placements_separately() -> 
         TextLine((Span("  ████"),), metadata={"image_placement": (shared, 0, 2)}),
         TextLine((Span("  ████"),), metadata={"image_placement": (shared, 1, 2)}),
     )
+    monkeypatch.setenv("ZETTCODE_IMAGE_PROTOCOL", "kitty")
     view = ScrollView(StaticLines(lines))
     view.layout(Rect(0, 0, 20, 10))
     canvas = Canvas(20, 10)
     view.render(canvas)
     assert len(canvas.images) == 2
     assert [img.y for img in canvas.images] == [0, 3]
-    # Covered cells are cleared to blank background spaces when native images are placed.
+    # Covered cells are cleared to blank background spaces on stateful Kitty protocol.
     assert canvas.row_text(0, 2, 6).strip() == ""
+
+    # On stateless iTerm2 OSC 1337, Chafa symbol cells remain underneath for smooth scroll gliding.
+    monkeypatch.setenv("ZETTCODE_IMAGE_PROTOCOL", "iterm2")
+    canvas_iterm = Canvas(20, 10)
+    view.render(canvas_iterm)
+    assert len(canvas_iterm.images) == 2
+    assert canvas_iterm.row_text(0, 2, 6) == "████"
 
     # Partially scrolled image (top row scrolled off viewport) remains native with exact row-slice crop!
     view_partial = ScrollView(StaticLines(lines))
@@ -391,3 +399,47 @@ def test_inline_images_runtime_toggle_and_apc_decoder_swallowing() -> None:
     finally:
         set_inline_images_enabled(True)
     assert render_image_bytes(png, max_cols=20, max_rows=10) is not None
+
+
+def test_iterm2_scroll_settle_defers_osc1337_during_active_scroll() -> None:
+    from io import StringIO
+
+    from zettcode.tui.render import Canvas, CanvasImage, DifferentialRenderer
+
+    now = [10.0]
+    out = StringIO()
+    renderer = DifferentialRenderer(out, image_protocol="iterm2", image_settle_delay=0.12, clock=lambda: now[0])
+    png = _make_png(2, 2, [bytes([255, 0, 0, 255] * 2)] * 2)
+
+    # First appearance emits immediately (0ms delay).
+    c1 = Canvas(20, 10)
+    c1.add_image(CanvasImage(image_id=9, x=2, y=3, cols=4, rows=2, png_bytes=png, total_rows=2, src_row_count=2))
+    renderer.render(c1)
+    assert "1337;File=" in out.getvalue()
+    assert renderer.pending_image_delay() is None
+
+    # Active scroll (same image_id/size moved to y=2) defers OSC 1337 and repaints old rect cleanly.
+    out.truncate(0)
+    out.seek(0)
+    now[0] = 10.02
+    c2 = Canvas(20, 10)
+    c2.add_image(CanvasImage(image_id=9, x=2, y=2, cols=4, rows=2, png_bytes=png, total_rows=2, src_row_count=2))
+    renderer.render(c2)
+    assert "1337;File=" not in out.getvalue()
+    assert "\x1b[4;3H" in out.getvalue()  # old rect y=3 repainted
+    delay = renderer.pending_image_delay()
+    assert delay is not None and 0.11 <= delay <= 0.12
+
+    # Before settle deadline elapses, still deferred.
+    out.truncate(0)
+    out.seek(0)
+    now[0] = 10.08
+    renderer.render(c2)
+    assert "1337;File=" not in out.getvalue()
+
+    # Once settle deadline elapses, pending_image_delay == 0.0 and next render snaps in ONE crisp OSC 1337.
+    now[0] = 10.15
+    assert renderer.pending_image_delay() == 0.0
+    renderer.render(c2)
+    assert "\x1b[3;3H\x1b]1337;File=inline=1;width=4;height=2;" in out.getvalue()
+    assert renderer.pending_image_delay() is None

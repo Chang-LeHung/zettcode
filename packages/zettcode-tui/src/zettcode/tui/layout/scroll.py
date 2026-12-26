@@ -11,7 +11,7 @@ from ..core.events import KeyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, CanvasImage, Cell, ImagePlacement, Style, TextLine
+from ..render import Canvas, CanvasImage, Cell, ImagePlacement, Style, TextLine, detect_graphics_protocol
 from ..render.text import display_width, slice_columns
 
 #: Rows one wheel event scrolls. One event is one row however fast they come, which is how Codex does it:
@@ -260,10 +260,12 @@ class ScrollView(Widget):
                         total_rows=placement.rows,
                     )
                 )
-                # Clear the covered image box to uniform theme background so differential repaints
-                # during scrolling skip the interior cells and never flash Unicode mosaic blocks.
-                bg = canvas.cell_at(self.rect.x, vis_y).style.background
-                canvas.fill(img_x, vis_y, placement.cols, vis_rows, Style(background=bg))
+                # On stateful Kitty protocol, blank the covered box so differential repaints skip
+                # interior cells; on stateless iTerm2 OSC 1337, keep the Chafa symbol cells underneath
+                # so active scrolling glides at 60 FPS with zero blank flash before Retina settle.
+                if detect_graphics_protocol() == "kitty":
+                    bg = canvas.cell_at(self.rect.x, vis_y).style.background
+                    canvas.fill(img_x, vis_y, placement.cols, vis_rows, Style(background=bg))
 
     def handle(self, event, host: Host) -> bool:
         """Scroll with the wheel or keys, running selection when enabled."""

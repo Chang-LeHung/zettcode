@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from base64 import b64encode
 from collections import OrderedDict
+from collections.abc import Callable
 from io import StringIO
+from time import monotonic
 from typing import TextIO
 
 from .canvas import Canvas, _rust_core
@@ -85,6 +87,8 @@ class DifferentialRenderer:
         *,
         color_depth: ColorDepth = ColorDepth.TRUECOLOR,
         image_protocol: str | None = None,
+        image_settle_delay: float = 0.0,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
         """Write frames to ``output`` at the given colour depth.
 
@@ -94,6 +98,11 @@ class DifferentialRenderer:
             color_depth: How precisely colours may be encoded.
             image_protocol: Native graphics protocol override (``"kitty"``, ``"iterm2"``,
                 ``"none"``), or ``None`` to auto-detect on real TTY streams.
+            image_settle_delay: Seconds to hold back stateless iTerm2 OSC 1337 re-emission
+                while an already-shown image is actively scrolling, letting the Chafa cells
+                glide smoothly at 60 FPS and snapping to native Retina pixels once scrolling
+                settles. ``0.0`` emits immediately on every frame.
+            clock: Monotonic clock used for ``image_settle_delay``.
         """
         self.output = output
         self.color_depth = color_depth
@@ -102,12 +111,23 @@ class DifferentialRenderer:
         #: frame that changes no cell and wants the cursor where it already is has nothing to say.
         self._cursor: tuple[int, int] | None | object = _UNKNOWN
         self._image_protocol: str = detect_graphics_protocol(output) if image_protocol is None else image_protocol
+        self._image_settle_delay: float = max(0.0, float(image_settle_delay))
+        self._clock: Callable[[], float] = clock
         self._kitty_uploaded: OrderedDict[int, int] = OrderedDict()
         # Maps stable slot (image_id, occurrence_idx) -> (pid, placement_state_tuple) for atomic in-place scroll updates.
         self._kitty_slots: dict[tuple[int, int], tuple[int, tuple[int, int, int, int, int, int, int]]] = {}
         self._kitty_next_pid: int = 1
         self._iterm_placed: tuple[tuple[int, int, int, int, int, int, int, int], ...] = ()
+        self._iterm_seen: dict[tuple[int, int, int], tuple[int, int, int, int]] = {}
+        self._iterm_settle_at: float | None = None
         self._iterm_osc_cache: OrderedDict[tuple[int, int, int, int, int, int], str] = OrderedDict()
+
+    def pending_image_delay(self, *, now: float | None = None) -> float | None:
+        """Return seconds until a deferred iTerm2 scroll-settle image repaint is due, or ``None``."""
+        if self._iterm_settle_at is None:
+            return None
+        current = self._clock() if now is None else now
+        return max(0.0, self._iterm_settle_at - current)
 
     def reset(self) -> None:
         """Forget the previous frame so the next render repaints everything."""
@@ -120,6 +140,8 @@ class DifferentialRenderer:
         self._kitty_uploaded.clear()
         self._kitty_slots.clear()
         self._iterm_placed = ()
+        self._iterm_seen.clear()
+        self._iterm_settle_at = None
         self._iterm_osc_cache.clear()
         self.previous = None
         self._cursor = _UNKNOWN
@@ -341,8 +363,11 @@ class DifferentialRenderer:
             return "".join(out)
 
         # iTerm2 / VS Code OSC 1337:
-        # - Clear ONLY uncovered strips vacated by removed/moved images (never double-painting rows covered by new ones).
-        # - Crop partially scrolled slices in Rust and LRU-cache base64 payloads so scrolling stays smooth.
+        # - While an existing image is actively scrolling (same image_id/size, moved y/crop), hold
+        #   back OSC 1337 until scroll momentum settles (`image_settle_delay`) so the underlying
+        #   Chafa 4x6 cells glide smoothly at 60 FPS with zero async-decode blank flicker.
+        # - Once settled (or on brand-new appearance / click-to-enlarge resize), clear any vacated
+        #   strips and emit one crisp Retina OSC 1337 payload.
         prev_keys = self._iterm_placed
         prev_set = set(prev_keys)
         desired_keys = tuple(
@@ -359,6 +384,38 @@ class DifferentialRenderer:
             for img in images
         )
         desired_set = set(desired_keys)
+        new_seen = {
+            (img.image_id, img.cols, img.total_rows): (img.x, img.y, img.src_row_start, img.src_row_count)
+            for img in images
+        }
+        actively_scrolling = any(
+            (prev_pos := self._iterm_seen.get(ident)) is not None and prev_pos != pos for ident, pos in new_seen.items()
+        )
+        self._iterm_seen = new_seen
+
+        if self._image_settle_delay > 0.0 and images:
+            now = self._clock()
+            if actively_scrolling:
+                self._iterm_settle_at = now + self._image_settle_delay
+                self._iterm_placed = ()
+                if full or not prev_keys:
+                    return ""
+                return "".join(
+                    self._repaint_rect(canvas, ox, oy, ocols, orows) for _, ox, oy, ocols, orows, _, _, _ in prev_keys
+                )
+            if self._iterm_settle_at is not None:
+                if now < self._iterm_settle_at:
+                    self._iterm_placed = ()
+                    if full or not prev_keys:
+                        return ""
+                    return "".join(
+                        self._repaint_rect(canvas, ox, oy, ocols, orows)
+                        for _, ox, oy, ocols, orows, _, _, _ in prev_keys
+                    )
+                self._iterm_settle_at = None
+        else:
+            self._iterm_settle_at = None
+
         self._iterm_placed = desired_keys
         desired_rects = [(img.x, img.y, img.x + img.cols, img.y + img.rows) for img in images]
         chunks: list[str] = []
