@@ -61,8 +61,8 @@ MAX_RIGHT_PANEL_WIDTH = 64
 MIN_MAIN_PANE_WIDTH = 44
 
 #: Persisted vertical split bounds for the BOTS vs WORKSPACES accordion panes in the left sidebar.
-MIN_SECTION_SPLIT_RATIO = 0.01
-MAX_SECTION_SPLIT_RATIO = 0.99
+MIN_SECTION_SPLIT_RATIO = 0.0001
+MAX_SECTION_SPLIT_RATIO = 0.9999
 DEFAULT_BOTS_SPLIT_RATIO = 0.35
 
 
@@ -1033,7 +1033,7 @@ class WorkbenchState:
 
     @bots_section_ratio.setter
     def bots_section_ratio(self, value: float | None) -> None:
-        clamped = None if value is None else round(clamp_section_split_ratio(value), 4)
+        clamped = None if value is None else round(clamp_section_split_ratio(value), 6)
         if clamped != self._bots_section_ratio:
             self._bots_section_ratio = clamped
 

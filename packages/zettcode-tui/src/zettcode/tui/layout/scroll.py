@@ -182,8 +182,9 @@ class ScrollView(Widget):
         use_cache = self.cache_rows and not canvas.uses_rust and self.rect.width > 0 and canvas._cells is not None
         if use_cache and len(self._row_cache) > 512:
             self._row_cache.clear()
-        # Track native image placements across visible rows; only emit when every row of the image is unclipped.
-        image_tracks: dict[int, tuple[ImagePlacement, int, int, set[int]]] = {}
+        # Track native image placements per occurrence (keyed by placement id + screen origin y)
+        # so identical images shown twice on screen each receive their own placement.
+        image_tracks: dict[tuple[int, int], tuple[ImagePlacement, int, int, set[int]]] = {}
         for row in range(self.rect.height):
             index = self.top + row
             if index >= count:
@@ -223,9 +224,10 @@ class ScrollView(Widget):
                 and (selection is None or not (selection[0][0] <= index <= selection[1][0]))
             ):
                 placement, row_idx, x_offset = meta
-                track_key = id(placement)
+                origin_y = y - row_idx
+                track_key = (id(placement), origin_y)
                 if track_key not in image_tracks:
-                    image_tracks[track_key] = (placement, self.rect.x + x_offset, y - row_idx, {row_idx})
+                    image_tracks[track_key] = (placement, self.rect.x + x_offset, origin_y, {row_idx})
                 else:
                     image_tracks[track_key][3].add(row_idx)
         for placement, img_x, img_y, seen_rows in image_tracks.values():

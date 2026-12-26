@@ -42,6 +42,8 @@ const MAX_NATIVE_PX_H: u32 = 1200;
 const PASSTHROUGH_PNG_MAX_BYTES: usize = 1_500_000;
 /// Number of decoded RGBA images kept in the Rust LRU cache across resizes.
 const DECODED_CACHE_LIMIT: usize = 16;
+/// Maximum total decoded RGBA bytes kept in the Rust LRU cache (64 MiB).
+const DECODED_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// One rendered terminal row: sequence of RLE spans `(text, fg_hex, bg_hex_or_none)`.
 pub type HalfBlockRow = Vec<(String, String, Option<String>)>;
@@ -51,11 +53,21 @@ const QUAD_CHARS: [char; 16] = [
     ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
 ];
 
-type DecodedCacheEntry = (u128, Arc<RgbaImage>);
+type DecodedCacheEntry = (u128, Arc<RgbaImage>, usize);
 
-fn decoded_cache() -> &'static Mutex<VecDeque<DecodedCacheEntry>> {
-    static CACHE: OnceLock<Mutex<VecDeque<DecodedCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(DECODED_CACHE_LIMIT)))
+struct DecodedCache {
+    entries: VecDeque<DecodedCacheEntry>,
+    total_bytes: usize,
+}
+
+fn decoded_cache() -> &'static Mutex<DecodedCache> {
+    static CACHE: OnceLock<Mutex<DecodedCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(DecodedCache {
+            entries: VecDeque::with_capacity(DECODED_CACHE_LIMIT),
+            total_bytes: 0,
+        })
+    })
 }
 
 /// Fast 128-bit FNV-1a-style fingerprint for raw byte payloads (zero extra crate deps).
@@ -80,23 +92,36 @@ fn hash_file_key(path: &str, size: u64, mtime_ns: u128) -> u128 {
 
 fn cache_get_decoded(key: u128) -> Option<Arc<RgbaImage>> {
     let mut guard = decoded_cache().lock().ok()?;
-    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-        let entry = guard.remove(pos)?;
+    if let Some(pos) = guard.entries.iter().position(|(k, _, _)| *k == key) {
+        let entry = guard.entries.remove(pos)?;
         let img = Arc::clone(&entry.1);
-        guard.push_back(entry);
+        guard.entries.push_back(entry);
         return Some(img);
     }
     None
 }
 
 fn cache_put_decoded(key: u128, img: Arc<RgbaImage>) {
+    let bytes = img.as_raw().len();
+    if bytes > DECODED_CACHE_MAX_BYTES {
+        return;
+    }
     if let Ok(mut guard) = decoded_cache().lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            guard.remove(pos);
+        if let Some(pos) = guard.entries.iter().position(|(k, _, _)| *k == key) {
+            if let Some((_, _, old_bytes)) = guard.entries.remove(pos) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old_bytes);
+            }
         }
-        guard.push_back((key, img));
-        while guard.len() > DECODED_CACHE_LIMIT {
-            guard.pop_front();
+        guard.entries.push_back((key, img, bytes));
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+        while guard.entries.len() > DECODED_CACHE_LIMIT
+            || guard.total_bytes > DECODED_CACHE_MAX_BYTES
+        {
+            if let Some((_, _, evicted_bytes)) = guard.entries.pop_front() {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted_bytes);
+            } else {
+                break;
+            }
         }
     }
 }

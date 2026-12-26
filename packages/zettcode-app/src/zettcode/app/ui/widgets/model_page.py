@@ -225,6 +225,7 @@ class ModelPage(ListPage):
             if self._query:
                 self._query = ""
                 self._apply_filter()
+                host.invalidate()
             return super().capture_event(event, host)
         if isinstance(event, KeyEvent):
             if event.key == "escape" and self._query:
@@ -464,6 +465,9 @@ class ModelPage(ListPage):
             draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
         if self._has_search_bar(self.rect):
             self._draw_search_bar(canvas, theme, x, self.rect.y + 3, room, surface)
+        elif self._query:
+            self._query = ""
+            self._apply_filter()
 
         footer_y = self.rect.bottom - 1
         list_rows, detail_lines, has_bottom_rule = self._list_geometry(self.rect)

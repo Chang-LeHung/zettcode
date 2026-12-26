@@ -2213,13 +2213,18 @@ class HubPage(ListPage):
         self._repaint()
         return True
 
-    def apply_history_cache(self, history: Mapping[str, BranchCache]) -> None:
-        """Put the selected-branch counters read after the History tab was first shown on its rows."""
+    def apply_history_cache(
+        self, history: Mapping[str, BranchCache], *, stats: Mapping[str, Any] | None = None
+    ) -> None:
+        """Put the selected-branch counters and ledger stats read for the History tab on its rows."""
         if self.closed:
             return
+        updated_rows = _history_cache_rows(self.data.stored, history)
+        if stats:
+            updated_rows = _history_stats_rows(updated_rows, stats)
         self.data = dataclasses.replace(
             self.data,
-            stored=_history_cache_rows(self.data.stored, history),
+            stored=updated_rows,
             history_cached=True,
         )
         if self.tab == HISTORY:
@@ -2829,27 +2834,31 @@ class HubCommand(TuiPlugin):
         return CommandResult(widget=page)
 
     async def _reading(self, page: HubPage, client: object) -> HubData:
-        """Read the page again; History's branch counters are read only while its tab is in front."""
-        data = await self._read(client)
-        if page.tab == HISTORY and page.history_requested:
+        """Read the page again; History's branch counters and ledger stats are read while its tab is in front."""
+        want_history = bool(page.tab == HISTORY and page.history_requested)
+        data = await self._read(client, history=want_history)
+        if want_history:
             history = await _history_caches(client, data.stored)
             if history is not None:
                 data = dataclasses.replace(data, stored=_history_cache_rows(data.stored, history), history_cached=True)
         return data
 
     async def _history(self, page: HubPage, client: object) -> None:
-        """Read the History tab's selected-branch counters the first time its tab is shown."""
+        """Read the History tab's selected-branch counters and ledger stats the first time its tab is shown."""
         if page.closed:
             return
         version = page._reading_version
         ids = {row.session_id for row in page.data.stored}
-        history = await _history_caches(client, page.data.stored)
+        history, stats = await asyncio.gather(
+            _history_caches(client, page.data.stored),
+            _history_stats(client, page.data.stored),
+        )
         if page.closed:
             return
         if page._reading_version == version or (
             not page.data.history_cached and {row.session_id for row in page.data.stored} == ids
         ):
-            page.apply_history_cache(history or {})
+            page.apply_history_cache(history or {}, stats=stats)
 
     async def _follow(self, page: HubPage, client: object) -> None:
         """Refresh live state while open; do not clear a pending forced-stop warning."""
@@ -3373,13 +3382,8 @@ class HubCommand(TuiPlugin):
         accounted = {me, *roster, *(row.session_id for row in ours if row.harness == HARNESS_ZETTCODE)}
         offline_ids = [info.id for info in listed if info.id not in accounted]
         offline_stats: dict[str, Any] = {}
-        stats_fn = getattr(client, "session_stats", None)
-        if history and offline_ids and callable(stats_fn):
-            try:
-                fetched = await stats_fn(offline_ids[:SAVED_USAGE_LIMIT])
-                offline_stats = {row.id: row for row in fetched if getattr(row, "id", None)}
-            except Exception:  # noqa: BLE001 - optional ledger stats must not block Hub loading
-                offline_stats = {}
+        if history and offline_ids:
+            offline_stats = await _fetch_session_stats(client, offline_ids)
         offline = tuple(
             Daemon(
                 session_id=info.id,
@@ -3489,6 +3493,41 @@ async def _with_saved_usage(client: object, daemons: tuple[Daemon, ...]) -> tupl
             context, context_source = _saved_context(daemon, snapshot)
         rows.append(dataclasses.replace(daemon, saved_context=context, context_source=context_source))
     return tuple(rows)
+
+
+async def _fetch_session_stats(client: object, session_ids: Sequence[str]) -> dict[str, Any]:
+    """Fetch capped ledger stats keyed by session id, tolerating absent or failing clients."""
+    stats_fn = getattr(client, "session_stats", None)
+    if not session_ids or not callable(stats_fn):
+        return {}
+    try:
+        fetched = await stats_fn(list(session_ids)[:SAVED_USAGE_LIMIT])
+    except Exception:  # noqa: BLE001 - optional ledger stats must not block Hub loading
+        return {}
+    return {row.id: row for row in fetched if getattr(row, "id", None)}
+
+
+async def _history_stats(client: object, rows: Sequence[Daemon]) -> dict[str, Any]:
+    """Read capped ledger stats for offline History rows."""
+    return await _fetch_session_stats(client, [row.session_id for row in rows])
+
+
+def _history_stats_rows(rows: tuple[Daemon, ...], stats: Mapping[str, Any]) -> tuple[Daemon, ...]:
+    """Attach ledger totals and decode speed onto offline History rows."""
+    if not stats:
+        return rows
+    return tuple(
+        dataclasses.replace(
+            row,
+            input_tokens=stat.input_tokens,
+            output_tokens=stat.output_tokens,
+            output_rate=getattr(stat, "tokens_per_second", None),
+            requests=stat.requests,
+        )
+        if (stat := stats.get(row.session_id)) is not None
+        else row
+        for row in rows
+    )
 
 
 async def _history_caches(client: object, rows: Sequence[Daemon]) -> dict[str, BranchCache] | None:

@@ -1018,7 +1018,7 @@ class BarsMixin(ShellState):
     ) -> TextLine:
         style = Style(foreground=self.app.theme.muted)
         hidden = (*self.agent.runtime.config.statusline_hidden, *spare)
-        spans: list[Span] = []
+        rendered: list[tuple[UiSegment, object, bool]] = []
         for segment in segments:
             if context is None:
                 context = self._shell_context()
@@ -1029,41 +1029,75 @@ class BarsMixin(ShellState):
             overrides = False
             if isinstance(value, tuple):
                 value, overrides = value
-            if isinstance(value, Row):
+            if overrides:
+                rendered.clear()
+            rendered.append((segment, value, overrides))
+
+        # When header-left has companion plugin segments (e.g. git-status), measure their width first so the
+        # builtin header-left row can still dynamically expand into (or shrink for) the remaining room.
+        sep_width = display_width(f" {SEPARATOR} ")
+        converted: list[TextLine | None] = [None] * len(rendered)
+        deferred_header_idx: int | None = None
+        for idx, (segment, seg_value, _overrides) in enumerate(rendered):
+            if isinstance(seg_value, Row):
                 owner = getattr(segment.builder, "__self__", None)
                 is_builtin = isinstance(owner, ShellRows)
                 is_exact_builtin = type(owner) is ShellRows
                 if (
                     header_room is not None
-                    and len(segments) == 1
                     and is_exact_builtin
                     and getattr(segment.builder, "__name__", "") == "render_header_left"
+                    and deferred_header_idx is None
                 ):
-                    fitted_row, effective_hidden = _fit_header_left_row(context, value, hidden, header_room)
-                    value = _style_shell_row(fitted_row, effective_hidden, context, self.app.theme)
-                elif is_builtin:
-                    value = _style_shell_row(
-                        value,
+                    deferred_header_idx = idx
+                    continue
+                if is_builtin:
+                    assert context is not None
+                    seg_value = _style_shell_row(
+                        seg_value,
                         hidden,
                         context,
                         self.app.theme,
                         shortcut=shortcut,
                         short_context=short_context,
                     )
-                elif short_context and isinstance(value, StatusRow):
-                    value = value.text_without_context_count(hidden)
+                elif short_context and isinstance(seg_value, StatusRow):
+                    seg_value = seg_value.text_without_context_count(hidden)
                 elif shortcut is None:
-                    value = value.text(hidden)
+                    seg_value = seg_value.text(hidden)
                 else:
-                    pieces = value.shown(hidden if shortcut else (*hidden, "keys"))
+                    pieces = seg_value.shown(hidden if shortcut else (*hidden, "keys"))
                     words = (
                         piece.glue + (shortcut if piece.part.name == "keys" else piece.part.text) for piece in pieces
                     )
-                    value = "".join(words) + value.trail if pieces else ""
-            line = value if isinstance(value, TextLine) else TextLine((Span(str(value)),)) if value else None
-            if overrides:
-                spans.clear()
-            if line is None or not line.width:
+                    seg_value = "".join(words) + seg_value.trail if pieces else ""
+            line = (
+                seg_value
+                if isinstance(seg_value, TextLine)
+                else TextLine((Span(str(seg_value)),))
+                if seg_value
+                else None
+            )
+            if line is not None and line.width:
+                converted[idx] = line
+
+        if deferred_header_idx is not None:
+            assert context is not None and header_room is not None
+            _, raw_row, _ = rendered[deferred_header_idx]
+            assert isinstance(raw_row, Row)
+            other_lines = [
+                line for idx, line in enumerate(converted) if idx != deferred_header_idx and line is not None
+            ]
+            other_width = sum(line.width for line in other_lines) + len(other_lines) * sep_width
+            builtin_room = max(0, header_room - other_width)
+            fitted_row, effective_hidden = _fit_header_left_row(context, raw_row, hidden, builtin_room)
+            line = _style_shell_row(fitted_row, effective_hidden, context, self.app.theme)
+            if line.width:
+                converted[deferred_header_idx] = line
+
+        spans: list[Span] = []
+        for line in converted:
+            if line is None:
                 continue
             if spans:
                 spans.append(Span(f" {SEPARATOR} ", style))

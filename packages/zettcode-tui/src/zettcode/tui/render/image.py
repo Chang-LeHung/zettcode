@@ -199,8 +199,13 @@ def render_image_bytes(
         return cached
     try:
         orig_w, orig_h, raw_rows = _rust_core.render_image_halfblocks(data, cols, rows, background)
-        placement: ImagePlacement | None = None
-        if want_native and hasattr(_rust_core, "prepare_terminal_image_png"):
+    except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return None
+    placement: ImagePlacement | None = None
+    if want_native and hasattr(_rust_core, "prepare_terminal_image_png"):
+        try:
             _, _, cell_cols, cell_rows, png_bytes = _rust_core.prepare_terminal_image_png(data, cols, rows)
             placement = ImagePlacement(
                 image_id=_stable_image_id(digest + f":{cell_cols}x{cell_rows}".encode()),
@@ -208,10 +213,10 @@ def render_image_bytes(
                 rows=int(cell_rows),
                 png_bytes=bytes(png_bytes),
             )
-    except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
-        return None
+        except BaseException as exc:  # noqa: BLE001 - keep quadrant preview if native PNG prep fails
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            placement = None
     result = RenderedImage(
         orig_width=int(orig_w),
         orig_height=int(orig_h),
@@ -249,8 +254,13 @@ def render_image_file(
         return cached
     try:
         orig_w, orig_h, raw_rows = _rust_core.render_image_file_halfblocks(str(resolved), cols, rows, background)
-        placement: ImagePlacement | None = None
-        if want_native and hasattr(_rust_core, "prepare_terminal_image_file_png"):
+    except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return None
+    placement: ImagePlacement | None = None
+    if want_native and hasattr(_rust_core, "prepare_terminal_image_file_png"):
+        try:
             _, _, cell_cols, cell_rows, png_bytes = _rust_core.prepare_terminal_image_file_png(
                 str(resolved), cols, rows
             )
@@ -261,10 +271,10 @@ def render_image_file(
                 rows=int(cell_rows),
                 png_bytes=bytes(png_bytes),
             )
-    except BaseException as exc:  # noqa: BLE001 - guard against Rust ValueError/PanicException
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
-        return None
+        except BaseException as exc:  # noqa: BLE001 - keep quadrant preview if native PNG prep fails
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            placement = None
     result = RenderedImage(
         orig_width=int(orig_w),
         orig_height=int(orig_h),

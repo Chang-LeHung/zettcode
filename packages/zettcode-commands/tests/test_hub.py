@@ -3612,6 +3612,17 @@ async def test_read_populates_history_row_usage_and_speed_from_session_stats_inf
     assert row.requests == 4
     assert row.output_rate == pytest.approx(60.0)
 
+    # Opening History from an initial Graph read (without history=True) also populates ledger stats via _history().
+    cmd = HubCommand()
+    initial = await cmd._read(client, history=False)
+    page = HubPage(initial, on_close=lambda: None)
+    await cmd._history(page, client)
+    loaded = next(item for item in page.data.stored if item.session_id == "old-9")
+    assert loaded.input_tokens == 18_000
+    assert loaded.output_tokens == 2_400
+    assert loaded.requests == 4
+    assert loaded.output_rate == pytest.approx(60.0)
+
 
 def test_graph_node_details_show_usage_and_speed_for_daemons_and_stored_rows():
     from zettcode.tui.testing import Harness

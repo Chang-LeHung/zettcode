@@ -50,16 +50,6 @@ def _encode_kitty_upload(image_id: int, png_bytes: bytes) -> str:
     return "".join(parts)
 
 
-def _encode_iterm2_image(img: CanvasImage) -> str:
-    """Encode an iTerm2 / VS Code OSC 1337 inline PNG placement at ``(img.x, img.y)``."""
-    encoded = b64encode(img.png_bytes).decode("ascii")
-    return (
-        f"\x1b[{img.y + 1};{img.x + 1}H"
-        f"\x1b]1337;File=inline=1;width={img.cols};height={img.rows};"
-        f"preserveAspectRatio=1;size={len(img.png_bytes)}:{encoded}\x07"
-    )
-
-
 def _cached_encode_style(style: Style, depth: ColorDepth) -> str:
     """Return the cached SGR sequence for ``(style, depth)``."""
     key = (style, depth)
@@ -114,6 +104,7 @@ class DifferentialRenderer:
         self._kitty_placed: dict[tuple[int, int, int, int, int], int] = {}
         self._kitty_next_pid: int = 1
         self._iterm_placed: tuple[tuple[int, int, int, int, int], ...] = ()
+        self._iterm_osc_cache: OrderedDict[tuple[int, int, int], str] = OrderedDict()
 
     def reset(self) -> None:
         """Forget the previous frame so the next render repaints everything."""
@@ -126,6 +117,7 @@ class DifferentialRenderer:
         self._kitty_uploaded.clear()
         self._kitty_placed.clear()
         self._iterm_placed = ()
+        self._iterm_osc_cache.clear()
         self.previous = None
         self._cursor = _UNKNOWN
 
@@ -186,12 +178,13 @@ class DifferentialRenderer:
             desired: dict[tuple[int, int, int, int, int], CanvasImage] = {
                 (img.image_id, img.x, img.y, img.cols, img.rows): img for img in images
             }
+            in_use_ids = {k[0] for k in desired}
             out: list[str] = []
-            # Remove placements that scrolled, moved, or disappeared.
+            # Remove only placements that scrolled, moved, or disappeared (d=p preserves uploaded image data).
             for key in list(self._kitty_placed):
                 if key not in desired:
                     pid = self._kitty_placed.pop(key)
-                    out.append(f"\x1b_Ga=d,d=i,i={key[0]},p={pid},q=2\x1b\\")
+                    out.append(f"\x1b_Ga=d,d=p,i={key[0]},p={pid},q=2\x1b\\")
             # Upload new image payloads and create any new placements.
             for key, img in desired.items():
                 if key in self._kitty_placed and not painted:
@@ -200,10 +193,14 @@ class DifferentialRenderer:
                     out.append(_encode_kitty_upload(img.image_id, img.png_bytes))
                     self._kitty_uploaded[img.image_id] = len(img.png_bytes)
                     self._kitty_uploaded.move_to_end(img.image_id)
-                    while len(self._kitty_uploaded) > _KITTY_UPLOAD_LIMIT:
-                        evicted_id, _ = self._kitty_uploaded.popitem(last=False)
-                        if all(k[0] != evicted_id for k in desired):
-                            out.append(f"\x1b_Ga=d,d=I,i={evicted_id},q=2\x1b\\")
+                    if len(self._kitty_uploaded) > _KITTY_UPLOAD_LIMIT:
+                        # Only evict uploaded image IDs that are NOT currently displayed on screen.
+                        for candidate_id in list(self._kitty_uploaded):
+                            if len(self._kitty_uploaded) <= _KITTY_UPLOAD_LIMIT:
+                                break
+                            if candidate_id not in in_use_ids:
+                                self._kitty_uploaded.pop(candidate_id, None)
+                                out.append(f"\x1b_Ga=d,d=I,i={candidate_id},q=2\x1b\\")
                 else:
                     self._kitty_uploaded.move_to_end(img.image_id)
                 existing_pid = self._kitty_placed.get(key)
@@ -219,12 +216,28 @@ class DifferentialRenderer:
                 )
             return "".join(out)
 
-        # iTerm2 / VS Code OSC 1337: emit when placement geometry changes or cells repainted.
+        # iTerm2 / VS Code OSC 1337: emit only when placement geometry/set actually changes (cached base64 payload).
         desired_keys = tuple((img.image_id, img.x, img.y, img.cols, img.rows) for img in images)
-        if not painted and desired_keys == self._iterm_placed:
+        if desired_keys == self._iterm_placed:
             return ""
         self._iterm_placed = desired_keys
-        return "".join(_encode_iterm2_image(img) for img in images)
+        chunks: list[str] = []
+        for img in images:
+            payload_key = (img.image_id, img.cols, img.rows)
+            osc_body = self._iterm_osc_cache.get(payload_key)
+            if osc_body is None:
+                encoded = b64encode(img.png_bytes).decode("ascii")
+                osc_body = (
+                    f"\x1b]1337;File=inline=1;width={img.cols};height={img.rows};"
+                    f"preserveAspectRatio=1;size={len(img.png_bytes)}:{encoded}\x07"
+                )
+                self._iterm_osc_cache[payload_key] = osc_body
+                if len(self._iterm_osc_cache) > _KITTY_UPLOAD_LIMIT:
+                    self._iterm_osc_cache.popitem(last=False)
+            else:
+                self._iterm_osc_cache.move_to_end(payload_key)
+            chunks.append(f"\x1b[{img.y + 1};{img.x + 1}H{osc_body}")
+        return "".join(chunks)
 
     def _finish_frame(
         self,

@@ -685,7 +685,8 @@ class ToolPresenter(Presenter[T]):
             in_thumb = thumb_y <= idx < thumb_y + thumb_h
             clipped.append(Span(" "))
             clipped.append(Span("\u2503" if in_thumb else "\u2502", thumb if in_thumb else track))
-            framed.append(TextLine(tuple(clipped)))
+            row_meta = line.metadata if (isinstance(line.metadata, dict) and line.width <= bar_room) else None
+            framed.append(TextLine(tuple(clipped), metadata=row_meta))
         status = (
             f"{' ' * CONTENT_INDENT}\u2514 \u2195 rows {top + 1}\u2013{top + len(window)} / {total}"
             f"  {SEPARATOR}  scroll wheel"

@@ -145,8 +145,10 @@ def _build_workbench_sink(host: WorkbenchMixin) -> SessionSink:
         def on_finished(self, session_key: str, completed: bool, outcome: str, turn: TurnContext | None) -> None:
             host._on_driver_finished(session_key, completed, outcome, turn)
 
-        def on_commands(self, harness_id: str, commands: tuple[HarnessCommand, ...]) -> None:
-            host._update_foreground_commands(harness_id, commands)
+        def on_commands(
+            self, harness_id: str, commands: tuple[HarnessCommand, ...], *, workspace: Path | None = None
+        ) -> None:
+            host._update_foreground_commands(harness_id, commands, workspace=workspace)
 
         def on_tasks(self, session_key: str, tasks: tuple[tuple[str, str], ...]) -> None:
             host._on_driver_tasks(session_key, tasks)
@@ -2920,6 +2922,7 @@ class WorkbenchMixin(ShellState):
                     renderers=self._primary_transcript.renderers,
                     presenters=self._primary_transcript.presenters,
                     max_entries=len(page.events) + 1,
+                    workspace=session.workspace,
                 )
                 if page.older is not None:
                     rows.notice("Scroll up at the top to load older events.")
@@ -3030,6 +3033,7 @@ class WorkbenchMixin(ShellState):
                 renderers=self._primary_transcript.renderers,
                 presenters=self._primary_transcript.presenters,
                 max_entries=len(events) + 1,
+                workspace=session.workspace,
             )
             if page.older is not None:
                 rows.notice("Scroll up at the top to load older events.")
@@ -3502,9 +3506,7 @@ class WorkbenchMixin(ShellState):
                 harness = session.harness_id or ""
                 key_fn = getattr(self, "_foreground_input_key", None)
                 cache_key = key_fn(harness, session.workspace) if callable(key_fn) and harness else harness
-                catalog = getattr(self, "_foreground_inputs", {}).get(cache_key) or getattr(
-                    self, "_foreground_inputs", {}
-                ).get(harness)
+                catalog = getattr(self, "_foreground_inputs", {}).get(cache_key)
                 found = external_backends().get(harness)
                 offered = {c.name for c in (catalog.commands if catalog is not None else ())}
                 if found is not None:

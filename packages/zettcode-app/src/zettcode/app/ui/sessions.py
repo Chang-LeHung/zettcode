@@ -277,7 +277,12 @@ class SessionMixin(ShellState):
         events = page.events + history.events if history is not None else page.events
         live = self._primary_transcript
         # A loaded page stays visible; the normal display cap still applies to the live suffix.
-        rows = Transcript(renderers=live.renderers, presenters=live.presenters, max_entries=len(events) + 1)
+        rows = Transcript(
+            renderers=live.renderers,
+            presenters=live.presenters,
+            max_entries=len(events) + 1,
+            workspace=self.client.workspace,
+        )
         if page.older is not None:
             rows.notice("Scroll up at the top to load older events.")
         anchors: dict[int | str, Entry] = {}
@@ -590,6 +595,7 @@ class SessionMixin(ShellState):
                 presenters=transcript.presenters,
                 frame=transcript.frame,
                 max_entries=transcript.max_entries,
+                workspace=self.client.workspace,
             )
             rows = replayed.transcript
             width, theme = window() if window is not None else (self.view.line_width, self.view.theme)

@@ -726,6 +726,8 @@ class _RemoteClient:
                     cache_read_tokens=int(entry.get("cache_read_tokens", 0) or 0),
                     reasoning_tokens=int(entry.get("reasoning_tokens", 0) or 0),
                     cache_reported=bool(entry.get("cache_reported", True)),
+                    timed_output_tokens=int(entry.get("timed_output_tokens", 0) or 0),
+                    timed_duration_ns=int(entry.get("timed_duration_ns", 0) or 0),
                 )
             )
         return out
