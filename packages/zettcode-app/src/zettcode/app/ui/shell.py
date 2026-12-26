@@ -73,8 +73,8 @@ TOAST_SCREEN = "toast"
 APPROVAL_ROWS = 16
 
 #: Rows the "a newer release is out" panel takes: the title, the line saying which index it installs from, the
-#: three rows, and the hint under them.
-UPDATE_ROWS = 9
+#: three rows, up to three wrapped lines for the selected command when its row clips it, and the hint under them.
+UPDATE_ROWS = 13
 
 #: Steering messages one run accepts; the shell caps what a reader can queue
 #: for a single request, and the count resets when a new run starts.

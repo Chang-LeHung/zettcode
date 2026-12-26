@@ -459,7 +459,8 @@ class StatuslinePage(Widget):
             name_style = Style(foreground=lit if on >= 0.5 else blend(theme.muted, band, 0.25), background=band)
             if marked:
                 name_style = Style(foreground=theme.text, background=band, bold=True)
-            canvas.draw_text(x + 2, y, truncate(part.name, name_w), name_style, max_width=name_w)
+            name_text = part.name if display_width(part.name) < name_w else truncate(part.name, max(1, name_w - 1))
+            canvas.draw_text(x + 2, y, name_text, name_style, max_width=name_w)
             if switch + SWITCH_WIDTH <= right:
                 draw_switch(canvas, theme, y, switch, on, groove, background=band)
             word = "shown" if rail.selected else "hidden"

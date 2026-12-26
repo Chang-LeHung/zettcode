@@ -338,7 +338,8 @@ class ContextPage(Widget):
         share_w = charts.SHARE
         items_w = max(charts.ITEMS, *(len(str(share.items)) for share in report.shares), 0)
         base_others = 2 + 2 + tokens_w + 2 + share_w
-        items_shown = width >= base_others + min(natural_name, 12) + 2 + items_w
+        # Keep every source name whole before spending width on the item counts.
+        items_shown = width >= base_others + max(charts.NAME, natural_name) + 2 + items_w
         others = base_others + (2 + items_w if items_shown else 0)
         name_width = max(8, min(max(charts.NAME, natural_name), width - others))
         track = width - (others + name_width + 2)

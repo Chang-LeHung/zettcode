@@ -224,6 +224,8 @@ class _RailRow(_Row):
         self._token = f"model-settings:{setting.key}:{id(self)}"
         #: Where each word of a choice was drawn at the last paint, for a click.
         self._spans: list[tuple[int, int]] = []
+        #: The single shown option when the row is too narrow for every word, for a click that advances the choice.
+        self._cycle_span: tuple[int, int] | None = None
 
     @property
     def focusable(self) -> bool:
@@ -292,6 +294,11 @@ class _RailRow(_Row):
             ):
                 self.choose(1 - self.rail.selected)
         else:
+            if self._cycle_span is not None:
+                start, stop = self._cycle_span
+                if start <= event.x < stop:
+                    self.choose((self.rail.selected + 1) % len(self.rail.words))
+                return True
             for index, (start, stop) in enumerate(self._spans):
                 if start <= event.x < stop:
                     self.choose(index)
@@ -321,6 +328,7 @@ class _RailRow(_Row):
         limit = max(x, self.rect.right - MARGIN)
         avail = limit - x
         self._spans = []
+        self._cycle_span = None
         if avail <= 0:
             return
         widths = [display_width(word) + 2 for word in self.rail.words]
@@ -359,7 +367,7 @@ class _RailRow(_Row):
             Style(foreground=theme.accent, background=surface, bold=True),
             max_width=avail,
         )
-        self._spans.append((x, x + used))
+        self._cycle_span = (x, x + used)
         if avail - used >= counter_w:
             canvas.draw_text(
                 x + used,
@@ -643,16 +651,20 @@ class ModelSettingsPage(Widget):
         bottom_lines: list[tuple[str, Style]] = []
         focused_key = self.focus_key()
         focused_row = self._rows.get(focused_key) if focused_key is not None else None
-        if (
+        focused_overflow = (
             isinstance(focused_row, _TextRow)
             and focused_row.setting.kind != "secret"
             and focused_row.area.rect.width > 0
             and display_width(focused_row.area.text) > focused_row.area.rect.width
-            and spare_rows >= 1
-        ):
+        )
+        if focused_overflow and isinstance(focused_row, _TextRow):
             full_text = f"Value: {focused_row.area.text}"
             val_lines = wrap_words(full_text, max(1, room))
-            val_budget = min(len(val_lines), max(1, spare_rows - (1 if len(wrapped_exp) > 1 else 0)))
+            if spare_rows >= 1:
+                val_budget = min(len(val_lines), max(1, spare_rows - (1 if len(wrapped_exp) > 1 else 0)))
+            else:
+                # No spare row: the value's start replaces the hint line, where the scrolled editor cannot show it.
+                val_budget = 1
             val_style = Style(foreground=theme.subtle, background=surface)
             for idx in range(val_budget):
                 text = (
@@ -661,16 +673,17 @@ class ModelSettingsPage(Widget):
                     else val_lines[idx]
                 )
                 bottom_lines.append((text, val_style))
-        exp_budget = max(1, 1 + spare_rows - len(bottom_lines))
-        if wrapped_exp:
-            shown_exp = min(len(wrapped_exp), min(2, exp_budget))
-            for idx in range(shown_exp):
-                text = (
-                    truncate(" ".join(wrapped_exp[idx:]), room)
-                    if idx == shown_exp - 1 and len(wrapped_exp) > shown_exp
-                    else wrapped_exp[idx]
-                )
-                bottom_lines.append((text, muted))
+        if spare_rows >= 1 or not bottom_lines:
+            exp_budget = max(1, 1 + spare_rows - len(bottom_lines))
+            if wrapped_exp:
+                shown_exp = min(len(wrapped_exp), min(2, exp_budget))
+                for idx in range(shown_exp):
+                    text = (
+                        truncate(" ".join(wrapped_exp[idx:]), room)
+                        if idx == shown_exp - 1 and len(wrapped_exp) > shown_exp
+                        else wrapped_exp[idx]
+                    )
+                    bottom_lines.append((text, muted))
         start_y = self.rect.bottom - 1 - len(bottom_lines)
         for idx, (text, style) in enumerate(bottom_lines):
             canvas.draw_text(x, start_y + idx, text, style, max_width=room)

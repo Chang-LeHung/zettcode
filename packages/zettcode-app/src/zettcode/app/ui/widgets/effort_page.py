@@ -11,8 +11,9 @@ from zettcode.tui import Canvas, Host, MouseAction, MouseEvent, Span, Theme, Wid
 from zettcode.tui.render import Style, blend, display_width, relative_luminance, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
-#: Rows the panel takes: top pad, title, rule, knob label, rail, labels, ``now`` marker, note, rule, keys.
-EFFORT_ROWS = 10
+#: Rows the panel takes: top pad, title, rule, knob label, rail, labels, ``now`` marker, up to two note rows,
+#: rule, and keys.
+EFFORT_ROWS = 11
 
 #: Seconds the knob takes to travel to the level it was sent to.
 SLIDE_SECONDS = 0.28
@@ -477,7 +478,12 @@ class EffortPage(Widget):
         if note and rail_y + 3 < footer_y:
             note_style = Style(foreground=theme.subtle, background=surface)
             max_note_rows = max(1, (footer_y - 1) - (rail_y + 3))
-            wrapped_note = wrap_words(note, max(1, room))[:max_note_rows]
+            wrapped_note = wrap_words(note, max(1, room))
+            if len(wrapped_note) > max_note_rows:
+                wrapped_note = [
+                    *wrapped_note[: max_note_rows - 1],
+                    truncate(" ".join(wrapped_note[max_note_rows - 1 :]), room),
+                ]
             for offset, row_text in enumerate(wrapped_note):
                 canvas.draw_text(x, rail_y + 3 + offset, truncate(row_text, room), note_style, max_width=room)
             note_end = rail_y + 3 + len(wrapped_note) - 1

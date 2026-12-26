@@ -124,7 +124,9 @@ class UpdatePage(ListPage):
                 detail_start = list_top + len(self.list.items) + 1
                 spare = list_end - detail_start
                 if spare >= 1:
-                    wrapped = wrap_words(f"{current.label}: {current.description}", room)[:spare]
+                    wrapped = wrap_words(f"{current.label}: {current.description}", room)
+                    if len(wrapped) > spare:
+                        wrapped = [*wrapped[: spare - 1], truncate(" ".join(wrapped[spare - 1 :]), room)]
                     style = Style(foreground=theme.subtle, background=surface)
                     for idx, line in enumerate(wrapped):
                         canvas.draw_text(x, detail_start + idx, truncate(line, room), style, max_width=room)

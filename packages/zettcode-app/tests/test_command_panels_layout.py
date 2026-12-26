@@ -8,11 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from zettcode.app.ui.shell import UPDATE_ROWS
 from zettcode.app.ui.widgets.context_page import ContextPage
-from zettcode.app.ui.widgets.effort_page import EffortPage
+from zettcode.app.ui.widgets.effort_page import EFFORT_ROWS, EffortPage
 from zettcode.app.ui.widgets.keybinds_page import KeybindsPage
 from zettcode.app.ui.widgets.model_page import ModelPage
-from zettcode.app.ui.widgets.model_settings_page import Action, ModelSettingsPage, Setting
+from zettcode.app.ui.widgets.model_settings_page import Action, ModelSettingsPage, Setting, model_settings_rows
 from zettcode.app.ui.widgets.plugins_page import PluginRow, PluginsPage
 from zettcode.app.ui.widgets.self_compact_page import SelfCompactPage
 from zettcode.app.ui.widgets.send_kind_page import SendKindPage
@@ -452,3 +453,162 @@ def test_sessions_and_model_pages_show_scroll_tags_and_unified_layout() -> None:
     mp_snap = Harness(mp, width=100, height=14, theme=DARK).render()
     assert mp.list.rect.height == pre_mp_h
     assert "/16" in mp_snap.text
+
+
+# -- Third-pass regressions: real panel heights, narrow row clipping, and spare-height detail ------------------
+
+
+def test_model_page_shows_ellipsized_rows_and_full_details_at_40_columns_and_shipped_height() -> None:
+    models = (
+        ModelInfo(
+            name="Claude Opus 4.5 Extended Thinking Preview (Production)",
+            model="claude-opus-4-5-20251101-extended-thinking-preview",
+            api="anthropic",
+            provider="anthropic-enterprise-gateway",
+            token_env="ANTHROPIC_ENTERPRISE_API_KEY",
+            multimodal=True,
+            active=True,
+            context_window=200_000,
+            efforts=("off", "low", "medium", "high", "max"),
+        ),
+        ModelInfo(
+            name="\u6df1\u5ea6\u6c42\u7d22 DeepSeek-R1 \u63a8\u7406\u6a21\u578b\u9ad8\u6027\u80fd\u7248",
+            model="deepseek-reasoner-v3",
+            api="openai-chat",
+            provider=None,
+            token_env=None,
+            multimodal=False,
+            active=False,
+            context_window=128_000,
+            efforts=("off", "low", "medium", "high"),
+        ),
+    )
+    page = ModelPage(SimpleNamespace(models=models), on_select=lambda _: None, on_cancel=lambda _: None)  # type: ignore[arg-type]
+    snap = Harness(page, width=40, height=14, theme=DARK).render()
+    lines = snap.text.splitlines()
+    for line in lines:
+        assert display_width(line.rstrip()) <= 40
+    model_row = next(line for line in lines if "Claude Opus" in line)
+    assert model_row.rstrip().endswith("\u2026"), "the long model name is clipped with an ellipsis, not mid-letter"
+    joined = " ".join(snap.text.split())
+    assert "200K ctx" in joined
+    assert "plugin anthropic-enterprise-gateway" in joined
+    assert "anthropic \u00b7 multimodal" in joined
+    assert "needs $ANTHROPIC_ENTERPRISE_API_KEY" in joined
+
+
+def test_keybinds_notes_are_fully_readable_at_narrow_panel_height() -> None:
+    page = KeybindsPage(
+        {"toggle_sidebar": "ctrl+alt+shift+s"},
+        on_change=lambda a, k: None,
+        on_reset_all=lambda: None,
+        on_cancel=lambda: None,
+    )
+    harness = Harness(page, width=40, height=14, theme=DARK)
+    harness.render()
+    harness.app.dispatch(KeyEvent(key="enter"))
+    capture = " ".join(harness.render().text.split())
+    assert "Esc to cancel" in capture
+    harness.app.dispatch(TextEvent(text="\u00df"))
+    error = " ".join(harness.render().text.split())
+    assert "`/keybinds toggle_sidebar <keys>`." in error
+
+
+def test_plugins_page_uses_spare_height_to_show_the_full_detail_at_40_columns() -> None:
+    rows = (
+        PluginRow(
+            "project-instructions",
+            "zettcode-instructions",
+            setting="instructions.enabled",
+            description="Load AGENTS.md, CLAUDE.md, and workspace-specific instructions into every turn",
+        ),
+    )
+    page = PluginsPage(rows, on_apply=lambda _: None, on_cancel=lambda _: None)
+    snap = Harness(page, width=40, height=24, theme=DARK).render()
+    joined = " ".join(snap.text.split())
+    assert "project-instructions: zettcode-instructions (instructions.enabled) loads at the next start" in joined
+
+
+def test_model_settings_choice_click_cycles_in_the_narrow_fallback() -> None:
+    settings = (
+        Setting(
+            "api",
+            "API",
+            "choice",
+            words=("chat", "responses", "anthropic", "gemini-vertex"),
+            value=2,
+            hint="Wire protocol spoken by the model endpoint when sending requests.",
+        ),
+        Setting("address", "Address", "text", initial="https://api.enterprise.internal.example.com/v1/anthropic"),
+    )
+    page = ModelSettingsPage(
+        "Claude Opus 4.5 (current)",
+        settings,
+        (Action("use", "Use this model", "save changes and switch now", saves=True),),
+        on_save=lambda _: None,
+        on_action=lambda a, v: None,
+        on_cancel=lambda _: None,
+    )
+    harness = Harness(page, width=40, height=14, theme=DARK)
+    lines = harness.render().text.splitlines()
+    row = next(index for index, line in enumerate(lines) if "API" in line and "\u25c9" in line)
+    assert "anthropic (3/4)" in lines[row]
+    harness.click(lines[row].index("\u25c9"), row)
+    assert page.values["api"] == "gemini-vertex"
+    assert "gemini-vertex (4/4)" in harness.render().text
+
+
+def test_model_settings_shows_focused_overflowing_value_with_zero_spare_rows() -> None:
+    settings = (
+        Setting("api", "API", "choice", words=("chat", "responses"), value=0, hint="Wire protocol."),
+        Setting(
+            "address",
+            "Address",
+            "text",
+            initial="https://api.enterprise.internal.example.com/v1/anthropic",
+            hint="Base endpoint URL.",
+        ),
+    )
+    page = ModelSettingsPage(
+        "Claude Opus 4.5 (current)",
+        settings,
+        (Action("use", "Use this model", "save changes and switch now", saves=True),),
+        on_save=lambda _: None,
+        on_action=lambda a, v: None,
+        on_cancel=lambda _: None,
+    )
+    height = model_settings_rows(len(settings), 1)
+    harness = Harness(page, width=40, height=height, theme=DARK)
+    harness.app.focus(page.editor("address"))
+    joined = " ".join(harness.render().text.split())
+    assert "Value: https://api.enterprise" in joined
+    for line in harness.render().text.splitlines():
+        assert display_width(line.rstrip()) <= 40
+
+
+def test_effort_note_wraps_at_the_shipped_panel_height() -> None:
+    page = EffortPage(
+        ("off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
+        "ultra",
+        notes=EFFORT_NOTES,
+        on_select=lambda _: None,
+        on_cancel=lambda _: None,
+    )
+    snap = Harness(page, width=40, height=EFFORT_ROWS, theme=DARK).render()
+    assert "when it must" in " ".join(snap.text.split())
+    for line in snap.text.splitlines():
+        assert display_width(line.rstrip()) <= 40
+
+
+def test_update_page_shows_the_full_command_at_40_columns_and_shipped_height() -> None:
+    page = UpdatePage(
+        "0.8.0",
+        "0.7.0",
+        ("uv", "tool", "upgrade", "zettcode", "--index-url", "https://pypi.org/simple"),
+        on_choice=lambda _: None,
+    )
+    snap = Harness(page, width=40, height=UPDATE_ROWS, theme=DARK).render()
+    joined = " ".join(snap.text.split())
+    assert "Upgrade now: uv tool upgrade zettcode --index-url https://pypi.org/simple" in joined
+    for line in snap.text.splitlines():
+        assert display_width(line.rstrip()) <= 40
