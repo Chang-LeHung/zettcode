@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -104,6 +105,52 @@ def _format_elapsed(seconds: float) -> str:
     days, rem = divmod(total, 86_400)
     hours = rem // 3600
     return f"{days}d {hours}h" if hours else f"{days}d"
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def _sanitize_log_lines(raw_log: str) -> list[str]:
+    """Normalize CRLF/carriage-return progress lines and strip ANSI escape sequences."""
+    if not raw_log.strip():
+        return []
+    cleaned: list[str] = []
+    for raw_line in raw_log.replace("\r\n", "\n").split("\n"):
+        if "\r" in raw_line:
+            parts = [part for part in raw_line.split("\r") if part]
+            raw_line = parts[-1] if parts else ""
+        cleaned.append(_ANSI_ESCAPE_RE.sub("", raw_line))
+    while cleaned and not cleaned[-1]:
+        cleaned.pop()
+    return cleaned
+
+
+def _clamp_wrapped_lines(wrapped: Sequence[str], max_lines: int, width: int) -> tuple[list[str], bool]:
+    """Clamp already-wrapped lines to ``max_lines`` with an ellipsis, avoiding spurious spaces inside CJK/paths."""
+    if not wrapped:
+        return [""], False
+    if len(wrapped) <= max_lines:
+        return list(wrapped), False
+    kept = list(wrapped[: max_lines - 1])
+    last = wrapped[max_lines - 1].rstrip()
+    ell_w = display_width(ELLIPSIS)
+    if display_width(last) + ell_w <= width:
+        tail = last + ELLIPSIS
+    else:
+        tail = truncate(last, max(1, width - ell_w), ellipsis="") + ELLIPSIS
+    return [*kept, tail], True
+
+
+def _is_upper_key(event: AnyEvent, char: str) -> bool:
+    """Match an uppercase shortcut whether delivered as Shift+key, TextEvent(char), or KeyEvent(char)."""
+    key = event_key(event)
+    if key == f"shift_{char.lower()}":
+        return True
+    if isinstance(event, TextEvent) and event.text == char:
+        return True
+    if isinstance(event, KeyEvent) and event.key == char:
+        return True
+    return False
 
 
 def _is_preformatted_line(raw: str) -> bool:
@@ -668,7 +715,7 @@ class BotTaskDetailWidget(Widget):
     ) -> tuple[list[_DetailLine], int]:
         """Format live daemon stderr/stdout log tail for the Daemon Log tab."""
         lines: list[_DetailLine] = []
-        raw_lines = transcript.log_tail.splitlines() if transcript.log_tail.strip() else []
+        raw_lines = _sanitize_log_lines(transcript.log_tail)
         line_count = len(raw_lines)
         if task.daemon_session_id:
             status_text = (daemon.status if daemon is not None else None) or transcript.daemon_status or "not running"
@@ -737,6 +784,83 @@ class BotTaskDetailWidget(Widget):
         return out
 
     @staticmethod
+    def _layout_kv_block(block: Sequence[_DetailLine], inner_w: int) -> list[_RenderLine]:
+        """Lay out a contiguous KV metadata block with a unified vertical divider across paired rows."""
+        if inner_w < 52:
+            out: list[_RenderLine] = []
+            for entry in block:
+                out.extend(BotTaskDetailWidget._layout_kv(entry, inner_w))
+            return out
+
+        # First decide which consecutive pairable entries fit side-by-side and measure their widths.
+        items: list[tuple[int, int] | int] = []
+        pair_widths: list[tuple[int, int]] = []
+        i = 0
+        n = len(block)
+        while i < n:
+            cur = block[i]
+            if cur.pairable and i + 1 < n and block[i + 1].pairable:
+                nxt = block[i + 1]
+                l_w = display_width(f"{cur.label}: ") + display_width(
+                    expand_tabs(cur.value, tab_size=4) if cur.value else "—"
+                )
+                r_w = display_width(f"{nxt.label}: ") + display_width(
+                    expand_tabs(nxt.value, tab_size=4) if nxt.value else "—"
+                )
+                if l_w + 3 + r_w <= inner_w:
+                    items.append((i, i + 1))
+                    pair_widths.append((l_w, r_w))
+                    i += 2
+                    continue
+            items.append(i)
+            i += 1
+
+        half = (inner_w - 3) // 2
+        unified_sep: int | None = None
+        if pair_widths:
+            max_left = max(lw for lw, _ in pair_widths)
+            max_right = max(rw for _, rw in pair_widths)
+            # Hug the actual left-column content (with a modest minimum for visual balance) instead of drifting
+            # 100 columns away on ultra-wide monitors, while keeping every paired divider laser-aligned.
+            target = max(max_left + 2, min(36, half))
+            if target + 3 + max_right <= inner_w:
+                unified_sep = min(target, inner_w - 3 - max_right)
+            elif max_left + 1 + 3 + max_right <= inner_w:
+                unified_sep = max_left + 1
+
+        out = []
+        for item in items:
+            if isinstance(item, int):
+                out.extend(BotTaskDetailWidget._layout_kv(block[item], inner_w))
+                continue
+            li, ri = item
+            left = block[li]
+            right = block[ri]
+            l_lbl = f"{left.label}: "
+            l_val = expand_tabs(left.value, tab_size=4) if left.value else "—"
+            r_lbl = f"{right.label}: "
+            r_val = expand_tabs(right.value, tab_size=4) if right.value else "—"
+            l_w = display_width(l_lbl) + display_width(l_val)
+            r_w = display_width(r_lbl) + display_width(r_val)
+            if unified_sep is not None:
+                sep_col = unified_sep
+            else:
+                sep_col = half if (l_w <= half and r_w <= inner_w - 3 - half) else (l_w + 1)
+            out.append(
+                _RenderLine(
+                    "kv_pair",
+                    label=l_lbl,
+                    text=l_val,
+                    tone=left.tone,
+                    right_label=r_lbl,
+                    right_text=r_val,
+                    right_tone=right.tone,
+                    right_col=sep_col,
+                )
+            )
+        return out
+
+    @staticmethod
     def _layout_lines(lines: Sequence[_DetailLine], inner_w: int) -> list[_RenderLine]:
         rendered: list[_RenderLine] = []
         body_w = max(1, inner_w - 1)
@@ -761,40 +885,11 @@ class BotTaskDetailWidget(Widget):
                 idx += 1
                 continue
             if entry.kind == "kv":
-                # Pair consecutive pairable metadata entries into 2 aligned columns whenever both fit cleanly.
-                if (
-                    entry.pairable
-                    and inner_w >= 52
-                    and idx + 1 < total
-                    and lines[idx + 1].kind == "kv"
-                    and lines[idx + 1].pairable
-                ):
-                    nxt = lines[idx + 1]
-                    l_lbl = f"{entry.label}: "
-                    l_val = expand_tabs(entry.value, tab_size=4) if entry.value else "—"
-                    r_lbl = f"{nxt.label}: "
-                    r_val = expand_tabs(nxt.value, tab_size=4) if nxt.value else "—"
-                    l_w = display_width(l_lbl) + display_width(l_val)
-                    r_w = display_width(r_lbl) + display_width(r_val)
-                    if l_w + 3 + r_w <= inner_w:
-                        half = (inner_w - 3) // 2
-                        sep_col = half if (l_w <= half and r_w <= inner_w - 3 - half) else (l_w + 1)
-                        rendered.append(
-                            _RenderLine(
-                                "kv_pair",
-                                label=l_lbl,
-                                text=l_val,
-                                tone=entry.tone,
-                                right_label=r_lbl,
-                                right_text=r_val,
-                                right_tone=nxt.tone,
-                                right_col=sep_col,
-                            )
-                        )
-                        idx += 2
-                        continue
-                rendered.extend(BotTaskDetailWidget._layout_kv(entry, inner_w))
-                idx += 1
+                end = idx + 1
+                while end < total and lines[end].kind == "kv":
+                    end += 1
+                rendered.extend(BotTaskDetailWidget._layout_kv_block(lines[idx:end], inner_w))
+                idx = end
                 continue
             if entry.kind == "log":
                 expanded = expand_tabs(entry.value, tab_size=4)
@@ -1134,32 +1229,75 @@ class BotTaskDetailWidget(Widget):
 
         if footer_rows:
             footer_y = self.rect.bottom - footer_rows
-            navigation, actions = self._footer_hint_groups()
-            if footer_rows >= 2:
-                _paint_key_hints(canvas, x, footer_y, w, theme, navigation, background=theme.surface_alt, focused=True)
-                _paint_key_hints(
-                    canvas,
-                    x,
-                    footer_y + 1,
-                    w,
-                    theme,
-                    actions,
-                    background=theme.surface_alt,
-                    focused=True,
-                    preserve_last=True,
-                )
+            if self._confirm_delete:
+                confirm_bg = blend(theme.surface_alt, theme.error, 0.16)
+                confirm_hints: list[_HintSpec] = [
+                    ("d", "confirm delete", "error"),
+                    ("Esc", "cancel", None),
+                ]
+                if footer_rows >= 2:
+                    canvas.fill(x, footer_y, w, 1, Style(background=confirm_bg))
+                    prompt_msg = truncate(f"Delete task {self._task.task_id}?", max(1, w - 2), ellipsis=ELLIPSIS)
+                    canvas.draw_text(
+                        x + 1,
+                        footer_y,
+                        prompt_msg,
+                        Style(foreground=theme.error, background=confirm_bg, bold=True),
+                        max_width=max(1, w - 2),
+                    )
+                    _paint_key_hints(
+                        canvas,
+                        x,
+                        footer_y + 1,
+                        w,
+                        theme,
+                        confirm_hints,
+                        background=confirm_bg,
+                        focused=True,
+                        preserve_last=True,
+                    )
+                else:
+                    _paint_key_hints(
+                        canvas,
+                        x,
+                        footer_y,
+                        w,
+                        theme,
+                        confirm_hints,
+                        background=confirm_bg,
+                        focused=True,
+                        preserve_last=True,
+                        right_note=f"Delete {self._task.task_id}?",
+                    )
             else:
-                _paint_key_hints(
-                    canvas,
-                    x,
-                    footer_y,
-                    w,
-                    theme,
-                    [*navigation, *actions],
-                    background=theme.surface_alt,
-                    focused=True,
-                    preserve_last=True,
-                )
+                navigation, actions = self._footer_hint_groups()
+                if footer_rows >= 2:
+                    _paint_key_hints(
+                        canvas, x, footer_y, w, theme, navigation, background=theme.surface_alt, focused=True
+                    )
+                    _paint_key_hints(
+                        canvas,
+                        x,
+                        footer_y + 1,
+                        w,
+                        theme,
+                        actions,
+                        background=theme.surface_alt,
+                        focused=True,
+                        preserve_last=True,
+                    )
+                else:
+                    _paint_key_hints(
+                        canvas,
+                        x,
+                        footer_y,
+                        w,
+                        theme,
+                        [*navigation, *actions],
+                        background=theme.surface_alt,
+                        focused=True,
+                        preserve_last=True,
+                    )
 
     def _max_scroll(self) -> int:
         if self.rect.empty:
@@ -1249,17 +1387,20 @@ class BotTaskDetailWidget(Widget):
                 self._scroll = max(0, self._scroll - step)
                 host.invalidate()
                 return True
-            is_shift_g = (
-                key == "shift_g"
-                or (isinstance(event, TextEvent) and event.text == "G")
-                or (isinstance(event, KeyEvent) and event.key == "G")
-            )
-            if key == "end" or is_shift_g:
+            if key == "end" or _is_upper_key(event, "G"):
                 self._scroll = self._max_scroll()
                 host.invalidate()
                 return True
             if key in ("home", "g"):
                 self._scroll = 0
+                host.invalidate()
+                return True
+            if key in ("2", "o") or _is_upper_key(event, "L"):
+                self._set_tab("log")
+                host.invalidate()
+                return True
+            if key == "1":
+                self._set_tab("overview")
                 host.invalidate()
                 return True
             if key in ("tab", "right", "l"):
@@ -1270,14 +1411,6 @@ class BotTaskDetailWidget(Widget):
             if key in ("backtab", "left", "h"):
                 idx = (_DETAIL_TABS.index(self._tab) - 1) % len(_DETAIL_TABS)
                 self._set_tab(_DETAIL_TABS[idx])
-                host.invalidate()
-                return True
-            if key == "1":
-                self._set_tab("overview")
-                host.invalidate()
-                return True
-            if key in ("2", "o", "L"):
-                self._set_tab("log")
                 host.invalidate()
                 return True
             if key == "r":
@@ -1887,6 +2020,46 @@ class BotTasksWidget(Widget):
                 ("r", "sync", None),
             ]
 
+        if pending_delete and focused and selected is not None:
+            confirm_bg = blend(footer_bg, theme.error, 0.16)
+            confirm_hints: list[_HintSpec] = [
+                ("d", "confirm", "error"),
+                ("Esc", "cancel", None),
+            ]
+            if content_rows >= 2:
+                canvas.fill(x, content_y, w, 1, Style(background=confirm_bg))
+                canvas.draw_text(
+                    x + 1,
+                    content_y,
+                    truncate(f"Delete {selected.task_id}?", max(1, w - 2), ellipsis=ELLIPSIS),
+                    Style(foreground=theme.error, background=confirm_bg, bold=True),
+                    max_width=max(1, w - 2),
+                )
+                _paint_key_hints(
+                    canvas,
+                    x,
+                    content_y + 1,
+                    w,
+                    theme,
+                    confirm_hints,
+                    background=confirm_bg,
+                    focused=True,
+                    preserve_last=True,
+                )
+            else:
+                _paint_key_hints(
+                    canvas,
+                    x,
+                    content_y,
+                    w,
+                    theme,
+                    confirm_hints,
+                    background=confirm_bg,
+                    focused=True,
+                    preserve_last=True,
+                )
+            return
+
         if content_rows >= 2:
             _paint_key_hints(canvas, x, content_y, w, theme, top_hints, background=footer_bg, focused=focused)
             _paint_key_hints(
@@ -1929,12 +2102,7 @@ class BotTasksWidget(Widget):
         """Lay out one task row into ``(title_lines, meta, note_lines, title_clipped, note_clipped)``."""
         content_w = max(1, row_w - 4)
         wrapped_title = wrap_words(task.title, content_w) or [""]
-        title_clipped = False
-        if len(wrapped_title) > 2:
-            title_clipped = True
-            title_lines = [wrapped_title[0], truncate(" ".join(wrapped_title[1:]), content_w, ellipsis=ELLIPSIS)]
-        else:
-            title_lines = wrapped_title
+        title_lines, title_clipped = _clamp_wrapped_lines(wrapped_title, 2, content_w)
 
         meta = BotTasksWidget._format_task_meta(task, content_w)
 
@@ -1945,13 +2113,7 @@ class BotTasksWidget(Widget):
             note_w = max(1, content_w - 2)
             wrapped_note = wrap_words(clean_note, note_w) or [""]
             max_note_lines = 2 if (selected and row_w >= 26) else 1
-            if len(wrapped_note) > max_note_lines:
-                note_clipped = True
-                kept = wrapped_note[: max_note_lines - 1]
-                tail = truncate(" ".join(wrapped_note[max_note_lines - 1 :]), note_w, ellipsis=ELLIPSIS)
-                note_lines = [*kept, tail]
-            else:
-                note_lines = wrapped_note
+            note_lines, note_clipped = _clamp_wrapped_lines(wrapped_note, max_note_lines, note_w)
         return title_lines, meta, note_lines, title_clipped, note_clipped
 
     @classmethod
@@ -2536,20 +2698,22 @@ class BotTasksWidget(Widget):
                         host.invalidate()
                         return True
 
+            def _select_interactive(target_row: _TaskRow) -> None:
+                if target_row.kind == "task" and target_row.task is not None:
+                    self._selected_task_id = target_row.task.task_id
+                    self._selected_section = None
+                else:
+                    self._selected_task_id = None
+                    self._selected_section = target_row.section
+                self._follow_selection = True
+
             if key in ("down", "j") and interactive:
                 idx = (
                     next((i for i, r in enumerate(interactive) if self._task_row_match(r, sel_row)), -1)
                     if sel_row
                     else -1
                 )
-                nxt = interactive[(idx + 1) % len(interactive)]
-                if nxt.kind == "task" and nxt.task is not None:
-                    self._selected_task_id = nxt.task.task_id
-                    self._selected_section = None
-                else:
-                    self._selected_task_id = None
-                    self._selected_section = nxt.section
-                self._follow_selection = True
+                _select_interactive(interactive[(idx + 1) % len(interactive)])
                 host.invalidate()
                 return True
             if key in ("up", "k") and interactive:
@@ -2558,15 +2722,39 @@ class BotTasksWidget(Widget):
                     if sel_row
                     else 0
                 )
-                prev = interactive[(idx - 1) % len(interactive)]
-                if prev.kind == "task" and prev.task is not None:
-                    self._selected_task_id = prev.task.task_id
-                    self._selected_section = None
-                else:
-                    self._selected_task_id = None
-                    self._selected_section = prev.section
-                self._follow_selection = True
+                _select_interactive(interactive[(idx - 1) % len(interactive)])
                 host.invalidate()
+                return True
+            if (key == "end" or _is_upper_key(event, "G")) and interactive:
+                _select_interactive(interactive[-1])
+                host.invalidate()
+                return True
+            if key in ("home", "g") and interactive:
+                _select_interactive(interactive[0])
+                host.invalidate()
+                return True
+            if key == "page_down" and interactive:
+                idx = (
+                    next((i for i, r in enumerate(interactive) if self._task_row_match(r, sel_row)), 0)
+                    if sel_row
+                    else 0
+                )
+                step = max(1, (self._list_height() or 6) // 3)
+                _select_interactive(interactive[min(len(interactive) - 1, idx + step)])
+                host.invalidate()
+                return True
+            if key == "page_up" and interactive:
+                idx = (
+                    next((i for i, r in enumerate(interactive) if self._task_row_match(r, sel_row)), 0)
+                    if sel_row
+                    else 0
+                )
+                step = max(1, (self._list_height() or 6) // 3)
+                _select_interactive(interactive[max(0, idx - step)])
+                host.invalidate()
+                return True
+            if (key == "o" or _is_upper_key(event, "L")) and selected is not None:
+                self._open_details(selected, initial_tab="log")
                 return True
             if key in ("left", "h") and sel_row is not None:
                 sec = sel_row.section
@@ -2608,9 +2796,6 @@ class BotTasksWidget(Widget):
                 if selected is not None:
                     self._open_details(selected)
                     return True
-            if key in ("o", "L") and selected is not None:
-                self._open_details(selected, initial_tab="log")
-                return True
             if key == "s" and selected is not None:
                 self._open_worker(selected)
                 return True

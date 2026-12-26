@@ -16,7 +16,7 @@ from zettcode.plugin_api.entries import EntryStatus, ToolEntry
 from zettcode.sdk.bot_runner import WorkerMessage, WorkerTranscript
 from zettcode.sdk.bot_tasks import BotTask
 from zettcode.sdk.types import DaemonInfo
-from zettcode.tui import DARK, NERD_ICONS, Constraints, MouseAction, MouseEvent
+from zettcode.tui import DARK, NERD_ICONS, Constraints, KeyEvent, MouseAction, MouseEvent, TextEvent
 from zettcode.tui.render import display_width
 from zettcode.tui.testing import Harness
 
@@ -380,3 +380,125 @@ def test_bot_tools_presenter_adapts_columns_and_wraps_card_metadata(width: int):
     dispatch_lines = presenter.lines(dispatch_entry, width, DARK, 0)
     assert all(line.width <= width for line in dispatch_lines)
     assert "Permission: full" in "\n".join(line.text for line in dispatch_lines)
+
+
+def test_task_detail_sanitizes_ansi_and_cr_logs_aligns_kv_grid_and_shows_delete_banner(tmp_path: Path):
+    task, daemon, _ = _rich_task(tmp_path)
+    ansi_transcript = WorkerTranscript(
+        daemon_session_id=task.daemon_session_id,
+        daemon_status="working",
+        messages=(WorkerMessage(role="assistant", text="Done."),),
+        log_tail="\x1b[32m2026-12-26 INFO\x1b[0m  boot ok\r\n10%\r50%\r100% done\n\x1b[31mERROR\x1b[0m boom\n",
+    )
+    detail = BotTaskDetailWidget(
+        task,
+        on_close=lambda: None,
+        on_delete_task=lambda _t: None,
+        transcript_loader=lambda _t: ansi_transcript,
+        daemon_loader=lambda _t: daemon,
+    )
+
+    # Wide 220x24: all paired KV dividers align in one column hugging the left content instead of drifting to col 110.
+    wide_h = Harness(detail, width=220, height=24)
+    wide_h.focus(detail)
+    wide_lines = wide_h.render().lines
+    divider_cols = {line.index("│") for line in wide_lines[2:10] if "│" in line}
+    assert len(divider_cols) == 1
+    assert next(iter(divider_cols)) < 80
+
+    # Shift+L / TextEvent("L") jumps directly to the Log tab (never captured by lowercase "l" cycle).
+    wide_h.dispatch(TextEvent(text="L"))
+    assert detail.active_tab == "log"
+    # Pressing Shift+L again stays on the Log tab instead of toggling back to Overview.
+    wide_h.dispatch(KeyEvent(key="l", shift=True))
+    assert detail.active_tab == "log"
+
+    log_text = wide_h.text()
+    assert "\x1b" not in log_text and "\ufffd" not in log_text and "[32m" not in log_text
+    assert "2026-12-26 INFO  boot ok" in log_text
+    assert "100% done" in log_text and "10%" not in log_text
+    assert "ERROR boom" in log_text
+
+    # Delete confirmation renders an explicit error-toned prompt in the footer.
+    wide_h.press("d")
+    confirm_text = wide_h.text()
+    assert "confirm delete" in confirm_text
+    assert f"Delete {task.task_id}?" in confirm_text
+
+
+async def test_bot_tasks_widget_shift_l_paging_cjk_clamping_and_delete_banner(tmp_path: Path):
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel")
+    cjk_title = "优化任务详情面板自适应宽窄屏布局支持中文长标题自动换行显示效果验证测试"
+    for index in range(10):
+        coordinator.tasks.create_task(
+            bot.bot_id,
+            cjk_title if index == 9 else f"Task {index:02d}",
+            "Prompt",
+            task_id=f"t-{index:02d}",
+            daemon_session_id=f"d-{index:02d}",
+        )
+
+    modals: list[object] = []
+    panel = BotTasksPanel(coordinator_provider=lambda: coordinator)
+    widget = panel.build(_context(repo, bot.bot_id, open_modal=modals.append))
+    assert isinstance(widget, BotTasksWidget)
+    h = Harness(widget, width=28, height=16)
+    h.focus(widget)
+    assert await _eventually(lambda: "RUNNING (10)" in h.text())
+
+    # Clamped pure-CJK title does not inject spurious ASCII spaces between CJK characters.
+    frame = h.text()
+    cjk_lines = [line for line in frame.splitlines() if "优化任务" in line or "…" in line]
+    assert cjk_lines
+    assert "布局支持中 " not in frame and "显示效 " not in frame
+
+    # Shift+L opens BotTaskDetailWidget directly on the Log tab instead of Overview.
+    h.dispatch(TextEvent(text="L"))
+    assert len(modals) == 1
+    assert isinstance(modals[0], BotTaskDetailWidget)
+    assert modals[0].active_tab == "log"
+    modals[0].on_unmount()
+
+    # End/G, Home/g, PageDown, and PageUp navigate a long task list cleanly.
+    h.press("end")
+    assert widget._selected_task_id == "t-00"
+    h.press("g")
+    assert widget._selected_section == "running"
+    h.press("page_down")
+    assert widget._selected_task_id is not None
+    h.press("page_up")
+    assert widget._selected_section == "running"
+
+    # Pending delete surfaces a clear confirmation banner in the focused footer.
+    h.press("down")
+    assert widget._selected_task_id == "t-09"
+    h.press("d")
+    del_frame = h.text()
+    assert "Delete t-09?" in del_frame and "d confirm" in del_frame
+    h.press("escape")
+    assert "Delete t-09?" not in h.text()
+    panel.on_unmount(widget)
+
+
+def test_bot_editor_cjk_workspace_tail_and_tall_prompt_fill(tmp_path: Path):
+    repo = (tmp_path / "工作区项目-monorepo-very-long-name").resolve()
+    repo.mkdir()
+    editor = BotEditorPage(
+        default_workspace=repo,
+        roles=BUILTIN_BOT_ROLES,
+        on_submit=lambda _d: None,
+        on_cancel=lambda: None,
+    )
+    # Narrow 40x12 keeps the exact final filename of a long CJK path without clipping the last character.
+    narrow_h = Harness(editor, width=40, height=12)
+    narrow_text = narrow_h.text()
+    assert "-monorepo-very-long-name" in narrow_text
+    assert all(display_width(line) <= 40 for line in narrow_h.render().lines)
+
+    # Tall 120x22 modal expands Prompt beyond the old 6-row cap instead of leaving empty bottom rows.
+    tall_h = Harness(editor, width=120, height=22)
+    tall_h.render()
+    assert editor._prompt.rect.height >= 10

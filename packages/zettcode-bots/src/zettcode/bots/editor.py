@@ -29,7 +29,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.render import blend, display_width, truncate, wrap_columns, wrap_words
 
-from .panel import _paint_key_hints, _permission_color
+from .panel import _clamp_wrapped_lines, _paint_key_hints, _permission_color
 from .roles import BUILTIN_BOT_ROLES, CUSTOM_ROLE_NAME
 
 __all__ = ["BotEditorDraft", "BotEditorPage"]
@@ -225,12 +225,8 @@ class BotEditorPage(Widget):
             elif extra_h >= 1:
                 wrapped = wrap_words(role.description, field_w) or []
                 max_desc = min(2, extra_h)
-                if len(wrapped) > max_desc:
-                    kept = wrapped[: max_desc - 1]
-                    tail = truncate(" ".join(wrapped[max_desc - 1 :]), field_w, ellipsis=ELLIPSIS)
-                    self._role_desc_lines = (*kept, tail)
-                else:
-                    self._role_desc_lines = tuple(wrapped)
+                clamped_desc, _ = _clamp_wrapped_lines(wrapped, max_desc, field_w)
+                self._role_desc_lines = tuple(clamped_desc)
                 role_desc_h = len(self._role_desc_lines)
                 extra_h -= role_desc_h
 
@@ -242,8 +238,8 @@ class BotEditorPage(Widget):
         self._name.max_height = name_h
         self._workspace.max_height = ws_h
 
-        # Give Prompt generous vertical space (up to 6 rows) before adding breathing room between sections.
-        prompt_target = min(6, 1 + max(0, extra_h - (1 if extra_h >= 4 else 0)))
+        # Give Prompt generous vertical space (up to 12 rows) to fill available panel height cleanly.
+        prompt_target = min(12, 1 + max(0, extra_h - (1 if extra_h >= 4 else 0)))
         extra_h = max(0, extra_h - (prompt_target - 1))
         gap_before_prompt = 1 if extra_h >= 1 else 0
         extra_h -= gap_before_prompt
@@ -293,13 +289,17 @@ class BotEditorPage(Widget):
             self._prompt.layout(Rect(field_x, y, 0, 0))
 
     @staticmethod
-    def _truncate_path_preview(text: str, width: int) -> str:
-        """Keep the meaningful tail of a long filesystem path when an unfocused single-line box overflows."""
-        if width <= 0 or display_width(text) <= width:
-            return text
-        if width <= 3:
-            return truncate(text, width, ellipsis=ELLIPSIS)
-        rem = width - 1
+    def _wrap_tail_preview(text: str, width: int, height: int) -> list[str]:
+        """Keep the exact tail of a long path wrapped cleanly into ``height`` rows, even with CJK glyphs."""
+        if width <= 0 or height <= 0:
+            return []
+        wrapped_full = wrap_columns(text, width)
+        if len(wrapped_full) <= height:
+            return wrapped_full
+        # Build the suffix greedily from the end, then trim from the left until ``… + tail`` wraps into <= height rows.
+        total_budget = width * height
+        ell_w = display_width(ELLIPSIS)
+        rem = max(0, total_budget - ell_w)
         kept: list[str] = []
         used = 0
         for ch in reversed(text):
@@ -308,7 +308,14 @@ class BotEditorPage(Widget):
                 break
             kept.append(ch)
             used += cw
-        return ELLIPSIS + "".join(reversed(kept))
+        tail_chars = list(reversed(kept))
+        while tail_chars:
+            candidate = ELLIPSIS + "".join(tail_chars)
+            lines = wrap_columns(candidate, width)
+            if len(lines) <= height:
+                return lines
+            tail_chars.pop(0)
+        return [truncate(text, width, ellipsis=ELLIPSIS)]
 
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
@@ -457,20 +464,22 @@ class BotEditorPage(Widget):
                 Style(background=field_bg),
             )
             # An unfocused Name/Workspace/Role TextArea with text longer than its box scrolls past the beginning to
-            # the trailing cursor; paint a clean truncated/tail-ellipsis preview across its rows instead.
+            # the trailing cursor; paint a clean wrapped/tail-ellipsis preview across its rows instead.
             if (
                 not is_focused
                 and editor in (self._name, self._workspace, self._custom_role)
                 and editor.text
-                and display_width(editor.text) > editor.rect.width * editor.rect.height
+                and len(wrap_columns(editor.text, editor.rect.width)) > editor.rect.height
             ):
-                total_budget = editor.rect.width * editor.rect.height
-                preview = (
-                    self._truncate_path_preview(editor.text, total_budget)
-                    if editor is self._workspace
-                    else truncate(editor.text, total_budget, ellipsis=ELLIPSIS)
-                )
-                for line_idx, piece in enumerate(wrap_columns(preview, editor.rect.width)[: editor.rect.height]):
+                if editor is self._workspace:
+                    preview_lines = self._wrap_tail_preview(editor.text, editor.rect.width, editor.rect.height)
+                else:
+                    preview_lines, _ = _clamp_wrapped_lines(
+                        wrap_columns(editor.text, editor.rect.width),
+                        editor.rect.height,
+                        editor.rect.width,
+                    )
+                for line_idx, piece in enumerate(preview_lines[: editor.rect.height]):
                     canvas.draw_text(
                         editor.rect.x,
                         editor.rect.y + line_idx,
@@ -482,13 +491,14 @@ class BotEditorPage(Widget):
                 editor.render(canvas)
 
         footer_y = self.rect.bottom - 1
+        err_pad = 1 if w < 52 else 2
         if self._error and footer_y > y + 1:
             canvas.draw_text(
-                x + 2,
+                x + err_pad,
                 footer_y - 1,
-                truncate(self._error, max(1, w - 4), ellipsis=ELLIPSIS),
+                truncate(self._error, max(1, w - err_pad * 2), ellipsis=ELLIPSIS),
                 Style(foreground=theme.error, background=theme.surface, bold=True),
-                max_width=max(1, w - 4),
+                max_width=max(1, w - err_pad * 2),
             )
         _paint_key_hints(
             canvas,

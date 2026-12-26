@@ -37,6 +37,7 @@ from .extension import (
     BOT_LIST_TASKS_TOOL,
     BOT_UPDATE_TASK_TOOL,
 )
+from .panel import _clamp_wrapped_lines
 
 __all__ = ["BotToolsPresenter"]
 
@@ -476,11 +477,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             lbl = f"{label}: "
             lbl_w = display_width(lbl)
             val_budget = max(8, room - lbl_w)
-            wrapped = wrap_words(val, val_budget) or [val]
-            if len(wrapped) > max_lines_per_item:
-                kept = wrapped[: max_lines_per_item - 1]
-                tail = truncate(" ".join(wrapped[max_lines_per_item - 1 :]), val_budget, ellipsis=ELLIPSIS)
-                wrapped = [*kept, tail]
+            wrapped, _ = _clamp_wrapped_lines(wrap_words(val, val_budget) or [val], max_lines_per_item, val_budget)
             cont_lbl = " " * lbl_w
             for idx, piece in enumerate(wrapped):
                 expanded_rows.append((lbl if idx == 0 else cont_lbl, piece, fg))
@@ -558,11 +555,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             lbl_w = display_width(lbl)
             prose_pad = 2 if label in ("Note", "Prompt", "Reply", "Error") else 0
             val_budget = max(8, room - lbl_w - prose_pad)
-            wrapped = wrap_words(val, val_budget) or [val]
-            if len(wrapped) > max_lines:
-                kept = wrapped[: max_lines - 1]
-                tail = truncate(" ".join(wrapped[max_lines - 1 :]), val_budget, ellipsis=ELLIPSIS)
-                wrapped = [*kept, tail]
+            wrapped, _ = _clamp_wrapped_lines(wrap_words(val, val_budget) or [val], max_lines, val_budget)
             cont_lbl = " " * lbl_w
             for idx, piece in enumerate(wrapped):
                 expanded_rows.append((lbl if idx == 0 else cont_lbl, piece, fg))
