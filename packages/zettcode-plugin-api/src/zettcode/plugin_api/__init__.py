@@ -147,6 +147,7 @@ _EXPORTS = {
     "AgentGroups": "zettcode.engine.plugins.groups",
     "CommandGroups": "zettcode.engine.plugins.commands",
     "PluginSettings": "zettcode.engine.plugins.settings",
+    "PluginSettingSpec": "zettcode.engine.plugins.settings",
     "ModelCapabilities": "zettcode.engine.extensions.capabilities",
     "ShellPolicy": "zettcode.engine.permission",
     "is_side_run": "zettcode.engine.dialogue.side",
@@ -282,7 +283,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         TODOS,
         USAGE,
     )
-    from zettcode.engine.plugins.settings import PluginSettings
+    from zettcode.engine.plugins.settings import PluginSettings, PluginSettingSpec
     from zettcode.engine.service_contracts import (
         CONTEXT_PAGE,
         CONTEXT_REPORT,
@@ -532,6 +533,7 @@ __all__ = [
     "AgentGroups",
     "CommandGroups",
     "PluginSettings",
+    "PluginSettingSpec",
     "ModelCapabilities",
     "ShellPolicy",
     "is_side_run",

@@ -1,4 +1,4 @@
-"""Tabbed configuration container for ``/config``: Models, Display, Agent, and Features."""
+"""Tabbed configuration container for ``/config``: Models, Display, Agent, Features, and Plugins."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class ConfigTabsPage(Widget):
     Only the active tab's widget is exposed through :attr:`children`, so focus traversal,
     mouse routing, and helpers that locate the active ``ListPage`` or ``ModelSettingsPage``
     behave identically to a standalone page while letting the reader switch cleanly across
-    ``Models``, ``Display``, ``Agent``, and ``Features``.
+    ``Models``, ``Display``, ``Agent``, ``Features``, and ``Plugins``.
     """
 
     def __init__(
@@ -166,7 +166,12 @@ class ConfigTabsPage(Widget):
         hint_w = display_width(hint)
         pills = [f" {index + 1} {label} " for index, (_, label, _) in enumerate(self._tabs)]
         tabs_total = sum(display_width(pill) for pill in pills) + max(0, len(pills) - 1)
-        show_hint = right_limit - x >= tabs_total + hint_w + 2
+        available = right_limit - x
+        if tabs_total > available:
+            # Compact pills drop outer padding on narrow terminals so every tab remains reachable.
+            pills = [f"{index + 1} {label}" for index, (_, label, _) in enumerate(self._tabs)]
+            tabs_total = sum(display_width(pill) for pill in pills) + max(0, len(pills) - 1)
+        show_hint = available >= tabs_total + hint_w + 2
         tabs_limit = right_limit - hint_w - 2 if show_hint else right_limit
 
         for index, pill in enumerate(pills):

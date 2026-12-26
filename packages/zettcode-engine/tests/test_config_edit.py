@@ -21,6 +21,7 @@ from zettcode.config_edit import (
     render_entry,
     replace_model,
     set_boolean,
+    set_plugin_setting,
     set_string_list,
     toml_string,
     write_text_atomically,
@@ -602,3 +603,62 @@ def test_the_header_is_added_however_the_subtable_is_spelled_and_the_file_ends(h
 
     assert result.startswith(text.rstrip("\n"))
     assert tomllib.loads(result)["plugins"] == {"disable": ["greeter"], "recap": {"after_seconds": 30}}
+
+
+# -- [plugins.<name>] edits ------------------------------------------------------------------------
+
+
+def test_set_plugin_setting_creates_updates_and_preserves_siblings():
+    text = (
+        "# header comment\n"
+        '[[models]]\nmodel = "m"\ntoken = "t"\n\n'
+        '[plugins]\ndisable = ["noisy"]\n\n'
+        "[plugins.git-status]\nbranch_width = 20  # keep comment\n"
+    )
+
+    added = set_plugin_setting(text, "recap", "after_seconds", 120, where=WHERE)
+    assert tomllib.loads(added)["plugins"] == {
+        "disable": ["noisy"],
+        "git-status": {"branch_width": 20},
+        "recap": {"after_seconds": 120},
+    }
+    assert "# header comment" in added and "# keep comment" in added
+
+    updated = set_plugin_setting(added, "recap", "after_seconds", 60, where=WHERE)
+    updated = set_plugin_setting(updated, "recap", "enabled_flag", False, where=WHERE)
+    updated = set_plugin_setting(updated, "git-status", "refresh_seconds", 3.5, where=WHERE)
+    updated = set_plugin_setting(updated, "git-status", "icon", "git", where=WHERE)
+    parsed = tomllib.loads(updated)
+    assert parsed["plugins"] == {
+        "disable": ["noisy"],
+        "git-status": {"branch_width": 20, "refresh_seconds": 3.5, "icon": "git"},
+        "recap": {"after_seconds": 60, "enabled_flag": False},
+    }
+    assert updated.count("[plugins.recap]") == 1
+
+
+def test_set_plugin_setting_supports_quoted_names_and_empty_file():
+    written = set_plugin_setting("", "my.plugin", "api_url", "https://example.test", where=WHERE)
+    assert written.startswith('[plugins."my.plugin"]\n')
+    assert tomllib.loads(written)["plugins"]["my.plugin"] == {"api_url": "https://example.test"}
+
+    updated = set_plugin_setting(written, "my.plugin", "api_url", "https://new.test", where=WHERE)
+    assert tomllib.loads(updated)["plugins"]["my.plugin"] == {"api_url": "https://new.test"}
+
+
+def test_set_plugin_setting_refuses_reserved_inline_and_invalid_values():
+    for reserved in ("enabled", "disable", "enable"):
+        with pytest.raises(ConfigEditError, match="reserved"):
+            set_plugin_setting("", reserved, "x", 1, where=WHERE)
+
+    with pytest.raises(ConfigEditError, match="edit the file by hand"):
+        set_plugin_setting("plugins = { recap = { after_seconds = 30 } }\n", "recap", "after_seconds", 60, where=WHERE)
+
+    with pytest.raises(ConfigEditError, match="edit the file by hand"):
+        set_plugin_setting("plugins.recap.after_seconds = 30\n", "recap", "after_seconds", 60, where=WHERE)
+
+    with pytest.raises(ConfigEditError, match="64-bit"):
+        set_plugin_setting("", "recap", "after_seconds", 1 << 70, where=WHERE)
+
+    with pytest.raises(ConfigEditError, match="numeric setting"):
+        set_plugin_setting("", "recap", "ratio", float("nan"), where=WHERE)

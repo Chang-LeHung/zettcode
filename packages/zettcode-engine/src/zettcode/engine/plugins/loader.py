@@ -53,6 +53,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.providers import Provider
     from zettcode.session_mode import BotRole
 
+    from .settings import PluginSettings
     from .triggers import TriggerRegistration
 
 logger = logging.getLogger("zettcode.plugins")
@@ -502,6 +503,8 @@ class Loader:
         self.plain_commands: list[object] = []
         self.triggers: list[TriggerRegistration] = []
         self.bot_roles: list[BotRole] = []
+        #: Declared settings objects keyed by plugin name, for configuration UIs such as ``/config``.
+        self.plugin_settings: dict[str, PluginSettings] = {}
         #: One ``(origin, why)`` per plugin that could not be loaded; the messages a front end shows are built from
         #: these, so a list can put a header on its own row.
         self.failed: list[tuple[str, str]] = []
@@ -601,6 +604,8 @@ class Loader:
         self.triggers.extend(context.triggers)
         self._bot_role_names.update(role.name for role in context.bot_roles)
         self.bot_roles.extend(context.bot_roles)
+        if context.settings.plugin and context.settings.defaults():
+            self.plugin_settings[context.settings.plugin] = context.settings
 
     def bundle(self) -> Plugins:
         """Return everything the accepted plugins contributed."""
@@ -624,6 +629,7 @@ class Loader:
             bot_roles=tuple(self.bot_roles),
             taken=tuple(self.taken),
             default_off=tuple(dict.fromkeys(self.off_by_default)),
+            plugin_settings=dict(self.plugin_settings),
         )
 
     # -- the same for every front end --

@@ -212,6 +212,23 @@ class SSHPlugin(Plugin[PluginContext]):
     def activate(self, ctx: PluginContext) -> None:
         # Host/path can be configured without connecting. Unknown keys are rejected rather than ignored.
         settings = ctx.settings.declare(host="", path="")
+        ctx.settings.describe(
+            "host",
+            label="SSH host",
+            hint="Remote OpenSSH host or user@host (must be paired with remote path).",
+        )
+        ctx.settings.describe(
+            "path",
+            label="Remote path",
+            hint="Workspace directory on the remote host (must be paired with SSH host).",
+        )
+        ctx.settings.validate(
+            lambda values: (
+                "host and path must be supplied together"
+                if bool(str(values.get("host", ""))) != bool(str(values.get("path", "")))
+                else None
+            )
+        )
         if set(ctx.config.plugin_settings.get(ctx.settings.plugin, {})) - set(settings):
             raise ValueError("[plugins.ssh] accepts only host and path")
         host, path = settings["host"], settings["path"]

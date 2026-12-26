@@ -24,13 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from zettcode._compat import tomllib
-from zettcode.config import MODEL_KEYS, ModelConfig, _read_models
+from zettcode.config import MODEL_KEYS, PLUGIN_KEYS, ModelConfig, _read_models
 
 #: A line that opens a table or an array of tables; the first thing on it, so a ``[`` inside a value
 #: or a comment is not one.
 _HEADER = re.compile(r"^\s*\[")
 #: The line that opens one model.
 _MODEL_HEADER = re.compile(r"^\s*\[\[\s*models\s*\]\]\s*(#.*)?$")
+#: A TOML bare key segment (ASCII letters, digits, underscores, and dashes).
+_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 #: The order keys are written in, so a new entry reads the way the documentation shows one.
 _KEY_ORDER = (
@@ -487,6 +489,129 @@ def set_boolean(text: str, table: str, key: str, enabled: bool, *, where: Path, 
         command: What the reader pressed, for the message when the file cannot be edited safely.
     """
     return _set_key(text, table, key, "true" if enabled else "false", enabled, where=where, command=command)
+
+
+def _toml_key_segment(name: str) -> str:
+    """Return ``name`` as a bare TOML key when valid, else a quoted basic string."""
+    return name if _BARE_KEY.match(name) else toml_string(name)
+
+
+def _segment_pattern(name: str) -> str:
+    """Return a regex matching ``name`` written as a bare, double-quoted, or single-quoted TOML key."""
+    options: list[str] = []
+    if _BARE_KEY.match(name):
+        options.append(re.escape(name))
+    options.append(re.escape(toml_string(name)))
+    if "'" not in name and "\n" not in name and "\r" not in name:
+        options.append(re.escape(f"'{name}'"))
+    return "(?:" + "|".join(options) + ")"
+
+
+def set_plugin_setting(
+    text: str,
+    plugin: str,
+    key: str,
+    value: bool | int | float | str,
+    *,
+    where: Path,
+    command: str = "/config",
+) -> str:
+    """Return ``text`` with ``[plugins.<plugin>] <key>`` set to ``value``, touching nothing else.
+
+    Preserves comments, sibling ``[plugins.<other>]`` tables, and ``[plugins]`` itself. Refuses inline or dotted
+    spellings it cannot update cleanly, and verifies the parsed TOML before returning.
+    """
+    if not isinstance(plugin, str) or not plugin.strip():
+        raise ConfigEditError("plugin name cannot be empty")
+    if plugin in PLUGIN_KEYS:
+        raise ConfigEditError(f"cannot write plugin settings under reserved [plugins] key {plugin!r}")
+    if not isinstance(key, str) or not key.strip():
+        raise ConfigEditError("setting key cannot be empty")
+    if isinstance(value, bool):
+        literal = "true" if value else "false"
+    elif isinstance(value, str):
+        literal = toml_string(value)
+    elif isinstance(value, int):
+        if not -(1 << 63) <= value <= (1 << 63) - 1:
+            raise ConfigEditError(f"integer value {value} out of TOML 64-bit range for plugins.{plugin}.{key}")
+        literal = repr(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ConfigEditError(f"cannot write {value!r} for numeric setting plugins.{plugin}.{key}")
+        literal = repr(value)
+    else:
+        raise ConfigEditError(f"cannot write a value of type {type(value).__name__} for plugins.{plugin}.{key}")
+
+    before = _parse(text, where)
+    lines = text.split("\n")
+    table_label = f"[plugins.{_toml_key_segment(plugin)}]"
+    line = f"{_toml_key_segment(key)} = {literal}"
+    header_pattern = re.compile(
+        rf"^\s*\[\s*(?:plugins|\"plugins\"|'plugins')\s*\.\s*{_segment_pattern(plugin)}\s*\]\s*(#.*)?$"
+    )
+    key_pattern = re.compile(rf"^\s*{_segment_pattern(key)}\s*=")
+    header = next(
+        (index for index, item in enumerate(lines) if header_pattern.match(item) and _complete_prefix(lines, index)),
+        None,
+    )
+    if header is None:
+        before_plugins = before.get("plugins")
+        if before_plugins is not None and (not isinstance(before_plugins, dict) or plugin in before_plugins):
+            raise ConfigEditError(
+                f"{where} writes {table_label} in a way {command} cannot edit safely; edit the file by hand"
+            )
+        while lines and not lines[-1].strip():
+            lines.pop()
+        new = [*lines, "", table_label, line, ""] if lines else [table_label, line, ""]
+    else:
+        end = next(
+            (i for i in range(header + 1, len(lines)) if _HEADER.match(lines[i]) and _complete_prefix(lines, i)),
+            len(lines),
+        )
+        existing = next(
+            (i for i in range(header + 1, end) if key_pattern.match(lines[i]) and _complete_prefix(lines, i)),
+            None,
+        )
+        if existing is not None:
+            new = [*lines[:existing], line, *lines[existing + 1 :]]
+        else:
+            new = [*lines[: header + 1], line, *lines[header + 1 :]]
+
+    result = "\n".join(new)
+    try:
+        after = _parse(result, where)
+    except ConfigEditError as error:
+        raise ConfigEditError(
+            f"{where} writes {table_label} in a way {command} cannot edit safely; edit the file by hand"
+        ) from error
+
+    after_plugins = after.get("plugins")
+    if not isinstance(after_plugins, dict) or not isinstance(after_plugins.get(plugin), dict):
+        raise ConfigEditError(
+            f"the edit would have changed something other than plugins.{plugin}.{key}; nothing was written"
+        )
+    written = after_plugins[plugin].get(key)
+    before_plugins_raw = before.get("plugins")
+    before_plugins_map: dict[str, Any] = before_plugins_raw if isinstance(before_plugins_raw, dict) else {}
+    before_sub_raw = before_plugins_map.get(plugin)
+    before_sub: dict[str, Any] = before_sub_raw if isinstance(before_sub_raw, dict) else {}
+    sub_before = {name: item for name, item in before_sub.items() if name != key}
+    sub_after = {name: item for name, item in after_plugins[plugin].items() if name != key}
+    plugins_before = {name: item for name, item in before_plugins_map.items() if name != plugin}
+    plugins_after = {name: item for name, item in after_plugins.items() if name != plugin}
+    others_before = {name: item for name, item in before.items() if name != "plugins"}
+    others_after = {name: item for name, item in after.items() if name != "plugins"}
+    if (
+        written != value
+        or type(written) is not type(value)
+        or sub_before != sub_after
+        or plugins_before != plugins_after
+        or others_before != others_after
+    ):
+        raise ConfigEditError(
+            f"the edit would have changed something other than plugins.{plugin}.{key}; nothing was written"
+        )
+    return result
 
 
 def set_statusline(text: str, shown: Mapping[str, bool], *, where: Path) -> str:

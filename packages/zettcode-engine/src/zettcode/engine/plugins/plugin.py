@@ -36,6 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
 
     from .cli import CliOption
     from .extension import PluginExtension
+    from .settings import PluginSettings
     from .triggers import TriggerRegistration
 
 _C = TypeVar("_C", bound=PluginContext)
@@ -233,6 +234,7 @@ class Plugins:
     bot_roles: tuple[BotRole, ...] = ()
     taken: tuple[tuple[str, str], ...] = ()
     default_off: tuple[str, ...] = ()
+    plugin_settings: Mapping[str, PluginSettings] = field(default_factory=dict)
 
     @property
     def failures(self) -> tuple[str, ...]:

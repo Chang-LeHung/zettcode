@@ -2049,17 +2049,17 @@ async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
         tabs = fx.page(ConfigTabsPage)
         assert tabs is not None and tabs.active_key == "models"
 
-        # All 4 tabs remain visible and clickable across narrow widths (52..100 cols) without hint crowding.
+        # All 5 tabs remain visible and clickable across narrow widths (52..100 cols) without hint crowding.
         from zettcode.tui import Canvas, Rect
 
-        for width in (52, 67, 68, 72, 77, 78, 100):
+        for width in (52, 60, 67, 72, 78, 100):
             tabs.layout(Rect(0, 0, width, 20))
             probe = Canvas(width, 20)
             tabs.render(probe)
-            assert len(tabs._tab_hits) == 4, f"width={width} hid a tab"
+            assert len(tabs._tab_hits) == 5, f"width={width} hid a tab"
         fx.app.app.layout()
 
-        # Tab cycles cleanly through ALL 4 tabs and Shift+Tab cycles back.
+        # Tab cycles cleanly through ALL 5 tabs and Shift+Tab cycles back.
         fx.harness.press("tab")
         assert tabs.active_key == "display"
         fx.harness.press("tab")
@@ -2067,9 +2067,11 @@ async def test_config_panel_tabs_display_settings_persist_and_apply_live(shell):
         fx.harness.press("tab")
         assert tabs.active_key == "features"
         fx.harness.press("tab")
+        assert tabs.active_key == "plugins"
+        fx.harness.press("tab")
         assert tabs.active_key == "models"
         fx.harness.press("backtab")
-        assert tabs.active_key == "features"
+        assert tabs.active_key == "plugins"
         fx.harness.press("tab")
         fx.harness.press("tab")
         assert tabs.active_key == "display"
@@ -2197,3 +2199,127 @@ async def test_config_panel_agent_and_features_tabs_persist_to_toml(shell):
     assert parsed["update"]["enabled"] is False
     # Existing tables like [skills] enabled = false remain untouched.
     assert parsed["skills"]["enabled"] is False
+
+
+async def test_config_panel_plugins_tab_discovers_validates_persists_and_applies_live(shell, monkeypatch):
+    """Tab 5 (Plugins) discovers any plugin calling ctx.settings.declare(), saves [plugins.<name>], and runs live hooks."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    fx = shell()
+    live_updates: list[dict[str, object]] = []
+
+    # Plugin 1: rich metadata + choices + bounds + cross-field validation + live on_change hook.
+    rich = PluginSettings("demo-rich", {"retries": 3, "token": "keep-secret"})
+    rich.declare(enabled=True, retries=3, mode="fast", ratio=1.5, token="")
+    rich.describe("retries", label="Retries", minimum=1, maximum=10, hint="Retry attempts.")
+    rich.describe("mode", label="Mode", choices=("fast", "safe"))
+    rich.describe("ratio", label="Ratio", minimum=0, exclusive_minimum=True)
+    rich.describe("token", label="API token", secret=True)
+    rich.validate(
+        lambda vals: "safe mode needs retries >= 2" if vals["mode"] == "safe" and int(vals["retries"]) < 2 else None
+    )
+    rich.on_change(lambda vals: live_updates.append(dict(vals)) or True)
+
+    # Plugin 2: plain third-party plugin calling ONLY ctx.settings.declare() with zero describe() metadata.
+    plain = PluginSettings("third-party")
+    plain.declare(endpoint="https://api.example", active=False, timeout=30)
+
+    bundle = dataclass_replace(
+        fx.app.agent.runtime.plugins,
+        plugin_settings={"demo-rich": rich, "third-party": plain},
+    )
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+
+    # Switch to Tab 5 (Plugins) via digit key `5`.
+    fx.harness.write("5")
+    assert tabs.active_key == "plugins"
+    screen = fx.screen()
+    assert "demo-rich" in screen and "third-party" in screen
+    assert "keep-secret" not in screen, "secret plugin settings must be masked in the list preview"
+
+    # Enter on demo-rich opens its dynamically generated settings page; Esc returns to Plugins tab.
+    fx.choose("demo-rich")
+    assert fx.panel is not None and "Plugin: demo-rich" in fx.screen()
+    fx.harness.press("escape")
+    tabs_back = fx.page(ConfigTabsPage)
+    assert tabs_back is not None and tabs_back.active_key == "plugins"
+
+    # Re-open demo-rich, verify bounds & cross-field validation block bad saves inline.
+    fx.choose("demo-rich")
+    fx.edit("retries", "0")
+    fx.act("save")
+    assert "at least 1" in (fx.panel.refusal or "")
+
+    fx.edit("retries", "1")
+    fx.pick("mode", "safe")
+    fx.act("save")
+    assert "safe mode needs retries >= 2" in (fx.panel.refusal or "")
+
+    # Now enter valid values (leaving secret token empty keeps the existing secret untouched).
+    fx.go("enabled")
+    fx.harness.press("left")  # False
+    fx.edit("retries", "5")
+    fx.edit("ratio", "2.25")
+    fx.act("save")
+
+    assert fx.errors() == []
+    parsed = tomllib.loads(fx.text)
+    assert parsed["plugins"]["demo-rich"] == {
+        "enabled": False,
+        "retries": 5,
+        "mode": "safe",
+        "ratio": 2.25,
+    }
+    assert live_updates[-1] == {
+        "enabled": False,
+        "retries": 5,
+        "mode": "safe",
+        "ratio": 2.25,
+        "token": "keep-secret",
+    }
+    assert fx.app.agent.runtime.config.plugin_settings["demo-rich"]["retries"] == 5
+
+    # Now configure the zero-boilerplate third-party plugin as well.
+    await fx.command("/config")
+    fx.harness.write("5")
+    fx.choose("third-party")
+    fx.edit("endpoint", "https://custom.local")
+    fx.go("active")
+    fx.harness.press("right")  # True
+    fx.edit("timeout", "45")
+    fx.act("save")
+
+    assert fx.errors() == []
+    parsed2 = tomllib.loads(fx.text)
+    assert parsed2["plugins"]["third-party"] == {
+        "endpoint": "https://custom.local",
+        "active": True,
+        "timeout": 45,
+    }
+    # Sibling [plugins.demo-rich] stays completely intact.
+    assert parsed2["plugins"]["demo-rich"]["retries"] == 5
+
+
+async def test_config_panel_plugins_tab_empty_state_when_no_plugin_declares_settings(shell, monkeypatch):
+    """When no loaded plugin calls ctx.settings.declare(), Tab 5 shows a helpful disabled placeholder row."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.app.ui.widgets import ConfigTabsPage
+
+    fx = shell()
+    bundle = dataclass_replace(fx.app.agent.runtime.plugins, plugin_settings={})
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.write("5")
+    assert tabs.active_key == "plugins"
+    assert "No loaded plugins declare settings" in fx.screen()

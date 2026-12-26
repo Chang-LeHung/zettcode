@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import cast
 
 from zettcode.plugin_api import (
@@ -73,6 +74,49 @@ class GitStatusPlugin(TuiPlugin):
             timeout_seconds=GIT_TIMEOUT,
             show_diff=True,
         )
+        ctx.settings.describe(
+            "position",
+            label="Position",
+            choices=POSITIONS,
+            hint="Row where git status appears (header or status; restart to move rows).",
+        )
+        ctx.settings.describe(
+            "side",
+            label="Side",
+            choices=SIDES,
+            hint="Side of the row for git status (left or right; restart to move rows).",
+        )
+        ctx.settings.describe(
+            "branch_width",
+            label="Branch width",
+            minimum=MIN_BRANCH_WIDTH,
+            hint=f"Maximum columns shown for the branch name (at least {MIN_BRANCH_WIDTH}).",
+        )
+        ctx.settings.describe(
+            "icon",
+            label="Branch icon",
+            hint="Prefix glyph shown before the branch name.",
+        )
+        ctx.settings.describe(
+            "refresh_seconds",
+            label="Refresh (s)",
+            minimum=0,
+            exclusive_minimum=True,
+            hint="Seconds between background git status refreshes (greater than 0).",
+        )
+        ctx.settings.describe(
+            "timeout_seconds",
+            label="Timeout (s)",
+            minimum=0,
+            exclusive_minimum=True,
+            hint="Maximum seconds to wait for a git command (greater than 0).",
+        )
+        ctx.settings.describe(
+            "show_diff",
+            label="Show diff",
+            hint="Show uncommitted +added/-removed line counts beside the branch.",
+        )
+        ctx.settings.on_change(self._apply_settings)
         unknown = sorted(set(ctx.config.plugin_settings.get(ctx.settings.plugin, {})) - set(given))
         if unknown:
             raise ValueError(
@@ -118,6 +162,25 @@ class GitStatusPlugin(TuiPlugin):
             ("status", "right"): ctx.tui.register_status_right,
         }[(self._position, self._side)]
         register(self.render, name="git-status")
+
+    def _apply_settings(self, values: Mapping[str, object]) -> bool:
+        """Apply updated settings live when changed from ``/config``; placement changes take effect on restart."""
+        position = _choice(values["position"], "position", POSITIONS)
+        side = _choice(values["side"], "side", SIDES)
+        branch_width = cast(int, values["branch_width"])
+        refresh_seconds = float(cast(float, values["refresh_seconds"]))
+        timeout_seconds = float(cast(float, values["timeout_seconds"]))
+        if branch_width != self._branch_width:
+            self._branch_width = branch_width
+            self._explicit_branch_width = True
+        self._icon = str(values["icon"]).strip()
+        self._show_diff = bool(values["show_diff"])
+        self._cache.close()
+        self._cache = GitStatusCache(
+            refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
+        )
+        self._notify_ready()
+        return position == self._position and side == self._side
 
     async def aclose(self) -> None:
         """Cancel any pending background git refresh when the runtime closes."""

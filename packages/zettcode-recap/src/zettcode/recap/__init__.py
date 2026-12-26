@@ -122,10 +122,32 @@ class RecapPlugin(TuiPlugin):
     def activate(self, ctx: PluginContext) -> None:
         """Read the settings, take the shell link, and register the command and the two hooks."""
         given = ctx.settings.declare(**DEFAULTS)
-        self.after_seconds = _number(given, "after_seconds", least=0)
-        self.cache_ttl_seconds = _number(given, "cache_ttl_seconds", least=0)
-        self.min_messages = int(_number(given, "min_messages", least=1))
-        self.min_since_recap = int(_number(given, "min_since_recap", least=1))
+        ctx.settings.describe(
+            "after_seconds",
+            label="Idle delay (s)",
+            minimum=0,
+            hint="Seconds of inactivity before an automatic session recap (0 or more).",
+        )
+        ctx.settings.describe(
+            "cache_ttl_seconds",
+            label="Cache TTL (s)",
+            minimum=0,
+            hint="Prompt-cache lifetime; auto-recap fires before 80% of this window.",
+        )
+        ctx.settings.describe(
+            "min_messages",
+            label="Min turns",
+            minimum=1,
+            hint="Minimum turns in a session before auto-recap activates (at least 1).",
+        )
+        ctx.settings.describe(
+            "min_since_recap",
+            label="Min since recap",
+            minimum=1,
+            hint="Minimum new turns before another auto-recap may run (at least 1).",
+        )
+        ctx.settings.on_change(self._apply_settings)
+        self._apply_settings(given)
         self._link = ctx.find(HOST_LINK, HostLink)
         self._llm = ctx.find(LLM, ModelAccess)
         if ctx.tui is None:
@@ -138,6 +160,14 @@ class RecapPlugin(TuiPlugin):
         ctx.tui.register_command("recap", "summarise where this session is", self.command, when_busy="queue")
         ctx.tui.register_turn_start_handler(self.turn_started)
         ctx.tui.register_turn_end_handler(self.turn_ended)
+
+    def _apply_settings(self, given: Mapping[str, object]) -> bool:
+        """Validate and apply recap timing settings at startup or live from ``/config``."""
+        self.after_seconds = _number(given, "after_seconds", least=0)
+        self.cache_ttl_seconds = _number(given, "cache_ttl_seconds", least=0)
+        self.min_messages = int(_number(given, "min_messages", least=1))
+        self.min_since_recap = int(_number(given, "min_since_recap", least=1))
+        return True
 
     # -- the delay ---------------------------------------------------------------------------------
     @property

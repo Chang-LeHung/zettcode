@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace as dataclass_replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypeAlias, cast
 
 from zettcode.config import (
     DEFAULT_COMPACT_PERCENT,
@@ -24,9 +24,11 @@ from zettcode.config_edit import (
     ConfigEditError,
     set_boolean,
     set_number,
+    set_plugin_setting,
     set_string,
     write_text_atomically,
 )
+from zettcode.plugin_api import PluginSettings, PluginSettingSpec
 from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.text import compact_path
 from zettcode.providers import API_FLAG_KEYS, Api, check_url
@@ -68,6 +70,9 @@ LIST_ROWS = 13
 
 #: Columns the file's path may take under the title; a longer one keeps its end, where the name is.
 SUBTITLE_COLUMNS = 70
+
+#: Scalar value accepted by a plugin setting (matches ``zettcode.engine.plugins.settings.Value``).
+_PluginValue: TypeAlias = bool | int | float | str
 
 
 class _Refused(Exception):
@@ -114,11 +119,12 @@ class ConfigMixin(ShellState):
         return cfg
 
     def config_page(self, *, active_tab: str = "models") -> Widget:
-        """Return the tabbed ``/config`` overlay: Models, Display, Agent, and Features.
+        """Return the tabbed ``/config`` overlay: Models, Display, Agent, Features, and Plugins.
 
         Tab 1 (``Models``) hosts the model ``ListPage`` read directly from the config file so
-        existing keyboard flows and tests work identically; Tabs 2–4 let the reader edit display,
-        agent, and feature settings (including inline images and transcript max entries) in place.
+        existing keyboard flows and tests work identically; Tabs 2–4 edit display, agent, and
+        feature settings; Tab 5 (``Plugins``) discovers every loaded plugin's declared settings
+        (``ctx.settings.declare(...)``) so any built-in or third-party plugin can be configured here.
         """
         entries = self.client.model_entries()
         subtitle = compact_path(self.client.config_file, limit=SUBTITLE_COLUMNS)
@@ -144,12 +150,14 @@ class ConfigMixin(ShellState):
         display_page = self._build_display_settings_page(cfg)
         agent_page = self._build_agent_settings_page(cfg)
         features_page = self._build_features_settings_page(cfg)
+        plugins_page = self._build_plugins_list_page(cfg, subtitle=subtitle)
 
         tabs = (
             ("models", "Models", models_page),
             ("display", "Display", display_page),
             ("agent", "Agent", agent_page),
             ("features", "Features", features_page),
+            ("plugins", "Plugins", plugins_page),
         )
         active_idx = next((idx for idx, (key, _, _) in enumerate(tabs) if key == active_tab), 0)
         container = ConfigTabsPage(tabs, active=active_idx, on_cancel=self.close_page)
@@ -595,6 +603,288 @@ class ConfigMixin(ShellState):
         self._config_end("saved Feature settings (restart ZettCode to apply)")
         return None
 
+    @staticmethod
+    def _coerce_plugin_value(raw: object, spec: PluginSettingSpec) -> _PluginValue:
+        """Return ``raw`` coerced to ``spec.default``'s scalar type, else ``spec.default``."""
+        default = spec.default
+        if isinstance(default, bool):
+            return raw if isinstance(raw, bool) else default
+        if isinstance(default, int):
+            return raw if isinstance(raw, int) and not isinstance(raw, bool) else default
+        if isinstance(default, float):
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return float(raw)
+            return default
+        return raw if isinstance(raw, str) else default
+
+    @staticmethod
+    def _format_plugin_preview(spec: PluginSettingSpec, value: _PluginValue) -> str:
+        """Format one plugin setting as a concise ``key=value`` preview for the Plugins list."""
+        if spec.secret:
+            shown = "\u2022\u2022\u2022" if value else "unset"
+        elif isinstance(value, bool):
+            shown = "on" if value else "off"
+        elif isinstance(value, float):
+            shown = str(whole_if_whole(value))
+        elif isinstance(value, str):
+            shown = value if value else "empty"
+        else:
+            shown = str(value)
+        return f"{spec.key}={shown}"
+
+    def _build_plugins_list_page(self, cfg: ZettCodeConfig, *, subtitle: str) -> ListPage:
+        """Build Tab 5 (Plugins): every loaded plugin that declares settings via ``ctx.settings.declare()``."""
+        declared = self.agent.plugin_settings
+        rows: list[ListItem] = []
+        for plugin_name, schema in declared.items():
+            specs = schema.specs()
+            if not specs:
+                continue
+            file_table = cfg.plugin_settings.get(plugin_name, {})
+            previews = [
+                self._format_plugin_preview(
+                    spec,
+                    self._coerce_plugin_value(
+                        file_table[spec.key] if spec.key in file_table else schema.get(spec.key),
+                        spec,
+                    ),
+                )
+                for spec in specs[:3]
+            ]
+            summary = f" {SEPARATOR} ".join(previews)
+            if len(specs) > 3:
+                summary = f"{summary} {SEPARATOR} +{len(specs) - 3} more"
+            count_word = f"{len(specs)} setting" if len(specs) == 1 else f"{len(specs)} settings"
+            rows.append(ListItem(plugin_name, plugin_name, f"{count_word} {SEPARATOR} {summary}"))
+        if not rows:
+            rows.append(
+                ListItem(
+                    None,
+                    "No loaded plugins declare settings",
+                    "Plugins using ctx.settings.declare(...) appear here automatically",
+                    disabled=True,
+                )
+            )
+        return ListPage(
+            rows,
+            title="Plugin settings",
+            subtitle=subtitle,
+            on_select=self._config_plugin_chosen,
+            on_cancel=self.close_page,
+        )
+
+    def _config_plugin_chosen(self, item: ListItem) -> None:
+        """Open the dynamic settings editor for the chosen plugin."""
+        if isinstance(item.value, str) and item.value:
+            self._config_plugin_settings(item.value, replace=True)
+
+    def _config_plugin_settings(self, plugin_name: str, *, replace: bool) -> None:
+        """Show a dynamically generated settings page for every key ``plugin_name`` declared."""
+        schema = self.agent.plugin_settings.get(plugin_name)
+        if schema is None or not schema.specs():
+            self._config_back(active_tab="plugins")
+            return
+        cfg = self._current_file_config()
+        file_table = cfg.plugin_settings.get(plugin_name, {})
+        specs = schema.specs()
+        current_values: dict[str, _PluginValue] = {}
+        settings: list[Setting] = []
+        for spec in specs:
+            raw_current = file_table[spec.key] if spec.key in file_table else schema.get(spec.key)
+            current = self._coerce_plugin_value(raw_current, spec)
+            current_values[spec.key] = current
+            label = spec.label or spec.key.replace("_", " ").capitalize()
+            default_word = (
+                ("on" if spec.default else "off")
+                if isinstance(spec.default, bool)
+                else (
+                    str(whole_if_whole(spec.default))
+                    if isinstance(spec.default, float)
+                    else (spec.default if spec.default != "" else "empty")
+                )
+            )
+            key_path = f"[plugins.{plugin_name}] {spec.key}"
+            hint = f"{spec.hint} ({key_path})" if spec.hint else f"{key_path} (default: {default_word})."
+            if isinstance(spec.default, bool):
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        kind="switch",
+                        words=("off", "on"),
+                        value=1 if bool(current) else 0,
+                        hint=hint,
+                    )
+                )
+            elif spec.choices:
+                current_text = str(current)
+                if current_text in spec.choices:
+                    choice_index = spec.choices.index(current_text)
+                else:
+                    lowered = [word.lower() for word in spec.choices]
+                    choice_index = lowered.index(current_text.lower()) if current_text.lower() in lowered else 0
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        kind="choice",
+                        words=spec.choices,
+                        value=choice_index,
+                        hint=hint,
+                    )
+                )
+            elif spec.secret:
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        kind="secret",
+                        initial="",
+                        placeholder="unchanged (leave empty to keep)" if current else "empty",
+                        hint=hint,
+                    )
+                )
+            elif isinstance(spec.default, (int, float)):
+                initial = str(whole_if_whole(current) if isinstance(current, float) else current)
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        initial=initial,
+                        placeholder=str(default_word),
+                        hint=hint,
+                        required=True,
+                    )
+                )
+            else:
+                settings.append(
+                    Setting(
+                        spec.key,
+                        label,
+                        initial=str(current),
+                        placeholder=str(spec.default) or "empty",
+                        hint=hint,
+                    )
+                )
+        actions = (
+            Action(
+                "save",
+                f"Save {plugin_name} settings",
+                f"write [plugins.{plugin_name}] to config.toml",
+                saves=True,
+            ),
+        )
+        page = ModelSettingsPage(
+            f"Plugin: {plugin_name}",
+            settings,
+            actions,
+            on_save=lambda answers: self._save_plugin_settings(plugin_name, schema, current_values, answers),
+            on_action=lambda _action, answers: self._save_plugin_settings(plugin_name, schema, current_values, answers),
+            on_cancel=lambda: self._config_back(active_tab="plugins"),
+        )
+        self._config_show(
+            page, rows=max(CONFIG_PANEL_ROWS, model_settings_rows(len(settings), len(actions))), replace=replace
+        )
+
+    def _save_plugin_settings(
+        self,
+        plugin_name: str,
+        schema: PluginSettings,
+        previous: Mapping[str, _PluginValue],
+        answers: dict[str, Answer],
+    ) -> tuple[str, str] | None:
+        """Validate, persist ``[plugins.<plugin_name>]`` keys atomically, and notify live plugin hooks."""
+        import math
+
+        parsed: dict[str, _PluginValue] = {}
+        for spec in schema.specs():
+            default = spec.default
+            raw_answer = answers.get(spec.key)
+            if isinstance(default, bool):
+                parsed[spec.key] = bool(raw_answer)
+            elif isinstance(default, int):
+                raw_text = str(raw_answer or "").replace(",", "").strip()
+                try:
+                    value_int = int(raw_text)
+                except ValueError:
+                    return spec.key, f"{spec.key} must be a whole number"
+                if not -(1 << 63) <= value_int <= (1 << 63) - 1:
+                    return spec.key, f"{spec.key} is outside the 64-bit TOML integer range"
+                if spec.minimum is not None:
+                    too_low = value_int <= spec.minimum if spec.exclusive_minimum else value_int < spec.minimum
+                    if too_low:
+                        word = "greater than" if spec.exclusive_minimum else "at least"
+                        return spec.key, f"{spec.key} must be {word} {whole_if_whole(float(spec.minimum))}"
+                if spec.maximum is not None and value_int > spec.maximum:
+                    return spec.key, f"{spec.key} must be at most {whole_if_whole(float(spec.maximum))}"
+                parsed[spec.key] = value_int
+            elif isinstance(default, float):
+                raw_text = str(raw_answer or "").strip()
+                try:
+                    value_float = float(raw_text)
+                except ValueError:
+                    return spec.key, f"{spec.key} must be a number"
+                if not math.isfinite(value_float):
+                    return spec.key, f"{spec.key} must be a finite number"
+                if spec.minimum is not None:
+                    too_low = value_float <= spec.minimum if spec.exclusive_minimum else value_float < spec.minimum
+                    if too_low:
+                        word = "greater than" if spec.exclusive_minimum else "at least"
+                        return spec.key, f"{spec.key} must be {word} {whole_if_whole(float(spec.minimum))}"
+                if spec.maximum is not None and value_float > spec.maximum:
+                    return spec.key, f"{spec.key} must be at most {whole_if_whole(float(spec.maximum))}"
+                parsed[spec.key] = value_float
+            else:
+                raw_text = str(raw_answer if raw_answer is not None else "")
+                if spec.secret and not raw_text:
+                    parsed[spec.key] = previous[spec.key]
+                else:
+                    if spec.choices and raw_text not in spec.choices:
+                        return spec.key, f"{spec.key} must be one of {', '.join(spec.choices)}"
+                    parsed[spec.key] = raw_text
+
+        refusal = schema.check(parsed)
+        if refusal is not None:
+            return "", refusal
+
+        changed = [
+            (key, value)
+            for key, value in parsed.items()
+            if value != previous.get(key) or type(value) is not type(previous.get(key))
+        ]
+        if not changed:
+            self._config_end(f"{plugin_name} settings unchanged")
+            return None
+
+        path = self.client.config_file
+        try:
+            text = path.read_text(encoding="utf-8") if path.is_file() else ""
+            updated = text
+            for key, value in changed:
+                updated = set_plugin_setting(updated, plugin_name, key, value, where=path, command="/config")
+            write_text_atomically(path, updated)
+        except (OSError, ConfigEditError) as error:
+            return "", f"Could not save {plugin_name} settings: {error}"
+
+        merged_plugins: dict[str, dict[str, object]] = {
+            name: dict(values) for name, values in self.agent.runtime.config.plugin_settings.items()
+        }
+        plugin_table = merged_plugins.setdefault(plugin_name, {})
+        for key, value in changed:
+            plugin_table[key] = value
+        self.agent.runtime.config = dataclass_replace(self.agent.runtime.config, plugin_settings=merged_plugins)
+
+        applied_live = False
+        try:
+            applied_live = schema.apply(parsed)
+        except ValueError as error:
+            self._config_end(f"saved {plugin_name} settings (restart ZettCode to apply: {error})")
+            return None
+
+        suffix = "applied immediately" if applied_live else "restart ZettCode to apply"
+        self._config_end(f"saved {plugin_name} settings ({suffix})")
+        return None
+
     def _config_chosen(self, item: ListItem) -> None:
         """A row of the model list: a model to change, or the row that adds one."""
         if item.value is None:
@@ -603,10 +893,10 @@ class ConfigMixin(ShellState):
             self._config_actions(int(item.value), replace=True)  # type: ignore[call-overload]
 
     # -- adding --------------------------------------------------------------------------
-    def _config_back(self) -> None:
-        """Go back to the model list."""
+    def _config_back(self, *, active_tab: str = "models") -> None:
+        """Go back to the tabbed ``/config`` overlay on ``active_tab``."""
         try:
-            page = self.config_page()
+            page = self.config_page(active_tab=active_tab)
         except ConfigurationError as error:
             self._config_failed(error)
             return
