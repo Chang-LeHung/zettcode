@@ -726,7 +726,8 @@ class ToolPresenter(Presenter[T]):
         """
         if not running:
             raw = self._compute_body_lines(entry, width, theme, muted, compact, running, frame)
-            if entry.expanded and len(raw) > TOOL_EXPANDED_VIEWPORT:
+            is_picture = isinstance(entry, ReadEntry) and entry.picture
+            if entry.expanded and not is_picture and len(raw) > TOOL_EXPANDED_VIEWPORT:
                 return self._fit_body_rows(self._viewport_window(raw, entry.scroll_offset, width, theme, muted), width)
             return self._fit_body_rows(raw, width)
         pulse = frame % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) else 0
