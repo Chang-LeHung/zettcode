@@ -130,7 +130,7 @@ SESSIONS_KEYS = frozenset({"enabled", "trusted_foreground_harnesses"})
 DEFAULT_TRUSTED_FOREGROUND_HARNESSES = ("agy",)
 
 #: Keys the ``[ui]`` table may set.
-UI_KEYS = frozenset({"theme", "pet", "pet_position", "icons"})
+UI_KEYS = frozenset({"theme", "pet", "pet_position", "icons", "inline_images"})
 
 #: Icon vocabularies accepted by ``[ui] icons``.
 ICON_SETS = frozenset({"nerd", "unicode"})
@@ -558,6 +558,7 @@ class ZettCodeConfig:
     pet: str | None = None
     pet_position: tuple[float, float] | None = None
     icons: str = DEFAULT_ICONS
+    inline_images: bool = True
     reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
     shell_approval: ShellApprovalMode = ShellApprovalMode.REVIEW
     reduced_motion: bool = False
@@ -1183,6 +1184,7 @@ def load_config(
         pet=_read_word(ui.get("pet"), "ui.pet", "a pet name", source),
         pet_position=_read_pet_position(ui.get("pet_position"), source),
         icons=_read_icons(ui.get("icons"), source),
+        inline_images=_typed(ui.get("inline_images", True), f"Config key 'ui.inline_images' in {source}", bool),
         reduced_motion=reduced_motion_default,
         transcript_max_entries=_typed(
             transcript.get("max_entries", DEFAULT_TRANSCRIPT_MAX_ENTRIES),

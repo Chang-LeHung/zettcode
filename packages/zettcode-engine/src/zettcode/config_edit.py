@@ -15,6 +15,7 @@ nothing.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import re
 import tempfile
@@ -460,6 +461,13 @@ def set_string_list(text: str, table: str, key: str, values: Sequence[str], *, w
 def set_string(text: str, table: str, key: str, value: str, *, where: Path, command: str) -> str:
     """Return ``text`` with ``[table] key`` set to a string, touching nothing else, checked like every key edit."""
     return _set_key(text, table, key, toml_string(value), value, where=where, command=command)
+
+
+def set_number(text: str, table: str, key: str, value: int | float, *, where: Path, command: str) -> str:
+    """Return ``text`` with ``[table] key`` set to a finite integer or float, touching nothing else."""
+    if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
+        raise ConfigEditError(f"cannot write {value!r} for numeric setting {table}.{key}")
+    return _set_key(text, table, key, repr(value), value, where=where, command=command)
 
 
 def set_boolean(text: str, table: str, key: str, enabled: bool, *, where: Path, command: str) -> str:

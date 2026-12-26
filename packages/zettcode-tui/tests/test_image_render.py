@@ -120,12 +120,12 @@ def test_graphics_protocol_detection_and_differential_renderer_emit(monkeypatch)
     assert detect_graphics_protocol(_FakeTty()) == "none"
     monkeypatch.delenv("TMUX", raising=False)
 
-    # Older iTerm2 (<3.5.5) uses OSC 1337; modern iTerm2 (>=3.5.5) uses stateful Kitty Graphics Protocol.
+    # iTerm2 uses OSC 1337 (avoiding iTerm2's Kitty parser quirks: Y-flip, placement overlap, Gi=0;OK).
     monkeypatch.setenv("TERM_PROGRAM", "iTerm.app")
     monkeypatch.setenv("TERM_PROGRAM_VERSION", "3.4.23")
     assert detect_graphics_protocol(_FakeTty()) == "iterm2"
     monkeypatch.setenv("TERM_PROGRAM_VERSION", "3.7.3")
-    assert detect_graphics_protocol(_FakeTty()) == "kitty"
+    assert detect_graphics_protocol(_FakeTty()) == "iterm2"
     monkeypatch.setenv("ZETTCODE_IMAGE_PROTOCOL", "unicode")
     assert detect_graphics_protocol(_FakeTty()) == "none"
     monkeypatch.delenv("ZETTCODE_IMAGE_PROTOCOL", raising=False)
@@ -360,3 +360,34 @@ def test_scrollview_tracks_duplicate_identical_image_placements_separately() -> 
         2,
         2,
     )
+
+
+def test_inline_images_runtime_toggle_and_apc_decoder_swallowing() -> None:
+    import pytest
+
+    from zettcode.tui.input.decoder import InputDecoder
+    from zettcode.tui.render import inline_images_enabled, set_inline_images_enabled
+
+    # APC graphics acknowledgments (e.g. Kitty/iTerm2 Gi=0;OK) must be swallowed and never leak into text input.
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b_Gi=0;OK\x1b\\\x1b_Gi=42;OK\x1b\\") == []
+    # Fragmented APC followed by real keystroke: APC dropped, 'a' delivered cleanly.
+    assert decoder.feed(b"\x1b_Gi=0;") == []
+    events = decoder.feed(b"OK\x1b\\a")
+    assert len(events) == 1 and events[0].text == "a"
+    # Truncated APC times out cleanly without leaking characters.
+    assert decoder.feed(b"\x1b_Gi=0;OK") == []
+    assert decoder.flush_escape() is None
+
+    if not image_rendering_available():
+        pytest.skip("Rust _tui_core extension is not built in this test environment")
+
+    png = _make_png(4, 2, [bytes([255, 0, 0, 255] * 4)] * 2)
+    assert inline_images_enabled() is True
+    try:
+        set_inline_images_enabled(False)
+        assert inline_images_enabled() is False
+        assert render_image_bytes(png, max_cols=20, max_rows=10) is None
+    finally:
+        set_inline_images_enabled(True)
+    assert render_image_bytes(png, max_cols=20, max_rows=10) is not None
