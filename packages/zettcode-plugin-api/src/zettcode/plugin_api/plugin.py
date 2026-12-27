@@ -15,6 +15,7 @@ from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin, Plugins
 from zettcode.plugin_api.mixins import PluginUiMixin
 from zettcode.plugin_api.state import TurnSegment, UiRow
+from zettcode.plugin_tui import TuiGroup
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
     from zettcode.plugin_api.commands import Command
@@ -23,6 +24,18 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from zettcode.tui import ThemeSource
 
     from .pets import PetSource
+
+
+def require_tui(ctx: PluginContext) -> TuiGroup:
+    """Return the terminal's group, or raise when this process has no screen.
+
+    For a plugin whose whole purpose is the terminal — every builtin here — registering nothing silently would leave a
+    session with no commands and no explanation. A third-party plugin that is useful in more than one process reads
+    ``ctx.tui`` and returns early instead; this one is the loud version.
+    """
+    if ctx.tui is None:
+        raise RuntimeError("this plugin needs the terminal, and this process has no screen")
+    return ctx.tui
 
 
 class TuiPlugin(Plugin[PluginContext], PluginUiMixin):

@@ -20,8 +20,6 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from zettcode.app.errors import COMMAND_ERRORS
-from zettcode.app.plugins.groups import require_tui
 from zettcode.config import ZettCodeConfig
 from zettcode.engine.plugins import applied, catalog
 from zettcode.engine.plugins import set_many as switch_plugins
@@ -35,8 +33,12 @@ from zettcode.plugin_api.commands import (
     subcommand_words,
 )
 from zettcode.plugin_api.host import HOST_LINK, HostLink
-from zettcode.plugin_api.plugin import TuiPlugin
+from zettcode.plugin_api.panels import bottom_panel
+from zettcode.plugin_api.plugin import TuiPlugin, require_tui
+from zettcode.sdk.errors import ZettCodeError
 from zettcode.tui import Widget
+
+COMMAND_ERRORS = (ValueError, ZettCodeError)
 
 #: Rows the picker panels take from the bottom of the screen: the title, the list, and the footer hint. The
 #: handler owns the number; nothing in the framework reads it.
@@ -75,8 +77,6 @@ EFFORT_NOTES = {
 
 def _panel(page: Widget, *, rows: int = PICKER_ROWS) -> Widget:
     """Wrap one picker in the bottom panel these commands share."""
-    from zettcode.app.ui.widgets import bottom_panel
-
     return bottom_panel(page, rows=rows)
 
 
@@ -347,7 +347,7 @@ class ModelCommands(TuiPlugin):
                 return CommandResult(message=str(error))
             return CommandResult(relayout=True)
 
-        from zettcode.app.ui.widgets import EFFORT_ROWS, EffortPage, bottom_panel
+        from zettcode.app.ui.widgets import EFFORT_ROWS, EffortPage
 
         def select(level: str) -> None:
             # The page goes first so the header's gauge is visible to the reader while it plays.

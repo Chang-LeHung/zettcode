@@ -5,10 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.app.plugins.groups import require_tui
 from zettcode.app.ui.config_form import whole_if_whole
 from zettcode.plugin_api.commands import CommandContext, CommandResult
-from zettcode.plugin_api.plugin import TuiPlugin
+from zettcode.plugin_api.plugin import TuiPlugin, require_tui
 from zettcode.sdk.translation import context_report_from
 
 from .context_page import ContextPage

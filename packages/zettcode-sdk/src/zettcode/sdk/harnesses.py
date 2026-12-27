@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from importlib.metadata import EntryPoint, entry_points
 from math import isfinite
@@ -46,11 +46,19 @@ class ExternalBackend:
     model_discovery: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
     input_discovery: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
     catalog_discovery: Callable[[Path], Awaitable[HarnessCatalog]] | None = None
+    _catalog_source: tuple[object, object] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def uses_catalog_discovery(self) -> bool:
+        """Whether ``discover_catalog`` should invoke the unified probe rather than separate hooks."""
+        if self.catalog_discovery is None:
+            return False
+        return self._catalog_source is None or self._catalog_source == (self.model_discovery, self.input_discovery)
 
     async def discover_catalog(self, workspace: Path) -> tuple[tuple[HarnessModel, ...], bool, HarnessInputCatalog]:
         """Discover models and input catalog in a single probe when the adapter supports it."""
         static_input = HarnessInputCatalog(commands=self.descriptor.commands)
-        if self.catalog_discovery is None:
+        if not self.uses_catalog_discovery or self.catalog_discovery is None:
             (models, fallback), discovered_input = await asyncio.gather(
                 self.discover_models(workspace),
                 self.discover_input(workspace),
@@ -299,6 +307,9 @@ def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBacken
                 registration.discover_models,
                 registration.discover_input,
                 registration.discover_catalog,
+                _catalog_source=(registration.discover_models, registration.discover_input)
+                if registration.discover_catalog is not None
+                else None,
             )
         except Exception as error:  # noqa: BLE001 - one broken package must not hide the other catalogs
             _LOG.warning("Ignoring unusable harness entry point %r: %s", name, error)

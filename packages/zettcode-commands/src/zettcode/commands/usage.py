@@ -6,11 +6,10 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.app.plugins.groups import require_tui
 from zettcode.engine.storage.layout import find_workspace
 from zettcode.engine.storage.ledger import GlobalLedgerReader, LedgerReader
 from zettcode.plugin_api.commands import CommandContext, CommandResult
-from zettcode.plugin_api.plugin import TuiPlugin
+from zettcode.plugin_api.plugin import TuiPlugin, require_tui
 from zettcode.presenters import labels
 from zettcode.sdk.translation import global_ledger_from, ledger_from, session_usage_for
 from zettcode.sdk.types import GlobalUsage, WorkspaceUsage

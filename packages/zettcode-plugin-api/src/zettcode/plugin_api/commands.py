@@ -14,6 +14,9 @@ from zettcode.tui import Widget
 
 from .subcommand import Subcommand, _normalized_modes
 
+#: Screen name used for a modal page a command presented above the conversation.
+PAGE_SCREEN = "page"
+
 if TYPE_CHECKING:  # pragma: no cover - annotations only; the agent and the config are not imported by this module
     from zettcode.engine.core import ZettCodeEngine
     from zettcode.engine.plugins.commands import TurnCommandResult
