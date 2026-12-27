@@ -8,6 +8,7 @@ widgets themselves live in :mod:`zettcode.app.ui.widgets`.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -32,6 +33,7 @@ from zettcode.tui import (
     ColorDepth,
     CompletionItem,
     CompletionPopup,
+    Constraints,
     FocusEvent,
     HBox,
     Rect,
@@ -74,6 +76,7 @@ from zettcode.plugin_api.commands import (
     CommandList,
     CommandResult,
 )
+from zettcode.plugin_api.composer_slot import ComposerSlotContext
 from zettcode.plugin_api.overlay import OverlayContext
 from zettcode.plugin_api.pets import DEFAULT_PET_NAME, IDLE, Pet
 from zettcode.plugin_api.presenters import ToolDisplayMode
@@ -395,7 +398,10 @@ class ZettCodeApp(
         self.header = StatusBar(self._header_left, self._header_right, gap_fill=self._header_gap)
         self.status = StatusBar(self._status_left, self._status_right, fit_left=self._fit_status_left, surface=True)
         self.side_answer_panel = SideAnswerPanel()
-        self.panel = TaskPanel()
+        #: Widgets mounted above the composer, contributed by plugins via ``ctx.tui.register_composer_slot(...)``.
+        self._composer_slots: dict[str, Widget] = self._build_composer_slots()
+        task_panel = self._composer_slots.get("task-panel")
+        self.panel: TaskPanel | None = task_panel if isinstance(task_panel, TaskPanel) else None
         #: The companion over the conversation and the composer, contributed by the ``pet-overlay`` plugin via
         #: ``ctx.tui.register_overlay(...)``. ``None`` when that plugin is disabled.
         self._pet_before: Pet | None = None
@@ -407,7 +413,7 @@ class ZettCodeApp(
         self._main_pane = main_pane = VBox(
             [
                 Slot(self.view, flex=1),
-                Slot(self.panel, size=lambda width: self.panel.preferred_height()),
+                *(Slot(widget, size=self._composer_slot_sizer(widget)) for widget in self._composer_slots.values()),
                 Slot(self.flash_line, size=1),
                 Slot(self.completions, size=lambda available: self.completions.visible_height),
                 Slot(self.steering, size=lambda width: self.steering.preferred_height()),
@@ -434,7 +440,12 @@ class ZettCodeApp(
                 Slot(self.status, size=1),
             ]
         )
-        self.root = ZettCodeRoot(self, body, overlays=tuple(self._overlays.values()))
+        self.root = ZettCodeRoot(
+            self,
+            body,
+            overlays=tuple(self._overlays.values()),
+            composer_slots=tuple(self._composer_slots.values()),
+        )
         # The listener is installed here for a shell that runs its own app, and
         # again by :meth:`adopt` for one that hands its tree to the boot frame's:
         # the copy is handled by whichever app ends up running. Installing it
@@ -540,6 +551,58 @@ class ZettCodeApp(
         agent.attach_host(self)
         if self._registered_right_panels():
             self._sync_right_panel()
+
+    def _build_composer_slots(self) -> dict[str, Widget]:
+        """Build every composer-slot widget contributed by loaded plugins, isolating plugin errors."""
+        context = ComposerSlotContext(
+            request_layout=lambda: self.app.request_layout() if hasattr(self, "app") else None,
+            invalidate=lambda: self.app.invalidate() if hasattr(self, "app") else None,
+            host=self,
+        )
+        mounted: dict[str, Widget] = {}
+        for provider in self.agent.plugin_composer_slots:
+            try:
+                widget = provider.build(context)
+            except Exception as error:  # noqa: BLE001 - isolate plugin composer-slot failures from shell startup
+                logger.warning("composer_slot.build_failed", extra={"slot": provider.name, "reason": str(error)})
+                continue
+            if isinstance(widget, Widget):
+                mounted[provider.name] = widget
+        return mounted
+
+    @staticmethod
+    def _composer_slot_sizer(widget: Widget) -> Callable[[int], int]:
+        """Return a ``VBox`` track-size callable for one mounted composer-slot widget."""
+        preferred = getattr(widget, "preferred_height", None)
+        if callable(preferred):
+            takes_width = False
+            try:
+                for param in inspect.signature(preferred).parameters.values():
+                    if param.kind in (
+                        inspect.Parameter.VAR_POSITIONAL,
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    ):
+                        takes_width = True
+                        break
+            except (TypeError, ValueError):
+                takes_width = False
+
+            def _preferred_size(width: int) -> int:
+                try:
+                    return max(0, int(preferred(width) if takes_width else preferred()))
+                except Exception:  # noqa: BLE001 - isolate plugin sizing errors during layout
+                    return 0
+
+            return _preferred_size
+
+        def _measured_size(width: int) -> int:
+            try:
+                return max(0, widget.measure(Constraints(0, max(0, width), 0, None)).height)
+            except Exception:  # noqa: BLE001 - isolate plugin sizing errors during layout
+                return 0
+
+        return _measured_size
 
     def _build_overlays(self) -> dict[str, Widget]:
         """Build every floating overlay contributed by loaded plugins, isolating plugin errors."""
@@ -2172,7 +2235,7 @@ class ZettCodeApp(
                 if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
                     primary.tasks = tasks
             return
-        if self.panel.set_tasks(tasks):
+        if self.panel is not None and self.panel.set_tasks(tasks):
             self.app.request_layout()
 
     async def _run_command(self, value: str) -> None:

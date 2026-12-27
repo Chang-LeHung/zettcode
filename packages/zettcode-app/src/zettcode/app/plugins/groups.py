@@ -18,6 +18,11 @@ from typing import TYPE_CHECKING, Any
 
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.plugin_api.commands import Command, CommandList, CommandProvider
+from zettcode.plugin_api.composer_slot import (
+    COMPOSER_SLOT_NAME,
+    CallableComposerSlotProvider,
+    ComposerSlotProvider,
+)
 from zettcode.plugin_api.groups import TuiGroup
 from zettcode.plugin_api.overlay import OVERLAY_NAME, CallableOverlayProvider, OverlayProvider
 from zettcode.plugin_api.pets import PET_NAME, Pet, PetSource
@@ -25,7 +30,16 @@ from zettcode.plugin_api.plugin import require_tui as require_tui
 from zettcode.plugin_api.presenters import Presenter
 from zettcode.plugin_api.right_panel import PANEL_NAME, RightPanelProvider
 from zettcode.plugin_api.sidebar import RESERVED_SIDEBAR_SECTIONS, SIDEBAR_SECTION_ID, SidebarSectionProvider
-from zettcode.plugin_api.state import TurnBuilder, TurnSegment, UiBuilder, UiRegion, UiRow, UiSegment, UiSide
+from zettcode.plugin_api.state import (
+    TurnBuilder,
+    TurnSegment,
+    UiBuilder,
+    UiCacheKey,
+    UiRegion,
+    UiRow,
+    UiSegment,
+    UiSide,
+)
 from zettcode.presenters.statusline import TURN_PREFIX
 from zettcode.session_mode import normalize_session_mode
 from zettcode.tui import RESERVED_THEMES, THEME_NAME, Theme, ThemeSource, file_theme
@@ -56,6 +70,7 @@ class UiSlots:
         builder: UiBuilder,
         *,
         override: bool = False,
+        cache_key: UiCacheKey | None = None,
     ) -> tuple[UiSegment, bool]:
         """Put one segment in a row, reporting whether it took a place.
 
@@ -66,6 +81,8 @@ class UiSlots:
             builder: Called once per paint with the current ``ShellContext``.
             override: Empty this side first, so the segment is the only one
                 there. The other side of the row is untouched.
+            cache_key: Optional callable ``(ShellContext) -> Hashable | None`` declaring the
+                segment's cross-frame cache inputs.
 
         Returns:
             The registered segment and whether it displaced another one: a
@@ -73,15 +90,17 @@ class UiSlots:
         """
         if override:
             displaced = bool(self._slots.get((region, side)))
-            self._slots[(region, side)] = [UiSegment(name=name or self._auto_name(), builder=builder)]
+            self._slots[(region, side)] = [
+                UiSegment(name=name or self._auto_name(), builder=builder, cache_key=cache_key)
+            ]
             return self._slots[(region, side)][0], displaced
         if name:
             existing = self._find(region, name)
             if existing is not None:
                 slots, index = existing
-                slots[index] = UiSegment(name=name, builder=builder)
+                slots[index] = UiSegment(name=name, builder=builder, cache_key=cache_key)
                 return slots[index], True
-        segment = UiSegment(name=name or self._auto_name(), builder=builder)
+        segment = UiSegment(name=name or self._auto_name(), builder=builder, cache_key=cache_key)
         self._slots.setdefault((region, side), []).append(segment)
         return segment, False
 
@@ -148,6 +167,7 @@ class TuiGroups(TuiGroup):
         self._right_panels: list[RightPanelProvider] = []
         self._overlays: list[OverlayProvider] = []
         self._sidebar_sections: list[SidebarSectionProvider] = []
+        self._composer_slots: list[ComposerSlotProvider] = []
 
     @property
     def focus_handlers(self) -> tuple[Callable[[bool], None], ...]:
@@ -260,44 +280,64 @@ class TuiGroups(TuiGroup):
         return self._slots.rows()
 
     def register_header_left(
-        self, builder: UiBuilder, *, name: str = "", override: bool = False
+        self,
+        builder: UiBuilder,
+        *,
+        name: str = "",
+        override: bool = False,
+        cache_key: UiCacheKey | None = None,
     ) -> tuple[UiSegment, bool]:
         """Draw a segment on the header's left side.
 
         Returns:
             The segment, and whether it displaced one already there.
         """
-        return self._slots.add("header", "left", name, builder, override=override)
+        return self._slots.add("header", "left", name, builder, override=override, cache_key=cache_key)
 
     def register_header_right(
-        self, builder: UiBuilder, *, name: str = "", override: bool = False
+        self,
+        builder: UiBuilder,
+        *,
+        name: str = "",
+        override: bool = False,
+        cache_key: UiCacheKey | None = None,
     ) -> tuple[UiSegment, bool]:
         """Draw a segment on the header's right side.
 
         Returns:
             The segment, and whether it displaced one already there.
         """
-        return self._slots.add("header", "right", name, builder, override=override)
+        return self._slots.add("header", "right", name, builder, override=override, cache_key=cache_key)
 
     def register_status_left(
-        self, builder: UiBuilder, *, name: str = "", override: bool = False
+        self,
+        builder: UiBuilder,
+        *,
+        name: str = "",
+        override: bool = False,
+        cache_key: UiCacheKey | None = None,
     ) -> tuple[UiSegment, bool]:
         """Draw a segment on the status line's left side.
 
         Returns:
             The segment, and whether it displaced one already there.
         """
-        return self._slots.add("status", "left", name, builder, override=override)
+        return self._slots.add("status", "left", name, builder, override=override, cache_key=cache_key)
 
     def register_status_right(
-        self, builder: UiBuilder, *, name: str = "", override: bool = False
+        self,
+        builder: UiBuilder,
+        *,
+        name: str = "",
+        override: bool = False,
+        cache_key: UiCacheKey | None = None,
     ) -> tuple[UiSegment, bool]:
         """Draw a segment on the status line's right side.
 
         Returns:
             The segment, and whether it displaced one already there.
         """
-        return self._slots.add("status", "right", name, builder, override=override)
+        return self._slots.add("status", "right", name, builder, override=override, cache_key=cache_key)
 
     @property
     def help_notes(self) -> tuple[tuple[str, str], ...]:
@@ -616,4 +656,45 @@ class TuiGroups(TuiGroup):
         if any(existing.id == section_id for existing in self._sidebar_sections):
             raise ValueError(f"Sidebar section already registered: {section_id}")
         self._sidebar_sections.append(provider)
+        return provider
+
+    @property
+    def composer_slots(self) -> tuple[ComposerSlotProvider, ...]:
+        """Return the composer-slot providers registered so far, in registration order."""
+        return tuple(self._composer_slots)
+
+    def register_composer_slot(
+        self,
+        name_or_provider: ComposerSlotProvider | str,
+        factory: Callable[..., Any] | None = None,
+        *,
+        priority: int = 100,
+    ) -> ComposerSlotProvider:
+        """Register a widget mounted above the composer in the main conversation pane.
+
+        Accepts either a :class:`~zettcode.plugin_api.ComposerSlotProvider` instance or ``(name, factory)`` where
+        ``factory`` returns a :class:`~zettcode.tui.Widget` (or ``None`` to skip mounting).
+        """
+        if isinstance(name_or_provider, ComposerSlotProvider):
+            if factory is not None:
+                raise ValueError("Cannot pass both a ComposerSlotProvider and a factory callable")
+            provider = name_or_provider
+        elif isinstance(name_or_provider, str):
+            if not callable(factory):
+                raise ValueError("A composer slot factory must be callable")
+            if isinstance(priority, bool) or not isinstance(priority, int):
+                raise ValueError(f"Composer slot priority must be an integer, not {type(priority).__name__}")
+            provider = CallableComposerSlotProvider(name_or_provider.strip(), factory, priority=priority)
+        else:
+            raise ValueError(
+                "A composer slot must be a zettcode.plugin_api.ComposerSlotProvider or a (name, factory) pair"
+            )
+        name = provider.name
+        if not isinstance(name, str) or not COMPOSER_SLOT_NAME.fullmatch(name):
+            raise ValueError(f"Composer slot name must be a lowercase slug starting with a letter: {name!r}")
+        if isinstance(provider.priority, bool) or not isinstance(provider.priority, int):
+            raise ValueError(f"Composer slot priority must be an integer, not {type(provider.priority).__name__}")
+        if any(existing.name == name for existing in self._composer_slots):
+            raise ValueError(f"Composer slot already registered: {name}")
+        self._composer_slots.append(provider)
         return provider

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from zettcode.plugin_api import PluginContext
 from zettcode.plugin_api.plugin import TuiPlugin
-from zettcode.plugin_api.state import ShellContext, TurnBuilder
+from zettcode.plugin_api.state import ShellContext, TurnBuilder, UiCacheKey, UiRegion, UiSide
 from zettcode.presenters import labels
 from zettcode.presenters.pulse import activity_glyph
 from zettcode.presenters.statusline import TURN_PARTS, Row, compact_tokens, context_share, context_size, usage_parts
@@ -35,6 +35,25 @@ _header_right_cache: tuple[tuple[object, ...], Row] | None = None
 _status_right_cache: tuple[tuple[object, ...], Row] | None = None
 
 
+def _header_left_cache_key(context: ShellContext) -> tuple[object, ...]:
+    """Return every displayed input of :meth:`ShellRows.render_header_left`, leaving out animation frames."""
+    session = context.session
+    return (
+        # Compare the workspace as displayed text, not by Path equality (case-insensitive on Windows).
+        str(session.workspace),
+        session.name,
+        session.handle,
+        session.harness,
+        str(labels.Path.home()),
+    )
+
+
+def _header_right_cache_key(context: ShellContext) -> tuple[object, ...]:
+    """Return every displayed input of :meth:`ShellRows.render_header_right`, leaving out animation frames."""
+    model = context.model
+    return (model.name, model.effort, model.efforts)
+
+
 class ShellRows(TuiPlugin):
     """The header and status rows a reader expects out of the box."""
 
@@ -55,6 +74,14 @@ class ShellRows(TuiPlugin):
         "zettcode gateway opens a web page for this machine's sessions and daemons.",
         "These tips can be turned off: tips = false under [transcript] in the configuration.",
     )
+
+    def slot_cache_key(self, region: UiRegion, side: UiSide) -> UiCacheKey | None:
+        """Declare the cache inputs for the built-in header slots unless a subclass overrode them."""
+        if region == "header" and side == "left" and type(self).render_header_left is ShellRows.render_header_left:
+            return _header_left_cache_key
+        if region == "header" and side == "right" and type(self).render_header_right is ShellRows.render_header_right:
+            return _header_right_cache_key
+        return None
 
     def render_header_left(self, context: ShellContext) -> Row:
         """Label the app, the session (its title and the name others reach it by), and the workspace."""

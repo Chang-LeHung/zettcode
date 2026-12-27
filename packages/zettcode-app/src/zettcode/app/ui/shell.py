@@ -155,10 +155,10 @@ class ShellState:
     #: Messages queued to steer the running turn, and the ones held to follow it.
     steering: SteeringQueue
     follow_ups: FollowUpQueue
-    #: The two rows the plugin segments fill, and the active task panel.
+    #: The two rows the plugin segments fill, and the optional active task panel.
     header: StatusBar
     status: StatusBar
-    panel: TaskPanel
+    panel: TaskPanel | None
     side_answer_panel: SideAnswerPanel
     #: The event projector that fills the transcript, and the root widget.
     projector: TranscriptProjector

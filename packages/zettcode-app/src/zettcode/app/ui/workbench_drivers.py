@@ -676,8 +676,9 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
             return
         session.tasks = tasks
         if session.key == workbench.active_session_key:
-            self.panel.set_tasks(tasks)
-            self.app.request_layout()
+            if self.panel is not None:
+                self.panel.set_tasks(tasks)
+                self.app.request_layout()
 
     def _workbench_turn_parts(self, turn: TurnContext) -> tuple[str, ...]:
         from .turns import turn_parts

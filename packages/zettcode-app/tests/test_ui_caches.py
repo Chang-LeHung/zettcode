@@ -173,6 +173,75 @@ def test_plugin_segment_sides_are_never_cross_frame_cached(tmp_path, monkeypatch
     assert set(app._static_side_cache) == {("header", "left")}
 
 
+def test_third_party_bar_segment_with_cache_key_reuses_painted_line_across_frames(tmp_path):
+    from test_zettcode_app import rows_and_commands
+
+    from zettcode.app.plugins import load_terminal_plugins
+    from zettcode.plugin_api import PluginContext, TuiPlugin
+
+    state = {"branch": "main"}
+    calls: list[str] = []
+
+    class CachedHeaderPlugin(TuiPlugin):
+        name = "cached-header"
+
+        def activate(self, ctx: PluginContext) -> None:
+            assert ctx.tui is not None
+            ctx.tui.register_header_right(
+                lambda _ctx: (calls.append(state["branch"]), f"git:{state['branch']}")[1],
+                name="git-branch",
+                cache_key=lambda _ctx: state["branch"],
+            )
+
+    def build(config):
+        from dataclasses import replace as dc_replace
+
+        from zettcode.config import ModelConfig, ZettCodeConfig
+        from zettcode.plugin_api.state import UiRow
+
+        base = rows_and_commands(config=config)
+        real_cfg = ZettCodeConfig(
+            workspace=config.workspace,
+            store=config.store,
+            models=(ModelConfig(model="m", token="t"),),
+            plugins_dir=config.plugins_dir,
+            plugins_file=config.plugins_file,
+        )
+        loaded = load_terminal_plugins(real_cfg, builtins=(CachedHeaderPlugin,), entry_points=())
+
+        rows = []
+        for row in base.rows:
+            if row.region == "header":
+                extra_right = next(r.right for r in loaded.rows if r.region == "header")
+                rows.append(UiRow("header", row.left, (*row.right, *extra_right)))
+            else:
+                rows.append(row)
+        return dc_replace(base, rows=tuple(rows))
+
+    app = _shell_app(tmp_path, plugins=build)
+
+    app.app.render()
+    assert calls == ["main"]
+    assert ("header", "right") in app._static_side_cache
+
+    # Unchanged cache_key reuses the cached line without calling the third-party builder again.
+    app.app.render()
+    app.app.render()
+    assert calls == ["main"]
+
+    # Changing the value returned by cache_key invalidates the side and repaints.
+    state["branch"] = "feat/slots"
+    app.app.render()
+    assert calls == ["main", "feat/slots"]
+    assert "git:feat/slots" in app._static_side_cache[("header", "right")][1].text
+
+    # Returning None from cache_key opts out safely without crashing.
+    state["branch"] = None  # type: ignore[assignment]
+    app.app.render()
+    app.app.render()
+    assert len(calls) == 4
+
+
 def test_side_is_reused_within_a_render_pass_but_not_outside(tmp_path, monkeypatch):
     holder: dict[str, object] = {}
 

@@ -39,6 +39,7 @@ class ZettCodeRoot(Widget):
         pet: PetView | None = None,
         *,
         overlays: Sequence[Widget] = (),
+        composer_slots: Sequence[Widget] = (),
     ) -> None:
         """Keep the controller reachable from the tick hook and mount floating overlays above ``body``."""
         super().__init__()
@@ -52,6 +53,7 @@ class ZettCodeRoot(Widget):
             if overlay not in mounted:
                 mounted.append(overlay)
         self.overlays: tuple[Widget, ...] = tuple(mounted)
+        self.composer_slots: tuple[Widget, ...] = tuple(composer_slots)
         self.shortcut_index = 0
         self._shortcut_timer: asyncio.TimerHandle | None = None
         self._breathe_token = f"{ULTRA_BREATHE_TOKEN}:{id(self)}"

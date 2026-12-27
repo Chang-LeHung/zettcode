@@ -27,7 +27,6 @@ from zettcode.plugin_api.state import (
 )
 from zettcode.presenters import labels
 from zettcode.presenters.labels import shortcut_slot
-from zettcode.presenters.rows import ShellRows
 from zettcode.presenters.statusline import Row, StatusRow
 from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine, Theme
 from zettcode.tui.render import blend, display_width
@@ -386,17 +385,31 @@ def _fit_header_left_row(
     return row, hidden
 
 
-def _is_static_shell_rows(segments: Sequence[UiSegment]) -> bool:
-    """Return whether every segment is a builtin :class:`ShellRows` slot, safe to cache across frames.
+def _segment_cache_keys(segments: Sequence[UiSegment], context: ShellContext) -> tuple[object, ...] | None:
+    """Return one hashable cache key per segment when every segment declares ``cache_key``.
 
-    A plugin segment may read anything it can reach, so a side carrying one is rebuilt on every
-    paint; only the shipped row builders, whose inputs are all covered by
-    :meth:`BarsMixin._bar_state_key`, may reuse a painted line across frames.
+    A plugin segment without ``cache_key`` (or one whose ``cache_key(context)`` returns ``None``,
+    raises, or returns an unhashable value) opts out of cross-frame caching so the side is
+    rebuilt on every paint.
     """
+    keys: list[object] = []
     for segment in segments:
-        if type(getattr(segment.builder, "__self__", None)) is not ShellRows:
-            return False
-    return True
+        key_fn = segment.cache_key
+        if key_fn is None:
+            return None
+        try:
+            part = key_fn(context)
+        except Exception:
+            return None
+        if part is None:
+            return None
+        keys.append((segment.name, id(segment.builder), id(key_fn), part))
+    combined = tuple(keys)
+    try:
+        hash(combined)
+    except TypeError:
+        return None
+    return combined
 
 
 class BarsMixin(ShellState):
@@ -1003,26 +1016,42 @@ class BarsMixin(ShellState):
         if not segments:
             return TextLine(())
         header_room = self._header_left_room() if region == "header" and side == "left" else None
-        if region == "header" and not spare and self._render_epoch() is not None and _is_static_shell_rows(segments):
+        if (
+            not spare
+            and self._render_epoch() is not None
+            and all(segment.cache_key is not None for segment in segments)
+        ):
             context = self._shell_context()
-            key = (self._bar_state_key(context), region, side, spare, shortcut, short_context, header_room)
-            cache = self._static_side_cache
-            if cache is None:
-                cache = {}
-                self._static_side_cache = cache
-            cached = cache.get((region, side))
-            if cached is not None and cached[0] == key:
-                return cached[1]
-            line = self._paint_side(
-                segments,
-                context,
-                spare=spare,
-                shortcut=shortcut,
-                short_context=short_context,
-                header_room=header_room,
-            )
-            cache[(region, side)] = (key, line)
-            return line
+            seg_keys = _segment_cache_keys(segments, context)
+            if seg_keys is not None:
+                key = (
+                    seg_keys,
+                    tuple(context.config.statusline_hidden),
+                    context.display.theme,
+                    region,
+                    side,
+                    spare,
+                    shortcut,
+                    short_context,
+                    header_room,
+                )
+                cache = self._static_side_cache
+                if cache is None:
+                    cache = {}
+                    self._static_side_cache = cache
+                cached = cache.get((region, side))
+                if cached is not None and cached[0] == key:
+                    return cached[1]
+                line = self._paint_side(
+                    segments,
+                    context,
+                    spare=spare,
+                    shortcut=shortcut,
+                    short_context=short_context,
+                    header_room=header_room,
+                )
+                cache[(region, side)] = (key, line)
+                return line
         return self._paint_side(
             segments,
             None,
@@ -1066,37 +1095,29 @@ class BarsMixin(ShellState):
         deferred_header_idx: int | None = None
         for idx, (segment, seg_value, _overrides) in enumerate(rendered):
             if isinstance(seg_value, Row):
-                owner = getattr(segment.builder, "__self__", None)
-                is_builtin = isinstance(owner, ShellRows)
-                is_exact_builtin = type(owner) is ShellRows
+                assert context is not None
                 if (
                     header_room is not None
-                    and is_exact_builtin
-                    and getattr(segment.builder, "__name__", "") == "render_header_left"
+                    and segment.name == "header_left"
                     and deferred_header_idx is None
+                    and seg_value.text(())
+                    == labels.header_left(
+                        context.session.workspace,
+                        context.session.name,
+                        context.session.handle,
+                        harness=context.session.harness,
+                    ).text(())
                 ):
                     deferred_header_idx = idx
                     continue
-                if is_builtin:
-                    assert context is not None
-                    seg_value = _style_shell_row(
-                        seg_value,
-                        hidden,
-                        context,
-                        self.app.theme,
-                        shortcut=shortcut,
-                        short_context=short_context,
-                    )
-                elif short_context and isinstance(seg_value, StatusRow):
-                    seg_value = seg_value.text_without_context_count(hidden)
-                elif shortcut is None:
-                    seg_value = seg_value.text(hidden)
-                else:
-                    pieces = seg_value.shown(hidden if shortcut else (*hidden, "keys"))
-                    words = (
-                        piece.glue + (shortcut if piece.part.name == "keys" else piece.part.text) for piece in pieces
-                    )
-                    seg_value = "".join(words) + seg_value.trail if pieces else ""
+                seg_value = _style_shell_row(
+                    seg_value,
+                    hidden,
+                    context,
+                    self.app.theme,
+                    shortcut=shortcut,
+                    short_context=short_context,
+                )
             line = (
                 seg_value
                 if isinstance(seg_value, TextLine)
