@@ -3331,6 +3331,13 @@ class WorkbenchMixin(ShellState):
             bot_id=session.bot_id,
         )
 
+    @staticmethod
+    def _normalized_draft_title(title: str | None) -> str | None:
+        cleaned = (title or "").strip()
+        if not cleaned or cleaned in ("New session", UNTITLED_SESSION):
+            return None
+        return cleaned
+
     def _build_external_driver(self, session: TuiSessionState, fg=None):
         from ..agent.session_driver import ExternalSessionDriver
 
@@ -3345,6 +3352,7 @@ class WorkbenchMixin(ShellState):
             workspace_write=session.workspace_write,
             collaboration_mode=session.collaboration_mode,
             effort=session.effort,
+            title=self._normalized_draft_title(session.title),
             external_usage=session.external_usage,
         )
 
@@ -4068,6 +4076,8 @@ class WorkbenchMixin(ShellState):
                 self.app.request_layout()
                 return
         try:
+            draft_title = self._normalized_draft_title(session.title)
+            title_kw: dict[str, Any] = {"title": draft_title} if draft_title is not None else {}
             if argument:
                 if fg is None:
                     fg = await ForegroundSession.create_with_effort(
@@ -4077,6 +4087,7 @@ class WorkbenchMixin(ShellState):
                         argument,
                         workspace_write=session.workspace_write,
                         collaboration_mode=session.collaboration_mode,
+                        **title_kw,
                     )
                     session.driver = self._build_external_driver(session, fg)
                     self._on_driver_session_bound(session.key, fg.id)
@@ -4098,6 +4109,7 @@ class WorkbenchMixin(ShellState):
                         model,
                         workspace_write=session.workspace_write,
                         collaboration_mode=session.collaboration_mode,
+                        **title_kw,
                     )
                     session.driver = self._build_external_driver(session, fg)
                     self._on_driver_session_bound(session.key, fg.id)
@@ -4277,11 +4289,6 @@ class WorkbenchMixin(ShellState):
         session.auto_title_pending = False
         session.auto_title_question = None
         session.auto_title_attempts = 0
-        session.title = cleaned
-        if workbench.active_session_key == session.key:
-            self._session_title = cleaned
-        self.flash(f"renamed to {cleaned}", level="info")
-        self._invalidate_workbench()
         if session.runtime_kind == "external":
             sid = session.session_id or (
                 self._foreground_session.id
@@ -4296,11 +4303,33 @@ class WorkbenchMixin(ShellState):
 
                     try:
                         await asyncio.to_thread(rename_foreground_session, workspace, sid, cleaned)
-                    except Exception as error:  # noqa: BLE001 - show inline save failure
+                    except Exception as error:  # noqa: BLE001 - show inline save failure without mutating UI
                         self.flash(f"Could not save title: {describe_error(error)}", level="error")
+                        return
+                    session.title = cleaned
+                    if workbench.active_session_key == session.key:
+                        self._session_title = cleaned
+                    self.flash(f"renamed to {cleaned}", level="info")
+                    self._invalidate_workbench()
 
-                asyncio.ensure_future(_rename_external())
-        elif session.is_primary_local:
+                session.title_task = asyncio.ensure_future(_rename_external())
+                return
+            session.title = cleaned
+            if session.is_primary_local:
+                self._foreground_draft_title = cleaned
+            if session.driver is not None and hasattr(session.driver, "title"):
+                session.driver.title = cleaned
+            if workbench.active_session_key == session.key:
+                self._session_title = cleaned
+            self.flash(f"renamed to {cleaned}", level="info")
+            self._invalidate_workbench()
+            return
+        session.title = cleaned
+        if workbench.active_session_key == session.key:
+            self._session_title = cleaned
+        self.flash(f"renamed to {cleaned}", level="info")
+        self._invalidate_workbench()
+        if session.is_primary_local:
             rename = getattr(self, "rename_session", None)
             if callable(rename):
 
@@ -5659,16 +5688,18 @@ class WorkbenchMixin(ShellState):
 
         request = pending.external_request
         driver = session.driver
-        if request is None or (driver is None and pending.external_future is None):
-            return
-        tui = self.app
-        harness = pending.harness_id or "external"
 
         async def finish(result: tuple[QuestionAnswer, ...] | None) -> None:
             if driver is not None:
                 await driver.resolve_question(pending, external_answers=result, answer=None)
-            elif pending.external_future is not None and not pending.external_future.done():
+            if pending.external_future is not None and not pending.external_future.done():
                 pending.external_future.set_result(result)
+
+        if request is None or (driver is None and pending.external_future is None):
+            await finish(None)
+            return
+        tui = self.app
+        harness = pending.harness_id or "external"
 
         def top_interactive() -> Screen:
             return next(screen for screen in reversed(tui.screens) if screen.interactive)
@@ -5758,18 +5789,6 @@ class WorkbenchMixin(ShellState):
             if sess.bot_id and self._on_bot_session_bound_callback is not None:
                 with contextlib.suppress(Exception):
                     self._on_bot_session_bound_callback(sess.bot_id, session_id)
-        elif sess is not None and sess.runtime_kind == "external":
-            title = (sess.title or "").strip()
-            if title and title not in ("New session", UNTITLED_SESSION):
-                workspace = sess.workspace
-
-                async def _persist_draft_title() -> None:
-                    from zettcode.sdk.external_session import rename_foreground_session
-
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(rename_foreground_session, workspace, session_id, title)
-
-                asyncio.ensure_future(_persist_draft_title())
         self._invalidate_workbench()
 
     def _on_driver_status(self, session_key: str, status: str) -> None:

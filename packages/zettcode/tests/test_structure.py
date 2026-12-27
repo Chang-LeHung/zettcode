@@ -725,6 +725,7 @@ ENGINE_LEAVES = frozenset(
         "providers",
         "registry",
         "relay",
+        "required_plugins",
         "session_mode",
         "statusline_parts",
         "version",

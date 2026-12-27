@@ -401,8 +401,6 @@ class BotsTuiPlugin(TuiPlugin):
         return 16
 
     def _open_editor_modal(self, host: CommandHost, *, existing: BotRecord | None) -> None:
-        if getattr(host, "app", None) is None:
-            return
         editor = self._build_editor_widget(host, existing=existing)
         host.push_modal(bottom_panel(editor, rows=self._editor_panel_rows(host)))
 
@@ -445,8 +443,6 @@ class BotsTuiPlugin(TuiPlugin):
         is_busy = getattr(host, "is_bot_session_busy", None)
         if callable(is_busy) and is_busy(bot_id):
             host.flash(f"Wait for Bot '{bot.name}' to finish its active turn before deleting", level="info")
-            return
-        if getattr(host, "app", None) is None:
             return
         tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, bot_id)
         has_worktrees = any(t.worktree_path is not None for t in tasks)

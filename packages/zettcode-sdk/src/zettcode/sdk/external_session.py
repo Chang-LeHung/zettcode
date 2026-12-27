@@ -451,9 +451,12 @@ class ForegroundSession:
         *,
         workspace_write: bool = False,
         collaboration_mode: Literal["default", "plan"] = "default",
+        title: str | None = None,
     ) -> ForegroundSession:
         """Bind a fresh local session without asking the vendor to run anything."""
-        return cls._create(workspace, harness, model, str(uuid4()), None, workspace_write, collaboration_mode)
+        return cls._create(
+            workspace, harness, model, str(uuid4()), None, workspace_write, collaboration_mode, title=title
+        )
 
     @classmethod
     async def create_with_effort(
@@ -465,6 +468,7 @@ class ForegroundSession:
         *,
         workspace_write: bool = False,
         collaboration_mode: Literal["default", "plan"] = "default",
+        title: str | None = None,
     ) -> ForegroundSession:
         """Confirm a fresh model's effort before writing its local binding; do not submit a turn."""
         backend = cls._effort_backend(harness)
@@ -496,6 +500,7 @@ class ForegroundSession:
             workspace_write,
             collaboration_mode,
             handle=handle,
+            title=title,
         )
 
     @classmethod
@@ -510,6 +515,7 @@ class ForegroundSession:
         collaboration_mode: Literal["default", "plan"],
         *,
         handle: str | None = None,
+        title: str | None = None,
     ) -> ForegroundSession:
         backend = external_backends().get(harness)
         if backend is None:
@@ -536,6 +542,7 @@ class ForegroundSession:
                 handle=handle,
                 workspace_write=workspace_write,
                 collaboration_mode=collaboration_mode,
+                title=title,
             )
         finally:
             lock.release()
@@ -622,6 +629,7 @@ class ForegroundSession:
         *,
         workspace_write: bool = False,
         collaboration_mode: Literal["default", "plan"] = "default",
+        title: str | None = None,
     ) -> tuple[ForegroundSession, EffortOptions]:
         """Bind a vendor that needs a real, resumable conversation for its model-specific catalog."""
         backend = cls._effort_backend(harness)
@@ -641,7 +649,16 @@ class ForegroundSession:
         )
         handle, levels = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
         session = await asyncio.to_thread(
-            cls._create, workspace, harness, model, session_id, None, workspace_write, collaboration_mode, handle=handle
+            cls._create,
+            workspace,
+            harness,
+            model,
+            session_id,
+            None,
+            workspace_write,
+            collaboration_mode,
+            handle=handle,
+            title=title,
         )
         return session, levels
 

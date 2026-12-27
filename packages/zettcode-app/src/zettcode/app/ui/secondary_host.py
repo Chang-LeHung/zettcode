@@ -1003,7 +1003,6 @@ class SecondaryCommandHost(CommandHost, CommandUi):
         # Reload the currently active secondary session in place (e.g. right after /rewind).
         if self._session.session_id == session_id:
             if self._session.runtime_kind == "external":
-                self._session.loaded = False
                 await self._shell._load_unloaded_session(self._session)
             else:
                 await self._shell._reload_secondary_native_session(self._session)

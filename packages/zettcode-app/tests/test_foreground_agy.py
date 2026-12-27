@@ -719,3 +719,145 @@ async def test_secondary_header_codex_and_multimodal_foreground_images(tmp_path,
         assert secondary.effort is None
     finally:
         await app.stop_background()
+
+
+async def test_external_draft_titles_active_rename_parked_cleanup_and_push_modal(tmp_path, monkeypatch):
+    """Pin Round 2 fixes: atomic draft title persistence, locked rename safety, parked cleanup, question finish, push_modal."""
+    from zettcode.app.agent.session_driver import PendingQuestion
+    from zettcode.app.agent.workbench import TuiSessionState
+    from zettcode.app.ui.secondary_host import SecondaryCommandHost
+    from zettcode.app.ui.shell import PAGE_SCREEN
+    from zettcode.sdk.external_session import list_foreground_sessions
+    from zettcode.tui import Widget
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    app.app.resize(120, 30)
+
+    async def script(_options, _prompt):
+        return TurnTelemetry(model="vendor-model")
+
+    _vendor(tmp_path, monkeypatch, app, script, harness="agy")
+    try:
+        wb = app._ensure_workbench()
+
+        # 1. Primary external draft rename persists atomically when first prompt binds the ForegroundSession.
+        app._sync_primary_workbench()
+        assert app._primary_session_key is not None
+        app._workbench_rename_session(app._primary_session_key, "Primary Draft Title")
+        assert app._session_title == "Primary Draft Title"
+        assert app.submit("hello primary") is True
+        await eventually(lambda: app._foreground_session is not None and not app._busy)
+        primary_sid = app._foreground_session.id
+        listed = {item.id: item.title for item in list_foreground_sessions(app.client.workspace)}
+        assert listed[primary_sid] == "Primary Draft Title"
+
+        # 2. Secondary external draft rename persists atomically on bind.
+        sec = TuiSessionState(
+            key="draft:sec-title",
+            session_id=None,
+            workspace=app.client.workspace,
+            runtime_kind="external",
+            title="New session",
+            harness_id="agy",
+            model="vendor-model",
+            is_primary_local=False,
+        )
+        wb.add_session(sec)
+        wb.active_session_key = sec.key
+        app._workbench_rename_session(sec.key, "Secondary Draft Title")
+        assert sec.title == "Secondary Draft Title"
+        assert app._workbench_submit_secondary_prompt(sec, "hello secondary") is True
+        await eventually(lambda: sec.session_id is not None and not sec.is_working)
+        listed = {item.id: item.title for item in list_foreground_sessions(app.client.workspace)}
+        assert listed[sec.session_id] == "Secondary Draft Title"
+
+        # 3. Active/locked external rename fails cleanly WITHOUT mutating UI title; idle rename updates both.
+        monkeypatch.setattr(
+            "zettcode.sdk.external_session.rename_foreground_session",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("already has a writer")),
+        )
+        app._workbench_rename_session(sec.key, "Should Not Stick")
+        await eventually(lambda: sec.title_task is not None and sec.title_task.done())
+        assert sec.title == "Secondary Draft Title"
+
+        # 4. Parked primary external approval & question cleanup clears BOTH captured and replaced state objects.
+        old_primary = wb.sessions[app._primary_session_key]
+        req = ApprovalRequest(primary_sid, "req-1", "bash", "ls", str(app.client.workspace))
+        task_a = asyncio.create_task(
+            app._park_primary_external_approval("agy", req, ApprovalCapability.ONCE, is_current=lambda: True)
+        )
+        await eventually(lambda: old_primary.pending_approval is not None)
+        pending_a = old_primary.pending_approval
+        replacement = TuiSessionState(
+            key=app._primary_session_key,
+            session_id=primary_sid,
+            workspace=app.client.workspace,
+            runtime_kind="external",
+            title="Primary Draft Title",
+            harness_id="agy",
+            model="vendor-model",
+            is_primary_local=True,
+        )
+        replacement.pending_approval = pending_a
+        wb.sessions[app._primary_session_key] = replacement
+        pending_a.external_future.set_result(ApprovalDecision.ALLOW_ONCE)
+        assert await task_a is ApprovalDecision.ALLOW_ONCE
+        assert old_primary.pending_approval is None
+        assert replacement.pending_approval is None
+
+        qreq = QuestionRequest(
+            primary_sid,
+            "q-1",
+            (UserQuestion("Pick", "Which?", (QuestionOption("A"),)),),
+        )
+        task_q = asyncio.create_task(app._park_primary_external_question("agy", qreq, is_current=lambda: True))
+        await eventually(lambda: replacement.pending_question is not None)
+        pending_q = replacement.pending_question
+        old_primary.pending_question = pending_q
+        wb.sessions[app._primary_session_key] = old_primary
+        pending_q.external_future.set_result(((0,),))
+        assert await task_q == ((0,),)
+        assert replacement.pending_question is None
+        assert old_primary.pending_question is None
+
+        # 5. _present_external_question_batch early returns resolve external_future cleanly via finish(None).
+        fut: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        empty_pending = PendingQuestion(
+            session_key=sec.key,
+            call_id="q-empty",
+            question="",
+            options=(),
+            kind="external",
+            harness_id="agy",
+            external_request=None,
+            external_future=fut,
+        )
+        await app._present_external_question_batch(sec, empty_pending)
+        assert fut.done() and fut.result() is None
+
+        fut2: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        stale_pending = PendingQuestion(
+            session_key=sec.key,
+            call_id="q-stale",
+            question="Pick",
+            options=("A",),
+            kind="external",
+            harness_id="agy",
+            external_request=qreq,
+            external_future=fut2,
+        )
+        await app._present_external_question_batch(sec, stale_pending)
+        assert fut2.done() and fut2.result() is None
+
+        # 6. SettingsMixin.push_modal and SecondaryCommandHost.push_modal open PAGE_SCREEN modals cleanly.
+        app.push_modal(Widget())
+        assert app.app.screens.top.name == PAGE_SCREEN
+        app.close_page()
+        host = SecondaryCommandHost(app, sec)
+        host.push_modal(Widget())
+        assert app.app.screens.top.name == PAGE_SCREEN
+        host.close_page()
+    finally:
+        await app.stop_background()

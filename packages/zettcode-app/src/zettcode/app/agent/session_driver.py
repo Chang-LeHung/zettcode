@@ -839,6 +839,7 @@ class ExternalSessionDriver(SessionDriver):
     workspace_write: bool = False
     collaboration_mode: Literal["default", "plan"] = "default"
     effort: str | None = None
+    title: str | None = None
     external_usage: Any = None
     _stop: ForegroundStop | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
@@ -864,6 +865,7 @@ class ExternalSessionDriver(SessionDriver):
         if self.session is None:
             from zettcode.sdk.external_session import ForegroundSession
 
+            title_kw: dict[str, Any] = {"title": self.title} if self.title is not None else {}
             if self.effort:
                 self.session = await ForegroundSession.create_with_effort(
                     self.workspace,
@@ -872,6 +874,7 @@ class ExternalSessionDriver(SessionDriver):
                     self.effort,
                     workspace_write=self.workspace_write,
                     collaboration_mode=self.collaboration_mode,
+                    **title_kw,
                 )
             else:
                 self.session = ForegroundSession.create(
@@ -880,6 +883,7 @@ class ExternalSessionDriver(SessionDriver):
                     self.model,
                     workspace_write=self.workspace_write,
                     collaboration_mode=self.collaboration_mode,
+                    **title_kw,
                 )
             self.sink.on_session_bound(self.session_key, self.session.id)
         return self.session

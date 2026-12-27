@@ -28,6 +28,12 @@ def test_a_local_path_is_made_absolute(tmp_path: Path):
     assert cli.requirement_for(str(project)) == str(project.resolve())
 
 
+def test_required_names_reads_leaf_module_without_importing_sdk_builtins(monkeypatch):
+    monkeypatch.setitem(sys.modules, "zettcode.sdk.builtins", None)  # type: ignore[arg-type]
+    names = cli._required_names()
+    assert {"coding", "shell", "commands", "presenters"} <= names
+
+
 def test_a_local_archive_is_installed_by_its_path(tmp_path: Path):
     wheel = tmp_path / "greeter-1.0-py3-none-any.whl"
     wheel.write_bytes(b"")

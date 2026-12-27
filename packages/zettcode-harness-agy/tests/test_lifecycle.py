@@ -1010,7 +1010,7 @@ async def test_stream_cancel_closes_and_poisons(fake):
 
 
 @run_async
-async def test_empty_chunks_are_dropped_and_large_bursts_do_not_overflow_queue(fake):
+async def test_empty_chunks_are_dropped_and_large_bursts_coalesce_without_overflow(fake):
     context, agents = fake()
     async with context as conversation:
         agent = agents[0]
@@ -1026,5 +1026,19 @@ async def test_empty_chunks_are_dropped_and_large_bursts_do_not_overflow_queue(f
         events = await running
         texts = [event.text for event in events if isinstance(event, AssistantText)]
         assert "" not in texts
-        assert len(texts) == 1100
-        assert texts[0] == "0," and texts[-1] == "1099,"
+        combined = "".join(texts)
+        assert combined.startswith("0,1,") and combined.endswith("1098,1099,")
+        assert len(texts) < 1100  # Adjacent chunks coalesce while queued.
+
+
+def test_event_queue_bounds_distinct_non_coalescing_events():
+    from zettcode.harness import PlanUpdate
+
+    queue = lifecycle._EventQueue(max_events=3)
+    queue.put_nowait(AssistantText("a"))
+    queue.put_nowait(AssistantText("b"))  # Coalesces into single slot.
+    queue.put_nowait(PlanUpdate((("pending", "one"),)))
+    queue.put_nowait(PlanUpdate((("pending", "two"),)))
+    with pytest.raises(asyncio.QueueFull):
+        queue.put_nowait(PlanUpdate((("pending", "three"),)))
+    assert queue.get_nowait() == AssistantText("ab")

@@ -321,6 +321,7 @@ class SessionMixin(ShellState):
         self._cancel_foreground_history()
         self._foreground_history = None
         self._foreground_session = None
+        self._foreground_draft_title = None
         self._foreground_retry_text = None
         self._foreground_usage = ExternalUsage(complete=True)
         self._foreground_tasks = ()
@@ -421,6 +422,7 @@ class SessionMixin(ShellState):
         self._clear_primary_side_answer()
         self._cancel_foreground_history()
         self._foreground_session = session
+        self._foreground_draft_title = None
         self._foreground_retry_text = None
         self._foreground_usage, self._foreground_model, self._foreground_effort = status
         self._foreground_tasks = history.tasks

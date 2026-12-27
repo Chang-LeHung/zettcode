@@ -57,6 +57,15 @@ from zettcode.engine.plugins.services import (
     USAGE,
 )
 from zettcode.engine.storage import SessionStore
+from zettcode.required_plugins import (
+    REQUIRED_AGENT_NAMES as REQUIRED_AGENT_NAMES,
+)
+from zettcode.required_plugins import (
+    REQUIRED_NAMES as REQUIRED_NAMES,
+)
+from zettcode.required_plugins import (
+    REQUIRED_TUI_PLUGINS as REQUIRED_TUI_PLUGINS,
+)
 
 from .commandline import CommandLine
 
@@ -350,15 +359,9 @@ for _rank, _plugin in enumerate(AGENT_PLUGINS):
 assert len(set(AGENT_PLUGINS)) == len(AGENT_PLUGINS), "AGENT_PLUGINS lists a class twice"
 
 
-#: The names of those plugins, which the program cannot run without. The others the agent is made of (skills, MCP,
-#: files, ...) are ordinary plugins: they load when installed, and a reader may leave one out.
-REQUIRED_AGENT_NAMES: tuple[str, ...] = tuple(plugin.name for plugin in AGENT_PLUGINS)
-
-#: The terminal-only plugins the shell cannot run without (shared with the CLI without importing ``zettcode.app``).
-REQUIRED_TUI_PLUGINS: tuple[str, ...] = ("shell", "turn-line", "presenters", "help", "commands")
-
-#: Every plugin name the program refuses to disable via ``[plugins] disable``.
-REQUIRED_NAMES: tuple[str, ...] = (*REQUIRED_AGENT_NAMES, *REQUIRED_TUI_PLUGINS)
+assert tuple(plugin.name for plugin in AGENT_PLUGINS) == REQUIRED_AGENT_NAMES, (
+    "AGENT_PLUGINS must match zettcode.required_plugins.REQUIRED_AGENT_NAMES"
+)
 
 #: What the SDK's tests and the CLI mean by "the plugins that compose the agent's core".
 AGENT_PLUGIN_NAMES = REQUIRED_AGENT_NAMES

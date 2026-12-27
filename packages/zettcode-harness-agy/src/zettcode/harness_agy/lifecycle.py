@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
@@ -324,9 +325,49 @@ class _Interaction:
             self.waiter.cancel()
 
 
+_MAX_QUEUED_EVENTS = 8192
+
+
+class _EventQueue:
+    """Bounded event queue that coalesces adjacent text/reasoning deltas while waiting."""
+
+    def __init__(self, max_events: int = _MAX_QUEUED_EVENTS) -> None:
+        self._max_events = max_events
+        self._items: deque[VisibleEvent] = deque()
+        self._ready = asyncio.Event()
+
+    def empty(self) -> bool:
+        return not self._items
+
+    def put_nowait(self, item: VisibleEvent) -> None:
+        if self._items:
+            tail = self._items[-1]
+            if isinstance(item, AssistantText) and isinstance(tail, AssistantText):
+                self._items[-1] = AssistantText(tail.text + item.text)
+                return
+            if isinstance(item, ReasoningText) and isinstance(tail, ReasoningText):
+                self._items[-1] = ReasoningText(tail.text + item.text)
+                return
+        if len(self._items) >= self._max_events:
+            raise asyncio.QueueFull("AGY event queue exceeded limit")
+        self._items.append(item)
+        self._ready.set()
+
+    def get_nowait(self) -> VisibleEvent:
+        item = self._items.popleft()
+        if not self._items:
+            self._ready.clear()
+        return item
+
+    async def get(self) -> VisibleEvent:
+        while not self._items:
+            await self._ready.wait()
+        return self.get_nowait()
+
+
 class _Turn:
     def __init__(self) -> None:
-        self.events: asyncio.Queue[VisibleEvent] = asyncio.Queue()
+        self.events = _EventQueue()
         self.active = False
         self.interrupted = False
         self.sent = False
