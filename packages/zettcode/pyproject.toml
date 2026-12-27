@@ -28,6 +28,7 @@ dependencies = [
   # broker, the SDK, the server, the gateway, the terminal application -- and `pip install zettcode` still installs all
   # of them with one version, because this distribution is the one a reader asks for.
   "zettcode-engine[tiktoken]>=0.7.0,<0.8",
+  "zettcode-wire>=0.7.0,<0.8",
   "zettcode-tools>=0.7.0,<0.8",
   "zettcode-tui>=0.7.0,<0.8",
   "zettcode-broker>=0.7.0,<0.8",

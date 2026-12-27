@@ -19,6 +19,7 @@ classifiers = [
 dependencies = [
   # Written against the plugin contract, and the pages the commands open are the application's own widgets.
   "zettcode-plugin-api>=0.7.0,<0.8",
+  "zettcode-wire>=0.7.0,<0.8",
   "zettcode-engine>=0.7.0,<0.8",
   "zettcode-tui>=0.7.0,<0.8",
   "zettcode-sdk>=0.7.0,<0.8",
