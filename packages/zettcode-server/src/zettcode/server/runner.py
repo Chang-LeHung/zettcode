@@ -870,32 +870,16 @@ class Runner:
 
     def _persisted_session_mode(self, session_id: str) -> str:
         """Read ``session_id``'s persisted operating mode without opening a slot or falling back to another slot."""
-        from zettcode.engine.storage.records import SAFE_SESSION_ID
-        from zettcode.engine.storage.store import SessionPersistenceMixin
+        from zettcode.sdk.session import persisted_session_mode
 
-        if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
-            return MODE_GENERAL
         persistence = getattr(getattr(getattr(self._client, "_agent", None), "runtime", None), "persistence", None)
-        if persistence is None:
-            store_root = getattr(self.settings, "store", None)
-            if store_root is None:
-                from zettcode.config import load_config
-
-                with suppress(Exception):
-                    store_root = load_config(
-                        self.settings.workspace,
-                        path=self.settings.config_path,
-                        require_models=False,
-                    ).store
-            persistence = (
-                SessionPersistenceMixin(workspace=self.settings.workspace, root=store_root, move=False)
-                if store_root is not None
-                else SessionPersistenceMixin(workspace=self.settings.workspace, move=False)
-            )
-        try:
-            return str(persistence.session_mode(session_id) or MODE_GENERAL)
-        except Exception:  # noqa: BLE001
-            return MODE_GENERAL
+        return persisted_session_mode(
+            self.settings.workspace,
+            session_id,
+            persistence=persistence,
+            store_root=getattr(self.settings, "store", None),
+            config_path=self.settings.config_path,
+        )
 
     def commands(self, *, session_id: str | None = None) -> list[dict[str, object]]:
         """Return every command the plugins registered for the target session's mode, as the endpoint lists them."""
@@ -1481,8 +1465,10 @@ class Runner:
 
     async def delete_session(self, session_id: str) -> bool:
         """Close any idle slot holding ``session_id`` and permanently delete the session from disk."""
-        from zettcode.engine.storage.locks import LOCK_FILE
         from zettcode.sdk.errors import SessionNotFoundError
+        from zettcode.sdk.session import session_lock_filename
+
+        LOCK_FILE = session_lock_filename()
 
         started = False
 
@@ -1759,12 +1745,12 @@ class Runner:
             from zettcode.sdk.harness_library import HarnessLibrary
 
             def config() -> ZettCodeConfig:
-                from zettcode.config import load_config
+                from zettcode.sdk.session import config_for
 
                 client = self._client
                 if client is not None:
                     return client.config
-                return load_config(self.settings.workspace, path=self.settings.config_path, require_models=False)
+                return config_for(self.settings.workspace, path=self.settings.config_path, require_models=False)
 
             self._harnesses = HarnessLibrary(config, settings_file=lambda: self.settings.config_path)
         return self._harnesses

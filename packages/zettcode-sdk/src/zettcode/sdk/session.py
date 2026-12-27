@@ -76,6 +76,7 @@ from .types import (
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zett_agent.messages import UserMessage
 
+    from zettcode.config import ZettCodeConfig
     from zettcode.mentions import MentionRegistry
     from zettcode.prompt import PromptPart
 
@@ -1520,3 +1521,64 @@ def _message_of(item: object, usage: Any = None, seconds: float = 0.0) -> Messag
             seconds=seconds,
         )
     return None
+
+
+def config_for(workspace: Path, *, path: Path | None = None, require_models: bool = False) -> ZettCodeConfig:
+    """Load configuration for ``workspace`` through the SDK boundary."""
+    from zettcode.config import load_config
+
+    return load_config(workspace, path=path, require_models=require_models)
+
+
+def store_root_for(workspace: Path, *, config_path: Path | None = None) -> Path:
+    """Resolve the session store root for ``workspace`` through the SDK boundary."""
+    return config_for(workspace, path=config_path, require_models=False).store
+
+
+def session_lock_filename() -> str:
+    """Return the lock filename used inside a native session folder."""
+    from zettcode.engine.storage.locks import LOCK_FILE
+
+    return LOCK_FILE
+
+
+def open_session_store(root: Path | None = None, *, workspace: Path | str | None = None) -> Any:
+    """Open a native session store for ``workspace`` through the SDK boundary."""
+    from zettcode.engine.storage.store import SessionStore as _SessionStore
+
+    if root is None:
+        return _SessionStore(workspace=workspace)
+    return _SessionStore(root, workspace=workspace)
+
+
+def persisted_session_mode(
+    workspace: Path,
+    session_id: str,
+    *,
+    persistence: Any = None,
+    store_root: Path | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Read ``session_id``'s persisted operating mode without opening a live slot."""
+    from contextlib import suppress
+
+    from zettcode.engine.storage.records import SAFE_SESSION_ID
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+    from zettcode.session_mode import MODE_GENERAL
+
+    if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+        return MODE_GENERAL
+    if persistence is None:
+        resolved_root = store_root
+        if resolved_root is None:
+            with suppress(Exception):
+                resolved_root = store_root_for(workspace, config_path=config_path)
+        persistence = (
+            SessionPersistenceMixin(workspace=workspace, root=resolved_root, move=False)
+            if resolved_root is not None
+            else SessionPersistenceMixin(workspace=workspace, move=False)
+        )
+    try:
+        return str(persistence.session_mode(session_id) or MODE_GENERAL)
+    except Exception:  # noqa: BLE001
+        return MODE_GENERAL

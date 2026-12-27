@@ -235,7 +235,7 @@ def plugin_rows() -> list[PluginRow]:
 
 def _required_names() -> frozenset[str]:
     """Return the names the program cannot run without, which have no switch."""
-    from zettcode.app.plugins.loader import REQUIRED_NAMES
+    from zettcode.sdk.builtins import REQUIRED_NAMES
 
     return frozenset(REQUIRED_NAMES)
 

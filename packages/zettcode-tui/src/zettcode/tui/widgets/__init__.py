@@ -15,11 +15,14 @@ _EXPORTS = {
     "ConfirmAction": ".dialog",
     "ConfirmDialog": ".dialog",
     "ConsolePanel": ".console",
+    "DetailPage": ".document_page",
+    "DetailSection": ".chrome",
     "Dialog": ".dialog",
     "DialogAction": ".dialog",
     "DiffLine": ".diff",
     "DiffSegment": ".diff",
     "DiffView": ".diff",
+    "DocumentPage": ".document_page",
     "EMPTY_VALUE": ".chrome",
     "KeyHint": ".chrome",
     "ListItem": ".list",
@@ -44,6 +47,8 @@ _EXPORTS = {
     "VRule": ".text",
     "accent_ink": ".chrome",
     "build_unified": ".diff",
+    "cache_colour": ".chrome",
+    "context_colour": ".chrome",
     "draw_key_footer": ".chrome",
     "draw_rule": ".chrome",
     "draw_tab_bar": ".chrome",
@@ -53,6 +58,8 @@ _EXPORTS = {
     "parse_unified": ".diff",
     "previous_word": ".textarea",
     "render_markdown": ".markdown",
+    "state_colour": ".chrome",
+    "state_glyph": ".chrome",
     "tail_text": ".chrome",
     "word_diff": ".diff",
 }
@@ -62,13 +69,18 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .chrome import (
         EMPTY_VALUE,
         RULE_GLYPH,
+        DetailSection,
         KeyHint,
         TabHitbox,
         TabItem,
         accent_ink,
+        cache_colour,
+        context_colour,
         draw_key_footer,
         draw_rule,
         draw_tab_bar,
+        state_colour,
+        state_glyph,
         tail_text,
     )
     from .collapsible import Collapsible
@@ -76,6 +88,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .console import ConsolePanel
     from .dialog import ConfirmAction, ConfirmDialog, Dialog, DialogAction
     from .diff import DiffLine, DiffSegment, DiffView, build_unified, paired_rows, parse_unified, word_diff
+    from .document_page import DetailPage, DocumentPage
     from .list import ListItem, ListView
     from .list_page import ListPage
     from .markdown import Markdown, MarkdownSource, MarkdownView, render_markdown
@@ -118,11 +131,14 @@ __all__ = [
     "ConfirmAction",
     "ConfirmDialog",
     "ConsolePanel",
+    "DetailPage",
+    "DetailSection",
     "Dialog",
     "DialogAction",
     "DiffLine",
     "DiffSegment",
     "DiffView",
+    "DocumentPage",
     "EMPTY_VALUE",
     "KeyHint",
     "ListItem",
@@ -147,6 +163,8 @@ __all__ = [
     "VRule",
     "accent_ink",
     "build_unified",
+    "cache_colour",
+    "context_colour",
     "draw_key_footer",
     "draw_rule",
     "draw_tab_bar",
@@ -156,6 +174,8 @@ __all__ = [
     "parse_unified",
     "previous_word",
     "render_markdown",
+    "state_colour",
+    "state_glyph",
     "tail_text",
     "word_diff",
 ]

@@ -63,16 +63,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from zettcode.app.ui.shell import PAGE_SCREEN
-from zettcode.app.ui.widgets.chrome import (
-    DetailPage,
-    KeyHint,
-    TabItem,
-    cache_colour,
-    context_colour,
-    draw_key_footer,
-    draw_rule,
-    draw_tab_bar,
-)
 from zettcode.commands import hub_graph
 from zettcode.commands.external_history import HistoryView
 from zettcode.commands.hub_graph import Link, Node, Picture
@@ -100,6 +90,16 @@ from zettcode.tui import (
     event_key,
 )
 from zettcode.tui.render import Span, Style, display_width, truncate, wrap_words
+from zettcode.tui.widgets.chrome import (
+    DetailPage,
+    KeyHint,
+    TabItem,
+    cache_colour,
+    context_colour,
+    draw_key_footer,
+    draw_rule,
+    draw_tab_bar,
+)
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, BranchCache, SessionCache
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only

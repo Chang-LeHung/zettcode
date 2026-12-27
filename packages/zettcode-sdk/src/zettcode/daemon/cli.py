@@ -935,11 +935,9 @@ def _history(session: str, limit: int, as_json: bool) -> int:
     """Print a daemon's stored conversation history, including native compaction checkpoints."""
     import asyncio
 
-    from zettcode.config import load_config
-    from zettcode.engine.storage.store import SessionPersistenceMixin
     from zettcode.sdk.daemons import daemon_history_page
     from zettcode.sdk.errors import SessionNotFoundError
-    from zettcode.sdk.session import messages_of
+    from zettcode.sdk.session import messages_of, open_session_store, store_root_for
     from zettcode.wire import HARNESS_ZETTCODE
 
     from .state import Registry
@@ -953,10 +951,10 @@ def _history(session: str, limit: int, as_json: bool) -> int:
     if state.harness == HARNESS_ZETTCODE:
         store_root = None
         try:
-            store_root = load_config(state.workspace, require_models=False).store
+            store_root = store_root_for(Path(state.workspace))
         except Exception:  # noqa: BLE001 - fall back to default store root when config is unreadable
             store_root = None
-        store = SessionPersistenceMixin(workspace=state.workspace, root=store_root, move=False)
+        store = open_session_store(store_root, workspace=state.workspace)
         try:
             stored = store.read(record.session_id)
         except (OSError, ValueError) as error:
