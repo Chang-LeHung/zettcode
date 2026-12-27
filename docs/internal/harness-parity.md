@@ -30,15 +30,18 @@ Internal engineering reference for aligning external harnesses with native ZettC
 | AGY ACP unified diff preservation | **done** | `zettcode-harness-agy` renders unified diffs from ACP `diff` blocks (`oldText`/`newText`) via `difflib.unified_diff`, falling back to `"Updated <path>"` when text payloads are absent, invalid, or produce an empty diff (`oldText == newText`). |
 | Single-probe `discover_catalog()` | **done** | Added `HarnessCatalog` and `HarnessRegistration.discover_catalog` to `zettcode-harness`, implemented single-subprocess probes in AGY, Claude Code, and Codex (sharing parsers/scaffolds with `discover_models`/`discover_input`), exposed `ExternalBackend.discover_catalog()`, and wired `discover_foreground_catalogs()` + in-flight task coordination in `app.py` so model + input discovery share one probe when catalog discovery is active. |
 
-## Remaining Roadmap (Stages 2b & 3)
+## Shipped in Stage 3 (`zettcode-harness` Contract v2 & Bot External Harnesses)
 
-### Stage 2b — Lifecycle & Command Parity
+| Item | Status | Summary |
+|---|---|---|
+| `zettcode-harness` Contract v2 events & telemetry | **done** | Extended `TurnEvent` (`VisibleEvent`: `ToolUpdate`, `Compaction`, `SubagentActivity`; `EphemeralEvent`: `ReasoningPreview`, `ToolProgress`, `UsageUpdated`), `TurnEnd.stop_reason`, and `TurnTelemetry` (`cost_usd`, `cache_creation_input_tokens`, `reasoning_output_tokens`) with conservative backward-compatible defaults (`packages/zettcode-harness/tests/test_contract.py`). |
+| Claude Code, Codex, and AGY Contract v2 wiring | **done** | Claude emits `ReasoningPreview` (`thinking_delta`), `Compaction` (`compact_boundary`), `SubagentActivity` (`TaskStartedMessage`/`TaskProgressMessage`/`TaskNotificationMessage`), `UsageUpdated`, `cost_usd`, `cache_creation_input_tokens`, and `stop_reason`; Codex emits `ReasoningPreview`, `ToolProgress` (`item/commandExecution/outputDelta`), `UsageUpdated`, `Compaction` (`/compact`, `thread/compacted`, `ContextCompactionThreadItem`), `SubagentActivity` (`SubAgentActivityThreadItem`), `reasoning_output_tokens`, and `stop_reason`; AGY emits `UsageUpdated` (`usage_update`), `ToolUpdate` (`tool_call_update`), and `stop_reason`. Ephemeral events remain gated on `OpenOptions.preview_text`. |
+| SDK, TUI, Daemon, and Gateway Contract v2 projection | **done** | `read_external_turn()` persists `ToolUpdate`, `Compaction`, and `SubagentActivity` before `on_event` delivery while delivering `ReasoningPreview`, `ToolProgress`, and `UsageUpdated` ephemerally via `on_ephemeral` without journaling; `ExternalUsage` preserves `cost_usd`, `cache_creation_tokens`, `reasoning_tokens` across wire roundtrips and offers `with_live()` for mid-turn context updates; TUI (`app.py`, `session_driver.py`, `stream.py`, `external_replay.py`) renders live thinking previews, live bash output tails, tool updates, subagent activity, compaction notices, and mid-turn context updates; Gateway (`chat.py`) refines tool briefs from `TOOL_UPDATE` and renders `COMPACTION` notes. |
+| External harnesses in `BotCoordinator` | **done** | `BotRecord`, `BotRegistry.create`/`update`, `BotTask`, `BotCoordinator.dispatch_task`, and `bot_dispatch_task` support `harness` (default `"zettcode"`), normalizing worker permissions per harness (`daemon_permissions`/`daemon_default_permission`), spawning external worktree daemons, and reading external daemon transcripts via `ExternalHistory` in `read_worker_transcript()`. Pinned by `test_bots_and_worktrees.py::test_bot_coordinator_supports_external_harness_creation_dispatch_and_transcript` and `test_bot_task_tools.py::test_dispatch_tool_supports_external_harness_override`. |
+
+## Remaining Future Roadmap (Post-Stage 3)
+
 - Cold handoff between foreground external sessions (`foreground=True`) and background daemons (`foreground=False`).
 - External daemon transient-error retry loop (where consistent with `ECL1` fail-closed stream contracts) and batched follow-up messages.
 - Unblock remaining read-only/local commands (`/context`, `/export`) on foreground external sessions where safe.
 - Auto-title generation for external foreground sessions (daemon auto-title shipped in Wave 2).
-
-### Stage 3 — `zettcode-harness` Contract v2
-- Extend `TurnEvent` with `ToolProgress` (live bash stdout/stderr), `ToolUpdate`, `ReasoningPreview` (live thinking for Claude & Codex), `Compaction`, `UsageUpdated`, `SubagentActivity`, and `TurnEnd.stop_reason`.
-- Extend `TurnTelemetry` with `cost_usd`, `cache_creation_input_tokens`, and `reasoning_output_tokens`.
-- Support external harnesses in `BotCoordinator`.

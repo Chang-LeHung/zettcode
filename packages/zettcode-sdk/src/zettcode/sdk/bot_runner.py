@@ -22,9 +22,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from zettcode.session_mode import normalize_bot_id
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .bot_tasks import BotTask, BotTaskStore
-from .bots import BotRecord, BotRegistry, _normalize_permission, detach_bot_session_metadata
+from .bots import (
+    BotRecord,
+    BotRegistry,
+    _normalize_harness,
+    _normalize_permission_for_harness,
+    detach_bot_session_metadata,
+)
 from .errors import ConfigurationError, SendError, SessionNotFoundError, ZettCodeError
 from .types import DaemonInfo
 from .worktrees import WorktreeInfo, WorktreeManager
@@ -134,6 +141,7 @@ async def _default_spawn_worker(
     model: str | None = None,
     effort: str | None = None,
     parent_session_id: str | None = None,
+    harness: str = HARNESS_ZETTCODE,
 ) -> DaemonInfo:
     from .daemons import spawn_daemon
 
@@ -145,6 +153,7 @@ async def _default_spawn_worker(
         model=model,
         effort=effort,
         parent_session_id=parent_session_id,
+        harness=harness,
     )
 
 
@@ -211,6 +220,70 @@ def _format_tool_call_summary(call: Any) -> str:
     return f"{name}()"
 
 
+def _read_external_worker_messages(workspace: Path, session_id: str) -> list[WorkerMessage]:
+    """Read formatted worker messages from an external daemon's local ``ExternalHistory`` journal."""
+    from zettcode.daemon.external import history_for
+    from zettcode.daemon.state import Registry
+
+    from .external_history import ASSISTANT, TOOL_CALL, TOOL_RESULT, TURN_END, USER
+
+    journal = history_for(Registry(), str(workspace), session_id)
+    if not journal.path.is_file():
+        return []
+    messages: list[WorkerMessage] = []
+    said: list[str] = []
+    said_turn: int | None = None
+    tool_names: dict[str, str] = {}
+
+    def flush_said() -> None:
+        if said:
+            joined = "".join(said).strip()
+            said.clear()
+            if joined:
+                messages.append(WorkerMessage(role="assistant", text=joined))
+
+    assistant_turns: set[int] = set()
+    for event in journal.events():
+        data = event.payload
+        if event.kind == ASSISTANT:
+            text = data.get("text")
+            if isinstance(text, str) and text:
+                if said and event.turn != said_turn:
+                    flush_said()
+                said.append(text)
+                said_turn = event.turn
+                assistant_turns.add(event.turn)
+            continue
+        flush_said()
+        said_turn = None
+        if event.kind == USER:
+            text = data.get("text")
+            if isinstance(text, str) and text.strip():
+                messages.append(WorkerMessage(role="user", text=text.strip()))
+        elif event.kind == TOOL_CALL:
+            name = str(data.get("name") or "tool")
+            call_id = data.get("call_id")
+            if isinstance(call_id, str) and call_id:
+                tool_names[call_id] = name
+            summary = _format_tool_call_summary(type("_Call", (), {"name": name, "arguments": data.get("arguments")})())
+            messages.append(WorkerMessage(role="assistant", text="", tool_calls=(summary,)))
+        elif event.kind == TOOL_RESULT:
+            call_id = data.get("call_id")
+            name = tool_names.get(call_id, "tool") if isinstance(call_id, str) else "tool"
+            text = str(data.get("text") or "").strip()
+            if len(text) > 600:
+                text = text[:599].rstrip() + "…"
+            is_err = bool(data.get("error")) or bool(data.get("cancelled"))
+            messages.append(WorkerMessage(role="tool", text=text, tool_name=name, is_error=is_err))
+        elif event.kind == TURN_END:
+            if event.turn not in assistant_turns:
+                text = data.get("text")
+                if isinstance(text, str) and text.strip():
+                    messages.append(WorkerMessage(role="assistant", text=text.strip()))
+    flush_said()
+    return messages
+
+
 def read_worker_transcript(
     task: BotTask,
     *,
@@ -240,38 +313,47 @@ def read_worker_transcript(
 
     messages: list[WorkerMessage] = []
     if task.worktree_path is not None:
-        with contextlib.suppress(Exception):
-            from zett_agent.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
+        if task.harness != HARNESS_ZETTCODE:
+            with contextlib.suppress(Exception):
+                messages = _read_external_worker_messages(task.worktree_path, sid)
+        if not messages:
+            with contextlib.suppress(Exception):
+                from zett_agent.messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 
-            from zettcode.engine.storage.store import SessionPersistenceMixin
+                from zettcode.engine.storage.store import SessionPersistenceMixin
 
-            persistence = (
-                SessionPersistenceMixin(workspace=task.worktree_path, root=store_root, move=False)
-                if store_root is not None
-                else SessionPersistenceMixin(workspace=task.worktree_path, move=False)
-            )
-            session = persistence.read(sid)
-            for line in session.branch():
-                for msg in line.message:
-                    if isinstance(msg, UserMessage):
-                        text = _stringify_content(getattr(msg, "content", ""))
-                        if text:
-                            messages.append(WorkerMessage(role="user", text=text))
-                    elif isinstance(msg, AssistantMessage):
-                        text = _stringify_content(getattr(msg, "content", ""))
-                        raw_calls = getattr(msg, "tool_calls", None) or ()
-                        calls = tuple(_format_tool_call_summary(c) for c in raw_calls)
-                        if text or calls:
-                            messages.append(WorkerMessage(role="assistant", text=text, tool_calls=calls))
-                    elif isinstance(msg, ToolMessage):
-                        tool_name = str(getattr(msg, "name", "") or "tool")
-                        text = _stringify_content(getattr(msg, "content", ""))
-                        if len(text) > 600:
-                            text = text[:599].rstrip() + "…"
-                        is_err = bool(getattr(msg, "is_error", False))
-                        messages.append(WorkerMessage(role="tool", text=text, tool_name=tool_name, is_error=is_err))
-                    elif isinstance(msg, SystemMessage):
-                        continue
+                persistence = (
+                    SessionPersistenceMixin(workspace=task.worktree_path, root=store_root, move=False)
+                    if store_root is not None
+                    else SessionPersistenceMixin(workspace=task.worktree_path, move=False)
+                )
+                session = persistence.read(sid)
+                for line in session.branch():
+                    for msg in line.message:
+                        if isinstance(msg, UserMessage):
+                            text = _stringify_content(getattr(msg, "content", ""))
+                            if text:
+                                messages.append(WorkerMessage(role="user", text=text))
+                        elif isinstance(msg, AssistantMessage):
+                            text = _stringify_content(getattr(msg, "content", ""))
+                            raw_calls = getattr(msg, "tool_calls", None) or ()
+                            calls = tuple(_format_tool_call_summary(c) for c in raw_calls)
+                            if text or calls:
+                                messages.append(WorkerMessage(role="assistant", text=text, tool_calls=calls))
+                        elif isinstance(msg, ToolMessage):
+                            tool_name = str(getattr(msg, "name", "") or "tool")
+                            text = _stringify_content(getattr(msg, "content", ""))
+                            if len(text) > 600:
+                                text = text[:599].rstrip() + "…"
+                            is_err = bool(getattr(msg, "is_error", False))
+                            messages.append(
+                                WorkerMessage(role="tool", text=text, tool_name=tool_name, is_error=is_err)
+                            )
+                        elif isinstance(msg, SystemMessage):
+                            continue
+        if not messages and task.harness == HARNESS_ZETTCODE:
+            with contextlib.suppress(Exception):
+                messages = _read_external_worker_messages(task.worktree_path, sid)
     if len(messages) > max_messages:
         messages = messages[-max_messages:]
     return WorkerTranscript(
@@ -544,6 +626,7 @@ class BotCoordinator:
         permission: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        harness: str | None = None,
     ) -> BotTask:
         """Create a task record, its worktree, a worker daemon, and send the initial brief.
 
@@ -585,12 +668,23 @@ class BotCoordinator:
                     branch=branch,
                     base_ref=base_ref or bot.base_branch,
                 )
-                explicit_permission = permission.strip() if isinstance(permission, str) else ""
-                resolved_permission = (
-                    _normalize_permission(permission) if explicit_permission else bot.worker_permission
+                resolved_harness = (
+                    _normalize_harness(harness)
+                    if isinstance(harness, str) and harness.strip()
+                    else _normalize_harness(bot.harness)
                 )
-                resolved_model = model or bot.model
-                resolved_effort = effort or bot.effort
+                explicit_permission = permission.strip() if isinstance(permission, str) else ""
+                if explicit_permission:
+                    resolved_permission = _normalize_permission_for_harness(explicit_permission, resolved_harness)
+                elif resolved_harness == bot.harness:
+                    resolved_permission = _normalize_permission_for_harness(bot.worker_permission, resolved_harness)
+                else:
+                    resolved_permission = _normalize_permission_for_harness(None, resolved_harness)
+                resolved_model = model or (bot.model if resolved_harness == bot.harness else None)
+                resolved_effort = effort or (bot.effort if resolved_harness == bot.harness else None)
+                spawn_kwargs: dict[str, Any] = {}
+                if resolved_harness != HARNESS_ZETTCODE:
+                    spawn_kwargs["harness"] = resolved_harness
                 daemon = await self._spawn_worker(
                     worktree.path,
                     name=f"bot-{bot.bot_id}-{task_id}",
@@ -599,6 +693,7 @@ class BotCoordinator:
                     model=resolved_model,
                     effort=resolved_effort,
                     parent_session_id=bot.session_id,
+                    **spawn_kwargs,
                 )
                 task = await asyncio.to_thread(
                     self.tasks.create_task,
@@ -613,6 +708,7 @@ class BotCoordinator:
                     effort=resolved_effort,
                     permission=resolved_permission,
                     base_ref=worktree.base_ref,
+                    harness=resolved_harness,
                 )
                 brief = format_worker_prompt(bot, task, worktree)
                 from zettcode.modes import MODE_FOLLOWUP

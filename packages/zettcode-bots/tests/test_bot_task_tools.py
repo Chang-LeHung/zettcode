@@ -394,3 +394,32 @@ def test_dispatch_guidelines_record_user_assigned_tasks_only_and_use_plain_daemo
     get_guidelines = "\n".join(ext._get_tool("planner").guidelines)
     assert "user-assigned task records" in list_guidelines
     assert "user-assigned task's" in get_guidelines
+
+
+async def test_dispatch_tool_supports_external_harness_override(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "worktrees")
+    seen: list[dict[str, Any]] = []
+
+    async def spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        seen.append(kwargs)
+        return DaemonInfo(
+            session_id="daemon-ext-1",
+            status="idle",
+            workspace=str(workspace),
+            harness=str(kwargs.get("harness", "zettcode")),
+        )
+
+    coordinator = BotCoordinator(registry=registry, tasks=tasks, worktrees=worktrees, spawn_worker=spawn)
+    coordinator.create_bot("Planner", repo, bot_id="planner", session_id="sess-planner")
+    _bind_client(coordinator, "planner", "sess-planner")
+    ext = BotOrchestratorExtension(coordinator_provider=lambda: coordinator)
+    dispatch = ext._dispatch_tool("planner")
+
+    payload = json.loads(await dispatch.handler(title="Claude work", prompt="Run audit", harness="claude-code"))
+    assert payload["harness"] == "claude-code"
+    assert payload["permission"] == "auto"
+    assert seen and seen[0]["harness"] == "claude-code"
