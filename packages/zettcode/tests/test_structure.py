@@ -1754,3 +1754,161 @@ def test_every_shipped_plugin_names_its_context():
                     bare.append(f"{path.relative_to(ROOT)}:{node.lineno} {node.name}")
 
     assert bare == [], f"these name no context: {bare}"
+
+
+def test_turn_execution_kernel_never_imports_offline_projections():
+    """The turn-execution kernel (``engine/core.py``) must stay isolated from offline analytics and exports.
+
+    Usage ledger aggregation (``zettcode.engine.storage.ledger``) and transcript exporters
+    (``zettcode.engine.export``) are offline projections, not part of running a model turn; importing either
+    inside ``core.py`` couples the turn loop to reporting/export code paths.
+    """
+    core = ENGINE / "engine" / "core.py"
+    forbidden = ("zettcode.engine.storage.ledger", "zettcode.engine.export")
+    violations = [
+        f"core.py:{line} imports {target}"
+        for line, target, _ in _imports(core, "zettcode.engine.core", False)
+        if target == forbidden[0]
+        or target.startswith(f"{forbidden[0]}.")
+        or target == forbidden[1]
+        or target.startswith(f"{forbidden[1]}.")
+    ]
+    tree = ast.parse(core.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        base = _resolved("zettcode.engine.core", False, node.level, node.module) if node.level else (node.module or "")
+        for alias in node.names:
+            qualified = f"{base}.{alias.name}" if base else alias.name
+            if qualified in forbidden:
+                violations.append(f"core.py:{node.lineno} imports {qualified}")
+
+    assert violations == []
+
+
+def test_engine_core_does_not_hardcode_warm_modules_when():
+    """Plugins declare their own background warm-up modules via ``Plugin.warm_modules(config)``.
+
+    Reintroducing a central ``WARM_MODULES_WHEN`` lookup table in ``engine/core.py`` would recreate
+    O(N) central wiring for every plugin that needs off-loop pre-imports.
+    """
+    core = ENGINE / "engine" / "core.py"
+    source = core.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    reintroduced: list[str] = []
+    calls_warm_modules = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "WARM_MODULES_WHEN":
+            reintroduced.append(f"core.py:{node.lineno} references WARM_MODULES_WHEN")
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "WARM_MODULES_WHEN":
+                reintroduced.append(f"core.py:{node.lineno} accesses .WARM_MODULES_WHEN")
+            elif node.attr == "warm_modules":
+                calls_warm_modules = True
+
+    assert "WARM_MODULES_WHEN" not in source
+    assert reintroduced == []
+    assert calls_warm_modules, "engine/core.py must ask plugins for warm_modules(config)"
+
+    plugin_tree = ast.parse((ENGINE / "engine" / "plugins" / "plugin.py").read_text(encoding="utf-8"))
+    has_hook = any(isinstance(node, ast.FunctionDef) and node.name == "warm_modules" for node in ast.walk(plugin_tree))
+    assert has_hook, "Plugin.warm_modules(config) must remain declared on Plugin"
+
+
+def test_bots_tui_plugin_has_no_host_getattr_backdoors_or_private_persistence_digs():
+    """``zettcode-bots`` must talk to the terminal through the formal ``CommandHost`` contract.
+
+    Duck-typed ``getattr(host, ...)`` backdoors and direct ``_agent.runtime.persistence`` dives bypass
+    the plugin API and break silently whenever the shell refactors internal fields.
+    """
+    plugin_path = ROOT / "packages" / "zettcode-bots" / "src" / "zettcode" / "bots" / "tui_plugin.py"
+    source = plugin_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    backdoors: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and node.args
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "host"
+        ):
+            backdoors.append(f"tui_plugin.py:{node.lineno} calls getattr(host, ...)")
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == "persistence"
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "runtime"
+        ):
+            backdoors.append(f"tui_plugin.py:{node.lineno} digs into .runtime.persistence")
+
+    assert "getattr(host" not in source
+    assert "_agent.runtime.persistence" not in source
+    assert backdoors == []
+
+
+def test_sdk_builtins_does_not_hardcode_plugin_extension_blacklist_for_children():
+    """Subagent extension inheritance is decided by declarative ``child_shared`` policies, not a class blacklist.
+
+    Importing plugin extension classes in ``sdk/builtins.py`` to list them inside ``_shared_with_children``
+    couples the SDK composition root to every plugin's internal extension types.
+    """
+    builtins_path = SDK / "builtins.py"
+    source = builtins_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    forbidden_classes = frozenset(
+        {
+            "AskUserExtension",
+            "TodoWriteExtension",
+            "JITHarnessExtension",
+            "SessionMessagingExtension",
+            "SwitchedHarness",
+            "BotTasksExtension",
+        }
+    )
+    offenders: list[str] = []
+    uses_policy = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in forbidden_classes:
+                    offenders.append(f"builtins.py:{node.lineno} imports {alias.name}")
+        elif isinstance(node, ast.Name):
+            if node.id in forbidden_classes:
+                offenders.append(f"builtins.py:{node.lineno} references {node.id}")
+            elif node.id == "child_shared_policy":
+                uses_policy = True
+
+    assert offenders == []
+    assert uses_policy, "_shared_with_children must delegate to child_shared_policy"
+
+
+def test_sdk_client_inbox_waiter_is_event_driven_without_busy_polling():
+    """``Client`` wakes waiting inbox turns via ``asyncio.Event`` rather than a ``sleep(0.01)`` polling loop."""
+    client_path = SDK / "client.py"
+    source = client_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    polling: list[str] = []
+    waits_on_idle_event = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in (
+            "_start_waiting",
+            "_wait_until_free",
+        ):
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call):
+                    callee = child.func
+                    name = callee.attr if isinstance(callee, ast.Attribute) else getattr(callee, "id", "")
+                    if name == "sleep":
+                        polling.append(f"client.py:{child.lineno} calls {name}() inside {node.name}")
+                if node.name == "_wait_until_free" and isinstance(child, ast.Attribute) and child.attr == "_idle_event":
+                    waits_on_idle_event = True
+
+    assert "sleep(0.01)" not in source
+    assert polling == []
+    assert waits_on_idle_event, "_wait_until_free must wait on _idle_event"
