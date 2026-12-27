@@ -774,13 +774,29 @@ async def test_external_draft_titles_active_rename_parked_cleanup_and_push_modal
         assert listed[sec.session_id] == "Secondary Draft Title"
 
         # 3. Active/locked external rename fails cleanly WITHOUT mutating UI title; idle rename updates both.
-        monkeypatch.setattr(
-            "zettcode.sdk.external_session.rename_foreground_session",
-            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("already has a writer")),
-        )
-        app._workbench_rename_session(sec.key, "Should Not Stick")
+        with monkeypatch.context() as locked:
+            locked.setattr(
+                "zettcode.sdk.external_session.rename_foreground_session",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("already has a writer")),
+            )
+            app._workbench_rename_session(sec.key, "Should Not Stick")
+            await eventually(lambda: sec.title_task is not None and sec.title_task.done())
+            assert sec.title == "Secondary Draft Title"
+
+        # Idle bound rename via SecondaryCommandHost.rename_session awaits persistence and returns the stored title.
+        host_for_rename = SecondaryCommandHost(app, sec)
+        renamed = await host_for_rename.rename_session("Bound Host Title")
+        assert renamed == "Bound Host Title"
+        assert sec.title == "Bound Host Title"
+        listed = {item.id: item.title for item in list_foreground_sessions(app.client.workspace)}
+        assert listed[sec.session_id] == "Bound Host Title"
+
+        # Idle bound rename via _workbench_rename_session updates both UI and disk once title_task finishes.
+        app._workbench_rename_session(sec.key, "Bound Sidebar Title")
         await eventually(lambda: sec.title_task is not None and sec.title_task.done())
-        assert sec.title == "Secondary Draft Title"
+        assert sec.title == "Bound Sidebar Title"
+        listed = {item.id: item.title for item in list_foreground_sessions(app.client.workspace)}
+        assert listed[sec.session_id] == "Bound Sidebar Title"
 
         # 4. Parked primary external approval & question cleanup clears BOTH captured and replaced state objects.
         old_primary = wb.sessions[app._primary_session_key]
@@ -859,5 +875,53 @@ async def test_external_draft_titles_active_rename_parked_cleanup_and_push_modal
         host.push_modal(Widget())
         assert app.app.screens.top.name == PAGE_SCREEN
         host.close_page()
+    finally:
+        await app.stop_background()
+
+
+async def test_fresh_codex_write_retry_preserves_primary_draft_title(tmp_path, monkeypatch):
+    """If a fresh Codex workspace-write preflight fails before on_ready, the draft title is restored for retry."""
+    from zettcode.harness import HarnessModel
+    from zettcode.harness_codex.catalog import CODEX
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    app.app.resize(120, 30)
+
+    class _FailingCodex(Harness):
+        id = "codex"
+        title = "Codex"
+        capabilities = CODEX.capabilities
+
+        @asynccontextmanager
+        async def open(self, options):
+            del options
+            raise RuntimeError("codex workspace-write preflight refused")
+            yield  # pragma: no cover
+
+    model = HarnessModel("gpt-5-codex", "GPT-5 Codex")
+    backend = ExternalBackend(
+        HarnessDescriptor("codex", "Codex", CODEX.capabilities, (model,)),
+        _FailingCodex,
+    )
+    monkeypatch.setattr("zettcode.sdk.harnesses.external_backends", lambda: {"codex": backend})
+    monkeypatch.setattr("zettcode.sdk.external_session.external_backends", lambda: {"codex": backend})
+    monkeypatch.setattr("zettcode.app.ui.app.external_backends", lambda: {"codex": backend})
+    try:
+        app._ensure_workbench()
+        choice = ForegroundChoice("codex", "Codex", model.id, model.label)
+        app._foreground_catalog = (choice,)
+        app._use_foreground(choice)
+        app._foreground_workspace_write = True
+        app._sync_primary_workbench()
+        assert app._primary_session_key is not None
+        app._workbench_rename_session(app._primary_session_key, "Codex Retry Title")
+        assert app._foreground_draft_title == "Codex Retry Title"
+        assert app.submit("try write") is True
+        await eventually(lambda: not app._busy)
+        assert app._foreground_session is None
+        assert app._foreground_retry_text == "try write"
+        assert app._foreground_draft_title == "Codex Retry Title"
     finally:
         await app.stop_background()

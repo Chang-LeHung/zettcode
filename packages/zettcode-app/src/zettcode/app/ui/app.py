@@ -2286,8 +2286,10 @@ class ZettCodeApp(
                 self._primary_transcript.relayed_message(relayed)
             self._primary_transcript.wait_for_model(choice.title, tips=False)
             session = self._foreground_session
+            created_draft_title: str | None = None
             if session is None:
                 draft_title = self._normalized_draft_title(self._foreground_draft_title)
+                created_draft_title = draft_title
                 title_kw: dict[str, Any] = {"title": draft_title} if draft_title is not None else {}
                 session = ForegroundSession.create(
                     self.client.workspace,
@@ -2424,6 +2426,7 @@ class ZettCodeApp(
                 # Before on_ready the SDK has not submitted the prompt. Drop only the active shell
                 # binding; never delete or rewrite a journal another process may already have seen.
                 self._foreground_session = None
+                self._foreground_draft_title = created_draft_title
                 self._harness_draft = True
                 self._foreground_retry_text = value
                 self.composer._hits = None
