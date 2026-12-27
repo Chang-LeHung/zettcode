@@ -10,7 +10,7 @@ so each mixin type-checks cleanly on its own without circular imports.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -279,10 +279,4 @@ class WorkbenchStateBase(ShellState):
         raise NotImplementedError
 
     def _clear_primary_side_answer(self) -> asyncio.Task[None] | None:
-        raise NotImplementedError
-
-    def _notify_messaging_live(self) -> None:
-        raise NotImplementedError
-
-    def _workbench_badge_text(self) -> Sequence[Any]:
         raise NotImplementedError

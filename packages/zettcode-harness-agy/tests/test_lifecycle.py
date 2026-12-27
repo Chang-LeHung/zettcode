@@ -1068,6 +1068,13 @@ async def test_acp_diff_block_renders_unified_diff_and_falls_back_when_no_text(f
                 status="completed",
                 content=[{"type": "diff", "path": "src/plain.py"}],
             ),
+            update(**tool(ident="t-noop", name="edit", status="in_progress")),
+            update(
+                sessionUpdate="tool_call_update",
+                toolCallId="t-noop",
+                status="completed",
+                content=[{"type": "diff", "path": "src/same.py", "oldText": "same\n", "newText": "same\n"}],
+            ),
             reply(prompt, {"stopReason": "end_turn"}),
         )
         events = await running
@@ -1076,3 +1083,4 @@ async def test_acp_diff_block_renders_unified_diff_and_falls_back_when_no_text(f
         assert "-a = 1" in (outcomes["t-diff"] or "")
         assert "+a = 2" in (outcomes["t-diff"] or "")
         assert outcomes["t-fallback"] == "Updated src/plain.py"
+        assert outcomes["t-noop"] == "Updated src/same.py"

@@ -80,7 +80,7 @@ async def discover_foreground_catalogs(
     backends = _foreground_backends()
 
     async def probe(backend: ExternalBackend) -> tuple[tuple[ForegroundChoice, ...], bool, HarnessInputCatalog | None]:
-        if backend.uses_catalog_discovery:
+        if backend.catalog_discovery is not None:
             models, fallback, input_catalog = await backend.discover_catalog(workspace)
             choices = tuple(
                 ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label) for model in models
@@ -96,8 +96,8 @@ async def discover_foreground_catalogs(
     all_choices = tuple(choice for choices, _, _ in results for choice in choices)
     any_fallback = any(fallback for _, fallback, _ in results)
     inputs: dict[str, HarnessInputCatalog] = {}
-    for backend, (_, fallback, input_catalog) in zip(backends, results, strict=True):
-        if input_catalog is not None and not fallback:
+    for backend, (_, _, input_catalog) in zip(backends, results, strict=True):
+        if input_catalog is not None and (input_catalog.commands or input_catalog.mentions):
             inputs[backend.descriptor.id] = input_catalog
     return all_choices, any_fallback, inputs
 
@@ -109,7 +109,9 @@ def saved_choice(harness: str, model: str) -> ForegroundChoice:
         return ForegroundChoice(harness, harness, model, model)
     label = (
         model
-        if backend.model_discovery is not None  # A fallback label is not a claim about a saved binding.
+        if (
+            backend.model_discovery is not None or backend.catalog_discovery is not None
+        )  # A fallback label is not a claim about a saved binding.
         else next((item.label for item in backend.descriptor.models if item.id == model), model)
     )
     return ForegroundChoice(harness, backend.title, model, label)

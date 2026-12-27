@@ -126,6 +126,7 @@ class ExternalDaemon:
         self.followups: deque[Incoming] = deque()
         self.active: Incoming | None = None
         self.work_started_at: float | None = None
+        self._auto_titled = options.title is not None or options.name is not None
         self.reply_tool_registered = False
         # The inbox remains busy while publishing status and sending replies. Only the vendor stream can call tools.
         self._tool_turn: Incoming | None = None
@@ -597,12 +598,12 @@ class ExternalDaemon:
             if not self.priority and not self.followups:
                 self.ready.clear()
             self.work_started_at = time.time()
+            self._auto_title(message.text)
             await self.report("working")
             if self.stopping.is_set():
                 self.active = None
                 return
             self.record.log(f"turn from {message.sender.handle} ({message.via})")
-            self._auto_title(message.text)
             try:
                 result, interrupted = await self.turn(conversation, message)
                 if result.conversation_closed:
@@ -651,8 +652,9 @@ class ExternalDaemon:
 
     def _auto_title(self, text: str) -> None:
         """Set a concise initial title from the first prompt when no explicit title or name was given."""
-        if self.options.title is not None or self.options.name is not None:
+        if self._auto_titled:
             return
+        self._auto_titled = True
         current = self.record.state
         placeholder = (None, self.harness.title)
         if current is None or current.title not in placeholder:
@@ -804,11 +806,10 @@ class ExternalDaemon:
         preview_chunks: list[str] = []
 
         def preview(delta: str | None) -> None:
+            # The broker stream has no retract operation: keep everything already streamed in
+            # ``preview_chunks`` across ``AssistantPreview(None)`` boundaries so the subsequent
+            # committed ``AssistantText`` never re-emits already-sent text.
             if not self.broker.watched:
-                preview_chunks.clear()
-                return
-            if delta is None:
-                preview_chunks.clear()
                 return
             if delta:
                 preview_chunks.append(delta)
@@ -828,16 +829,19 @@ class ExternalDaemon:
                     tail = event.text[len(shown) :]
                     if tail:
                         self.broker.stream("text", text=tail)
+                elif shown.startswith(event.text):
+                    pass
+                elif shown in event.text:
+                    tail = event.text[event.text.index(shown) + len(shown) :]
+                    if tail:
+                        self.broker.stream("text", text=tail)
                 else:
                     self.broker.stream("text", text=event.text)
             elif isinstance(event, ReasoningText):
-                preview_chunks.clear()
                 self.broker.stream("thinking")
             elif isinstance(event, ToolCall):
-                preview_chunks.clear()
                 self.broker.stream("tool", id=event.call_id, name=event.name, brief=brief_of(event.arguments))
             elif isinstance(event, ToolOutcome):
-                preview_chunks.clear()
                 self.broker.stream("tool_end", id=event.call_id, ok=not (event.error or event.cancelled))
 
         async def stream() -> TurnEnd:

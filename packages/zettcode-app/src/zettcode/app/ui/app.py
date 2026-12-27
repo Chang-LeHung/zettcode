@@ -1502,7 +1502,9 @@ class ZettCodeApp(
             # A dynamic catalog (Codex, AGY) may still be probing: a qualified ID given directly
             # must wait for that probe instead of being rejected as unknown.
             task = self._foreground_catalog_task
-            if task is None and any(backend.model_discovery for backend in external_backends().values()):
+            if task is None and any(
+                backend.model_discovery or backend.catalog_discovery for backend in external_backends().values()
+            ):
                 self._start_model_discovery()
                 task = self._foreground_catalog_task
             if task is not None:
@@ -1697,7 +1699,9 @@ class ZettCodeApp(
         if task is not None and not task.done():
             return
         backend = external_backends().get(harness_id)
-        if backend is None or getattr(backend, "input_discovery", None) is None:
+        if backend is None or (
+            getattr(backend, "input_discovery", None) is None and getattr(backend, "catalog_discovery", None) is None
+        ):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -1722,11 +1726,25 @@ class ZettCodeApp(
     async def _discover_harness_input(self, harness_id: str, *, workspace: Path | None = None) -> None:
         target_ws = workspace if workspace is not None else self.client.workspace
         cache_key = self._foreground_input_key(harness_id, target_ws)
+        catalog_task = self._foreground_catalog_task
+        if catalog_task is not None and not catalog_task.done():
+            try:
+                await asyncio.shield(catalog_task)
+            except Exception:  # noqa: BLE001 - fall back to dedicated input probe
+                pass
+            if cache_key in self._foreground_input_discovered:
+                return
         backend = external_backends().get(harness_id)
-        discover = getattr(backend, "discover_input", None) if backend is not None else None
-        if not callable(discover):
+        if backend is None:
             return
-        discovered = await discover(target_ws)
+        discover_input_fn = getattr(backend, "discover_input", None)
+        discover_catalog_fn = getattr(backend, "discover_catalog", None)
+        if callable(discover_input_fn) and getattr(backend, "input_discovery", None) is not None:
+            discovered = await discover_input_fn(target_ws)
+        elif callable(discover_catalog_fn) and getattr(backend, "catalog_discovery", None) is not None:
+            _, _, discovered = await discover_catalog_fn(target_ws)
+        else:
+            return
         self._record_discovered_input(harness_id, target_ws, discovered)
         active_ext = self._active_external_harness()
         if active_ext is not None and self._foreground_input_key(active_ext[0], active_ext[1]) == cache_key:
@@ -2071,7 +2089,7 @@ class ZettCodeApp(
                                 f"{choice.title} foreground sessions take plain text only (no images).", level="error"
                             )
                             return False
-                        return self._queue_follow_up(FollowUp(value, parts or (value,)))
+                        return self._queue_follow_up(FollowUp(value, parts or (value,)), slot=self._editing_slot)
                 self._refuse_busy()
                 return False
             if explicit_command is False:
@@ -2225,9 +2243,7 @@ class ZettCodeApp(
         if task.cancelled() and self._task is task:
             if (choice := self._foreground_choice) is not None:
                 self._settle_wait(f"{choice.title} stopped")
-            if self._follow_ups:
-                self._follow_ups_held = True
-                self._sync_follow_ups()
+            self._settle_queues(completed=False, turn=True)
             self._finish_foreground()
 
     def _finish_foreground(self) -> None:
@@ -2479,15 +2495,7 @@ class ZettCodeApp(
             self._close_run()
             self._settle_wait(outcome, turn=turn_summary)
             self._clear_primary_pending()
-            if completed:
-                self._follow_ups_held = False
-            elif self._follow_ups:
-                self._follow_ups_held = True
-                held = len(self._follow_ups)
-                noun = "follow-up is" if held == 1 else "follow-ups are"
-                self._primary_transcript.notice(f"{held} {noun} held and will be sent after your next reply completes")
-            if self._visible_is_primary() and self._follow_ups:
-                self._sync_follow_ups()
+            self._settle_queues(completed=completed, turn=True)
             self._finish_foreground()
 
     @staticmethod

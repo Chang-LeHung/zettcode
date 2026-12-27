@@ -35,10 +35,8 @@ from zettcode.plugin_api.commands import (
 from zettcode.plugin_api.host import HOST_LINK, HostLink
 from zettcode.plugin_api.panels import bottom_panel
 from zettcode.plugin_api.plugin import TuiPlugin, require_tui
-from zettcode.sdk.errors import ZettCodeError
+from zettcode.sdk.errors import COMMAND_ERRORS
 from zettcode.tui import Widget
-
-COMMAND_ERRORS = (ValueError, ZettCodeError)
 
 #: Rows the picker panels take from the bottom of the screen: the title, the list, and the footer hint. The
 #: handler owns the number; nothing in the framework reads it.
@@ -215,7 +213,7 @@ class SessionCommands(TuiPlugin):
         """
         host = context.require_host()
         if not context.argument:
-            current = host.client.session.title
+            current = host.session_title
             if current is None:
                 return CommandResult(message="This session has no title yet. Use `/title <name>`.")
             return CommandResult(message=f"Title: **{current}**")

@@ -976,7 +976,68 @@ async def test_primary_external_followup_queue_and_local_title_bash_usage_comman
         assert app.task is not None
         await asyncio.wait_for(app.task, 2)
         assert app._session_title == "External Bound"
+        assert app.session_title == "External Bound"
         listed = {item.id: item.title for item in list_foreground_sessions(app.client.workspace)}
         assert listed[sid] == "External Bound"
+
+        # Bare /title reports the foreground external title (not the native placeholder).
+        assert app.submit("/title") is True
+        assert app.task is not None
+        await asyncio.wait_for(app.task, 2)
+        assert any("External Bound" in getattr(entry, "text", "") for entry in app._primary_transcript.entries)
+
+        # Saved title survives reload via ForegroundSession.saved_title() / _install_foreground.
+        assert app._foreground_session.saved_title() == "External Bound"
+
+        # Primary external steering is explicitly blocked with the external message.
+        assert app._steer_blocked() == "external sessions cannot be steered"
+
+        # Editing slot restores follow-up in place, and hidden-primary failure holds primary without touching secondary.
+        from zettcode.app.agent.workbench import TuiSessionState
+        from zettcode.app.ui.followups import FollowUp
+
+        release_fail = asyncio.Event()
+
+        async def failing_script(_options, prompt):
+            prompts.append(prompt.text)
+            await release_fail.wait()
+            raise RuntimeError("boom")
+
+        _vendor(tmp_path, monkeypatch, app, failing_script, harness="agy")
+        app._foreground_session = ForegroundSession.read(app.client.workspace, sid)
+        app._harness_draft = False
+
+        assert app.submit("will fail") is True
+        await eventually(lambda: len(prompts) == 3)
+        # /title while busy is refused to avoid racing the journal writer lock.
+        assert app.submit("/title During Turn") is False
+        assert app.submit("fu-1") is True
+        assert app.submit("fu-2") is True
+        app._editing_slot = 0
+        assert app.submit("fu-0") is True
+        assert [item.text for item in app._follow_ups] == ["fu-0", "fu-1", "fu-2"]
+
+        # Switch to a visible secondary session before the primary external turn fails.
+        wb = app._ensure_workbench()
+        sec = TuiSessionState(
+            key="draft:sec-other",
+            session_id=None,
+            workspace=app.client.workspace,
+            runtime_kind="native",
+            title="Other",
+            is_primary_local=False,
+        )
+        sec.follow_ups.append(FollowUp("sec-fu", ("sec-fu",)))
+        sec.follow_ups_held = False
+        wb.add_session(sec)
+        app._switch_active_view(sec)
+
+        release_fail.set()
+        await eventually(lambda: not app._primary_running)
+        # Secondary's held flag was NOT corrupted; primary's saved held flag WAS set to True.
+        assert app._follow_ups_held is False
+        assert sec.follow_ups_held is False
+        primary_state = app._primary_session_state()
+        assert primary_state is not None and primary_state.follow_ups_held is True
     finally:
         await app.stop_background()

@@ -876,9 +876,14 @@ async def test_external_daemon_auto_titles_and_streams_preview_without_duplicate
         resume_handle = SESSION_ID
 
         async def turn(self, _prompt):
+            from zettcode.harness import ToolCall
+
             yield AssistantPreview("Hello ")
             yield AssistantPreview("world")
+            # Multi-block Claude replies emit AssistantPreview(None) before the typed AssistantText.
+            yield AssistantPreview(None)
             yield AssistantText("Hello world!")
+            yield ToolCall("call-1", "Read", {"path": "a.py"})
             yield TurnEnd("Hello world!")
 
         async def interrupt(self):
@@ -906,3 +911,21 @@ async def test_external_daemon_auto_titles_and_streams_preview_without_duplicate
     text_chunks = [fields["text"] for kind, fields in streamed if kind == "text"]
     assert "".join(text_chunks) == "Hello world!"
     assert text_chunks == ["Hello ", "world", "!"]
+
+
+async def test_external_daemon_auto_title_respects_explicit_name_and_runs_once(options, monkeypatch):
+    # Explicit --name prevents auto-title from overwriting.
+    named_opts = replace(options, name="reviewer")
+    named = external.ExternalDaemon(named_opts, "20203040-5060-7080-90a0-b0c0d0e0f001", ClaudeHarness())
+    named.mark("starting", starting=True)
+    named.history.initialize("20203040-5060-7080-90a0-b0c0d0e0f001", HARNESS_CLAUDE_CODE, named_opts.model)
+    named._auto_title("First prompt should not overwrite")
+    assert State.load(named.record.folder).title == "reviewer"
+
+    # First prompt matching harness.title still marks auto-title done so second prompt does not overwrite it.
+    plain = external.ExternalDaemon(options, "20203040-5060-7080-90a0-b0c0d0e0f002", ClaudeHarness())
+    plain.mark("starting", starting=True)
+    plain.history.initialize("20203040-5060-7080-90a0-b0c0d0e0f002", HARNESS_CLAUDE_CODE, options.model)
+    plain._auto_title("Claude Code")
+    plain._auto_title("Second prompt must not overwrite")
+    assert State.load(plain.record.folder).title == "Claude Code"

@@ -184,7 +184,7 @@ class MessagingMixin(ShellState):
             self._messaging_session = foreground.id
             messenger.describe(
                 foreground.id,
-                self._foreground_choice.title if self._foreground_choice else None,
+                self._session_title or (self._foreground_choice.title if self._foreground_choice else None),
                 busy=self._busy,
                 model=foreground.model,
                 harness=foreground.harness,
