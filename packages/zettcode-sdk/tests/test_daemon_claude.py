@@ -978,6 +978,53 @@ async def test_external_daemon_preview_mid_block_watcher_join_and_discarded_prev
     ]
 
 
+async def test_external_daemon_preview_watcher_joins_between_blocks(daemon, monkeypatch):
+    from zettcode.harness import AssistantPreview, AssistantText, TurnEnd
+
+    streamed: list[tuple[str, dict[str, object]]] = []
+    watched = False
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "set_status", AsyncMock())
+    monkeypatch.setattr(type(daemon.broker), "watched", PropertyMock(side_effect=lambda: watched))
+    monkeypatch.setattr(daemon.broker, "stream", lambda kind, **fields: streamed.append((kind, fields)))
+
+    class _BetweenBlocksConversation:
+        resume_handle = SESSION_ID
+
+        async def turn(self, _prompt):
+            nonlocal watched
+            # Block 1 previews while unwatched; watcher joins right before Block 2 starts previewing.
+            yield AssistantPreview("Hello ")
+            yield AssistantPreview("world")
+            watched = True
+            yield AssistantPreview(None)
+            yield AssistantPreview("Second")
+            yield AssistantText("Hello world!")
+            yield AssistantText("Second")
+            # Block 3 starts after earlier blocks committed: streams live again.
+            yield AssistantPreview("Third ")
+            yield AssistantText("Third done")
+            yield TurnEnd("Hello world!\nSecond\nThird done")
+
+        async def interrupt(self):
+            return None
+
+    worker = asyncio.create_task(daemon.work(_BetweenBlocksConversation()))
+    try:
+        assert daemon.take(_message("Between-blocks join test")).accepted
+        for _ in range(100):
+            if streamed and streamed[-1][0] == "end":
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        daemon.stopping.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    text_chunks = [fields["text"] for kind, fields in streamed if kind == "text"]
+    assert text_chunks == ["Hello world!", "Second", "Third ", "done"]
+
+
 async def test_external_daemon_auto_title_respects_explicit_name_and_runs_once(options, monkeypatch):
     # Explicit --name prevents auto-title from overwriting.
     named_opts = replace(options, name="reviewer")
