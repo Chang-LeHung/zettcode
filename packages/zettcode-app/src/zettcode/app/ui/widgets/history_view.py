@@ -9,11 +9,12 @@ from typing import TYPE_CHECKING
 from zettcode.app.agent.conversation.external_replay import replay_external
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.app.ui.widgets.transcript import MESSAGE_JUMP_HINT, MESSAGE_JUMP_KEYS, TranscriptView
+from zettcode.plugin_api.commands import HistoryViewer
 from zettcode.plugin_api.entries import EntryStatus, ToolEntry
 from zettcode.sdk.history import NativeHistory
 from zettcode.sdk.relay import relayed_of
 from zettcode.sdk.types import IncomingMessage
-from zettcode.tui import Canvas, Host, Rect, Style, Widget
+from zettcode.tui import Canvas, Host, MouseAction, MouseEvent, Rect, Style, Widget
 from zettcode.tui.render import truncate
 from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.wire import HARNESS_ZETTCODE
@@ -54,7 +55,7 @@ def _native(transcript: Transcript, messages: Sequence[Message]) -> None:
             transcript.restore_compaction(text)
 
 
-class HistoryView(Widget):
+class HistoryView(HistoryViewer):
     """Read a snapshot into an isolated transcript; external pages load on demand."""
 
     def __init__(
@@ -82,6 +83,22 @@ class HistoryView(Widget):
     @property
     def children(self) -> tuple[Widget, ...]:
         return (self.view,)
+
+    @property
+    def focus_target(self) -> Widget:
+        return self.view
+
+    def handle_history_event(self, event: object, key: str | None, host: Host | None) -> bool:
+        """Handle older-page loading and transcript navigation/copy keys."""
+        wheel_up = (
+            isinstance(event, MouseEvent)
+            and event.action is MouseAction.SCROLL_UP
+            and self.view.rect.contains(event.x, event.y)
+        )
+        if (key in ("up", "page_up") or wheel_up) and self.view.top == 0 and self.older is not None:
+            self.load()
+            return True
+        return self.transcript_key(key, host)
 
     def transcript_key(self, key: str | None, host: Host | None) -> bool:
         """The snapshot walks and copies like chat without invoking live shell actions."""

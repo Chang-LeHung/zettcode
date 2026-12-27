@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from ..core.theme import Theme
 from ..glyphs import SEPARATOR
-from ..render import Canvas, Span, Style, blend, contrast, display_width, truncate_spans
+from ..render import Canvas, Span, Style, blend, contrast, display_width, relative_luminance, truncate_spans
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from .document_page import DetailPage as DetailPage
@@ -22,6 +24,17 @@ EMPTY_VALUE = "\u2014"
 
 #: Minimum cache-hit colour blend so even low measured rates read distinctly from dashes.
 _CACHE_FLOOR = 0.4
+
+#: Units used by :func:`compact` for counts above a thousand.
+_COMPACT_UNITS = "KMBT"
+
+#: Cyclic neon-plasma stops for dark and light surfaces (electric cyan -> aurora violet -> hot magenta -> solar gold).
+_PLASMA_DARK = ("#22d3ee", "#a855f7", "#f43f5e", "#f59e0b", "#22d3ee")
+_PLASMA_LIGHT = ("#0284c7", "#7c3aed", "#e11d48", "#d97706", "#0284c7")
+
+#: Solar-overdrive stops for high-intensity gauges (molten amber -> solar gold -> hot orange).
+_OVERDRIVE_DARK = ("#f59e0b", "#fbbf24", "#fb923c", "#fde047")
+_OVERDRIVE_LIGHT = ("#b45309", "#d97706", "#ea580c", "#ca8a04")
 
 #: ANSI escape sequences and non-printable C0/C1 controls stripped from detail values.
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
@@ -340,6 +353,96 @@ def cache_colour(theme: Theme, rate: float | None) -> str:
         return theme.muted
     clamped = min(1.0, max(0.0, rate))
     return blend(theme.subtle, theme.accent, _CACHE_FLOOR + (1.0 - _CACHE_FLOOR) * clamped)
+
+
+def _is_dark(theme: Theme, surface: str | None = None) -> bool:
+    lum = relative_luminance(surface or theme.surface)
+    return lum is None or lum < 0.5
+
+
+def heat_colour(theme: Theme, heat: float) -> str:
+    """Return the colour of a point on a 0..1 intensity scale, from cheap to dear.
+
+    The ramp runs through the theme's own accents — green, a brighter green, amber, and the error colour
+    — rather than through fixed hues, so it follows ``/theme`` and a light palette gets the darker ends of
+    the same story.
+    """
+    stops = (theme.accent, theme.accent_bright, theme.warning, theme.error)
+    scaled = min(max(heat, 0.0), 1.0) * (len(stops) - 1)
+    index = min(int(scaled), len(stops) - 2)
+    return blend(stops[index], stops[index + 1], scaled - index)
+
+
+def plasma_colour(theme: Theme, phase: float, *, surface: str | None = None) -> str:
+    """Return a vivid cyclic neon-plasma colour adapted to dark or light surfaces."""
+    stops = _PLASMA_DARK if _is_dark(theme, surface) else _PLASMA_LIGHT
+    wrapped = phase % 1.0
+    scaled = wrapped * (len(stops) - 1)
+    index = min(int(scaled), len(stops) - 2)
+    return blend(stops[index], stops[index + 1], scaled - index)
+
+
+def overdrive_colour(theme: Theme, heat: float, phase: float = 0.0, *, surface: str | None = None) -> str:
+    """Return a molten solar-gold colour with subtle thermal shimmer."""
+    stops = _OVERDRIVE_DARK if _is_dark(theme, surface) else _OVERDRIVE_LIGHT
+    wave = 0.5 + 0.5 * math.sin(phase * 2.0 * math.pi)
+    t = min(1.0, max(0.0, heat * 0.65 + wave * 0.35))
+    scaled = t * (len(stops) - 1)
+    index = min(int(scaled), len(stops) - 2)
+    return blend(stops[index], stops[index + 1], scaled - index)
+
+
+def bloom_background(
+    theme: Theme,
+    glow_colour: str,
+    intensity: float,
+    *,
+    surface: str | None = None,
+) -> str | None:
+    """Return a subtle glowing background fill blended from ``surface`` toward ``glow_colour``."""
+    if intensity <= 0.04:
+        return None
+    base = surface or theme.surface
+    cap = 0.42 if _is_dark(theme, base) else 0.26
+    return blend(base, glow_colour, min(cap, intensity * cap))
+
+
+def whole_if_whole(number: float) -> int | float:
+    """Return ``80`` for ``80.0``, so formatted settings read ``80`` rather than ``80.0``."""
+    return int(number) if float(number).is_integer() else number
+
+
+def format_ago(moment: datetime, *, now: datetime | None = None) -> str:
+    """Return how long ago ``moment`` was, in the coarsest unit that fits.
+
+    Args:
+        moment: The event's time (for example a message or session update); stored times are UTC.
+        now: Current time, injected by tests; defaults to the real clock.
+    """
+    seconds = max(0, int(((now or datetime.now(timezone.utc)) - moment).total_seconds()))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86_400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86_400}d ago"
+
+
+def compact(count: int) -> str:
+    """Return a count in three significant digits with a unit: ``12.3K``, ``1.46B``.
+
+    A count under a thousand is written whole, because ``412`` is exact and ``0.41K`` is not shorter.
+    """
+    if abs(count) < 1000:
+        return str(count)
+    value = count / 1000
+    index = 0
+    while abs(value) >= 999.5 and index < len(_COMPACT_UNITS) - 1:
+        value /= 1000
+        index += 1
+    digits = 2 if abs(value) < 9.995 else 1 if abs(value) < 99.95 else 0
+    return f"{value:.{digits}f}{_COMPACT_UNITS[index]}"
 
 
 def __getattr__(name: str) -> object:

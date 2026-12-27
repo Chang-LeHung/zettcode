@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import NamedTuple
 
 from zettcode.presenters.usage_charts import compact
 from zettcode.sdk.external_session import ForegroundSessionInfo
+from zettcode.sdk.harnesses import external_model_display
 from zettcode.sdk.types import SessionInfo, SessionStatsInfo
 from zettcode.tui import (
     ELLIPSIS,
@@ -27,12 +28,10 @@ from zettcode.tui import (
 )
 from zettcode.tui.render import blend, display_width, wrap_words
 from zettcode.tui.render.text import truncate
-from zettcode.tui.widgets.chrome import EMPTY_VALUE, KeyHint, draw_key_footer, draw_rule
+from zettcode.tui.widgets.chrome import EMPTY_VALUE, KeyHint, draw_key_footer, draw_rule, format_ago
 from zettcode.tui.widgets.list import Part, draw_parts
+from zettcode.tui.widgets.search_field import BOX_ROWS, draw_search
 from zettcode.wording import UNTITLED_SESSION
-
-from ..foreground import saved_choice
-from .search_field import BOX_ROWS, draw_search
 
 #: Columns the marker takes at the left of a row, and the gap between the title and the figures, as the list lays them.
 MARKER = 2
@@ -74,27 +73,10 @@ _SEARCHING_FOOTER: tuple[tuple[KeyHint, ...], ...] = (
 )
 
 
-def format_ago(moment: datetime, *, now: datetime | None = None) -> str:
-    """Return how long ago ``moment`` was, in the coarsest unit that fits.
-
-    Args:
-        moment: The event's time (for example a message or session update); stored times are UTC.
-        now: Current time, injected by tests; defaults to the real clock.
-    """
-    seconds = max(0, int(((now or datetime.now(timezone.utc)) - moment).total_seconds()))
-    if seconds < 60:
-        return "just now"
-    if seconds < 3600:
-        return f"{seconds // 60}m ago"
-    if seconds < 86_400:
-        return f"{seconds // 3600}h ago"
-    return f"{seconds // 86_400}d ago"
-
-
 def _session_label(session: SessionInfo) -> str:
     if isinstance(session, ForegroundSessionInfo):
-        choice = saved_choice(session.harness, session.model or "")
-        return f"{choice.title} {SEPARATOR} {choice.label}"
+        title, label = external_model_display(session.harness, session.model or "")
+        return f"{title} {SEPARATOR} {label}"
     return session.title or UNTITLED_SESSION
 
 
@@ -591,7 +573,7 @@ class SessionsPage(ListPage):
     def _paint_search(self, canvas: Canvas, x: int, y: int, room: int) -> None:
         """Draw the rounded box, its label, and the query — or what the box is for while it is empty.
 
-        The box is :mod:`~zettcode.app.ui.widgets.search_field`'s: the same one ``/plugins`` draws, so the two pages
+        The box is :mod:`~zettcode.tui.widgets.search_field`'s: the same one ``/plugins`` draws, so the two pages
         that narrow a list by typing are one field, and the caret is drawn only while the box has the keys and the
         terminal window has focus.
         """

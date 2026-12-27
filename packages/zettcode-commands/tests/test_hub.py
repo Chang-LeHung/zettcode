@@ -396,6 +396,7 @@ def test_hub_table_wheel_and_click_only_move_the_mark(tab):
 async def test_external_history_reads_older_events_and_does_not_run_daemon_actions(
     tmp_path, tab, harness, name, args, title, raw_key
 ):
+    from zettcode.app.ui.widgets.history_view import HistoryView
     from zettcode.harness import ToolCall, ToolOutcome
     from zettcode.sdk.external_history import ExternalHistory, HistoryEvent, HistoryPage
     from zettcode.sdk.history import HistorySource
@@ -424,6 +425,7 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
         on_delete=acted.append,
         history_workspace="/current",
         read_history=read,
+        create_history_viewer=HistoryView,
     )
     opened._show(tab)
     app = TuiApp(opened, width=88, height=24)
@@ -465,6 +467,7 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
 
 @pytest.mark.parametrize("tab,status", [(DAEMONS, "working"), (CHILDREN, "dead"), (HISTORY, "offline")])
 async def test_native_history_uses_the_saved_workspace_without_resuming(tab, status):
+    from zettcode.app.ui.widgets.history_view import HistoryView
     from zettcode.sdk.history import HistorySource, NativeHistory
     from zettcode.sdk.types import Message, Relay, ToolCallInfo
 
@@ -486,6 +489,7 @@ async def test_native_history_uses_the_saved_workspace_without_resuming(tab, sta
         on_close=lambda: None,
         on_start=started.append,
         read_history=read,
+        create_history_viewer=HistoryView,
     )
     opened._show(tab)
     assert opened.capture_event(_key("h"), None)
@@ -511,6 +515,7 @@ async def test_native_history_uses_the_saved_workspace_without_resuming(tab, sta
 
 @pytest.mark.parametrize("harness", ["zettcode", "claude-code"])
 async def test_history_reuses_live_transcript_jump_and_copy(harness):
+    from zettcode.app.ui.widgets.history_view import HistoryView
     from zettcode.sdk.external_history import ASSISTANT, USER, HistoryEvent, HistoryPage
     from zettcode.sdk.history import NativeHistory
     from zettcode.sdk.types import Message
@@ -537,7 +542,11 @@ async def test_history_reuses_live_transcript_jump_and_copy(harness):
     chosen = Daemon("saved", "reader", "offline", workspace="/work", harness=harness)
     actions: list[str] = []
     opened = HubPage(
-        data(stored=(chosen,)), on_close=lambda: actions.append("close"), on_start=actions.append, read_history=read
+        data(stored=(chosen,)),
+        on_close=lambda: actions.append("close"),
+        on_start=actions.append,
+        read_history=read,
+        create_history_viewer=HistoryView,
     )
     opened._show(HISTORY)
     copies: list[str] = []
@@ -3702,7 +3711,7 @@ def test_graph_node_details_show_usage_and_speed_for_daemons_and_stored_rows():
 
 def test_history_view_renders_compaction_summary_as_collapsible_row():
     from zettcode.app.agent.conversation.transcript import Transcript
-    from zettcode.commands.external_history import _native
+    from zettcode.app.ui.widgets.history_view import _native
     from zettcode.plugin_api.entries import EntryKind, ThinkingEntry
     from zettcode.sdk.types import Message
 

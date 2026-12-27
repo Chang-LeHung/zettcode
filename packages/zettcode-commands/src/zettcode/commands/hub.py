@@ -63,10 +63,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from zettcode.commands import hub_graph
-from zettcode.commands.external_history import HistoryView
 from zettcode.commands.hub_graph import Link, Node, Picture
 from zettcode.daemon import HARNESS_AGY
-from zettcode.plugin_api.commands import PAGE_SCREEN, CommandContext, CommandHost, CommandResult
+from zettcode.plugin_api.commands import (
+    PAGE_SCREEN,
+    CommandContext,
+    CommandHost,
+    CommandResult,
+    HistoryViewer,
+    HistoryViewerFactory,
+)
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.presenters.statusline import context_size
 from zettcode.presenters.text import compact_tokens
@@ -1201,6 +1207,7 @@ class HubPage(ListPage):
         on_history: Callable[[], None] | None = None,
         history_workspace: str = "",
         read_history: HistoryReader | None = None,
+        create_history_viewer: HistoryViewerFactory | None = None,
     ) -> None:
         """Start on the graph, with the first row of each list marked and no node selected."""
         self.data = data
@@ -1235,7 +1242,8 @@ class HubPage(ListPage):
         self.history_requested = False
         self._history_workspace = history_workspace
         self._read_history = read_history
-        self._external_history: HistoryView | None = None
+        self._create_history_viewer = create_history_viewer
+        self._external_history: HistoryViewer | None = None
         self._picture = Picture()
         self._picture_key: _PictureKey | None = None
         #: A layout running on a worker thread for the graph tab, with the key it was started for.
@@ -2319,16 +2327,8 @@ class HubPage(ListPage):
             if key == "r" and history.error:
                 history.load()
                 return True
-            wheel_up = (
-                isinstance(event, MouseEvent)
-                and event.action is MouseAction.SCROLL_UP
-                and history.view.rect.contains(event.x, event.y)
-            )
-            if (key in ("up", "page_up") or wheel_up) and history.view.top == 0 and history.older is not None:
-                history.load()
-                return True
-            # Capture before the shell's Ctrl-C binding can close the page or copy the live transcript.
-            if history.transcript_key(key, host):
+            # Handle older-page loading and transcript navigation/copy before Hub table keys.
+            if history.handle_history_event(event, key, host):
                 return True
             # Let the real transcript receive navigation and pointer events, not the Hub table.
             return key in ("enter", "tab", "backtab", "d", "e", "s", "t", "h")
@@ -2428,7 +2428,7 @@ class HubPage(ListPage):
                 history.mount()
                 history.layout(self.rect)
                 if host is not None:
-                    host.focus(history.view)
+                    host.focus(history.focus_target)
             return True
         if self.tab in DAEMON_TABS and key == "e" and self.on_edit is not None:
             chosen = self._daemon()
@@ -2639,7 +2639,8 @@ class HubPage(ListPage):
             self.note("no session under the mark")
             return
         read_history = self._read_history
-        if read_history is None:
+        create_viewer = self._create_history_viewer
+        if read_history is None or create_viewer is None:
             return
         source = HistorySource(chosen.session_id, chosen.workspace or self._history_workspace or None, chosen.harness)
         label = chosen.label or chosen.session_id[:8]
@@ -2647,7 +2648,7 @@ class HubPage(ListPage):
         async def read(before: int | None) -> HistoryRead:
             return await read_history(source, before)
 
-        self._external_history = HistoryView(source.harness, label, self._repaint, read)
+        self._external_history = create_viewer(source.harness, label, self._repaint, read)
 
     def _ask_to_delete(self) -> None:
         """``d`` on Daemons or Subdaemons: ask, and delete on the second press of the same row.
@@ -2827,6 +2828,7 @@ class HubCommand(TuiPlugin):
             on_history=lambda: self._start(self._history(page, client), page),
             history_workspace=str(client.workspace) if getattr(client, "workspace", None) else "",
             read_history=read_history,
+            create_history_viewer=host.create_history_viewer,
         )
         self._page = page
         self._start(self._follow(page, client), page)

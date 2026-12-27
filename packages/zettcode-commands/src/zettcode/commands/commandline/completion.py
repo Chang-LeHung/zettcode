@@ -3,7 +3,7 @@
 :class:`ShellCompleter` is the :class:`~zettcode.tui.Completer` the command panel hands its line. In the position of a
 command it offers the programs on ``PATH`` (and the commands the reader has used before, first). Anywhere else it
 puts together, in this order, what the program is known to take (``git`` takes subcommands and branches, see
-:mod:`~zettcode.app.commandline.arguments`), the word the reader typed there the last time they ran the same
+:mod:`~zettcode.commands.commandline.arguments`), the word the reader typed there the last time they ran the same
 command (``git st`` finds ``status`` in the history), and what is in the directory the word points into. It needs no
 help from the shell the commands run in, which is what lets it behave the same for bash, zsh, fish and PowerShell
 alike.

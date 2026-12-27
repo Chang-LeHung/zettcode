@@ -172,7 +172,7 @@ def test_the_same_entry_is_described_the_same_way_in_every_layer():
     """
     import re
 
-    from zettcode.app.ui.widgets.plugins_page import PluginRow
+    from zettcode.commands.plugins_page import PluginRow
     from zettcode.engine.plugins.switches import PluginEntry as EngineEntry
     from zettcode.sdk.types import PluginEntry as SdkEntry
     from zettcode.server.schemas import PluginOut

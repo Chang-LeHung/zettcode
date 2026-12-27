@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 
-from zettcode.app.commandline import CommandHistory, CommandRunner, ShellCompleter
+from zettcode.commands.commandline import CommandHistory, CommandRunner, ShellCompleter
 from zettcode.presenters import labels
 from zettcode.tui import ConsolePanel
 

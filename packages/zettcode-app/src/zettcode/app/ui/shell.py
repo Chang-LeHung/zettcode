@@ -11,6 +11,7 @@ on its own and the runtime class stays the only implementation.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
 from zettcode.plugin_api.commands import PAGE_SCREEN as PAGE_SCREEN
@@ -91,13 +92,14 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from zettcode.harness import HarnessCommand
     from zettcode.mentions import MentionRegistry
     from zettcode.messaging.relayed import Relayed
-    from zettcode.plugin_api.commands import Command, CommandResult
+    from zettcode.plugin_api.commands import Command, CommandResult, HistoryViewer
     from zettcode.plugin_api.pets import Pet
     from zettcode.plugin_api.state import Activity, UiRow
     from zettcode.prompt import PromptPart
     from zettcode.sdk.client import Client
     from zettcode.sdk.events import ApprovalRequested, QuestionAsked
     from zettcode.sdk.external_session import ForegroundSession
+    from zettcode.sdk.history import HistoryRead
     from zettcode.sdk.types import ModelInfo, Usage
     from zettcode.tui import CompletionPopup, StatusBar, TaskPanel, TextLine, Theme, TuiApp, Widget
     from zettcode.update import UpdateState
@@ -300,6 +302,16 @@ class ShellState:
 
     def push_modal(self, widget: Widget) -> None:
         """Open a modal overlay widget above the conversation."""
+
+    def create_history_viewer(
+        self,
+        harness: str,
+        label: str,
+        repaint: Callable[[], None],
+        read_history: Callable[[int | None], Awaitable[HistoryRead]],
+    ) -> HistoryViewer:
+        """Construct a read-only transcript viewer widget for a session history snapshot."""
+        raise NotImplementedError
 
     @property
     def model(self) -> ModelInfo | None:

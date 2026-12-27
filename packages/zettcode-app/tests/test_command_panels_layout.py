@@ -9,19 +9,19 @@ from types import SimpleNamespace
 import pytest
 
 from zettcode.app.ui.shell import UPDATE_ROWS
-from zettcode.app.ui.widgets.context_page import ContextPage
 from zettcode.app.ui.widgets.effort_page import EFFORT_ROWS, EffortPage
 from zettcode.app.ui.widgets.keybinds_page import KeybindsPage
 from zettcode.app.ui.widgets.model_page import ModelPage
 from zettcode.app.ui.widgets.model_settings_page import Action, ModelSettingsPage, Setting, model_settings_rows
-from zettcode.app.ui.widgets.plugins_page import PluginRow, PluginsPage
 from zettcode.app.ui.widgets.self_compact_page import SelfCompactPage
 from zettcode.app.ui.widgets.send_kind_page import SendKindPage
-from zettcode.app.ui.widgets.sessions_page import SessionsPage
 from zettcode.app.ui.widgets.statusline_page import StatuslinePage
 from zettcode.app.ui.widgets.update_page import UpdatePage
 from zettcode.budget import SOURCES
+from zettcode.commands.context_page import ContextPage
 from zettcode.commands.handlers import EFFORT_NOTES
+from zettcode.commands.plugins_page import PluginRow, PluginsPage
+from zettcode.commands.sessions_page import SessionsPage
 from zettcode.presenters.statusline import Part
 from zettcode.sdk.types import ContextReport, ContextShare, ModelInfo, SessionInfo, SessionStatsInfo
 from zettcode.tui import DARK, KeyEvent, Rect, TextEvent

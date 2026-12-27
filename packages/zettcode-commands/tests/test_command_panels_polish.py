@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from zettcode.commands.external_history import HistoryView
+from zettcode.app.ui.widgets.history_view import HistoryView
 from zettcode.commands.help import help_text
 from zettcode.commands.rewind import RewindPage
 from zettcode.commands.usage_page import UsagePage

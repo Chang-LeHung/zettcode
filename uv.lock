@@ -3267,7 +3267,6 @@ dev = [
 name = "zettcode-commands"
 source = { editable = "packages/zettcode-commands" }
 dependencies = [
-    { name = "zettcode-app" },
     { name = "zettcode-engine" },
     { name = "zettcode-plugin-api" },
     { name = "zettcode-presenters" },
@@ -3278,7 +3277,6 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zettcode-app", editable = "packages/zettcode-app" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-plugin-api", editable = "packages/zettcode-plugin-api" },
     { name = "zettcode-presenters", editable = "packages/zettcode-presenters" },

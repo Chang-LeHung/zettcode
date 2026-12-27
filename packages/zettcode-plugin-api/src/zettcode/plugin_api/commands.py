@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from zettcode.plugin_api.entries import ThinkingEntry
 from zettcode.registry import Provider
-from zettcode.tui import Widget
+from zettcode.tui import Host, Widget
 
 from .subcommand import Subcommand, _normalized_modes
 
@@ -21,6 +22,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only; the agent and the conf
     from zettcode.engine.core import ZettCodeEngine
     from zettcode.engine.plugins.commands import TurnCommandResult
     from zettcode.sdk.client import Client
+    from zettcode.sdk.history import HistoryRead
     from zettcode.sdk.types import ModelInfo
 
 
@@ -108,6 +110,38 @@ class CommandTranscript(ABC):
     @abstractmethod
     def clear(self) -> None:
         """Forget every row: the conversation starts over on screen, as a new session's does."""
+
+
+class HistoryViewer(Widget, ABC):
+    """Read-only transcript viewer widget for inspecting a session's history snapshot."""
+
+    error: str
+    older: int | None
+    task: asyncio.Task[None] | None
+
+    @property
+    @abstractmethod
+    def focus_target(self) -> Widget:
+        """Return the inner scrollable transcript widget that receives focus."""
+
+    @abstractmethod
+    def load(self) -> None:
+        """Load the initial history snapshot or the next older page if available."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Cancel any in-flight history load."""
+
+    @abstractmethod
+    def handle_history_event(self, event: object, key: str | None, host: Host | None) -> bool:
+        """Handle history-specific navigation, copy, and older-page loading events."""
+
+
+#: Factory constructing a :class:`HistoryViewer` for one session history snapshot.
+HistoryViewerFactory: TypeAlias = Callable[
+    [str, str, Callable[[], None], Callable[[int | None], Awaitable["HistoryRead"]]],
+    HistoryViewer | None,
+]
 
 
 class CommandHost(ABC):
@@ -290,6 +324,21 @@ class CommandHost(ABC):
     def push_modal(self, widget: Widget) -> None:
         """Open a modal overlay widget above the conversation."""
         del widget
+
+    def create_history_viewer(
+        self,
+        harness: str,
+        label: str,
+        repaint: Callable[[], None],
+        read_history: Callable[[int | None], Awaitable[HistoryRead]],
+    ) -> HistoryViewer | None:
+        """Construct a read-only transcript viewer widget for a session history snapshot.
+
+        Shells that provide a transcript view override this to return a :class:`HistoryViewer`
+        backed by their transcript renderer; headless hosts return ``None``.
+        """
+        del harness, label, repaint, read_history
+        return None
 
 
 @dataclass(frozen=True, slots=True)

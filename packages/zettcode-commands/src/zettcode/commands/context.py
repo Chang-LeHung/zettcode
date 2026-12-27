@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.app.ui.config_form import whole_if_whole
 from zettcode.plugin_api.commands import CommandContext, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin, require_tui
 from zettcode.sdk.translation import context_report_from
+from zettcode.tui.widgets.chrome import whole_if_whole
 
 from .context_page import ContextPage
 from .handlers import COMMAND_ERRORS

@@ -6,9 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from zettcode.app.ui.widgets import SessionsPage
-from zettcode.app.ui.widgets.sessions_page import GAP, KEYS, MARKER, MIN_TITLE, NONE
 from zettcode.commands.rewind import RewindPage, is_rewind_prompt
+from zettcode.commands.sessions_page import GAP, KEYS, MARKER, MIN_TITLE, NONE, SessionsPage
 from zettcode.sdk.session import TreeNode
 from zettcode.sdk.types import Message, SessionInfo
 from zettcode.sdk.types import SessionStatsInfo as SessionStats
