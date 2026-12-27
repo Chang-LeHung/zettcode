@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from zettcode.im.adapter import PLATFORM_META
+from zettcode.im.bindings import BindingRuntimeStatus, BindingsStore, ChannelBinding
+from zettcode.im.hub import hub_running
 from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvider
 from zettcode.sdk.bot_runner import BotCoordinator, WorkerTranscript, read_worker_transcript
 from zettcode.sdk.bot_tasks import BotTask
@@ -1452,6 +1455,9 @@ class BotTasksWidget(Widget):
         *,
         coordinator: BotCoordinator,
         on_edit_bot: Callable[[str], None] | None = None,
+        on_connect_bot: Callable[[str], None] | None = None,
+        bindings_store: BindingsStore | None = None,
+        hub_is_running: Callable[[BindingsStore], bool] = hub_running,
         store_root_provider: Callable[[Path], Path | None] | None = None,
         on_tasks_changed: Callable[[str], None] | None = None,
     ) -> None:
@@ -1459,6 +1465,9 @@ class BotTasksWidget(Widget):
         self._context = context
         self._coordinator = coordinator
         self._on_edit_bot = on_edit_bot
+        self._on_connect_bot = on_connect_bot
+        self._bindings_store = bindings_store if bindings_store is not None else BindingsStore()
+        self._hub_is_running = hub_is_running
         self._store_root_provider = store_root_provider
         self._on_tasks_changed = on_tasks_changed
         self._selected_task_id: str | None = None
@@ -1468,6 +1477,8 @@ class BotTasksWidget(Widget):
         self._follow_selection = True
         self._collapsed: set[str] = set()
         self._row_hitboxes: dict[int, _TaskRow] = {}
+        self._channels_row_y: int | None = None
+        self._hover_channels = False
         self._pointer: tuple[int, int] | None = None
         self._hover_target: _TaskRow | None = None
         self._pointer_cursor_active = False
@@ -1480,6 +1491,15 @@ class BotTasksWidget(Widget):
         self._unmounted = False
         self._bot: BotRecord | None = None
         self._tasks: list[BotTask] = []
+        self._bindings: list[ChannelBinding] = []
+        self._channel_status: dict[str, BindingRuntimeStatus] = {}
+        self._hub_alive = False
+        self._channels_stamp: tuple[str | None, tuple[int, int, int], tuple[int, int, int], bool] = (
+            None,
+            (-1, -1, -1),
+            (-1, -1, -1),
+            False,
+        )
         self._loading = True
         self._refresh_task: asyncio.Task[None] | None = None
         self._refresh_requested = False
@@ -1511,6 +1531,9 @@ class BotTasksWidget(Widget):
             self._collapsed.clear()
             self._bot = None
             self._tasks = []
+            self._bindings = []
+            self._channel_status = {}
+            self._channels_stamp = (None, (-1, -1, -1), (-1, -1, -1), False)
             self._loading = True
             self._watched_ledger = None
             self._refresh_snapshot()
@@ -1519,6 +1542,47 @@ class BotTasksWidget(Widget):
     def _on_bot_changed(self, bot_id: str) -> None:
         if self._context.bot_id == bot_id:
             self._refresh_snapshot()
+
+    def _channels_fingerprint(
+        self, bot_id: str | None
+    ) -> tuple[str | None, tuple[int, int, int], tuple[int, int, int], bool]:
+        if not bot_id:
+            return (None, (0, 0, 0), (0, 0, 0), False)
+        return (
+            bot_id,
+            self._bindings_store.fingerprint(),
+            self._bindings_store.status_fingerprint(),
+            self._hub_is_running(self._bindings_store),
+        )
+
+    def _load_channels(
+        self, bot_id: str | None
+    ) -> tuple[
+        list[ChannelBinding],
+        dict[str, BindingRuntimeStatus],
+        bool,
+        tuple[str | None, tuple[int, int, int], tuple[int, int, int], bool],
+    ]:
+        fp = self._channels_fingerprint(bot_id)
+        if not bot_id:
+            return [], {}, False, fp
+        bindings = self._bindings_store.list_for_bot(bot_id)
+        alive = fp[3]
+        snap = self._bindings_store.read_status() if alive else None
+        return bindings, (dict(snap.bindings) if snap is not None else {}), alive, fp
+
+    def refresh_channels(self) -> None:
+        """Immediately reload external IM channel bindings and live hub status for the active Bot."""
+        if self._unmounted:
+            return
+        bindings, status, alive, fp = self._load_channels(self._context.bot_id)
+        self._bindings = bindings
+        self._channel_status = status
+        self._hub_alive = alive
+        self._channels_stamp = fp
+        self.invalidate()
+        if self.app is not None:
+            self.app.invalidate()
 
     def _load_snapshot(self, bot_id: str | None) -> tuple[BotRecord | None, list[BotTask]]:
         bot = self._coordinator.registry.find(bot_id) if bot_id else None
@@ -1551,6 +1615,9 @@ class BotTasksWidget(Widget):
             stamp = self._ledger_stamp(bot_id)
             try:
                 self._bot, self._tasks = self._load_snapshot(bot_id)
+                self._bindings, self._channel_status, self._hub_alive, self._channels_stamp = self._load_channels(
+                    bot_id
+                )
                 self._watched_ledger = (bot_id, stamp) if bot_id else None
             except (ZettCodeError, OSError) as error:
                 self._bot, self._tasks = None, []
@@ -1565,8 +1632,15 @@ class BotTasksWidget(Widget):
                     bot_id = self._context.bot_id
                     stamp = await asyncio.to_thread(self._ledger_stamp, bot_id)
                     bot, tasks = await asyncio.to_thread(self._load_snapshot, bot_id)
+                    bindings, ch_status, alive, ch_fp = await asyncio.to_thread(self._load_channels, bot_id)
                     if not self._unmounted and bot_id == self._context.bot_id and not self._refresh_requested:
                         self._bot, self._tasks = bot, tasks
+                        self._bindings, self._channel_status, self._hub_alive, self._channels_stamp = (
+                            bindings,
+                            ch_status,
+                            alive,
+                            ch_fp,
+                        )
                         self._loading = False
                         self._watched_ledger = (bot_id, stamp) if bot_id else None
                         self._context.request_refresh()
@@ -1608,8 +1682,19 @@ class BotTasksWidget(Widget):
                     return
                 bot_id = self._context.bot_id
                 stamp = await asyncio.to_thread(self._ledger_stamp, bot_id)
+                ch_fp = await asyncio.to_thread(self._channels_fingerprint, bot_id)
                 if self._unmounted or bot_id != self._context.bot_id:
                     continue  # Unmounted, or the context switched while the fingerprint was read: drop it.
+                if ch_fp != self._channels_stamp:
+                    bindings, ch_status, alive, ch_fp = await asyncio.to_thread(self._load_channels, bot_id)
+                    if not self._unmounted and bot_id == self._context.bot_id:
+                        self._bindings = bindings
+                        self._channel_status = ch_status
+                        self._hub_alive = alive
+                        self._channels_stamp = ch_fp
+                        self.invalidate()
+                        if self.app is not None:
+                            self.app.invalidate()
                 watched = self._watched_ledger
                 if watched is None or watched[0] != bot_id:
                     # First poll for this Bot: record the baseline the next poll compares against.
@@ -1651,10 +1736,16 @@ class BotTasksWidget(Widget):
 
     def clear_hover(self, host: Host) -> None:
         """Clear row hover highlight and pointer cursor when the pointer leaves the panel."""
-        if self._pointer is not None or self._hover_target is not None or self._pointer_cursor_active:
-            had_visual = self._hover_target is not None or self._pointer_cursor_active
+        if (
+            self._pointer is not None
+            or self._hover_target is not None
+            or self._hover_channels
+            or self._pointer_cursor_active
+        ):
+            had_visual = self._hover_target is not None or self._hover_channels or self._pointer_cursor_active
             self._pointer = None
             self._hover_target = None
+            self._hover_channels = False
             self._clear_pointer_cursor(host)
             if had_visual:
                 host.invalidate()
@@ -2014,6 +2105,8 @@ class BotTasksWidget(Widget):
                     ("Enter", "toggle", None),
                 ]
                 bottom_hints = [("r", "sync", None)]
+            if self._on_connect_bot is not None and self._context.bot_id:
+                bottom_hints.append(("b", "connect", None))
             if self._on_edit_bot is not None and self._context.bot_id:
                 bottom_hints.append(("e", "edit", None))
             bottom_hints.append(("[ ]", "size", None))
@@ -2173,10 +2266,66 @@ class BotTasksWidget(Widget):
                 return index
         return 0
 
+    def _header_rows(self, height: int, *, available: bool) -> int:
+        return 2 if (available and height >= 6) else 1
+
     def _list_height(self) -> int:
         if self.rect.empty:
             return 0
-        return max(0, self.rect.height - 1 - self._footer_rows(self.rect.height))
+        header_rows = self._header_rows(self.rect.height, available=not self._loading and self._bot is not None)
+        return max(0, self.rect.height - header_rows - self._footer_rows(self.rect.height))
+
+    def _paint_channels_strip(self, canvas: Canvas, x: int, y: int, w: int) -> None:
+        """Paint the Bot's linked external IM channels right below the summary bar."""
+        theme = self.theme
+        base_bg = blend(theme.surface, theme.surface_alt, 0.35)
+        bg = blend(base_bg, theme.accent, 0.14) if self._hover_channels else base_bg
+        canvas.fill(x, y, w, 1, Style(background=bg))
+        if not self._bindings:
+            text = "⇄ Channels: none · /connect" if w >= 28 else "⇄ /connect"
+            fg = theme.accent_bright if self._hover_channels else theme.muted
+            canvas.draw_text(
+                x + 1,
+                y,
+                truncate(text, max(1, w - 2), ellipsis=ELLIPSIS),
+                Style(foreground=fg, background=bg),
+                max_width=max(1, w - 2),
+            )
+            return
+
+        pending_total = sum(len(b.active_pending_pairs()) for b in self._bindings)
+        badge = f"{pending_total} pair" if pending_total else ""
+        badge_w = display_width(badge) + 1 if badge else 0
+        left_budget = max(4, w - 2 - badge_w)
+        use_short = left_budget < 34
+        spans: list[Span] = [Span("⇄ ", Style(foreground=theme.accent_bright, background=bg, bold=True))]
+        for idx, binding in enumerate(self._bindings):
+            if idx:
+                spans.append(Span(" · ", Style(foreground=theme.muted, background=bg)))
+            meta = PLATFORM_META.get(binding.platform)
+            label = (meta.short_label if use_short else meta.title) if meta is not None else binding.platform
+            live = self._channel_status.get(binding.binding_id) if self._hub_alive else None
+            if not binding.enabled:
+                dot, fg = "○", theme.muted
+            elif not self._hub_alive or live is None:
+                dot, fg = "◐", theme.warning
+            elif live.state == "connected":
+                dot, fg = "●", theme.addition
+            elif live.state == "error":
+                dot, fg = "✕", theme.error
+            else:
+                dot, fg = "◐", theme.warning
+            spans.append(Span(f"{dot} ", Style(foreground=fg, background=bg, bold=True)))
+            spans.append(Span(label, Style(foreground=theme.text, background=bg)))
+        canvas.draw_spans(x + 1, y, tuple(spans), max_width=left_budget)
+        if badge and w >= badge_w + 8:
+            canvas.draw_text(
+                x + w - 1 - display_width(badge),
+                y,
+                badge,
+                Style(foreground=theme.warning, background=bg, bold=True),
+                max_width=display_width(badge),
+            )
 
     def _row_index(self, rows: Sequence[_TaskRow], row: _TaskRow | None) -> int | None:
         if row is None:
@@ -2428,7 +2577,7 @@ class BotTasksWidget(Widget):
         guide_fg = blend(theme.border, theme.muted, 0.55)
         sel_task_id = selected.task_id if (focused and selected is not None) else None
 
-        header_rows = 1
+        header_rows = self._header_rows(h, available=available)
         footer_rows = self._footer_rows(h)
         list_y = y + header_rows
         list_h = max(0, h - header_rows - footer_rows)
@@ -2471,6 +2620,11 @@ class BotTasksWidget(Widget):
                     scroll_note = f"{pct}%"
 
         self._paint_summary(canvas, x, y, w, counts, available=available, scroll_note=scroll_note)
+        if header_rows >= 2:
+            self._channels_row_y = y + 1
+            self._paint_channels_strip(canvas, x, y + 1, w)
+        else:
+            self._channels_row_y = None
 
         pointer_inside = self._pointer is not None and self.rect.contains(self._pointer[0], self._pointer[1])
         idx = self._scroll
@@ -2595,15 +2749,23 @@ class BotTasksWidget(Widget):
     def _update_hover(self, event: MouseEvent, host: Host) -> None:
         inside = self.rect.contains(event.x, event.y)
         self._pointer = (event.x, event.y) if inside else None
+        on_channels = (
+            inside
+            and self._channels_row_y is not None
+            and event.y == self._channels_row_y
+            and self._on_connect_bot is not None
+            and bool(self._context.bot_id)
+        )
         on_sb = self._scrollbar_visible and event.x >= self.rect.right - 2
-        row = self._row_hitboxes.get(event.y) if (inside and not on_sb) else None
-        clickable = row is not None and row.kind in ("section", "task")
-        target = row if clickable else None
+        row = self._row_hitboxes.get(event.y) if (inside and not on_sb and not on_channels) else None
+        clickable = on_channels or (row is not None and row.kind in ("section", "task"))
+        target = row if (row is not None and row.kind in ("section", "task")) else None
         if clickable != self._pointer_cursor_active:
             self._pointer_cursor_active = clickable
             host.set_pointer_shape("pointer" if clickable else None)
-        if target != self._hover_target:
+        if target != self._hover_target or on_channels != self._hover_channels:
             self._hover_target = target
+            self._hover_channels = on_channels
             host.invalidate()
 
     def handle(self, event: AnyEvent, host: Host) -> bool:
@@ -2651,6 +2813,14 @@ class BotTasksWidget(Widget):
                     else:
                         self._scroll_to_thumb(rel_y - size // 2)
                     host.invalidate()
+                    return True
+                if (
+                    self._channels_row_y is not None
+                    and event.y == self._channels_row_y
+                    and self._on_connect_bot is not None
+                    and self._context.bot_id
+                ):
+                    self._on_connect_bot(self._context.bot_id)
                     return True
                 row = self._row_hitboxes.get(event.y)
                 if row is not None:
@@ -2827,6 +2997,9 @@ class BotTasksWidget(Widget):
                 self._context.notify(f"Press d again to delete task {selected.task_id}")
                 host.invalidate()
                 return True
+            if key == "b" and self._on_connect_bot is not None and self._context.bot_id:
+                self._on_connect_bot(self._context.bot_id)
+                return True
             if key == "e" and self._on_edit_bot is not None and self._context.bot_id:
                 self._on_edit_bot(self._context.bot_id)
                 return True
@@ -2852,12 +3025,16 @@ class BotTasksPanel(RightPanelProvider):
         *,
         coordinator_provider: Callable[[], BotCoordinator] = get_bot_coordinator,
         on_edit_bot: Callable[[str], None] | None = None,
+        on_connect_bot: Callable[[str], None] | None = None,
+        bindings_store: BindingsStore | None = None,
         store_root_provider: Callable[[Path], Path | None] | None = None,
         on_mount: Callable[[str], None] | None = None,
         on_tasks_changed: Callable[[str], None] | None = None,
     ) -> None:
         self._coordinator_provider = coordinator_provider
         self._on_edit_bot = on_edit_bot
+        self._on_connect_bot = on_connect_bot
+        self._bindings_store = bindings_store
         self._store_root_provider = store_root_provider
         self._on_mount = on_mount
         self._on_tasks_changed = on_tasks_changed
@@ -2870,6 +3047,17 @@ class BotTasksPanel(RightPanelProvider):
     def set_on_edit_bot(self, callback: Callable[[str], None] | None) -> None:
         """Install or clear the callback invoked when pressing ``e`` inside the Bot Tasks panel."""
         self._on_edit_bot = callback
+
+    def set_on_connect_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Install or clear the callback invoked when clicking the channels strip or pressing ``b``."""
+        self._on_connect_bot = callback
+        if self._widget is not None:
+            self._widget._on_connect_bot = callback
+
+    def refresh_channels(self) -> None:
+        """Refresh the mounted widget's external IM channels strip immediately."""
+        if self._widget is not None:
+            self._widget.refresh_channels()
 
     def set_store_root_provider(self, provider: Callable[[Path], Path | None] | None) -> None:
         """Install or clear the store-root lookup used when inspecting worker transcripts."""
@@ -2891,6 +3079,8 @@ class BotTasksPanel(RightPanelProvider):
             context,
             coordinator=self._coordinator_provider(),
             on_edit_bot=self._on_edit_bot,
+            on_connect_bot=self._on_connect_bot,
+            bindings_store=self._bindings_store,
             store_root_provider=self._store_root_provider,
             on_tasks_changed=self._on_tasks_changed,
         )
@@ -2903,6 +3093,7 @@ class BotTasksPanel(RightPanelProvider):
         if isinstance(widget, BotTasksWidget):
             self._widget = widget
             widget._on_edit_bot = self._on_edit_bot
+            widget._on_connect_bot = self._on_connect_bot
             widget._store_root_provider = self._store_root_provider
             widget._on_tasks_changed = self._on_tasks_changed
             widget.update_context(context)

@@ -984,16 +984,51 @@ class Runner:
     async def stream_reserved_message(
         self, slot: Slot, message_id: str, *, reservation: object | None = None
     ) -> AsyncGenerator[Frame, None]:
-        """Pop ``message_id`` from a reserved ``slot`` once streaming starts and drive the relay turn."""
+        """Pop ``message_id`` from a reserved ``slot`` once streaming starts and drive the relay or direct turn."""
         try:
             waiting = self._take(slot, message_id)
         except BaseException:
             if reservation is None or slot.reserved_by is reservation:
                 slot.reserved_by = None
             raise
-        async with aclosing(
-            self._drive(slot, lambda: slot.client.relay(waiting.message), reservation=reservation)
-        ) as driven:
+        incoming = waiting.message
+        if incoming.direct:
+            from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
+
+            direct_request = ResumeRequest(approvals=ApprovalPolicy(mode="ask"), questions="ask")
+            handler = approval_handler(direct_request.approvals)
+            answer: str | None = None
+            failure_reason: str | None = None
+            try:
+                async with aclosing(
+                    self._drive(
+                        slot,
+                        lambda: slot.client.prompt(incoming.text, images=incoming.images, on_approval=handler),
+                        request=direct_request,
+                        reservation=reservation,
+                    )
+                ) as driven:
+                    async for frame in driven:
+                        if frame[0] == "result" and isinstance(frame[1], dict):
+                            text = frame[1].get("text")
+                            answer = str(text) if isinstance(text, str) else ""
+                        yield frame
+            except Exception as error:
+                failure_reason = str(error) or type(error).__name__
+                raise
+            finally:
+                send_back = getattr(slot.client, "send_back", None)
+                if callable(send_back):
+                    if failure_reason is not None:
+                        reply = f"{DIRECT_FAILED}{failure_reason}"[:500]
+                    elif answer is None:
+                        reply = DIRECT_UNFINISHED
+                    else:
+                        reply = answer if answer.strip() else DIRECT_EMPTY
+                    with suppress(Exception):
+                        await send_back(incoming, reply)
+            return
+        async with aclosing(self._drive(slot, lambda: slot.client.relay(incoming), reservation=reservation)) as driven:
             async for frame in driven:
                 yield frame
 
@@ -1853,10 +1888,10 @@ class Runner:
         )
 
     async def _join(self, slot: Slot) -> None:
-        """Become a session the others can address, so a message sent to this conversation arrives here."""
+        """Become a session the others can address, including direct prompts for hosted Bot sessions."""
         if self._factory is not None:
             return  # a stand-in client has no line to the broker
-        await slot.client.join_sessions(lambda message: self._received(slot, message))
+        await slot.client.join_sessions(lambda message: self._received(slot, message), direct=True)
 
     def received(self, message: IncomingMessage) -> Receipt:
         """Take a message another session sent to the current conversation; see :meth:`_received`."""
@@ -1874,6 +1909,11 @@ class Runner:
             return Receipt(False, "this session is closing", busy=True)
         if getattr(slot.client.session, "locked", False):
             return Receipt(False, "this session is open read-only in another process", busy=False)
+        if message.direct:
+            if getattr(slot.client.session, "mode", None) != MODE_BOT:
+                return Receipt(False, "direct external messages are only accepted by Bot sessions")
+            if not self._inbox_subscribers:
+                return Receipt(False, "this Bot session has no active ZettCode host attached")
         if message.mode == MODE_STEER and not message.direct and slot.busy and not slot.side:
             key = self._steer(slot, message)
             if key is not None:

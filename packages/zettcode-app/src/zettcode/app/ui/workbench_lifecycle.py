@@ -12,6 +12,7 @@ from zettcode.error_text import describe_error
 from zettcode.keybinds import format_keybind
 from zettcode.plugin_api.state import Activity
 from zettcode.sdk.types import Usage
+from zettcode.session_mode import MODE_BOT
 from zettcode.tui import ConfirmAction, ConfirmDialog, Screen, centered
 from zettcode.wording import UNTITLED_SESSION
 
@@ -31,6 +32,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
 
         def _build_external_driver(self, session: TuiSessionState, fg: Any = None) -> Any: ...
         def _on_driver_tasks(self, session_key: str, tasks: tuple[tuple[str, str], ...]) -> None: ...
+        def _schedule_host_secondary_bot(self, session: TuiSessionState) -> None: ...
         def _primary_is_busy(self) -> bool: ...
         async def _reset_primary_to_new_session(
             self,
@@ -443,6 +445,8 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                 await self._sync_secondary_lock(session)
             session.status = "idle"
             session.load_not_found = False
+            if session.runtime_kind == "native" and session.mode == MODE_BOT and session.bot_id and not session.locked:
+                self._schedule_host_secondary_bot(session)
             if self._workbench is not None and self._workbench.active_session_key == session.key:
                 self._sync_right_panel()
         except Exception as error:  # noqa: BLE001 - surface load error cleanly inside session
@@ -893,6 +897,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
         # Cancelling a run can finish through the driver's own callback and spawn the next queued item, so sweep
         # again until nothing new is running: a task created behind the sweep would outlive the session.
         for _ in range(3):
+            host_task = self._bot_host_tasks.pop(removed.key, None)
             pending = [
                 task
                 for task in (
@@ -902,6 +907,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                     removed.run_task,
                     removed.title_task,
                     removed.external_history_task,
+                    host_task,
                 )
                 if task is not None and not task.done() and task is not current
             ]
@@ -1152,6 +1158,13 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        host_tasks = list(self._bot_host_tasks.values())
+        self._bot_host_tasks.clear()
+        for host_task in host_tasks:
+            if not host_task.done():
+                host_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                    await asyncio.wait_for(host_task, timeout=1.5)
         try:
             if self._workbench is not None:
                 self._save_workbench()

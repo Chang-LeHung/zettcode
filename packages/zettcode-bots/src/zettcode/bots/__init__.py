@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .connections_page import BotConnectionsPage
 from .extension import BotOrchestratorExtension
 from .panel import BotTaskDetailWidget, BotTasksPanel, BotTasksWidget
 from .plugin import BotsAgentPlugin
@@ -27,6 +28,7 @@ __all__ = [
     "MAINTAINER_ROLE",
     "ORCHESTRATOR_ROLE",
     "REVIEWER_ROLE",
+    "BotConnectionsPage",
     "BotOrchestratorExtension",
     "BotTaskDetailWidget",
     "BotTasksPanel",

@@ -133,6 +133,7 @@ class WorkbenchStateBase(ShellState):
     _workspaces_file: Path | None
     _workbench_discovery_task: asyncio.Task[None] | None
     _workbench_inbox_workers: dict[Path, Any]
+    _bot_host_tasks: dict[str, asyncio.Task[None]]
     _workbench_draft_seq: int
     _workbench_activate_seq: int
     _workbench_loaded_limits: dict[Path, int]
@@ -257,6 +258,9 @@ class WorkbenchStateBase(ShellState):
         raise NotImplementedError
 
     def _warm_workspace_worker(self, workspace: Path) -> None:
+        raise NotImplementedError
+
+    def _session_is_closing(self, session: TuiSessionState) -> bool:
         raise NotImplementedError
 
     async def _cleanup_removed_session(self, removed: TuiSessionState) -> None:

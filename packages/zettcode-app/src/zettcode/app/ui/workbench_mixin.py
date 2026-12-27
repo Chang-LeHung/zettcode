@@ -170,6 +170,7 @@ class WorkbenchMixin(
         self._workspaces_file = workspaces_file
         self._workbench_discovery_task = None
         self._workbench_inbox_workers = {}
+        self._bot_host_tasks = {}
         self._workbench_draft_seq = 0
         self._workbench_activate_seq = 0
         self._workbench_loaded_limits = {}

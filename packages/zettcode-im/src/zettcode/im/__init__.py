@@ -1,21 +1,66 @@
-"""The line between a chat app and one ZettCode daemon.
-
-A chat message becomes a prompt for a background agent, and the agent's answer goes back to the chat it
-came from. The parts:
-
-- ``state`` — what has to survive a restart: the IM login handshake, its credentials, the receive cursor, the
-  id of the session the daemon runs, and the reply context of each chat. The IM client keeps none of this
-  itself.
-- ``guard`` — the one daemon the bridge owns: started on demand, started again when it goes away, left alone
-  when it is running.
-- ``link`` — the bridge's own session on the broker, so the daemon reads the message as a reader's and answers
-  the bridge, which forwards the answer.
-- ``bridge`` — the loop that ties them together, and everything that can go wrong in it.
-
-``cli`` and ``worker`` make a command of it: ``zettcode-weixin`` logs in, then hands the connection to a
-background process that runs the bridge.
-"""
+"""Multi-platform IM bridges and the independent ``im-hub`` daemon for ZettCode Bots."""
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from .adapter import (
+    PLATFORM_DISCORD,
+    PLATFORM_FEISHU,
+    PLATFORM_META,
+    PLATFORM_SLACK,
+    PLATFORM_TELEGRAM,
+    PLATFORM_WECOM,
+    PLATFORM_WEIXIN,
+    PLATFORMS,
+    ChannelAdapter,
+    Delivery,
+    IncomingMessage,
+    MediaAttachment,
+    PlatformMeta,
+)
+from .bindings import (
+    DEFAULT_IM_DIR,
+    DM_POLICIES,
+    POLICY_ALLOWLIST,
+    POLICY_OPEN,
+    POLICY_PAIRING,
+    AllowedSender,
+    BindingRuntimeStatus,
+    BindingsStore,
+    ChannelBinding,
+    HubStatusSnapshot,
+    PendingPair,
+    make_binding_id,
+)
+from .hub import ImHub, ensure_hub_running, hub_running, stop_hub
+
+__all__ = [
+    "AllowedSender",
+    "BindingRuntimeStatus",
+    "BindingsStore",
+    "ChannelAdapter",
+    "ChannelBinding",
+    "DEFAULT_IM_DIR",
+    "DM_POLICIES",
+    "Delivery",
+    "HubStatusSnapshot",
+    "ImHub",
+    "IncomingMessage",
+    "MediaAttachment",
+    "PLATFORMS",
+    "PLATFORM_DISCORD",
+    "PLATFORM_FEISHU",
+    "PLATFORM_META",
+    "PLATFORM_SLACK",
+    "PLATFORM_TELEGRAM",
+    "PLATFORM_WECOM",
+    "PLATFORM_WEIXIN",
+    "POLICY_ALLOWLIST",
+    "POLICY_OPEN",
+    "POLICY_PAIRING",
+    "PendingPair",
+    "PlatformMeta",
+    "ensure_hub_running",
+    "hub_running",
+    "make_binding_id",
+    "stop_hub",
+]

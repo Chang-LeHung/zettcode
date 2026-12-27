@@ -436,6 +436,15 @@ class CommandHost(ABC):
         del bot_id
         return None
 
+    def ensure_bot_hosted(self, bot_id: str) -> None:
+        """Ensure an open secondary Bot session for ``bot_id`` is hosted on its workspace server and broker."""
+        del bot_id
+
+    def is_bot_session_online(self, bot_id: str, session_id: str | None = None) -> bool:
+        """Return whether ``bot_id``'s session is currently online in this process or on the broker roster."""
+        del session_id
+        return self.bot_session_client(bot_id) is not None
+
     def create_history_viewer(
         self,
         harness: str,

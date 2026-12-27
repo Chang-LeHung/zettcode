@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import shlex
+import weakref
+from collections.abc import Callable
 from pathlib import Path
 
 from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandResult
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin
+from zettcode.im.adapter import PLATFORM_META
+from zettcode.im.bindings import BindingsStore
+from zettcode.im.hub import hub_running
 from zettcode.plugin_api.subcommand import Subcommand
 from zettcode.sdk.bot_runner import BotCoordinator
 from zettcode.sdk.errors import ZettCodeError
@@ -24,12 +30,18 @@ __all__ = [
     "parse_bot_command_args",
     "parse_dispatch_args",
     "render_bots_markdown",
+    "render_connections_markdown",
     "render_tasks_markdown",
 ]
 
 
 BOT_TASK_SUBCOMMANDS = (
     Subcommand("tasks", "show Running / Completed / Failed / Cancelled tasks", modes=(MODE_BOT,)),
+    Subcommand(
+        "connect",
+        "manage external IM connections (WeChat, WeCom, Feishu, Telegram, Slack, Discord) for this Bot",
+        modes=(MODE_BOT,),
+    ),
     Subcommand(
         "dispatch",
         "manually dispatch a worktree task: /bot dispatch <title> :: <prompt>",
@@ -78,6 +90,43 @@ _BOT_TASK_HEADINGS = {
     "failed": "Failed",
     "cancelled": "Cancelled",
 }
+
+
+def render_connections_markdown(
+    coordinator: BotCoordinator,
+    bot_id: str,
+    *,
+    store: BindingsStore | None = None,
+) -> str:
+    """Format a Bot's linked external IM channels and pending pairing codes as Markdown."""
+    bot = coordinator.get_bot(bot_id)
+    target = store or BindingsStore()
+    bindings = target.list_for_bot(bot.bot_id)
+    alive = hub_running(target)
+    snap = target.read_status() if alive else None
+    lines = [
+        f"### External Connections for {bot.name} (`{bot.bot_id}`)",
+        "",
+        f"- **IM Hub**: {'running' if alive else 'stopped'}",
+        "",
+    ]
+    if not bindings:
+        lines.append(
+            "_No external channels linked yet. Run `/connect` in the terminal to bind WeChat, WeCom, Feishu, Telegram, Slack, or Discord._"
+        )
+        return "\n".join(lines)
+    for item in bindings:
+        meta = PLATFORM_META.get(item.platform)
+        title = meta.title if meta is not None else item.platform
+        live = snap.bindings.get(item.binding_id) if snap is not None else None
+        state = live.state if live is not None else ("disabled" if not item.enabled else "stopped")
+        acct = f" (`{item.account_name}`)" if item.account_name else ""
+        err = f" — error: {live.error}" if (live is not None and live.error) else ""
+        lines.append(f"- **{title}**{acct} [{state}] — policy `{item.dm_policy}`, {len(item.allow)} allowed{err}")
+        for pair in item.active_pending_pairs():
+            who = f"{pair.user_name} ({pair.user_id})" if pair.user_name else pair.user_id
+            lines.append(f"  - Pending pairing `{pair.code}` from {who} (approve with `/connect pair {pair.code}`)")
+    return "\n".join(lines)
 
 
 def render_tasks_markdown(coordinator: BotCoordinator, bot_id: str) -> str:
@@ -178,15 +227,38 @@ def parse_dispatch_args(positionals: list[str]) -> tuple[str, str]:
     return joined, joined
 
 
+_CLEANUP_SUBSCRIBED: weakref.WeakSet[BotCoordinator] = weakref.WeakSet()
+
+
 class BotsAgentPlugin(Plugin[PluginContext]):
     """Registers built-in Bot roles, mode-gated worktree task tools, and headless ``/bot``."""
 
     name = "bots"
     description = "Bot role templates and mode-gated worktree task orchestration tools"
 
+    def __init__(self, *, bindings_store_provider: Callable[[], BindingsStore] = BindingsStore) -> None:
+        self._bindings_store_provider = bindings_store_provider
+
     def activate(self, ctx: PluginContext) -> None:
         # Hosts may supply their own coordinator during plugin construction.
-        self._coordinator = get_bot_coordinator()
+        coordinator = get_bot_coordinator()
+        self._coordinator = coordinator
+
+        if coordinator not in _CLEANUP_SUBSCRIBED:
+            _CLEANUP_SUBSCRIBED.add(coordinator)
+            store_provider = self._bindings_store_provider
+
+            def _cleanup_deleted_bot_bindings(bot_id: str) -> None:
+                if not bot_id:
+                    return
+                store = store_provider()
+                if not store.bindings_path.exists():
+                    return
+                if coordinator.registry.find(bot_id, include_deleting=True) is None:
+                    with contextlib.suppress(OSError, TimeoutError):
+                        store.delete_for_bot(bot_id)
+
+            coordinator.subscribe(_cleanup_deleted_bot_bindings)
         for role in BUILTIN_BOT_ROLES:
             ctx.agent.register_bot_role(role)
 
@@ -217,6 +289,12 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 when_busy="now",
             )
             ctx.commands.register_bot_command(
+                "/connect",
+                "manage external IM connections for this Bot: /connect [status | pair <code|list>]",
+                self._plain_connect_shortcut,
+                when_busy="now",
+            )
+            ctx.commands.register_bot_command(
                 "/cancel",
                 "stop a task's worker and mark it cancelled: /cancel <bot_id> <task_id>",
                 self._plain_cancel_shortcut,
@@ -225,6 +303,14 @@ class BotsAgentPlugin(Plugin[PluginContext]):
 
     async def _plain_tasks_shortcut(self, context: PlainCommandContext) -> TextCommandResult:
         arg = f"tasks {context.argument}".strip()
+        return await self._plain_bot_command(
+            PlainCommandContext(
+                argument=arg, level=context.level, host=context.host, mode=context.mode, bot_id=context.bot_id
+            )
+        )
+
+    async def _plain_connect_shortcut(self, context: PlainCommandContext) -> TextCommandResult:
+        arg = f"connect {context.argument}".strip()
         return await self._plain_bot_command(
             PlainCommandContext(
                 argument=arg, level=context.level, host=context.host, mode=context.mode, bot_id=context.bot_id
@@ -277,6 +363,21 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 if not bot_id:
                     return TextCommandResult(notification="Usage: /bot tasks <bot_id>")
                 return TextCommandResult(message=await asyncio.to_thread(render_tasks_markdown, coordinator, bot_id))
+            if sub == "connect":
+                bot_id = opts.get("bot_id") or context.bot_id or ""
+                if not bot_id:
+                    return TextCommandResult(notification="Switch to a Bot session to run /connect.")
+                store = self._bindings_store_provider()
+                if pos and pos[0].lower() == "pair" and len(pos) >= 2 and pos[1].lower() != "list":
+                    approved = await asyncio.to_thread(store.approve_pairing_code, pos[1], bot_id=bot_id)
+                    if approved is None:
+                        return TextCommandResult(notification=f"No active pairing code matching {pos[1]!r}")
+                    binding, sender = approved
+                    who = f"{sender.user_name} ({sender.user_id})" if sender.user_name else sender.user_id
+                    return TextCommandResult(notification=f"Approved {who} on {binding.platform} for Bot '{bot_id}'")
+                return TextCommandResult(
+                    message=await asyncio.to_thread(render_connections_markdown, coordinator, bot_id, store=store)
+                )
             if sub == "dispatch":
                 bot_id = opts.get("bot_id") or context.bot_id or ""
                 if not bot_id:
@@ -308,10 +409,12 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 if not pos:
                     return TextCommandResult(notification="Usage: /bot delete <bot_id>")
                 deleted = await coordinator.delete_bot(pos[0])
+                with contextlib.suppress(OSError, TimeoutError):
+                    await asyncio.to_thread(self._bindings_store_provider().delete_for_bot, deleted.bot_id)
                 return TextCommandResult(message=f"Deleted Bot **{deleted.name}** (`{deleted.bot_id}`).")
             return TextCommandResult(
                 notification=(
-                    "Subcommands: /bot [list | new <name> | tasks <bot_id> | dispatch <title> :: <prompt> | "
+                    "Subcommands: /bot [list | new <name> | tasks <bot_id> | connect | dispatch <title> :: <prompt> | "
                     "cancel <bot_id> <task_id> | delete <bot_id>]"
                 )
             )

@@ -76,16 +76,17 @@ def test_the_bot_slot_rejects_a_locked_session(tmp_path: Path, monkeypatch):
 
 async def test_a_bot_conversation_joins_the_broker_without_reconciling(tmp_path: Path):
     runner = Runner(Settings(workspace=tmp_path, token=None))
-    joined: list[object] = []
+    joined: list[tuple[object, bool]] = []
 
-    async def _join_sessions(on_message) -> bool:
-        joined.append(on_message)
+    async def _join_sessions(on_message, *, direct: bool = False) -> bool:
+        joined.append((on_message, direct))
         return True
 
     session = SimpleNamespace(mode=MODE_BOT, bot_id="rel", locked=False)
     client = SimpleNamespace(session=session, join_sessions=_join_sessions)
     await runner._join(SimpleNamespace(client=client))
     assert len(joined) == 1
+    assert joined[0][1] is True
     assert not hasattr(runner, "_prime_workers")
     assert not hasattr(runner, "_resume_bot")
     assert not hasattr(runner, "_bot_bg_tasks")
@@ -272,3 +273,94 @@ async def test_start_creates_and_binds_the_process_coordinator_when_none_exists(
         await runner.close()
     finally:
         reset_default_coordinator()
+
+
+async def test_direct_broker_message_on_hosted_bot_slot_runs_prompt_and_sends_back(tmp_path: Path):
+    import asyncio
+
+    import pytest
+
+    from zettcode.sdk.types import DIRECT_FAILED, Image, IncomingMessage
+
+    client = FakeClient()
+    client.session.set_mode(MODE_BOT, bot_id="rel")
+    sent_back: list[tuple[IncomingMessage, str]] = []
+    prompt_calls: list[tuple[str, tuple[Image, ...]]] = []
+    orig_prompt = client.prompt
+
+    def _recording_prompt(text: str, *, images=(), **kwargs):
+        prompt_calls.append((text, tuple(images)))
+        return orig_prompt(text, images=images, **kwargs)
+
+    async def _send_back(message: IncomingMessage, text: str) -> None:
+        sent_back.append((message, text))
+
+    client.prompt = _recording_prompt  # type: ignore[method-assign]
+    client.send_back = _send_back  # type: ignore[attr-defined]
+    runner = Runner(Settings(workspace=tmp_path, token=None), lambda: client)
+    try:
+        await runner.start()
+        incoming = IncomingMessage(
+            sender_id="im-hub-1",
+            sender="im-hub",
+            text="[Telegram from @alice]\nping",
+            via="user",
+            direct=True,
+            images=(Image(data=b"\x89PNG", media_type="image/png"),),
+        )
+        # Without an active inbox subscriber (no ZettCode host listening), direct messages are refused.
+        refused_no_host = runner.received(incoming)
+        assert refused_no_host.accepted is False
+        assert "no active ZettCode host" in refused_no_host.reason
+
+        # With an active inbox subscriber, the Bot slot accepts and answers via send_back.
+        runner._inbox_subscribers.add(asyncio.Queue())
+        receipt = runner.received(incoming)
+        assert receipt.accepted is True
+        waiting = runner.waiting_entries(all_slots=True)
+        assert len(waiting) == 1
+        msg_id = waiting[0][1].id
+        frames = [frame async for frame in runner.stream_message(msg_id)]
+        assert any(name == "result" for name, _ in frames)
+        assert len(prompt_calls) == 1
+        assert prompt_calls[0][0] == "[Telegram from @alice]\nping"
+        assert len(prompt_calls[0][1]) == 1 and prompt_calls[0][1][0].data == b"\x89PNG"
+        assert len(sent_back) == 1 and sent_back[0][0] == incoming
+
+        # Image-only direct message (empty text) also works cleanly without ValidationError.
+        img_only = IncomingMessage(
+            sender_id="im-hub-1",
+            sender="im-hub",
+            text="",
+            via="user",
+            direct=True,
+            images=(Image(data=b"\x89PNG", media_type="image/png"),),
+        )
+        assert runner.received(img_only).accepted is True
+        img_msg_id = runner.waiting_entries(all_slots=True)[0][1].id
+        img_frames = [frame async for frame in runner.stream_message(img_msg_id)]
+        assert any(name == "result" for name, _ in img_frames)
+        assert len(sent_back) == 2 and sent_back[1][0] == img_only
+
+        # Failure during prompt reports DIRECT_FAILED via send_back instead of generic unfinished.
+        def _boom(text: str, *, images=(), **kwargs):
+            del text, images, kwargs
+            raise RuntimeError("model does not take images")
+
+        client.prompt = _boom  # type: ignore[method-assign]
+        receipt2 = runner.received(incoming)
+        assert receipt2.accepted is True
+        msg_id2 = runner.waiting_entries(all_slots=True)[0][1].id
+        with pytest.raises(RuntimeError, match="model does not take images"):
+            _ = [frame async for frame in runner.stream_message(msg_id2)]
+        assert len(sent_back) == 3
+        assert sent_back[2][1].startswith(DIRECT_FAILED)
+        assert "model does not take images" in sent_back[2][1]
+
+        # Non-Bot general session refuses direct messages even with a subscriber attached.
+        client.session.set_mode("general", bot_id=None)
+        refused_general = runner.received(incoming)
+        assert refused_general.accepted is False
+        assert "only accepted by Bot sessions" in refused_general.reason
+    finally:
+        await runner.close()

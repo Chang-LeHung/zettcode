@@ -364,21 +364,40 @@ class MessagingMixin(ShellState):
             self._task = asyncio.create_task(self._run_prompt(relayed.text, (relayed.text,), relayed=relayed))
 
     async def _run_direct(self, relayed: Relayed) -> None:
-        """Run a chat window's text as this session's own prompt, then send the final answer back to the window."""
-        from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_UNFINISHED, IncomingMessage
+        """Run a chat window's text (and optional images) as this session's own prompt, then send the final answer back."""
+        from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED, IncomingMessage
 
-        self._turn_answer = None
-        await self._run_prompt(relayed.text, (relayed.text,))
-        # This turn's own answer, not the last one in the conversation: a turn that failed or was stopped has none, and
-        # the window is told so rather than handed the previous turn's words as this one's.
-        answer = self._turn_answer
         message = IncomingMessage(
             sender_id=relayed.sender_id, sender=relayed.sender, text=relayed.text, via=relayed.via, hops=relayed.hops
         )
-        if answer is None:
-            await self.client.send_back(message, DIRECT_UNFINISHED)
+        if relayed.images and self.model is not None and not self.model.multimodal:
+            try:
+                await self.client.send_back(message, f"{self.model.name} does not accept images.")
+            finally:
+                self._set_busy(False)
+                self._start_next_relayed()
+            return
+        self._turn_answer = None
+        failure: str | None = None
+        parts: list[str | tuple[bytes, str]] = [relayed.text] if relayed.text else []
+        for picture in relayed.images:
+            parts.append((picture.data, picture.media_type))
+        try:
+            await self._run_prompt(relayed.text, tuple(parts) or (relayed.text,))
+        except Exception as error:  # noqa: BLE001 - ensure the caller receives a reply and busy state resets
+            failure = str(error) or type(error).__name__
+            self._set_busy(False)
+            self._start_next_relayed()
+        # This turn's own answer, not the last one in the conversation: a turn that failed or was stopped has none, and
+        # the window is told so rather than handed the previous turn's words as this one's.
+        answer = self._turn_answer
+        if failure is not None:
+            reply = f"{DIRECT_FAILED}{failure}"[:500]
+        elif answer is None:
+            reply = DIRECT_UNFINISHED
         else:
-            await self.client.send_back(message, answer if answer.strip() else DIRECT_EMPTY)
+            reply = answer if answer.strip() else DIRECT_EMPTY
+        await self.client.send_back(message, reply)
 
     def _start_next_relayed(self) -> bool:
         """Start the oldest waiting messages, if there are any and nothing is running.
