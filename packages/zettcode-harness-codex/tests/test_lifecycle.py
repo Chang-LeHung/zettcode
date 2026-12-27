@@ -323,9 +323,9 @@ async def test_failed_overflow_invalidates_an_existing_thread_snapshot(opening):
         assert first.telemetry.input_tokens == 1200
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
         assert end == TurnEnd(
-            error="Codex reported a failed turn",
-            error_kind="unknown",
-            conversation_closed=True,
+            error="overflow",
+            error_kind="quota",
+            conversation_closed=False,
             telemetry=TurnTelemetry(thread_totals=True),
             stop_reason="failed",
         )
@@ -414,7 +414,7 @@ async def test_failed_turn_is_terminal_and_does_not_reuse_connection(opening, mo
             assert events == [
                 AssistantText("mock answer"),
                 TurnEnd(
-                    error="Codex reported a failed turn",
+                    error="synthetic failure" if mode == "turn-error" else "Codex reported a failed turn",
                     error_kind="unknown",
                     conversation_closed=True,
                     stop_reason="completed" if mode == "turn-error" else "failed",
@@ -424,6 +424,106 @@ async def test_failed_turn_is_terminal_and_does_not_reuse_connection(opening, mo
                 await anext(conversation.turn(Prompt("mock prompt")))
 
     await asyncio.wait_for(exercise(), 10)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_error", "expected_kind", "closed"),
+    [
+        ("failed-rate-limit", "Rate limit exceeded; retry in 5s", "rate_limit", False),
+        ("failed-bad-request", "Invalid request payload", "configuration", False),
+        ("failed-stream-429", "Too many requests\nretry soon", "rate_limit", False),
+        ("failed-empty-message", "Codex reported a failed turn", "permission", False),
+        ("failed-auth", "Invalid API key", "authentication", True),
+        ("failed-connection", "Upstream connection reset", "connection", True),
+    ],
+)
+async def test_failed_turn_surfaces_sanitized_error_kind_and_reuses_connection_when_safe(
+    opening, mode, expected_error, expected_kind, closed
+):
+    async def exercise():
+        async with _FakeServerHarness(mode).open(opening) as conversation:
+            events = [event async for event in conversation.turn(Prompt("mock prompt"))]
+            assert events[-1] == TurnEnd(
+                error=expected_error,
+                error_kind=expected_kind,
+                conversation_closed=closed,
+                stop_reason="failed",
+            )
+            if closed:
+                with pytest.raises(HarnessUnavailable, match="closed"):
+                    await anext(conversation.turn(Prompt("mock prompt")))
+            elif mode != "failed-empty-message":
+                next_events = [event async for event in conversation.turn(Prompt("mock prompt"))]
+                assert next_events == [
+                    AssistantText("mock answer"),
+                    TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
+                ]
+
+    await asyncio.wait_for(exercise(), 10)
+
+
+def test_classify_turn_error_and_sanitize_error_message_cover_variants():
+    from openai_codex.generated.v2_all import (
+        ActiveTurnNotSteerable,
+        ActiveTurnNotSteerableCodexErrorInfo,
+        CodexErrorInfo,
+        CodexErrorInfoValue,
+        HttpConnectionFailed,
+        HttpConnectionFailedCodexErrorInfo,
+        NonSteerableTurnKind,
+        ResponseStreamConnectionFailed,
+        ResponseStreamConnectionFailedCodexErrorInfo,
+        ResponseTooManyFailedAttempts,
+        ResponseTooManyFailedAttemptsCodexErrorInfo,
+        TurnError,
+    )
+
+    from zettcode.harness_codex.lifecycle import _classify_turn_error, _sanitize_error_message
+
+    assert _classify_turn_error(None) == ("unknown", True)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.unauthorized)) == ("authentication", True)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.server_overloaded)) == ("rate_limit", False)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.flex_unavailable)) == ("rate_limit", False)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.usage_limit_exceeded)) == ("quota", False)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.context_window_exceeded)) == ("quota", False)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.model_not_found)) == ("configuration", False)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.thread_rollback_failed)) == ("configuration", True)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.internal_server_error)) == ("connection", True)
+    assert _classify_turn_error(CodexErrorInfo(CodexErrorInfoValue.other)) == ("unknown", True)
+    assert _classify_turn_error(CodexErrorInfo("inferenceHookDenied")) == ("permission", False)
+    assert _classify_turn_error(
+        CodexErrorInfo(
+            ActiveTurnNotSteerableCodexErrorInfo(
+                activeTurnNotSteerable=ActiveTurnNotSteerable(turnKind=NonSteerableTurnKind.review)
+            )
+        )
+    ) == ("configuration", False)
+    assert _classify_turn_error(
+        CodexErrorInfo(
+            HttpConnectionFailedCodexErrorInfo(httpConnectionFailed=HttpConnectionFailed(httpStatusCode=401))
+        )
+    ) == ("authentication", True)
+    assert _classify_turn_error(
+        CodexErrorInfo(
+            ResponseStreamConnectionFailedCodexErrorInfo(
+                responseStreamConnectionFailed=ResponseStreamConnectionFailed(httpStatusCode=None)
+            )
+        )
+    ) == ("connection", True)
+    assert _classify_turn_error(
+        CodexErrorInfo(
+            ResponseTooManyFailedAttemptsCodexErrorInfo(
+                responseTooManyFailedAttempts=ResponseTooManyFailedAttempts(httpStatusCode=502)
+            )
+        )
+    ) == ("connection", True)
+    assert _classify_turn_error(CodexErrorInfo({"unknownFutureVariant": {"x": 1}})) == ("unknown", True)
+
+    assert _sanitize_error_message(None) is None
+    assert _sanitize_error_message(TurnError(message="  \x1b[31m\x00\x1b[0m  ")) is None
+    assert _sanitize_error_message(TurnError(message="\x1b[31mhello\x1b[0m\r\nworld\x07")) == "hello\nworld"
+    long_msg = _sanitize_error_message(TurnError(message="a" * 3000))
+    assert long_msg is not None and len(long_msg) == 2048 and long_msg.endswith("...")
 
 
 async def test_completed_items_supply_missing_text_without_repeating_deltas(opening):
@@ -867,7 +967,13 @@ async def test_windows_workspace_write_is_refused_before_vendor_launch(opening, 
         ("accept", ApprovalDecision.ALLOW_ONCE, True),
         ("decline", ApprovalDecision.DENY, True),
         ("full", ApprovalDecision.FULL, True),
-        ("network", ApprovalDecision.ALLOW_ONCE, False),
+        ("network", ApprovalDecision.ALLOW_ONCE, True),
+        ("network-deny", ApprovalDecision.DENY, True),
+        ("network-invalid", ApprovalDecision.ALLOW_ONCE, False),
+        ("additional-perms", ApprovalDecision.ALLOW_ONCE, True),
+        ("additional-perms-deny", ApprovalDecision.DENY, True),
+        ("additional-perms-invalid", ApprovalDecision.ALLOW_ONCE, False),
+        ("network-and-perms", ApprovalDecision.ALLOW_ONCE, True),
         ("session", ApprovalDecision.ALLOW_ONCE, False),
         ("stale", ApprovalDecision.ALLOW_ONCE, False),
         ("scope", ApprovalDecision.ALLOW_ONCE, False),
@@ -890,8 +996,167 @@ async def test_workspace_write_reviews_only_one_literal_command(opening, case, d
         assert request.work_dir == str(opening.workspace)
         assert '"command": "/bin/echo nonce"' in request.details
         assert '"reason": "Isolated fixture"' in request.details
+        if case in ("network", "network-deny"):
+            assert "network" in request.action.lower()
+            assert '"networkApprovalContext"' in request.details
+            assert '"host": "localhost"' in request.details
+            assert '"protocol": "https"' in request.details
+        elif case in ("additional-perms", "additional-perms-deny"):
+            assert "additional permissions" in request.action.lower()
+            assert '"additionalPermissions"' in request.details
+            assert '"/tmp/out"' in request.details
+        elif case == "network-and-perms":
+            assert "network" in request.action.lower() and "additional permissions" in request.action.lower()
+            assert '"api.example.com"' in request.details
+            assert '"additionalPermissions"' in request.details
     else:
         callback.assert_not_awaited()
+
+
+@requires_workspace_write
+@pytest.mark.parametrize("case", ["network-deny", "additional-perms-deny"])
+async def test_network_and_additional_permissions_fail_closed_without_presenter(opening, case):
+    options = replace(opening, workspace_write=True)
+    async with _FakeServerHarness(f"review-{case}").open(options) as conversation:
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+
+
+@requires_workspace_write
+@pytest.mark.parametrize(
+    ("case", "decision", "dispatch"),
+    [
+        ("file-accept", ApprovalDecision.ALLOW_ONCE, True),
+        ("file-decline", ApprovalDecision.DENY, True),
+        ("file-grant-root", ApprovalDecision.ALLOW_ONCE, True),
+        ("file-patch-updated", ApprovalDecision.ALLOW_ONCE, True),
+        ("file-extra-field", ApprovalDecision.ALLOW_ONCE, False),
+    ],
+)
+async def test_file_change_approval_prompts_operator_with_diff_details(opening, case, decision, dispatch):
+    callback = AsyncMock(return_value=decision)
+    options = replace(opening, workspace_write=True, request_approval=callback)
+    async with _FakeServerHarness(f"review-{case}").open(options) as conversation:
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+    if dispatch:
+        callback.assert_awaited_once()
+        request = callback.await_args.args[0]
+        assert request.request_id == "101" and request.session_id == "host-session"
+        assert request.work_dir is None
+        assert request.reason == "Update hello.py"
+        assert "hello.py" in request.details
+        if case == "file-patch-updated":
+            assert "+updated" in request.details
+        else:
+            assert "+new" in request.details
+        if case == "file-grant-root":
+            assert "root write grant" in request.action.lower()
+            assert '"grantRoot"' in request.details
+        else:
+            assert request.action == "Apply one Codex file change"
+    else:
+        callback.assert_not_awaited()
+
+
+@requires_workspace_write
+async def test_file_change_approval_fails_closed_when_non_interactive_or_callback_times_out(opening):
+    # Non-interactive (request_approval=None) declines automatically.
+    options = replace(opening, workspace_write=True)
+    async with _FakeServerHarness("review-file-decline").open(options) as conversation:
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+
+    # Timed-out / failing approval callback also fails closed to decline.
+    timeout_callback = AsyncMock(side_effect=asyncio.TimeoutError())
+    options_timeout = replace(opening, workspace_write=True, request_approval=timeout_callback)
+    async with _FakeServerHarness("review-file-decline").open(options_timeout) as conversation:
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+    timeout_callback.assert_awaited_once()
+
+
+@requires_workspace_write
+async def test_file_change_full_access_widens_later_turns(opening):
+    callback = AsyncMock(return_value=ApprovalDecision.FULL)
+    options = replace(opening, workspace_write=True, request_approval=callback)
+    harness = _FakeServerHarness("review-file-full")
+    async with harness.open(options) as conversation:
+        first = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        second = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+    assert first == second == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+    callback.assert_awaited_once()
+    assert harness.client.full_access is False
+
+
+@requires_workspace_write
+async def test_file_change_patch_update_withdraws_pending_approval(opening):
+    cancelled = asyncio.Event()
+
+    async def callback(_request):
+        (opening.workspace / "review-open").touch()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            return ApprovalDecision.ALLOW_ONCE
+
+    async def exercise():
+        options = replace(opening, workspace_write=True, request_approval=callback)
+        async with _FakeServerHarness("review-file-patch-withdraw").open(options) as conversation:
+            end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+            assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+            await cancelled.wait()
+
+    await asyncio.wait_for(exercise(), 8)
+
+
+def test_interactions_edge_cases_for_file_change_and_additional_permissions(opening):
+    from zettcode.harness_codex._interactions import COMMAND, FILE_CHANGE, _additional_permissions, interaction
+
+    approve = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    opts = replace(opening, workspace_write=True, request_approval=approve)
+
+    # File change with add, delete, and update+move_path surfaces all change metadata.
+    changes = [
+        {"path": str(opening.workspace / "added.py"), "kind": {"type": "add"}, "diff": "+x = 1\n"},
+        {"path": str(opening.workspace / "old.py"), "kind": {"type": "delete"}, "diff": "-x = 0\n"},
+        {
+            "path": str(opening.workspace / "a.py"),
+            "kind": {"type": "update", "move_path": str(opening.workspace / "b.py")},
+            "diff": "@@ -1 +1 @@\n-a\n+b\n",
+        },
+    ]
+    params = {"threadId": "t1", "turnId": "turn-1", "itemId": "fc-1", "startedAtMs": 1}
+    assert interaction(opts, 1, FILE_CHANGE, params, file_changes=changes) is not None
+
+    # Oversized diff (>4096 bytes even compact) fails closed.
+    oversized = [{"path": str(opening.workspace / "big.py"), "kind": {"type": "add"}, "diff": "x" * 4097}]
+    assert interaction(opts, 2, FILE_CHANGE, params, file_changes=oversized) is None
+
+    # Compact fallback fits medium diffs whose indented JSON exceeds 4096 bytes without clipping.
+    mid_path = str(opening.workspace / "mid.py")
+    base_len = len(f'{{"changes":[{{"path":"{mid_path}","kind":"add","diff":""}}],"reason":null}}')
+    medium = [{"path": mid_path, "kind": {"type": "add"}, "diff": "x" * (4090 - base_len)}]
+    assert interaction(opts, 3, FILE_CHANGE, params, file_changes=medium) is not None
+
+    # Empty additionalPermissions fails closed; entries-based additionalPermissions is accepted.
+    assert _additional_permissions({}) is None
+    entries_perm = {
+        "fileSystem": {"entries": [{"access": "read", "path": {"type": "path", "path": "/tmp/a"}}]},
+    }
+    cmd_params = {
+        "threadId": "t1",
+        "turnId": "turn-1",
+        "itemId": "cmd-1",
+        "startedAtMs": 1,
+        "command": "/bin/cat /tmp/a",
+        "cwd": str(opening.workspace),
+        "availableDecisions": ["accept", "decline"],
+        "additionalPermissions": entries_perm,
+    }
+    assert interaction(opts, 4, COMMAND, cmd_params) is not None
+    assert interaction(opts, 5, COMMAND, {**cmd_params, "additionalPermissions": {}}) is None
 
 
 @requires_workspace_write

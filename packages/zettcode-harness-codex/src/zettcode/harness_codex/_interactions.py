@@ -9,7 +9,9 @@ from functools import partial
 from pathlib import Path
 from typing import TypeAlias
 
+from openai_codex.generated.v2_all import RequestPermissionProfile
 from openai_codex.models import JsonObject, JsonValue
+from pydantic import ValidationError
 
 from zettcode.harness import (
     ApprovalDecision,
@@ -21,8 +23,12 @@ from zettcode.harness import (
 )
 
 COMMAND = "item/commandExecution/requestApproval"
+FILE_CHANGE = "item/fileChange/requestApproval"
 QUESTION = "item/tool/requestUserInput"
 RequestId: TypeAlias = str | int
+
+_NETWORK_PROTOCOLS = frozenset({"http", "https", "socks5Tcp", "socks5Udp"})
+_DETAILS_LIMIT = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +64,75 @@ def _text(value: JsonValue, limit: int, *, multiline: bool = False) -> str | Non
     return None
 
 
+def _format_details(payload: dict[str, object]) -> str | None:
+    details = json.dumps(payload, ensure_ascii=True, indent=2)
+    if len(details) <= _DETAILS_LIMIT:
+        return details
+    compact = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    return compact if len(compact) <= _DETAILS_LIMIT else None
+
+
+def _network_context(value: JsonValue) -> dict[str, str] | None:
+    if not isinstance(value, dict) or value.keys() != {"host", "protocol"}:
+        return None
+    host = _text(value.get("host"), 1024)
+    protocol = value.get("protocol")
+    if host is None or not isinstance(protocol, str) or protocol not in _NETWORK_PROTOCOLS:
+        return None
+    return {"host": host, "protocol": protocol}
+
+
+def _additional_permissions(value: JsonValue) -> dict[str, object] | None:
+    if not isinstance(value, dict) or value.keys() - {"fileSystem", "network"}:
+        return None
+    fs = value.get("fileSystem")
+    if fs is not None and (not isinstance(fs, dict) or fs.keys() - {"entries", "globScanMaxDepth", "read", "write"}):
+        return None
+    net = value.get("network")
+    if net is not None and (not isinstance(net, dict) or net.keys() - {"enabled"}):
+        return None
+    try:
+        profile = RequestPermissionProfile.model_validate(value)
+    except ValidationError:
+        return None
+    dumped = profile.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return dumped if dumped else None
+
+
+def _normalize_file_changes(raw: list[JsonObject] | None) -> list[dict[str, object]] | None:
+    if not isinstance(raw, list) or not 0 < len(raw) <= 64:
+        return None
+    normalized: list[dict[str, object]] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or entry.keys() != {"path", "kind", "diff"}:
+            return None
+        path = _text(entry.get("path"), 4096)
+        diff = entry.get("diff")
+        kind = entry.get("kind")
+        if path is None or not isinstance(diff, str) or len(diff) > _DETAILS_LIMIT or not isinstance(kind, dict):
+            return None
+        kind_type = kind.get("type")
+        move_path: str | None = None
+        if kind_type in ("add", "delete"):
+            if kind.keys() != {"type"}:
+                return None
+        elif kind_type == "update":
+            if kind.keys() - {"type", "move_path"}:
+                return None
+            raw_move = kind.get("move_path")
+            if raw_move is not None:
+                move_path = _text(raw_move, 4096)
+                if move_path is None:
+                    return None
+        else:
+            return None
+        item: dict[str, object] = {"path": path, "kind": kind_type, "diff": diff}
+        if move_path is not None:
+            item["move_path"] = move_path
+        normalized.append(item)
+    return normalized
+
+
 def interaction(
     options: OpenOptions,
     ident: RequestId,
@@ -66,16 +141,22 @@ def interaction(
     *,
     full: bool = False,
     on_full: Callable[[], None] | None = None,
+    file_changes: list[JsonObject] | None = None,
 ) -> Callable[[], Awaitable[JsonObject | CommandReply]] | None:
     # Type-tag the wire request ID so that e.g. 1 and "1" cannot denote the same host request.
     host_id = json.dumps(ident, ensure_ascii=True)
     if (
-        method == COMMAND
+        method in (COMMAND, FILE_CHANGE)
         and (options.workspace_write or options.operator_approval)
         and options.request_approval is not None
         and not full
     ):
-        if (review := _command(options.session_id, host_id, params)) is not None:
+        review = (
+            _command(options.session_id, host_id, params)
+            if method == COMMAND
+            else _file_change(options.session_id, host_id, params, file_changes)
+        )
+        if review is not None:
             return partial(_approve, options, review, on_full)
     if method == QUESTION and options.collaboration_mode == "plan" and options.request_question is not None:
         if (parsed := _questions(params)) is not None:
@@ -85,8 +166,8 @@ def interaction(
 
 
 def _command(session_id: str, ident: str, params: JsonObject) -> _CommandReview | None:
-    # This endpoint also handles stdin, subcommands, network grants and persistent rules. Only
-    # the vendor's plain command callback with an exact command and directory can be reviewed.
+    # This endpoint also handles stdin and subcommand callbacks. Only local command callbacks
+    # with an exact command, directory, and validated optional network/permission scope can be reviewed.
     if (
         params.keys()
         - {
@@ -109,14 +190,10 @@ def _command(session_id: str, ident: str, params: JsonObject) -> _CommandReview 
         }
         or params.get("kind", "command") != "command"
         or params.get("environmentId") not in (None, "local")
+        or params.get("approvalId") is not None
     ):
         return None
-    if any(
-        params.get(key) is not None
-        for key in ("approvalId", "networkApprovalContext", "additionalPermissions", "proposedNetworkPolicyAmendments")
-    ):
-        return None
-    # An offered persistent execpolicy amendment is a separate vendor decision, never sent here.
+    # Offered persistent execpolicy or network-policy amendments are separate vendor decisions, never sent here.
     decisions = params.get("availableDecisions")
     if not isinstance(decisions, list) or "accept" not in decisions:
         return None
@@ -130,12 +207,77 @@ def _command(session_id: str, ident: str, params: JsonObject) -> _CommandReview 
         or (reason is not None and _text(reason, 1024, multiline=True) is None)
     ):
         return None
-    # Keep the scope literal and unabridged, not the server's best-effort commandActions summary.
-    details = json.dumps({"command": command, "reason": reason}, ensure_ascii=True, indent=2)
-    if len(details) > 4096:
+    network_raw = params.get("networkApprovalContext")
+    network_ctx = None if network_raw is None else _network_context(network_raw)
+    if network_raw is not None and network_ctx is None:
         return None
-    request = ApprovalRequest(session_id, ident, "Run one Codex command outside its normal sandbox", details, cwd)
+    perms_raw = params.get("additionalPermissions")
+    extra_perms = None if perms_raw is None else _additional_permissions(perms_raw)
+    if perms_raw is not None and extra_perms is None:
+        return None
+    # Keep the scope literal and unabridged, not the server's best-effort commandActions summary.
+    payload: dict[str, object] = {"command": command, "reason": reason}
+    if network_ctx is not None:
+        payload["networkApprovalContext"] = network_ctx
+    if extra_perms is not None:
+        payload["additionalPermissions"] = extra_perms
+    details = _format_details(payload)
+    if details is None:
+        return None
+    if network_ctx is not None and extra_perms is not None:
+        action = "Run one Codex command with network and additional permissions"
+    elif network_ctx is not None:
+        action = "Run one Codex command with network access"
+    elif extra_perms is not None:
+        action = "Run one Codex command with additional permissions"
+    else:
+        action = "Run one Codex command outside its normal sandbox"
+    request = ApprovalRequest(
+        session_id,
+        ident,
+        action,
+        details,
+        cwd,
+        reason=reason if isinstance(reason, str) else None,
+    )
     return _CommandReview(request, "acceptForSession" in decisions)
+
+
+def _file_change(
+    session_id: str,
+    ident: str,
+    params: JsonObject,
+    file_changes: list[JsonObject] | None,
+) -> _CommandReview | None:
+    if params.keys() - {"threadId", "turnId", "itemId", "startedAtMs", "reason", "grantRoot"}:
+        return None
+    reason = params.get("reason")
+    if reason is not None and _text(reason, 1024, multiline=True) is None:
+        return None
+    grant_root = params.get("grantRoot")
+    if grant_root is not None and _text(grant_root, 4096) is None:
+        return None
+    changes = _normalize_file_changes(file_changes)
+    if changes is None:
+        return None
+    payload: dict[str, object] = {"changes": changes, "reason": reason}
+    if grant_root is not None:
+        payload["grantRoot"] = grant_root
+    details = _format_details(payload)
+    if details is None:
+        return None
+    action = (
+        "Apply one Codex file change with root write grant" if grant_root is not None else "Apply one Codex file change"
+    )
+    request = ApprovalRequest(
+        session_id,
+        ident,
+        action,
+        details,
+        work_dir=None,
+        reason=reason if isinstance(reason, str) else None,
+    )
+    return _CommandReview(request, session_decision=True)
 
 
 async def _approve(

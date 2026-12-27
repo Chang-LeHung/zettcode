@@ -21,7 +21,7 @@ from pydantic import ValidationError
 
 from zettcode.harness import OpenOptions, ToolCall, ToolOutcome
 
-from ._interactions import COMMAND, QUESTION, CommandReply, RequestId, interaction, request_id
+from ._interactions import COMMAND, FILE_CHANGE, QUESTION, CommandReply, RequestId, interaction, request_id
 from ._requests import refusal
 from ._tools import TOOL_METHOD, TurnTools, refused
 
@@ -81,6 +81,7 @@ class DenyClient(CodexClient):
         self._interaction_ids: set[RequestId] = set()
         self._interaction_items: set[tuple[str, str]] = set()
         self._commands: dict[str, tuple[str, str]] = {}
+        self._file_changes: dict[str, list[JsonObject]] = {}
         super().__init__(config, approval_handler=self._handle_request)
 
     def _coerce_notification(self, method: str, params: object) -> Notification:
@@ -173,9 +174,9 @@ class DenyClient(CodexClient):
             self._router.fail_all(error)
 
     def _defer_interaction(self, ident: RequestId, method: str, params: JsonValue) -> bool:
-        if self.interactions is None or method not in (COMMAND, QUESTION):
+        if self.interactions is None or method not in (COMMAND, FILE_CHANGE, QUESTION):
             return False
-        if self.full_access and method == COMMAND:
+        if self.full_access and method in (COMMAND, FILE_CHANGE):
             # The connection already has Full access: auto-accept instead of asking the host again.
             return False
         options, loop = self.interactions
@@ -195,6 +196,7 @@ class DenyClient(CodexClient):
                 or len(item) > 256
                 or (method, item) in self._interaction_items
                 or (method == COMMAND and self._commands.get(item) != (params.get("command"), params.get("cwd")))
+                or (method == FILE_CHANGE and item not in self._file_changes)
                 or (
                     invoke := interaction(
                         options,
@@ -203,6 +205,7 @@ class DenyClient(CodexClient):
                         params,
                         full=self.full_access,
                         on_full=self.on_full_access,
+                        file_changes=self._file_changes.get(item) if method == FILE_CHANGE else None,
                     )
                 )
                 is None
@@ -299,6 +302,7 @@ class DenyClient(CodexClient):
                 return
             if method == "item/completed":
                 self._commands.pop(ident, None)
+                self._file_changes.pop(ident, None)
                 if self._pending is not None and ident == self._pending.item:
                     self._withdraw_locked()
             elif item.get("type") == "commandExecution" and self.interactions is not None:
@@ -314,6 +318,38 @@ class DenyClient(CodexClient):
                     and len(cwd) <= 4096
                 ):
                     self._commands[ident] = command, cwd
+            elif item.get("type") == "fileChange" and self.interactions is not None:
+                if ident in self._file_changes:
+                    raise self._reject("Duplicate Codex fileChange item")
+                changes = self._copy_file_changes(item.get("changes"))
+                if item.get("status") == "inProgress" and len(self._file_changes) < 256 and changes is not None:
+                    self._file_changes[ident] = changes
+
+    @staticmethod
+    def _copy_file_changes(changes: JsonValue) -> list[JsonObject] | None:
+        if not isinstance(changes, list) or not 0 < len(changes) <= 64:
+            return None
+        copied: list[JsonObject] = []
+        for change in changes:
+            if not isinstance(change, dict):
+                return None
+            copied.append(dict(change))
+        return copied
+
+    def _observe_file_change_patch(self, params: JsonObject) -> None:
+        ident = params.get("itemId")
+        if not isinstance(ident, str) or not 0 < len(ident) <= 256:
+            return
+        with self._turn_guard:
+            if self._turn_revoked or params.get("threadId") != self.thread_id or params.get("turnId") != self._turn_id:
+                return
+            if self._pending is not None and ident == self._pending.item:
+                self._withdraw_locked()
+            changes = self._copy_file_changes(params.get("changes"))
+            if ident in self._file_changes and changes is not None:
+                self._file_changes[ident] = changes
+            else:
+                self._file_changes.pop(ident, None)
 
     def _read_message(self) -> dict[str, JsonValue]:
         # SDK 0.174+ has no sticky reader failure: protect calls made after it has failed the last
@@ -346,6 +382,8 @@ class DenyClient(CodexClient):
                             self._withdraw_locked()
                 elif message["method"] in ("item/started", "item/completed") and isinstance(params, dict):
                     self._observe_item(message["method"], params)
+                elif message["method"] == "item/fileChange/patchUpdated" and isinstance(params, dict):
+                    self._observe_file_change_patch(params)
                 elif message["method"] == "turn/completed":
                     try:
                         completed = TurnCompletedNotification.model_validate(params)
@@ -402,6 +440,7 @@ class DenyClient(CodexClient):
             self._start_request = None
             self._interaction_items.clear()
             self._commands.clear()
+            self._file_changes.clear()
             if self.turn_tools is not None:
                 self.turn_tools.begin()
 
