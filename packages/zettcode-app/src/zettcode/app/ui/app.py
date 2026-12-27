@@ -1359,7 +1359,7 @@ class ZettCodeApp(
                 return
             if not task.cancelled() and not (retry and self._foreground_catalog_fallback):
                 return
-        if not any(backend.model_discovery for backend in external_backends().values()):
+        if not any(backend.model_discovery or backend.catalog_discovery for backend in external_backends().values()):
             return
         try:
             loop = asyncio.get_running_loop()

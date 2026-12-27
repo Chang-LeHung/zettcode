@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, Literal
 
+from zettcode.plugin_api.commands import PAGE_SCREEN as PAGE_SCREEN
+
 #: The animation token the effort gauge registers: one token, held while the gauge
 #: or its show runs and released when it is over, so the frame loop can sleep unless
 #: another animation still holds it.
@@ -55,10 +57,6 @@ NO_MODEL_CHOSEN_QUESTION = "no model is chosen yet \u2014 /model picks one; /btw
 #: What a pasted image is told when nothing could take it, by the two states above.
 NO_MODEL_IMAGE = "no model is configured yet \u2014 /config adds one, then the image can go with it"
 NO_MODEL_CHOSEN_IMAGE = "no model is chosen yet \u2014 /model picks one, then the image can go with it"
-
-#: Screen name used for a page a command presented; the shell checks it to know
-#: that Ctrl-C and Ctrl-D belong to the page rather than the composer.
-PAGE_SCREEN = "page"
 
 #: Screen name of a question panel. It has its own name because the questions
 #: stack: the model may ask several in one response, and each has to be answered

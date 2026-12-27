@@ -62,12 +62,11 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from zettcode.app.ui.shell import PAGE_SCREEN
 from zettcode.commands import hub_graph
 from zettcode.commands.external_history import HistoryView
 from zettcode.commands.hub_graph import Link, Node, Picture
 from zettcode.daemon import HARNESS_AGY
-from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
+from zettcode.plugin_api.commands import PAGE_SCREEN, CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.presenters.statusline import context_size
 from zettcode.presenters.text import compact_tokens

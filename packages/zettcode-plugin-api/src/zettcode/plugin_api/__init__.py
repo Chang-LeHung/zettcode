@@ -95,6 +95,7 @@ _EXPORTS = {
     "ToolDisplayMode": ".presenters",
     "current_tool_display": ".presenters",
     "NoticeLevel": ".entries",
+    "PAGE_SCREEN": ".commands",
     "Pet": ".pets",
     "PetSource": ".pets",
     "PlainCommandContext": "zettcode.engine.plugins.commands",
@@ -210,6 +211,7 @@ _EXPORTS = {
     "display_width": "zettcode.tui.render",
     "draw_switch": ".switch",
     "pressed": ".panels",
+    "require_tui": ".plugin",
     "truncate": "zettcode.tui.render",
 }
 
@@ -321,6 +323,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from zettcode.tui.render import blend, display_width, truncate
 
     from .commands import (
+        PAGE_SCREEN,
         BusyPolicy,
         Command,
         CommandAgent,
@@ -362,7 +365,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .mixins import PluginUiMixin
     from .panels import bottom_panel, pressed
     from .pets import Pet, PetSource
-    from .plugin import TuiPlugin, TuiPlugins
+    from .plugin import TuiPlugin, TuiPlugins, require_tui
     from .presenters import (
         CONTENT_INDENT,
         CONTENT_RIGHT_MARGIN,
@@ -600,6 +603,8 @@ __all__ = [
     "bottom_panel",
     "display_width",
     "draw_switch",
+    "PAGE_SCREEN",
     "pressed",
+    "require_tui",
     "truncate",
 ]

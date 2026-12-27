@@ -80,7 +80,7 @@ async def discover_foreground_catalogs(
     backends = _foreground_backends()
 
     async def probe(backend: ExternalBackend) -> tuple[tuple[ForegroundChoice, ...], bool, HarnessInputCatalog | None]:
-        if backend.catalog_discovery is not None:
+        if backend.uses_catalog_discovery:
             models, fallback, input_catalog = await backend.discover_catalog(workspace)
             choices = tuple(
                 ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label) for model in models

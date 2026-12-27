@@ -28,17 +28,24 @@ Internal architecture plan for reducing cross-cutting $O(N^2)$ coupling in the c
 | Promote shared full-screen page chrome to `zettcode-tui` | **done** | Moved `DocumentPage`, `DetailPage`, `DetailSection`, `state_glyph`, `state_colour`, `context_colour`, and `cache_colour` into `zettcode-tui` (`tui/widgets/{document_page,chrome}.py`) with compat re-exports in `zettcode-app`; switched `zettcode-commands/{hub,hub_edit}.py` directly onto `zettcode.tui.widgets.chrome`. |
 | Formalize `Command.preview`, `CommandHost.flash`, `CommandHost.push_modal` | **done** | Exposed `preview=` on `TuiGroup.register_command` / `TuiGroups.register_command`; implemented concrete `flash()` and `push_modal()` on `CommandHost`, `SettingsMixin` (inherited by `ZettCodeApp`), and `SecondaryCommandHost`; migrated `zettcode-bots/tui_plugin.py` off `getattr(host, "flash")`, `host.app` modal guards, and direct `app.push_screen` calls (remaining `app.screens.top` inspection and `app.height` sizing with fallback stay tracked for Phase 3). |
 
+## Shipped in Wave 2 (Phase 2 & Phase 3 Decomposition)
+
+| Item | Status | Summary |
+|---|---|---|
+| Promote `require_tui` & `PAGE_SCREEN` to `zettcode-plugin-api` | **done** | Moved `require_tui()` into `zettcode.plugin_api.plugin` and `PAGE_SCREEN` into `zettcode.plugin_api.commands` (with compat re-exports in `zettcode.app`); migrated `zettcode-commands/{handlers,context,usage,hub}.py` off `zettcode.app.plugins.groups`, `zettcode.app.errors`, `zettcode.app.ui.shell`, and `zettcode.app.ui.widgets.bottom_panel` (`hub.py` and `usage.py` now have zero `zettcode.app` imports). |
+| Decompose `workbench_mixin.py` god file | **done** | Extracted `workbench_state.py` (`WorkbenchStateBase` + `SidebarSlotWidget`), `workbench_right_panel.py` (`WorkbenchRightPanelMixin`), `workbench_bots.py` (`WorkbenchBotsMixin`), and `workbench_approvals.py` (`WorkbenchApprovalsMixin`), cutting `workbench_mixin.py` by ~1,580 lines (6,014 → 4,432 LOC) and isolating Bot host hooks into a single module ready for Phase 3 plugin-boundary extraction. |
+
 ## Next Milestones (Phases 2–4)
 
 ### Phase 2 — Break Remaining Dependency Inversions & Extract Standalone Plugins
-1. **Break `zettcode-commands -> zettcode-app`**: Move `PluginsPage`, `SessionsPage`, `BashPage`, and `commandline/` into `zettcode-commands`; expose `require_tui` via `zettcode-plugin-api`.
+1. **Finish breaking `zettcode-commands -> zettcode-app`**: Move remaining shared widgets (`PluginsPage`, `SessionsPage`, `BashPage`, `ModelPage`, `EffortPage`, `commandline/`) out of `zettcode-app` (`require_tui`, `PAGE_SCREEN`, `bottom_panel`, and `COMMAND_ERRORS` already decoupled in Wave 2).
 2. **Break `zettcode-sdk -> zettcode-tui` transitive leak**: Split `zettcode-jit-harness` headless runtime from its `zettcode.tui` `/harness` page, and move `engine/harness_{library,workspace,paths}.py` + `sdk/harness_library.py` into it.
 3. **Stdlib leaf `zettcode-wire`**: Extract `filelock`, `logging_setup`, `modes`, `processes`, `wire`, `_compat` (~700 LOC) so `zettcode-broker` drops its `zettcode-engine` dependency.
 4. **Extract standalone TUI plugins**: Move self-updater (`UpdateMixin`/`UpdatePage`), `/tree` (`SessionTreePage`), `/inbox` (`OperatorInboxMixin`), `/pet` (`PetView`/`PetPage` via `register_overlay`), and unbundle `/hub` (6,508 LOC) from `REQUIRED_PLUGINS`.
 
-### Phase 3 — Decompose God Files & Complete `zettcode-bots` Decoupling
-1. Split `workbench_mixin.py` (5,642 LOC) into focused collaborator controllers (`RightPanelHost`, `SidebarController`, `SecondarySessionRouter`, `SessionLifecycleManager`, `WorkbenchDiscovery`, `WorkbenchApprovals`).
-2. Introduce `SidebarSectionProvider` and formal `WorkbenchHost` lifecycle hooks on `zettcode-plugin-api`; move `BOTS` sidebar UI, `BotEntry`, `engine/session_mode.py`, and `sdk/bots*.py` into `zettcode-bots`.
+### Phase 3 — Complete God-File Split & `zettcode-bots` Decoupling
+1. Continue splitting remaining responsibilities from `workbench_mixin.py` (`SidebarController`, `SecondarySessionRouter`, `SessionLifecycleManager`, `WorkbenchDiscovery`; `WorkbenchRightPanelMixin`, `WorkbenchBotsMixin`, and `WorkbenchApprovalsMixin` extracted in Wave 2).
+2. Introduce `SidebarSectionProvider` and formal `WorkbenchHost` lifecycle hooks on `zettcode-plugin-api`; move `workbench_bots.py`, `BOTS` sidebar UI, `BotEntry`, `engine/session_mode.py`, and `sdk/bots*.py` into `zettcode-bots`.
 3. Unify `project_server_event` (`session_driver.py`) with `TranscriptProjector` (`projection.py`) and extract `ForegroundHarnessController` from `app.py`.
 
 ### Phase 4 — Microkernel Completion
