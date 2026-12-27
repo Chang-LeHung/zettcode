@@ -9,11 +9,11 @@ from types import SimpleNamespace
 
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.extensions.harness_switch import HarnessSwitch
-from zettcode.engine.harness_paths import workspace_harness_path
 from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandResult, TurnCommandResult
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.services import HARNESS
 from zettcode.jit_harness.brief import CACHE_MISS, GEN_BRIEF, LOCKED, SUBCOMMANDS
+from zettcode.jit_harness.harness_paths import workspace_harness_path
 from zettcode.jit_harness.plain import register_plain
 from zettcode.jit_harness.selection import HARNESS_CHOICES, HarnessChoices
 

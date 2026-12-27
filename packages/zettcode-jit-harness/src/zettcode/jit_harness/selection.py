@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from zettcode.engine.harness_workspace import (
+from .harness_workspace import (
     HarnessLockInfo,
     acquire_lock,
     holds_lock,

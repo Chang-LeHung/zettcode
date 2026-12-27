@@ -31,6 +31,7 @@ members = [
     "zettcode-im",
     "zettcode-instructions",
     "zettcode-jit-harness",
+    "zettcode-jit-harness-tui",
     "zettcode-mcp",
     "zettcode-memory",
     "zettcode-messaging",
@@ -3053,6 +3054,7 @@ dependencies = [
     { name = "zettcode-guidance" },
     { name = "zettcode-instructions" },
     { name = "zettcode-jit-harness" },
+    { name = "zettcode-jit-harness-tui" },
     { name = "zettcode-mcp" },
     { name = "zettcode-memory" },
     { name = "zettcode-messaging" },
@@ -3118,6 +3120,7 @@ requires-dist = [
     { name = "zettcode-guidance", editable = "packages/zettcode-guidance" },
     { name = "zettcode-instructions", editable = "packages/zettcode-instructions" },
     { name = "zettcode-jit-harness", editable = "packages/zettcode-jit-harness" },
+    { name = "zettcode-jit-harness-tui", editable = "packages/zettcode-jit-harness-tui" },
     { name = "zettcode-mcp", editable = "packages/zettcode-mcp" },
     { name = "zettcode-memory", editable = "packages/zettcode-memory" },
     { name = "zettcode-messaging", editable = "packages/zettcode-messaging" },
@@ -3472,6 +3475,21 @@ source = { editable = "packages/zettcode-jit-harness" }
 dependencies = [
     { name = "zett-agent" },
     { name = "zettcode-engine" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "zett-agent", specifier = ">=0.3.8,<0.4" },
+    { name = "zettcode-engine", editable = "packages/zettcode-engine" },
+]
+
+[[package]]
+name = "zettcode-jit-harness-tui"
+source = { editable = "packages/zettcode-jit-harness-tui" }
+dependencies = [
+    { name = "zett-agent" },
+    { name = "zettcode-engine" },
+    { name = "zettcode-jit-harness" },
     { name = "zettcode-plugin-api" },
     { name = "zettcode-tui" },
 ]
@@ -3480,6 +3498,7 @@ dependencies = [
 requires-dist = [
     { name = "zett-agent", specifier = ">=0.3.8,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
+    { name = "zettcode-jit-harness", editable = "packages/zettcode-jit-harness" },
     { name = "zettcode-plugin-api", editable = "packages/zettcode-plugin-api" },
     { name = "zettcode-tui", editable = "packages/zettcode-tui" },
 ]

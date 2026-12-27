@@ -5,18 +5,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.engine.harness_library import (
+from .brief import CACHE_MISS, NOT_MOUNTED
+from .harness_library import (
     LibraryError,
     keep,
     library_root,
     valid_name,
     write_use,
 )
-from zettcode.engine.harness_library import fork as fork_library_entry
-from zettcode.engine.harness_library import (
+from .harness_library import fork as fork_library_entry
+from .harness_library import (
     get as get_library,
 )
-from zettcode.engine.harness_workspace import (
+from .harness_workspace import (
     WorkspaceHarnessError,
     clear_workspace_default,
     create_workspace_harness,
@@ -29,8 +30,6 @@ from zettcode.engine.harness_workspace import (
     rename_workspace_harness,
     write_workspace_default,
 )
-
-from .brief import CACHE_MISS, NOT_MOUNTED
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig

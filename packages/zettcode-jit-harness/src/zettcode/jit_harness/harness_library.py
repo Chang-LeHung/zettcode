@@ -1,6 +1,6 @@
 """The harness library: harnesses kept by name, for every session of every workspace.
 
-A session's own harness is a folder the model writes into (see :mod:`zettcode.engine.harness_paths`). The library is
+A session's own harness is a folder the model writes into (see :mod:`zettcode.jit_harness.harness_paths`). The library is
 the other kind: ``<harness_dir>/library/<name>/<repository>/``, a folder of the same shape that nobody's session owns,
 so it can be installed from GitHub, listed, updated, copied (``fork``) and chosen (``[harness] use``) without the
 framework knowing the difference. The page that lists harnesses finds it as one more workspace called ``library``.

@@ -7,7 +7,9 @@ read the config, so the paths cannot live behind that import.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -117,6 +119,17 @@ def check_config_path(path: str | Path | None = None) -> Path:
     if not source.is_file() and (source.exists() or source.is_symlink()):
         raise ValueError(f"{source} is not a file, so there is nothing to read there")
     return source
+
+
+def workspace_directory_name(workspace: Path) -> str:
+    """Return the folder name one workspace's state lives under: its directory name and a short path digest.
+
+    Two checkouts called ``app`` must not share a folder, and a name that is a Windows device name (``CON``) must
+    not be created at all; the digest makes the first unambiguous and the second harmless.
+    """
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", workspace.name, flags=re.ASCII).strip("._-") or "workspace"
+    digest = hashlib.sha1(str(workspace.resolve()).encode()).hexdigest()[:8]
+    return f"{name}-{digest}"
 
 
 def resume_command(session_id: str, workspace: Path) -> str:

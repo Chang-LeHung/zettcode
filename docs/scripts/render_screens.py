@@ -64,7 +64,7 @@ from zettcode.commands.usage_page import UsagePage
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.core import ZettCodeEngine
 from zettcode.engine.plugins.loader import screen_entry_points
-from zettcode.jit_harness.page import HarnessPage, HarnessTarget, TableRow, TableView
+from zettcode.jit_harness_tui.page import HarnessPage, HarnessTarget, TableRow, TableView
 from zettcode.monitor.panel import ROWS as MONITOR_ROWS
 from zettcode.monitor.panel import MonitorPage
 from zettcode.pets import bundled_pets

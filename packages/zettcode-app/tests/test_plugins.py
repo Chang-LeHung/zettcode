@@ -131,8 +131,11 @@ def with_parts(*points: FakeEntryPoint) -> list[FakeEntryPoint]:
     A test that passes its own ``entry_points`` replaces discovery altogether, the program's parts included; this is
     how it keeps the palettes, the pets and the presenters beside the plugin it is about.
     """
+    from zettcode.jit_harness_tui.command import HarnessCommand
+
     return [
         FakeEntryPoint("commands", CommandsPlugin, "zettcode.terminal"),
+        FakeEntryPoint("harness-command", HarnessCommand, "zettcode.terminal"),
         FakeEntryPoint("help", HelpCommand, "zettcode.terminal"),
         FakeEntryPoint("pets", PetsPlugin, "zettcode.terminal"),
         FakeEntryPoint("presenters", PresentersPlugin, "zettcode.terminal"),
@@ -1016,6 +1019,7 @@ async def test_the_runtime_preview_installs_plugin_extensions_and_commands(tmp_p
         "coding",
         "files",
         "harness",
+        "harness-command",
         "long-output",
         "mcp",
         "messaging",

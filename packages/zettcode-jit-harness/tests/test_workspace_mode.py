@@ -10,14 +10,14 @@ from zett_agent.messages import ToolCall
 
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.extensions.harness_switch import HarnessSwitch
-from zettcode.engine.harness_paths import harness_root
-from zettcode.engine.harness_workspace import create_workspace_harness, write_workspace_default
 from zettcode.engine.permission import ShellPolicy
 from zettcode.engine.plugins.children import ChildSession
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.services import HARNESS, POLICY
 from zettcode.jit_harness import library
 from zettcode.jit_harness.extension import SwitchedHarness
+from zettcode.jit_harness.harness_paths import harness_root
+from zettcode.jit_harness.harness_workspace import create_workspace_harness, write_workspace_default
 from zettcode.jit_harness.plugin import Harness
 from zettcode.jit_harness.selection import HARNESS_CHOICES, HarnessChoices
 
@@ -272,42 +272,3 @@ async def test_child_daemon_inherits_explicit_selection_readonly_but_can_create_
 
     await child_plugin.aclose()
     await parent_plugin.aclose()
-
-
-def test_harness_page_x_requires_double_press_confirmation(tmp_path: Path):
-    from zettcode.jit_harness.page import HarnessPage, HarnessTarget, TableRow, TableView
-    from zettcode.tui import KeyEvent, TextEvent
-    from zettcode.tui.testing import Harness as TuiHarness
-
-    deleted: list[HarnessTarget] = []
-    target = HarnessTarget("alpha", tmp_path / "alpha", scope="workspace", name="alpha")
-    page = HarnessPage(
-        state="on",
-        directory=tmp_path,
-        views=(
-            TableView(
-                "Harnesses",
-                ("HARNESS", "SCOPE", "REPO", "DESC"),
-                [TableRow(target, ("alpha", "workspace", "-", "desc"))],
-                kind="harnesses",
-            ),
-        ),
-        on_switch=lambda _t: None,
-        on_delete=deleted.append,
-        on_close=lambda: None,
-    )
-    drive = TuiHarness(page, width=90, height=12)
-
-    # First 'x' arms confirmation without deleting.
-    page.capture_event(TextEvent(text="x"), object())  # type: ignore[arg-type]
-    assert deleted == []
-    assert "Press x again to confirm" in drive.text()
-
-    # Esc cancels confirmation.
-    page.capture_event(KeyEvent(key="escape"), object())  # type: ignore[arg-type]
-    assert deleted == []
-
-    # Two consecutive 'x' presses confirm deletion.
-    page.capture_event(TextEvent(text="x"), object())  # type: ignore[arg-type]
-    page.capture_event(TextEvent(text="x"), object())  # type: ignore[arg-type]
-    assert deleted == [target]

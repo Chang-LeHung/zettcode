@@ -2,7 +2,7 @@
 
 The just-in-time harness is the Python tools the model writes for a task. This command is the shell side of keeping
 them: a *library* of named harnesses, shared by every session of every workspace (see
-:mod:`zettcode.engine.harness_library`).
+:mod:`zettcode.jit_harness.harness_library`).
 
 * ``add`` downloads a GitHub repository that meets the harness format, shows what it is — manifest, tools, files —
   and keeps it only once the reader says yes, pinned to the commit it was downloaded at.
@@ -29,11 +29,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.engine.harness_library import CAUTION, current_use
+from zettcode.jit_harness.harness_library import CAUTION, current_use
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
-    from zettcode.engine.harness_library import Entry, Prepared
+    from zettcode.jit_harness.harness_library import Entry, Prepared
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -105,8 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def harness_program(argv: Sequence[str] | None = None) -> int:
     """Entry point of ``zettcode harness``; 0 done, 1 failed, 2 for bad arguments."""
-    from zettcode.engine.harness_library import LibraryError
-    from zettcode.engine.harness_workspace import WorkspaceHarnessError
+    from zettcode.jit_harness.harness_library import LibraryError
+    from zettcode.jit_harness.harness_workspace import WorkspaceHarnessError
 
     args = build_parser().parse_args(argv)
     try:
@@ -154,7 +154,7 @@ def _confirm(question: str, *, yes: bool) -> bool:
     A reader who answered no has done what they meant (the caller returns 0); a script with nothing to ask on has not,
     so it stops with the reason rather than reporting a decision nobody made.
     """
-    from zettcode.engine.harness_library import LibraryError
+    from zettcode.jit_harness.harness_library import LibraryError
 
     if yes:
         return True
@@ -186,7 +186,7 @@ def _manifest_line(entry: Entry) -> tuple[str, str, str]:
 
 def _state(config: ZettCodeConfig, entry: Entry) -> str:
     """Return the words after an entry's name in the list: whether it is in use, and whether it was changed."""
-    from zettcode.engine.harness_library import update_state
+    from zettcode.jit_harness.harness_library import update_state
 
     parts = []
     if current_use(config) == entry.name:
@@ -199,7 +199,7 @@ def _state(config: ZettCodeConfig, entry: Entry) -> str:
 
 def _list(config: ZettCodeConfig, *, as_json: bool) -> int:
     """Print the library, as a table or as JSON."""
-    from zettcode.engine.harness_library import entries
+    from zettcode.jit_harness.harness_library import entries
 
     found = entries(config)
     if as_json:
@@ -238,14 +238,14 @@ def _list(config: ZettCodeConfig, *, as_json: bool) -> int:
 
 def _update_state(entry: Entry) -> str:
     """Return ``ok``, ``changed``, ``missing`` or ``damaged``: what an update would find."""
-    from zettcode.engine.harness_library import update_state
+    from zettcode.jit_harness.harness_library import update_state
 
     return update_state(entry)
 
 
 def _modified(entry: Entry) -> bool | None:
     """Return whether the entry changed since it was installed (``None``: nothing to compare)."""
-    from zettcode.engine.harness_library import modified
+    from zettcode.jit_harness.harness_library import modified
 
     return modified(entry)
 
@@ -254,7 +254,7 @@ def _show(config: ZettCodeConfig, name: str) -> int:
     """Print one entry: where it is, where it came from, and what is in it."""
     from zett_agent.jit_harness.manifest import read_manifest
 
-    from zettcode.engine.harness_library import get
+    from zettcode.jit_harness.harness_library import get
 
     entry = get(config, name)
     print(f"{entry.name}  ({entry.path})")
@@ -302,7 +302,7 @@ def _summary(prepared: Prepared, name: str) -> str:
 
 def _add(config: ZettCodeConfig, text: str, name: str | None, *, yes: bool) -> int:
     """Download, show, ask, keep."""
-    from zettcode.engine.harness_library import install, library_root, parse_source, prepare, valid_name
+    from zettcode.jit_harness.harness_library import install, library_root, parse_source, prepare, valid_name
 
     source = parse_source(text)
     if name is not None:
@@ -331,14 +331,14 @@ def _add(config: ZettCodeConfig, text: str, name: str | None, *, yes: bool) -> i
 
 def _changes(old: Path, prepared: Prepared) -> list[str]:
     """Return what an update would change: the version, the tools, and which files come, go or differ."""
-    from zettcode.engine.harness_library import changes
+    from zettcode.jit_harness.harness_library import changes
 
     return changes(old, prepared, limit=MAX_LISTED_FILES)
 
 
 def _update(config: ZettCodeConfig, name: str, *, force: bool, yes: bool) -> int:
     """Fetch the source again, show what would change, and replace the repository after a yes."""
-    from zettcode.engine.harness_library import get, recorded_repository, refetch, update, update_refusal
+    from zettcode.jit_harness.harness_library import get, recorded_repository, refetch, update, update_refusal
 
     entry = get(config, name)
     refusal = update_refusal(config, entry, force=force)
@@ -365,7 +365,7 @@ def _update(config: ZettCodeConfig, name: str, *, force: bool, yes: bool) -> int
 
 def _fork(config: ZettCodeConfig, name: str, new: str) -> Entry:
     """Copy a harness under a new name."""
-    from zettcode.engine.harness_library import fork
+    from zettcode.jit_harness.harness_library import fork
 
     return fork(config, name, new)
 
@@ -383,7 +383,7 @@ def _done(config: ZettCodeConfig, verb: str, entry: Entry) -> int:
 
 def _remove(config: ZettCodeConfig, name: str, *, yes: bool) -> int:
     """Delete one entry after a yes."""
-    from zettcode.engine.harness_library import get, remove
+    from zettcode.jit_harness.harness_library import get, remove
 
     entry = get(config, name)
     if not _confirm(f"Delete `{name}` and everything in {entry.path}?", yes=yes):
@@ -396,7 +396,7 @@ def _remove(config: ZettCodeConfig, name: str, *, yes: bool) -> int:
 
 def _list_workspace(config: ZettCodeConfig, *, as_json: bool) -> int:
     """Print this workspace's harnesses as a table or JSON."""
-    from zettcode.engine.harness_workspace import list_workspace_harnesses, read_workspace_default
+    from zettcode.jit_harness.harness_workspace import list_workspace_harnesses, read_workspace_default
 
     found = list_workspace_harnesses(config)
     ws_default = read_workspace_default(config)
@@ -446,7 +446,7 @@ def _list_workspace(config: ZettCodeConfig, *, as_json: bool) -> int:
 
 
 def _new_workspace(config: ZettCodeConfig, name: str, *, description: str = "") -> int:
-    from zettcode.engine.harness_workspace import create_workspace_harness
+    from zettcode.jit_harness.harness_workspace import create_workspace_harness
 
     entry = create_workspace_harness(config, name, description=description)
     print(f"created workspace harness `{entry.name}` ({entry.path})")
@@ -454,9 +454,9 @@ def _new_workspace(config: ZettCodeConfig, name: str, *, description: str = "") 
 
 
 def _default_workspace(config: ZettCodeConfig, name: str) -> int:
-    from zettcode.engine.harness_library import get as get_library
-    from zettcode.engine.harness_library import valid_name
-    from zettcode.engine.harness_workspace import (
+    from zettcode.jit_harness.harness_library import get as get_library
+    from zettcode.jit_harness.harness_library import valid_name
+    from zettcode.jit_harness.harness_workspace import (
         WorkspaceHarnessError,
         clear_workspace_default,
         get_workspace_harness,
@@ -495,7 +495,7 @@ def _default_workspace(config: ZettCodeConfig, name: str) -> int:
 
 
 def _remove_workspace(config: ZettCodeConfig, name: str, *, yes: bool) -> int:
-    from zettcode.engine.harness_workspace import delete_workspace_harness, get_workspace_harness
+    from zettcode.jit_harness.harness_workspace import delete_workspace_harness, get_workspace_harness
 
     entry = get_workspace_harness(config, name)
     if not _confirm(f"Delete workspace harness `{name}` and everything in {entry.path}?", yes=yes):

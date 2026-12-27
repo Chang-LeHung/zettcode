@@ -8,25 +8,24 @@ directory is moved under the workspace the first time the session asks for it, s
 
 from __future__ import annotations
 
-import hashlib
 import os
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from zettcode.paths import workspace_directory_name
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
 
-
-def workspace_directory_name(workspace: Path) -> str:
-    """Return the folder name one workspace's sessions live under: its directory name and a short path digest.
-
-    Two checkouts called ``app`` must not share a folder, and a name that is a Windows device name (``CON``) must
-    not be created at all; the digest makes the first unambiguous and the second harmless.
-    """
-    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", workspace.name, flags=re.ASCII).strip("._-") or "workspace"
-    digest = hashlib.sha1(str(workspace.resolve()).encode()).hexdigest()[:8]
-    return f"{name}-{digest}"
+__all__ = [
+    "existing_session_path",
+    "harness_root",
+    "move_session",
+    "session_directory",
+    "session_path",
+    "workspace_directory_name",
+    "workspace_harness_path",
+]
 
 
 def harness_root(config: ZettCodeConfig) -> Path:

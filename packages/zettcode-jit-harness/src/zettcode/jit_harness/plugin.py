@@ -12,7 +12,6 @@ from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin, PluginSetting
 from zettcode.engine.plugins.services import HARNESS, POLICY
 from zettcode.engine.service_contracts import SESSION_STORE, SessionStoreService
-from zettcode.plugin_api.host import HOST_LINK, HostLink
 
 from .selection import HARNESS_CHOICES, HarnessChoices
 
@@ -76,8 +75,8 @@ class Harness(Plugin[PluginContext]):
             self._choices.release_all_locks()
 
     def activate(self, ctx: PluginContext) -> None:
-        """Register the switchable extension, defaults, and ``/harness`` command."""
-        from zettcode.engine.harness_paths import harness_root
+        """Register the switchable extension, defaults, and plain ``/harness`` command (when headless)."""
+        from .harness_paths import harness_root
 
         switch = ctx.service(HARNESS, HarnessSwitch)
         root = harness_root(ctx.config)
@@ -108,8 +107,8 @@ class Harness(Plugin[PluginContext]):
                 return None
 
         def load_defaults() -> None:
-            from zettcode.engine.harness_library import used_entry
-            from zettcode.engine.harness_workspace import resolve_workspace_default
+            from .harness_library import used_entry
+            from .harness_workspace import resolve_workspace_default
 
             if self._inherited_child_state is not None:
                 inherited_dir = Path(str(self._inherited_child_state["directory"]))
@@ -162,7 +161,3 @@ class Harness(Plugin[PluginContext]):
             from .plain import register_plain
 
             register_plain(ctx)
-        elif ctx.find(HOST_LINK, HostLink) is not None:
-            from .command import HarnessCommand
-
-            HarnessCommand().activate(ctx)

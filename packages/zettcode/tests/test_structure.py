@@ -771,6 +771,7 @@ ENGINE_LEAVES = frozenset(
         "required_plugins",
         "session_mode",
         "statusline_parts",
+        "subcommand",
         "version",
         "wording",
     }
@@ -1457,7 +1458,7 @@ KNOWS_THE_CONTRACT = {
     "zettcode-bots",
     "zettcode-commands",
     "zettcode-git-status",
-    "zettcode-jit-harness",
+    "zettcode-jit-harness-tui",
     "zettcode-models",
     "zettcode-monitor",
     "zettcode-pets",
@@ -1634,7 +1635,14 @@ def test_the_screen_group_holds_exactly_the_plugins_that_draw():
         for settings in listed
         if "zettcode.tui" in settings["project"].get("entry-points", {})
     }
-    assert on_screen == {"zettcode-app", "zettcode-bots", "zettcode-commands", "zettcode-pets", "zettcode-presenters"}
+    assert on_screen == {
+        "zettcode-app",
+        "zettcode-bots",
+        "zettcode-commands",
+        "zettcode-jit-harness-tui",
+        "zettcode-pets",
+        "zettcode-presenters",
+    }
 
     marked = {
         settings["project"]["name"] for settings in listed if settings.get("tool", {}).get("zettcode", {}).get("plugin")
@@ -1679,6 +1687,29 @@ def test_a_process_with_no_screen_never_reads_the_screens_group():
     assert "coding" in everywhere and "memory" in everywhere and "daemon-guide" in everywhere
     assert {"commands", "presenters", "shell", "themes", "pets"}.isdisjoint(everywhere)
     assert everywhere < with_a_screen and {"commands", "presenters", "shell", "themes", "pets"} <= with_a_screen
+
+
+def test_the_sdk_transitive_closure_never_pulls_in_tui_plugin_api_or_app():
+    """Headless SDK consumers must never transitively depend on the terminal or plugin contract.
+
+    The SDK depends on agent runtime parts such as ``zettcode-jit-harness``; splitting its terminal ``/harness``
+    browser into ``zettcode-jit-harness-tui`` ensures installing ``zettcode-sdk`` pulls in neither ``zettcode-tui``,
+    nor ``zettcode-plugin-api``, nor ``zettcode-app``.
+    """
+    distributions = _shipped_distributions()
+    closure: set[str] = set()
+    queue = list(distributions["zettcode-sdk"].declared)
+    while queue:
+        name = queue.pop()
+        if name in closure:
+            continue
+        closure.add(name)
+        if name in distributions:
+            queue.extend(distributions[name].declared)
+
+    assert "zettcode-jit-harness" in closure
+    leaked = sorted(closure & {"zettcode-tui", "zettcode-plugin-api", "zettcode-app", "zettcode-jit-harness-tui"})
+    assert leaked == [], f"zettcode-sdk transitively pulls in terminal packages: {leaked}"
 
 
 def test_every_shipped_plugin_names_its_context():
