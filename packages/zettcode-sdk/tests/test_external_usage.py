@@ -353,7 +353,9 @@ def test_external_usage_wire_roundtrip_preserves_context_and_window():
     assert (restored.context, restored.window) == (24_000, 200_000)
 
 
-async def test_read_external_turn_coalesces_adjacent_text_and_reasoning_chunks(tmp_path):
+async def test_read_external_turn_reuses_single_writer_handle_while_recording_before_delivery(tmp_path, monkeypatch):
+    from pathlib import Path
+
     from zettcode.harness import AssistantText, Conversation, Prompt, ReasoningText, ToolCall, TurnEnd
     from zettcode.sdk.external_history import ExternalHistory
     from zettcode.sdk.external_turn import read_external_turn
@@ -374,16 +376,27 @@ async def test_read_external_turn_coalesces_adjacent_text_and_reasoning_chunks(t
 
     history = ExternalHistory(tmp_path / "events.jsonl")
     history.initialize("s1", "agy", "m1")
+
+    write_opens = 0
+    real_open = Path.open
+
+    def counting_open(self, mode="r", *args, **kwargs):
+        nonlocal write_opens
+        if self == history.path and "r+" in str(mode):
+            write_opens += 1
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+
     seen = []
-    end = await read_external_turn(ChunkyConversation(), Prompt("hi"), history, 1, on_event=seen.append)
+
+    def receive(event):
+        seen.append((event, list(history.events())[-1].kind))
+
+    end = await read_external_turn(ChunkyConversation(), Prompt("hi"), history, 1, on_event=receive)
     assert end.text == "hello worlddone"
-    # Live UI still receives every streaming chunk immediately.
     assert len(seen) == 7
-    # Journal coalesces adjacent reasoning/assistant chunks instead of writing once per token.
-    recorded = [(ev.kind, ev.payload) for ev in history.events() if ev.turn == 1]
-    assert recorded == [
-        ("reasoning", {"text": "think hard"}),
-        ("assistant", {"text": "hello world"}),
-        ("tool_call", {"call_id": "c1", "name": "bash", "arguments": {"command": "ls"}}),
-        ("assistant", {"text": "done"}),
-    ]
+    assert write_opens == 1
+    assert seen[0][1] == "reasoning"
+    assert seen[2][1] == "assistant"
+    assert seen[5][1] == "tool_call"

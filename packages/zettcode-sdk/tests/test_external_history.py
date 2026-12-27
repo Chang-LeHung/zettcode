@@ -389,7 +389,11 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
     def turn_events(turn: int, text: str) -> list[HistoryEvent]:
         answer = f"answer to {text}"
         return [
-            HistoryEvent(turn, "user", {"text": text, "images": [], "sender": "peer", "via": VIA_USER, "group": ""}),
+            HistoryEvent(
+                turn,
+                "user",
+                {"text": text, "images": [], "sender": "peer", "via": VIA_USER, "group": "", "sender_id": "peer-id"},
+            ),
             HistoryEvent(turn, "assistant", {"text": answer}),
             HistoryEvent(
                 turn,

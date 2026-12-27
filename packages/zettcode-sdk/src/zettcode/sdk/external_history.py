@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -116,6 +117,27 @@ class ExternalHistory:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._metadata_path = path.with_name(path.name + ".meta.json")
+        self._active_writer: BinaryIO | None = None
+
+    @contextmanager
+    def open_writer(self) -> Iterator[None]:
+        """Keep one append file handle open across a streaming turn while flushing every record immediately."""
+        if self._active_writer is not None:
+            yield
+            return
+        with self.path.open("r+b") as journal:
+            end = journal.seek(0, os.SEEK_END)
+            if end:
+                journal.seek(end - 1)
+                if journal.read(1) != b"\n":
+                    complete = _complete_end(journal, end)
+                    journal.truncate(complete)
+                    journal.seek(complete)
+            self._active_writer = journal
+            try:
+                yield
+            finally:
+                self._active_writer = None
 
     def writer_lock(self) -> SingletonLock:
         """Both daemon and foreground writers hold this lock while changing the journal or its metadata."""
@@ -416,6 +438,10 @@ class ExternalHistory:
             encoded = (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
         except (TypeError, ValueError) as error:
             raise ValueError(f"Cannot encode external history event {kind!r} for turn {turn}") from error
+        if self._active_writer is not None:
+            self._active_writer.write(encoded)
+            self._active_writer.flush()
+            return
         with self.path.open("r+b") as journal:
             end = journal.seek(0, os.SEEK_END)
             if end:

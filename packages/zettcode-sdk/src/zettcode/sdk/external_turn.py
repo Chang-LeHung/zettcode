@@ -66,30 +66,11 @@ async def read_external_turn(
     need to wait for the interrupt acknowledgement before it can record an interrupted turn.
     """
     end = None
-    buffered_kind: str | None = None
-    buffered_parts: list[str] = []
-
-    def flush_buffered() -> None:
-        nonlocal buffered_kind
-        if buffered_kind is not None and buffered_parts:
-            text = "".join(buffered_parts)
-            buffered_parts.clear()
-            kind = buffered_kind
-            buffered_kind = None
-            if kind == "assistant":
-                history.append(turn, "assistant", text=text)
-            elif kind == "reasoning":
-                history.append(turn, "reasoning", text=text)
-        else:
-            buffered_kind = None
-            buffered_parts.clear()
-
-    try:
+    with history.open_writer():
         async for event in conversation.turn(prompt):
             if end is not None:
                 raise RuntimeError("external harness emitted an event after its terminal result")
             if isinstance(event, TurnEnd):
-                flush_buffered()
                 end = event
                 if on_terminal is not None:
                     on_terminal()
@@ -99,28 +80,17 @@ async def read_external_turn(
                     on_preview(event.delta)
                 continue
             if isinstance(event, AssistantText):
-                if buffered_kind != "assistant":
-                    flush_buffered()
-                    buffered_kind = "assistant"
-                buffered_parts.append(event.text)
+                history.append(turn, "assistant", text=event.text)
             elif isinstance(event, ReasoningText):
-                if buffered_kind != "reasoning":
-                    flush_buffered()
-                    buffered_kind = "reasoning"
-                buffered_parts.append(event.text)
+                history.append(turn, "reasoning", text=event.text)
             elif isinstance(event, PlanUpdate):
-                flush_buffered()
                 history.append(turn, "plan", items=[list(pair) for pair in event.items])
             elif isinstance(event, (ToolCall, ToolOutcome)):
-                flush_buffered()
                 history.append_tool(turn, event)
             else:
-                flush_buffered()
                 raise RuntimeError("external harness emitted an unknown turn event")
             if on_event is not None:
                 on_event(event)
-    finally:
-        flush_buffered()
     if end is None:
         raise RuntimeError("external harness closed its stream without a result")
     return end
