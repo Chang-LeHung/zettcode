@@ -925,3 +925,58 @@ async def test_fresh_codex_write_retry_preserves_primary_draft_title(tmp_path, m
         assert app._foreground_draft_title == "Codex Retry Title"
     finally:
         await app.stop_background()
+
+
+async def test_primary_external_followup_queue_and_local_title_bash_usage_commands(tmp_path, monkeypatch):
+    """Primary external foreground supports follow-up queueing while busy and unblocks /title, /bash, /usage."""
+    from zettcode.sdk.external_session import list_foreground_sessions
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    app.app.resize(120, 30)
+
+    release_first = asyncio.Event()
+    prompts: list[str] = []
+
+    async def script(_options, prompt):
+        prompts.append(prompt.text)
+        if len(prompts) == 1:
+            await release_first.wait()
+        return TurnTelemetry(model="vendor-model")
+
+    _vendor(tmp_path, monkeypatch, app, script, harness="agy")
+    try:
+        surface = app._input_surface()
+        assert isinstance(surface.route_submit("/title My External Chat"), app_module.HostCommandRoute)
+        assert isinstance(surface.route_submit("/bash"), app_module.HostCommandRoute)
+        assert isinstance(surface.route_submit("/usage"), app_module.HostCommandRoute)
+
+        # /title works on a draft external session and persists on first prompt bind.
+        assert app.submit("/title External Draft") is True
+        assert app.task is not None
+        await asyncio.wait_for(app.task, 2)
+        assert app._session_title == "External Draft"
+
+        # Submit first prompt, queue a follow-up while busy, release first, and verify follow-up runs automatically.
+        assert app.submit("first turn") is True
+        await eventually(lambda: len(prompts) == 1)
+        assert app.submit("queued followup") is True
+        assert len(app._follow_ups) == 1
+        release_first.set()
+        await eventually(lambda: len(prompts) == 2 and not app._busy)
+        assert prompts == ["first turn", "queued followup"]
+
+        sid = app._foreground_session.id
+        listed = {item.id: item.title for item in list_foreground_sessions(app.client.workspace)}
+        assert listed[sid] == "External Draft"
+
+        # /title on a bound external session updates both disk and UI cleanly.
+        assert app.submit("/title External Bound") is True
+        assert app.task is not None
+        await asyncio.wait_for(app.task, 2)
+        assert app._session_title == "External Bound"
+        listed = {item.id: item.title for item in list_foreground_sessions(app.client.workspace)}
+        assert listed[sid] == "External Bound"
+    finally:
+        await app.stop_background()

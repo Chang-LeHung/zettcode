@@ -199,3 +199,20 @@ async def test_discover_input_reads_acp_v1_commands_and_closes_the_session(
     )
     assert [method for method, _ in rpc.sent] == ["initialize", "session/new", "session/close"]
     assert rpc.closed == ["sid-1"]
+
+
+async def test_discover_catalog_reads_models_and_commands_in_single_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zettcode.harness import HarnessCatalog
+    from zettcode.harness_agy.lifecycle import discover_catalog
+
+    commands = [{"name": "plan", "description": "Draft a plan", "input": {"hint": "<goal>"}}]
+    rpc = FakeRpc(None, handshake(), session_new={"configOptions": config_options()}, commands=commands)
+    connect_fixture(monkeypatch, rpc)
+    catalog = await discover_catalog(tmp_path)
+    assert isinstance(catalog, HarnessCatalog)
+    assert catalog.models == tuple(HarnessModel(key, label) for key, label in MODELS)
+    assert catalog.input == HarnessInputCatalog(commands=(HarnessCommand("/plan", "Draft a plan", "<goal>"),))
+    assert [method for method, _ in rpc.sent] == ["initialize", "session/new", "session/close"]
+    assert rpc.closed == ["sid-1"]

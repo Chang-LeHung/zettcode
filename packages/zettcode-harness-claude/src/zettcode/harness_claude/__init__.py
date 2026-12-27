@@ -37,6 +37,7 @@ from zettcode.harness import (
     Conversation,
     FailureKind,
     Harness,
+    HarnessCatalog,
     HarnessCommand,
     HarnessInputCatalog,
     HarnessModel,
@@ -149,25 +150,7 @@ def _catalog_text(value: object) -> str | None:
     return None
 
 
-async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
-    """Read the initialization catalog; the host bounds this probe and handles fallback."""
-    client = ClaudeSDKClient(
-        options=ClaudeAgentOptions(
-            cwd=workspace,
-            setting_sources=[],
-            tools=[],
-            allowed_tools=[],
-            permission_mode="dontAsk",
-            strict_mcp_config=True,
-            extra_args={"no-session-persistence": None},
-            mcp_servers={},
-        )
-    )
-    try:
-        await client.connect()
-        info = await client.get_server_info()
-    finally:
-        await client.disconnect()
+def _parse_models(info: object) -> tuple[HarnessModel, ...]:
     rows = info.get("models") if isinstance(info, dict) else None
     if not isinstance(rows, list):
         return ()
@@ -190,6 +173,31 @@ async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
                 label = f"{display.strip()} ({alias}, unresolved alias)"
         models[alias] = HarnessModel(alias, label)
     return tuple(models.values())
+
+
+async def _probe_server_info(workspace: Path) -> object:
+    client = ClaudeSDKClient(
+        options=ClaudeAgentOptions(
+            cwd=workspace,
+            setting_sources=[],
+            tools=[],
+            allowed_tools=[],
+            permission_mode="dontAsk",
+            strict_mcp_config=True,
+            extra_args={"no-session-persistence": None},
+            mcp_servers={},
+        )
+    )
+    try:
+        await client.connect()
+        return await client.get_server_info()
+    finally:
+        await client.disconnect()
+
+
+async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
+    """Read the initialization catalog; the host bounds this probe and handles fallback."""
+    return _parse_models(await _probe_server_info(workspace))
 
 
 def _clean_text(value: object) -> str:
@@ -271,24 +279,16 @@ def _server_permission_mode(info: object) -> object:
 
 async def discover_input(workspace: Path) -> HarnessInputCatalog:
     """Read Claude Code's built-in slash commands without loading workspace hooks or persisting a session."""
-    client = ClaudeSDKClient(
-        options=ClaudeAgentOptions(
-            cwd=workspace,
-            setting_sources=[],
-            tools=[],
-            allowed_tools=[],
-            permission_mode="dontAsk",
-            strict_mcp_config=True,
-            extra_args={"no-session-persistence": None},
-            mcp_servers={},
-        )
+    return HarnessInputCatalog(commands=_parse_server_commands(await _probe_server_info(workspace)))
+
+
+async def discover_catalog(workspace: Path) -> HarnessCatalog:
+    """Read Claude Code's models and slash commands in a single tool-free probe."""
+    info = await _probe_server_info(workspace)
+    return HarnessCatalog(
+        models=_parse_models(info),
+        input=HarnessInputCatalog(commands=_parse_server_commands(info)),
     )
-    try:
-        await client.connect()
-        info = await client.get_server_info()
-    finally:
-        await client.disconnect()
-    return HarnessInputCatalog(commands=_parse_server_commands(info))
 
 
 async def _prompt_message(prompt: Prompt, prompt_id: str) -> AsyncIterator[dict[str, Any]]:

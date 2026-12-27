@@ -18,6 +18,7 @@ HOST_SESSION_COMMANDS = frozenset({"/model", "/new", "/resume"})
 #: Terminal shell commands owned by ZettCode across all harnesses.
 HOST_SHELL_COMMANDS = frozenset(
     {
+        "/bash",
         "/codex",
         "/config",
         "/effort",
@@ -32,7 +33,9 @@ HOST_SHELL_COMMANDS = frozenset(
         "/sidebar",
         "/statusline",
         "/theme",
+        "/title",
         "/tree",
+        "/usage",
     }
 )
 

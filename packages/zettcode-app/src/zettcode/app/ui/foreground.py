@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from zettcode.sdk.harnesses import ExternalBackend, external_backends
 
 if TYPE_CHECKING:  # pragma: no cover - keep session_driver lazy at startup
-    from zettcode.harness import VisibleEvent
+    from zettcode.harness import HarnessInputCatalog, VisibleEvent
 
     from ..agent.conversation.transcript import Transcript
 
@@ -69,14 +69,37 @@ def foreground_choices() -> tuple[ForegroundChoice, ...]:
 
 async def discover_foreground_choices(workspace: Path) -> tuple[tuple[ForegroundChoice, ...], bool]:
     """Read the catalogs and report whether any optional probe fell back."""
+    choices, fallback, _ = await discover_foreground_catalogs(workspace)
+    return choices, fallback
+
+
+async def discover_foreground_catalogs(
+    workspace: Path,
+) -> tuple[tuple[ForegroundChoice, ...], bool, dict[str, HarnessInputCatalog]]:
+    """Read models and optional input catalogs in one probe per harness when supported."""
     backends = _foreground_backends()
-    catalogs = await asyncio.gather(*(backend.discover_models(workspace) for backend in backends))
-    choices = tuple(
-        ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label)
-        for backend, (catalog, _) in zip(backends, catalogs, strict=True)
-        for model in catalog
-    )
-    return choices, any(fallback for _, fallback in catalogs)
+
+    async def probe(backend: ExternalBackend) -> tuple[tuple[ForegroundChoice, ...], bool, HarnessInputCatalog | None]:
+        if backend.catalog_discovery is not None:
+            models, fallback, input_catalog = await backend.discover_catalog(workspace)
+            choices = tuple(
+                ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label) for model in models
+            )
+            return choices, fallback, input_catalog
+        models, fallback = await backend.discover_models(workspace)
+        choices = tuple(
+            ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label) for model in models
+        )
+        return choices, fallback, None
+
+    results = await asyncio.gather(*(probe(backend) for backend in backends))
+    all_choices = tuple(choice for choices, _, _ in results for choice in choices)
+    any_fallback = any(fallback for _, fallback, _ in results)
+    inputs: dict[str, HarnessInputCatalog] = {}
+    for backend, (_, fallback, input_catalog) in zip(backends, results, strict=True):
+        if input_catalog is not None and not fallback:
+            inputs[backend.descriptor.id] = input_catalog
+    return all_choices, any_fallback, inputs
 
 
 def saved_choice(harness: str, model: str) -> ForegroundChoice:

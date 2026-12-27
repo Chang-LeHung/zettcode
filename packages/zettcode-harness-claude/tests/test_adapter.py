@@ -576,3 +576,22 @@ async def test_prompt_message_omits_empty_text_block_for_image_only_prompt():
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
         {"type": "text", "text": "describe"},
     ]
+
+
+async def test_discover_catalog_reads_models_and_commands_in_single_probe(tmp_path, monkeypatch):
+    from zettcode.harness import HarnessCatalog, HarnessInputCatalog
+
+    client = AsyncMock()
+    client.get_server_info.return_value = {
+        "models": [{"value": "opus", "resolvedModel": "claude-opus-4-6", "displayName": "Opus"}],
+        "commands": [{"name": "review", "description": "Review diff", "argumentHint": "<branch>"}],
+    }
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", lambda **_: client)
+    catalog = await harness_claude.discover_catalog(tmp_path)
+    assert catalog == HarnessCatalog(
+        models=(HarnessModel("opus", "claude-opus-4-6 (opus)"),),
+        input=HarnessInputCatalog(commands=(HarnessCommand("/review", "Review diff", "<branch>"),)),
+    )
+    client.connect.assert_awaited_once_with()
+    client.get_server_info.assert_awaited_once_with()
+    client.disconnect.assert_awaited_once_with()

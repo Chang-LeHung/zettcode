@@ -602,6 +602,7 @@ class ExternalDaemon:
                 self.active = None
                 return
             self.record.log(f"turn from {message.sender.handle} ({message.via})")
+            self._auto_title(message.text)
             try:
                 result, interrupted = await self.turn(conversation, message)
                 if result.conversation_closed:
@@ -647,6 +648,33 @@ class ExternalDaemon:
             if not self.ready.is_set():
                 self.work_started_at = None
                 await self.report("idle")
+
+    def _auto_title(self, text: str) -> None:
+        """Set a concise initial title from the first prompt when no explicit title or name was given."""
+        if self.options.title is not None or self.options.name is not None:
+            return
+        current = self.record.state
+        placeholder = (None, self.harness.title)
+        if current is None or current.title not in placeholder:
+            return
+        cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())[:64].strip()
+        if not cleaned:
+            return
+
+        def apply_title(state: State | None) -> State:
+            if state is None:
+                raise RuntimeError("daemon record missing")
+            if state.token == self.options.token and state.pid == os.getpid() and state.title in placeholder:
+                return replace(state, title=cleaned)
+            return state
+
+        try:
+            self.record.change(apply_title, wait=0)
+            if self.record.state is not None and self.record.state.title == cleaned:
+                self.broker.title = cleaned
+                self.history.set_title(cleaned)
+        except (OSError, RuntimeError, ValueError):
+            pass
 
     async def fail_pending(self, reason: str) -> None:
         for pending in (*self.priority, *self.followups):
@@ -773,24 +801,56 @@ class ExternalDaemon:
         def close_tools() -> None:
             self._tool_turn = None
 
+        preview_chunks: list[str] = []
+
+        def preview(delta: str | None) -> None:
+            if not self.broker.watched:
+                preview_chunks.clear()
+                return
+            if delta is None:
+                preview_chunks.clear()
+                return
+            if delta:
+                preview_chunks.append(delta)
+                self.broker.stream("text", text=delta)
+
         def forward(event: VisibleEvent) -> None:
             # The broker stream is a view only; the journal above is what the turn actually left behind.
             if not self.broker.watched:
+                preview_chunks.clear()
                 return
             if isinstance(event, AssistantText):
-                self.broker.stream("text", text=event.text)
+                shown = "".join(preview_chunks)
+                preview_chunks.clear()
+                if not shown:
+                    self.broker.stream("text", text=event.text)
+                elif event.text.startswith(shown):
+                    tail = event.text[len(shown) :]
+                    if tail:
+                        self.broker.stream("text", text=tail)
+                else:
+                    self.broker.stream("text", text=event.text)
             elif isinstance(event, ReasoningText):
+                preview_chunks.clear()
                 self.broker.stream("thinking")
             elif isinstance(event, ToolCall):
+                preview_chunks.clear()
                 self.broker.stream("tool", id=event.call_id, name=event.name, brief=brief_of(event.arguments))
             elif isinstance(event, ToolOutcome):
+                preview_chunks.clear()
                 self.broker.stream("tool_end", id=event.call_id, ok=not (event.error or event.cancelled))
 
         async def stream() -> TurnEnd:
             self._tool_turn = message
             try:
                 return await read_external_turn(
-                    conversation, prompt, self.history, number, on_event=forward, on_terminal=close_tools
+                    conversation,
+                    prompt,
+                    self.history,
+                    number,
+                    on_event=forward,
+                    on_preview=preview if self.harness.capabilities.foreground_preview else None,
+                    on_terminal=close_tools,
                 )
             finally:
                 close_tools()
@@ -925,6 +985,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             effort=effort,
             workspace_write=workspace_write,
             collaboration_mode=options.collaboration_mode,
+            preview_text=capabilities.foreground_preview,
             begin_interaction=daemon.begin_interaction if daemon._deferred_interactions else None,
             commit_interaction=daemon.commit_interaction if daemon._deferred_interactions else None,
         )

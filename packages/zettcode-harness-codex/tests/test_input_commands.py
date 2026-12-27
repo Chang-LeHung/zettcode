@@ -184,3 +184,62 @@ async def test_codex_discover_input_reads_enabled_skills_in_read_only_mode(
     )
     assert 'sandbox_mode="read-only"' in configs[0].config_overrides
     assert 'approval_policy="never"' in configs[0].config_overrides
+
+
+@pytest.mark.asyncio
+async def test_discover_catalog_reads_models_and_skills_in_single_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zettcode.harness import HarnessCatalog, HarnessModel
+    from zettcode.harness_codex import discover_catalog
+
+    created = 0
+
+    class _FakeCodexClient:
+        def __init__(self, _config: Any, **_kw: Any) -> None:
+            nonlocal created
+            created += 1
+
+        def start(self) -> None:
+            return None
+
+        def initialize(self) -> None:
+            return None
+
+        def request(self, method: str, _params: Any, **_kw: Any) -> Any:
+            if method == "model/list":
+                return SimpleNamespace(
+                    data=[SimpleNamespace(id="gpt-5-codex", display_name="GPT-5 Codex", hidden=False)],
+                    next_cursor=None,
+                )
+            assert method == "skills/list"
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(
+                        skills=[
+                            SimpleNamespace(
+                                name="audit",
+                                enabled=True,
+                                short_description="Audit repo",
+                                description="",
+                            )
+                        ]
+                    )
+                ]
+            )
+
+        def close(self) -> None:
+            return None
+
+    import openai_codex.client as codex_client_module
+
+    monkeypatch.setattr(codex_client_module, "CodexClient", _FakeCodexClient)
+    catalog = await discover_catalog(tmp_path)
+    assert created == 1
+    assert catalog == HarnessCatalog(
+        models=(HarnessModel("gpt-5-codex", "GPT-5 Codex"),),
+        input=HarnessInputCatalog(
+            commands=(HarnessCommand("/compact", "compact the Codex thread context"),),
+            mentions=(HarnessMention("@audit", "Audit repo", kind="skill"),),
+        ),
+    )

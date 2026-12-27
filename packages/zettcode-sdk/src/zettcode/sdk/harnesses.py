@@ -21,6 +21,7 @@ from zettcode.harness import (
     ApprovalCapability,
     Capabilities,
     Harness,
+    HarnessCatalog,
     HarnessCommand,
     HarnessDescriptor,
     HarnessInputCatalog,
@@ -44,6 +45,36 @@ class ExternalBackend:
     factory: Callable[[], Harness]
     model_discovery: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
     input_discovery: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
+    catalog_discovery: Callable[[Path], Awaitable[HarnessCatalog]] | None = None
+
+    async def discover_catalog(self, workspace: Path) -> tuple[tuple[HarnessModel, ...], bool, HarnessInputCatalog]:
+        """Discover models and input catalog in a single probe when the adapter supports it."""
+        static_input = HarnessInputCatalog(commands=self.descriptor.commands)
+        if self.catalog_discovery is None:
+            (models, fallback), discovered_input = await asyncio.gather(
+                self.discover_models(workspace),
+                self.discover_input(workspace),
+            )
+            return models, fallback, discovered_input
+        try:
+            timeout = max(_MODEL_DISCOVERY_TIMEOUT, _INPUT_DISCOVERY_TIMEOUT, self.descriptor.startup_timeout)
+            catalog = await asyncio.wait_for(self.catalog_discovery(workspace), timeout)
+            if isinstance(catalog, HarnessCatalog):
+                models = catalog.models
+                valid_models = bool(models) and _valid_models(models)
+                resolved_models = models if valid_models else self.descriptor.models
+                fallback = not valid_models
+                if isinstance(catalog.input, HarnessInputCatalog):
+                    commands = sanitize_commands((*self.descriptor.commands, *catalog.input.commands))
+                    mentions = sanitize_mentions(catalog.input.mentions)
+                    resolved_input = HarnessInputCatalog(commands=commands, mentions=mentions)
+                else:
+                    resolved_input = static_input
+                return resolved_models, fallback, resolved_input
+            _LOG.debug("Catalog discovery returned unusable payload for harness %s", self.descriptor.id)
+        except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
+            _LOG.debug("Catalog discovery failed for harness %s", self.descriptor.id)
+        return self.descriptor.models, True, static_input
 
     async def discover_models(self, workspace: Path) -> tuple[tuple[HarnessModel, ...], bool]:
         """Return the catalog and whether an optional probe fell back to static models."""
@@ -259,6 +290,7 @@ def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBacken
                     )
                 )
                 or (registration.discover_input is not None and not callable(registration.discover_input))
+                or (registration.discover_catalog is not None and not callable(registration.discover_catalog))
             ):
                 raise TypeError("invalid harness registration")
             found[name] = ExternalBackend(
@@ -266,6 +298,7 @@ def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBacken
                 registration.factory,
                 registration.discover_models,
                 registration.discover_input,
+                registration.discover_catalog,
             )
         except Exception as error:  # noqa: BLE001 - one broken package must not hide the other catalogs
             _LOG.warning("Ignoring unusable harness entry point %r: %s", name, error)

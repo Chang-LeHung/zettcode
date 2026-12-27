@@ -1042,3 +1042,37 @@ def test_event_queue_bounds_distinct_non_coalescing_events():
     with pytest.raises(asyncio.QueueFull):
         queue.put_nowait(PlanUpdate((("pending", "three"),)))
     assert queue.get_nowait() == AssistantText("ab")
+
+
+@run_async
+async def test_acp_diff_block_renders_unified_diff_and_falls_back_when_no_text(fake):
+    from zettcode.harness import ToolOutcome
+
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(
+            update(**tool(ident="t-diff", name="edit", status="in_progress")),
+            update(
+                sessionUpdate="tool_call_update",
+                toolCallId="t-diff",
+                status="completed",
+                content=[{"type": "diff", "path": "src/app.py", "oldText": "a = 1\n", "newText": "a = 2\n"}],
+            ),
+            update(**tool(ident="t-fallback", name="edit", status="in_progress")),
+            update(
+                sessionUpdate="tool_call_update",
+                toolCallId="t-fallback",
+                status="completed",
+                content=[{"type": "diff", "path": "src/plain.py"}],
+            ),
+            reply(prompt, {"stopReason": "end_turn"}),
+        )
+        events = await running
+        outcomes = {e.call_id: e.text for e in events if isinstance(e, ToolOutcome)}
+        assert "--- a/src/app.py" in (outcomes["t-diff"] or "")
+        assert "-a = 1" in (outcomes["t-diff"] or "")
+        assert "+a = 2" in (outcomes["t-diff"] or "")
+        assert outcomes["t-fallback"] == "Updated src/plain.py"
