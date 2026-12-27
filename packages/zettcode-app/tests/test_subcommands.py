@@ -430,7 +430,7 @@ async def test_a_direct_qualified_model_waits_for_the_dynamic_catalog(monkeypatc
         return (HarnessModel("fake-model", "Codex Test Model"),)
 
     descriptor = actual.descriptor
-    backends = {"codex": replace(actual, descriptor=descriptor, model_discovery=discover)}
+    backends = {"codex": replace(actual, descriptor=descriptor, model_discovery=discover, catalog_discovery=None)}
     for module in ("app.ui.app", "app.ui.foreground", "sdk.external_session"):
         monkeypatch.setattr(f"zettcode.{module}.external_backends", lambda: backends)
     assert app.submit("/model codex:fake-model")
@@ -455,7 +455,7 @@ async def test_cancelling_a_direct_model_wait_leaves_the_probe_running(monkeypat
         return (HarnessModel("fake-model", "Codex Test Model"),)
 
     descriptor = actual.descriptor
-    backends = {"codex": replace(actual, descriptor=descriptor, model_discovery=discover)}
+    backends = {"codex": replace(actual, descriptor=descriptor, model_discovery=discover, catalog_discovery=None)}
     for module in ("app.ui.app", "app.ui.foreground", "sdk.external_session"):
         monkeypatch.setattr(f"zettcode.{module}.external_backends", lambda: backends)
     assert app.submit("/model codex:fake-model")
@@ -565,7 +565,11 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
         return (HarnessModel("fake-model", "Codex Test Model"),)
 
     descriptor = replace(actual.descriptor, capabilities=MockHarness.capabilities)
-    backends = {"codex": replace(actual, descriptor=descriptor, factory=MockHarness, model_discovery=discover)}
+    backends = {
+        "codex": replace(
+            actual, descriptor=descriptor, factory=MockHarness, model_discovery=discover, catalog_discovery=None
+        )
+    }
     for module in ("app.ui.app", "app.ui.foreground", "sdk.external_session"):
         monkeypatch.setattr(f"zettcode.{module}.external_backends", lambda: backends)
     terminal = _harness(app)

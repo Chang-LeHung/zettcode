@@ -1141,6 +1141,13 @@ class SecondaryCommandHost(CommandHost, CommandUi):
 
         self._session.command_task = asyncio.ensure_future(_run())
 
+    @property
+    def session_title(self) -> str | None:
+        if self._session.runtime_kind == "external":
+            cleaned = (self._session.title or "").strip()
+            return cleaned if cleaned and cleaned not in ("New session", UNTITLED_SESSION) else None
+        return self._remote_client.session.title
+
     async def rename_session(self, title: str) -> str:
         if self._session.runtime_kind == "external" and self._session.session_id:
             from zettcode.presenters.text import terminal_safe

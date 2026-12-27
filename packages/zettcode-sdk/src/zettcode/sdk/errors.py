@@ -145,3 +145,7 @@ class DaemonStartError(ZettCodeError):
     def __init__(self, message: str, log: str | None = None) -> None:
         super().__init__(message)
         self.log = log
+
+
+#: Expected command/user errors reported as readable text rather than tracebacks.
+COMMAND_ERRORS = (ValueError, ZettCodeError)

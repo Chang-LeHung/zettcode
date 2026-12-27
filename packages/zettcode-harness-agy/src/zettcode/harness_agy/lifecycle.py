@@ -983,21 +983,26 @@ def _parse_acp_commands(raw: object) -> tuple[HarnessCommand, ...]:
     return tuple(found.values())
 
 
-async def discover_catalog(workspace: Path) -> HarnessCatalog:
-    """Read AGY's models and ACP commands in a single probe session."""
+async def _probe_acp_session(workspace: Path, *, wait_commands: bool) -> HarnessCatalog:
+    """Open one ephemeral ACP session, read models and optional commands, and close it."""
     binary, env = _launch()
     by_session: dict[str, tuple[HarnessCommand, ...]] = {}
     target_sid: str | None = None
     ready = asyncio.Event()
 
     def handle(method: str, params: Json, rid: str | int | None) -> Json | None:
-        if rid is None and method == "session/update" and isinstance(update := params.get("update"), dict):
-            if update.get("sessionUpdate") == "available_commands_update":
-                event_sid = params.get("sessionId")
-                if _text(event_sid):
-                    by_session[event_sid] = _parse_acp_commands(update.get("availableCommands"))
-                    if target_sid is not None and event_sid == target_sid:
-                        ready.set()
+        if (
+            wait_commands
+            and rid is None
+            and method == "session/update"
+            and isinstance(update := params.get("update"), dict)
+            and update.get("sessionUpdate") == "available_commands_update"
+        ):
+            event_sid = params.get("sessionId")
+            if _text(event_sid):
+                by_session[event_sid] = _parse_acp_commands(update.get("availableCommands"))
+                if target_sid is not None and event_sid == target_sid:
+                    ready.set()
             return None
         if method == "session/request_permission":
             return _CANCELLED
@@ -1016,7 +1021,7 @@ async def discover_catalog(workspace: Path) -> HarnessCatalog:
             models = (
                 _controls(result, "model")[1] if "auto" in {item.id for item in _controls(result, "mode")[1]} else ()
             )
-            if not ready.is_set():
+            if wait_commands and not ready.is_set():
                 try:
                     await asyncio.wait_for(ready.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
@@ -1026,64 +1031,19 @@ async def discover_catalog(workspace: Path) -> HarnessCatalog:
             await _setup_request(rpc, "session/close", {"sessionId": sid})
 
 
+async def discover_catalog(workspace: Path) -> HarnessCatalog:
+    """Read AGY's models and ACP commands in a single probe session."""
+    return await _probe_acp_session(workspace, wait_commands=True)
+
+
 async def discover_input(workspace: Path) -> HarnessInputCatalog:
     """Read AGY's ACP ``available_commands_update`` for a workspace without running a prompt."""
-    binary, env = _launch()
-    by_session: dict[str, tuple[HarnessCommand, ...]] = {}
-    target_sid: str | None = None
-    ready = asyncio.Event()
-
-    def handle(method: str, params: Json, rid: str | int | None) -> Json | None:
-        if rid is None and method == "session/update" and isinstance(update := params.get("update"), dict):
-            if update.get("sessionUpdate") == "available_commands_update":
-                event_sid = params.get("sessionId")
-                if _text(event_sid):
-                    by_session[event_sid] = _parse_acp_commands(update.get("availableCommands"))
-                    if target_sid is not None and event_sid == target_sid:
-                        ready.set()
-            return None
-        if method == "session/request_permission":
-            return _CANCELLED
-        return _DECLINE if method == "elicitation/create" else None
-
-    async with connect(binary, workspace, env, handle) as rpc:
-        await _initialize(rpc, questions=False)
-        result = await _setup_request(rpc, "session/new", {"cwd": str(workspace), "mcpServers": []})
-        sid = result.get("sessionId")
-        if not _text(sid):
-            return HarnessInputCatalog()
-        target_sid = sid
-        if sid in by_session:
-            ready.set()
-        try:
-            if not ready.is_set():
-                try:
-                    await asyncio.wait_for(ready.wait(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    pass
-            return HarnessInputCatalog(commands=by_session.get(sid, ()))
-        finally:
-            await _setup_request(rpc, "session/close", {"sessionId": sid})
+    return (await _probe_acp_session(workspace, wait_commands=True)).input
 
 
 async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
-    binary, env = _launch()
-
-    def ignore(method: str, params: Json, rid: str | int | None) -> Json | None:
-        if method == "session/request_permission":
-            return _CANCELLED
-        return _DECLINE if method == "elicitation/create" else None
-
-    async with connect(binary, workspace, env, ignore) as rpc:
-        await _initialize(rpc, questions=False)
-        result = await _setup_request(rpc, "session/new", {"cwd": str(workspace), "mcpServers": []})
-        sid = result.get("sessionId")
-        if not _text(sid):
-            return ()
-        try:
-            return _controls(result, "model")[1] if "auto" in {item.id for item in _controls(result, "mode")[1]} else ()
-        finally:
-            await _setup_request(rpc, "session/close", {"sessionId": sid})
+    """Read AGY's model catalog without running a prompt."""
+    return (await _probe_acp_session(workspace, wait_commands=False)).models
 
 
 class AgyHarness(Harness):

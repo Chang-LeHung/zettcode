@@ -162,6 +162,13 @@ class SessionMixin(ShellState):
             self.transcript.notice("The other process has let go of this session; it is yours now.")
             self.app.invalidate()
 
+    @property
+    def session_title(self) -> str | None:
+        """Return the active session's title (foreground external or native)."""
+        if self._foreground_choice is not None:
+            return self._session_title or self._foreground_draft_title
+        return self.client.session.title
+
     async def rename_session(self, title: str) -> str:
         """Name the active session and show it in the status line.
 
@@ -463,7 +470,7 @@ class SessionMixin(ShellState):
         transcript.replace_history(history.rows)
         if not transcript.entries:
             transcript.notice(f"{choice.title} session {session.id[:8]} has no recorded turns.")
-        title = choice.title
+        title = session.saved_title() or choice.title
         usage = Usage()
         if primary_visible:
             self._session_title = title

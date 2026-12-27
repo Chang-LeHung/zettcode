@@ -265,6 +265,11 @@ class CommandHost(ABC):
     def change_permission(self, name: str) -> str:
         """Set how much of the shell may run unasked and announce the change."""
 
+    @property
+    def session_title(self) -> str | None:
+        """Return the active session's title, supporting both native and external foreground sessions."""
+        return self.client.session.title
+
     def flash(self, message: str, *, level: str = "info") -> None:
         """Show a transient pill notification on the shell chrome."""
         del message, level

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
 
 from zettcode.error_text import describe_error
 from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvider
@@ -12,9 +11,6 @@ from zettcode.tui import Screen, Widget
 
 from .shell import PAGE_SCREEN, TOAST_SCREEN
 from .workbench_state import MIN_SIDEBAR_TERMINAL_WIDTH, WorkbenchStateBase
-
-if TYPE_CHECKING:  # pragma: no cover - annotations only
-    pass
 
 logger = logging.getLogger("zettcode.terminal.workbench")
 

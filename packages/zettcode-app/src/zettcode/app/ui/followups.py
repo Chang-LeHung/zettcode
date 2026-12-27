@@ -91,6 +91,8 @@ class FollowUpsMixin(ShellState):
             if self._steering_sent >= MAX_STEERING:
                 return f"steering limit reached ({MAX_STEERING}, messages from other sessions included)"
             return None
+        if self._foreground_choice is not None:
+            return "external sessions cannot be steered"
         if not self._turn_running:
             return ""
         if self._steering_sent >= MAX_STEERING:

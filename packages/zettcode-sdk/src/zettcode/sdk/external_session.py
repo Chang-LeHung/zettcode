@@ -595,6 +595,11 @@ class ForegroundSession:
         """Read the last confirmed selection without loading the vendor adapter."""
         return _journal(self.workspace, self.id).effort()
 
+    def saved_title(self) -> str | None:
+        """Read the persisted user-visible title without loading the vendor adapter."""
+        summary = _journal(self.workspace, self.id).summary(self.id)
+        return summary.title if summary is not None else None
+
     def can_bind_broker_tools(self, *, allow_unbound: bool = False) -> bool:
         """Whether this binding can host broker tools, independently of the caller's trust decision."""
         backend = external_backends().get(self.harness)
