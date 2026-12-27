@@ -242,7 +242,7 @@ class ExternalUsage:
         return total_output, total_seconds
 
     def to_wire(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "sent": self.sent,
             "made": self.made,
             "cache": self.cache.to_wire() if self.cache is not None else None,
@@ -253,6 +253,11 @@ class ExternalUsage:
             "generation_total": self.generation_total,
             "output_baseline": self.output_baseline,
         }
+        if self.context is not None:
+            data["context"] = self.context
+        if self.window is not None:
+            data["window"] = self.window
+        return data
 
     @classmethod
     def from_wire(cls, raw: object) -> ExternalUsage:
@@ -266,6 +271,8 @@ class ExternalUsage:
         if seconds is None or timed_output is None or timed_output <= 0:
             seconds = timed_output = None
         return cls(
+            context=tokens(raw.get("context")),
+            window=tokens(raw.get("window")),
             sent=tokens(raw.get("sent")),
             made=tokens(raw.get("made")),
             cache=cache,

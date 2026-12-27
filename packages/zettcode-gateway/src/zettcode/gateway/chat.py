@@ -23,7 +23,7 @@ import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
 
-from zettcode.sdk.external_history import ASSISTANT, TOOL_CALL, TOOL_RESULT, USER, HistoryEvent
+from zettcode.sdk.external_history import ASSISTANT, COMPACTION, TOOL_CALL, TOOL_RESULT, USER, HistoryEvent
 from zettcode.sdk.types import Message, brief_of
 
 #: The line added after what the reader typed, asking the agent to answer with ``send_message``. A daemon answers a
@@ -133,10 +133,14 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
             text = payload.get("text")
             if isinstance(text, str) and text.strip():
                 items.append(_event_user_item(payload, text, gateway_id, handle))
+        elif event.kind == COMPACTION:
+            summary = payload.get("summary") or payload.get("text")
+            if isinstance(summary, str) and summary.strip():
+                items.append({"kind": "note", "text": summary.strip()})
         elif event.kind == TOOL_CALL:
-            item = _event_tool_item(payload, results, ours)
-            if item is not None:
-                items.append(item)
+            tool_item = _event_tool_item(payload, results, ours)
+            if tool_item is not None:
+                items.append(tool_item)
     if said:
         _add_said(items, said)
     return items
@@ -191,7 +195,8 @@ def _event_tool_item(
     if not isinstance(name, str) or not name.strip():
         return None
     arguments = payload.get("arguments")
-    if name == SEND_TOOL and isinstance(arguments, Mapping):
+    is_send = name == SEND_TOOL or (name.startswith("mcp_zettcode-") and name.endswith(f"_{SEND_TOOL}"))
+    if is_send and isinstance(arguments, Mapping):
         spoken_to = arguments.get("to")
         said = arguments.get("message")
         if isinstance(spoken_to, str) and spoken_to in ours and isinstance(said, str):

@@ -110,6 +110,26 @@ async def test_a_harness_thread_reads_its_journal_for_preview_and_unread_over_ma
     assert gateway.threads()[0]["unread"] == 0
 
 
+def test_gateway_chat_renders_agy_mcp_send_message_as_reply_and_compaction_as_note():
+    from zettcode.gateway.chat import items_of_events
+
+    events = [
+        user("inspect", images=[{"media_type": "image/png", "data": "abc"}]),
+        journal(1, "compaction", summary="Compacted older context."),
+        journal(
+            1,
+            "tool_call",
+            call_id="c1",
+            name="mcp_zettcode-a1b2c3d4_send_message",
+            arguments={"to": GATEWAY_ID, "message": "All checks passed."},
+        ),
+    ]
+    items = items_of_events(events, GATEWAY_ID, handle="web-gateway")
+    assert items[0] == {"kind": "out", "text": "inspect"}
+    assert items[1] == {"kind": "note", "text": "Compacted older context."}
+    assert items[2] == {"kind": "reply", "text": "All checks passed."}
+
+
 async def test_a_harness_bot_started_here_counts_what_it_says_as_unread(tmp_path):
     gateway, backend = await make(tmp_path, allow_full=True)
     work = str(tmp_path / "work")

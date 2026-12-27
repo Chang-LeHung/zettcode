@@ -596,12 +596,13 @@ class Daemons:
                 elif state is not None:
                     raise UpdateFailed("the daemon's record changed owners during delete; try again")
                 removed = "its record was removed"
-                if (
-                    state is not None
-                    and state.harness == HARNESS_ZETTCODE
-                    and self._erase(state.session_id, state.workspace)
-                ):
-                    removed = "its record and its conversation were removed"
+                if state is not None:
+                    if state.harness == HARNESS_ZETTCODE and self._erase(state.session_id, state.workspace):
+                        removed = "its record and its conversation were removed"
+                    elif state.harness != HARNESS_ZETTCODE and self._erase_external(
+                        self.registry, state.session_id, state.workspace
+                    ):
+                        removed = "its record and its conversation were removed"
                 record.remove()
                 return removed
         except OSError as error:
@@ -630,6 +631,44 @@ class Daemons:
             shutil.rmtree(folder, ignore_errors=True)
         finally:
             locks.release()
+        return True
+
+    @staticmethod
+    def _erase_external(registry: Registry, session_id: str, workspace: str) -> bool:
+        """Remove a stopped external daemon's local history folder, never touching foreground or native stores."""
+        from .external import history_for
+
+        try:
+            journal = history_for(registry, workspace, session_id)
+        except ValueError:
+            return False
+        folder = journal.path.parent
+        if folder.is_symlink() or not folder.is_dir():
+            return False
+        lifecycle = journal.lifecycle_lock()
+        if not lifecycle.acquire():
+            raise UpdateFailed("the external conversation is open in another process, so it is not ours to delete")
+        try:
+            summary = journal.summary(session_id)
+            if summary is None or summary.foreground:
+                return False
+            lock = journal.writer_lock()
+            if not lock.acquire():
+                raise UpdateFailed("the external conversation is open in another process, so it is not ours to delete")
+            released = False
+            try:
+                summary_locked = journal.summary(session_id)
+                if summary_locked is None or summary_locked.foreground:
+                    return False
+                if os.name == "nt":
+                    lock.release()
+                    released = True
+                shutil.rmtree(folder, ignore_errors=True)
+            finally:
+                if not released:
+                    lock.release()
+        finally:
+            lifecycle.release()
         return True
 
     # -- what a reader may change afterwards --------------------------------------------------------
