@@ -45,7 +45,7 @@ from zettcode.tui import (
     Theme,
     current_icons,
 )
-from zettcode.tui.render import display_width
+from zettcode.tui.render import display_width, image_capability_epoch
 
 #: Badge shown once the reader scrolls away from the newest line. It names the
 #: shortcut so the mouse and the keyboard offer the same way back.
@@ -112,6 +112,7 @@ class _WidthLayout:
     theme: Theme
     icons: IconSet
     presenters: Presenters
+    image_epoch: int
     starts: list[int]
     heights: list[int]
     blocks: list[LineSource | None]
@@ -192,6 +193,7 @@ class TranscriptSource(LineSource):
         self._theme: Theme | None = None
         self._icons: IconSet | None = None
         self._presenters: Presenters | None = None
+        self._image_epoch = -1
         self._detailed_presenters: Presenters | None = None
         self._starts: list[int] = []
         self._heights: list[int] = []
@@ -563,7 +565,7 @@ class TranscriptSource(LineSource):
         positions = [pos for pos, block in enumerate(self._blocks) if block is None]
         self._resolve_positions(positions, width)
 
-    def _stash_layout(self, icons: IconSet) -> None:
+    def _stash_layout(self, icons: IconSet, image_epoch: int) -> None:
         """Keep the current layout under its width when it is complete and matches the transcript.
 
         Called just before the current layout is replaced by a rebuild or another width's restored
@@ -578,6 +580,7 @@ class TranscriptSource(LineSource):
             or theme != self.theme
             or self._icons is not icons
             or self._presenters is not self.transcript.presenters
+            or self._image_epoch != image_epoch
         ):
             return
         self._width_layouts[self._width] = _WidthLayout(
@@ -586,6 +589,7 @@ class TranscriptSource(LineSource):
             theme=theme,
             icons=icons,
             presenters=self._presenters,
+            image_epoch=image_epoch,
             starts=self._starts,
             heights=self._heights,
             blocks=self._blocks,
@@ -613,12 +617,14 @@ class TranscriptSource(LineSource):
         interactive frame.
         """
         icons = current_icons()
+        image_epoch = image_capability_epoch()
         if (
             width == self._width
             and self.transcript.version == self._version
             and self._theme == self.theme
             and self._icons is icons
             and self._presenters is self.transcript.presenters
+            and self._image_epoch == image_epoch
         ):
             if not self.lazy and self._unresolved_count > 0:
                 positions = [pos for pos, block in enumerate(self._blocks) if block is None]
@@ -637,11 +643,12 @@ class TranscriptSource(LineSource):
                 and cached.theme == theme
                 and cached.icons is icons
                 and cached.presenters is presenters
+                and cached.image_epoch == image_epoch
             ):
                 del self._width_layouts[cached_width]
         restore = self._width_layouts.pop(width, None) if width != self._width else None
         if restore is not None:
-            self._stash_layout(icons)
+            self._stash_layout(icons, image_epoch)
             self._starts = restore.starts
             self._heights = restore.heights
             self._blocks = restore.blocks
@@ -658,17 +665,19 @@ class TranscriptSource(LineSource):
             self._theme = restore.theme
             self._icons = icons
             self._presenters = restore.presenters
+            self._image_epoch = image_epoch
             # The restored layout already reflects every entry change up to its version.
             self.transcript.take_dirty_changes()
             return
         prev_heights = self._heights
         prev_items = self._items
-        self._stash_layout(icons)
+        self._stash_layout(icons, image_epoch)
         full_env_change = (
             width != self._width
             or self._theme != theme
             or self._icons is not icons
             or self._presenters is not presenters
+            or self._image_epoch != image_epoch
         )
         dirty, exact = self.transcript.take_dirty_changes()
         if full_env_change:
@@ -679,6 +688,7 @@ class TranscriptSource(LineSource):
         self._theme = theme
         self._icons = icons
         self._presenters = presenters
+        self._image_epoch = image_epoch
         frame = self.frame()
 
         if compact:

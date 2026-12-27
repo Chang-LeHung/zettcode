@@ -16,6 +16,7 @@ CORPUS = [
     b"\x1b[<64;10;8M",
     b"\x1b[<0;3;4m",
     b"\x1b[200~paste\nmore\x1b[201~",
+    b"\x1bP>|iTerm2 3.5.11\x1b\\",
     b"\x01\x02\x05",
     b"\x1b\x7f",
     b"\x1b[Z",

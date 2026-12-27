@@ -110,6 +110,7 @@ class DifferentialRenderer:
         #: Where the cursor was left by the last frame (``None`` is hidden), or ``_UNKNOWN`` before any frame: a
         #: frame that changes no cell and wants the cursor where it already is has nothing to say.
         self._cursor: tuple[int, int] | None | object = _UNKNOWN
+        self._image_protocol_override: str | None = image_protocol
         self._image_protocol: str = detect_graphics_protocol(output) if image_protocol is None else image_protocol
         self._image_settle_delay: float = max(0.0, float(image_settle_delay))
         self._clock: Callable[[], float] = clock
@@ -128,6 +129,20 @@ class DifferentialRenderer:
             return None
         current = self._clock() if now is None else now
         return max(0.0, self._iterm_settle_at - current)
+
+    def refresh_image_protocol(self) -> bool:
+        """Re-evaluate the active graphics protocol when no explicit override was provided.
+
+        Returns whether the protocol changed, resetting inline-image state when it did.
+        """
+        if self._image_protocol_override is not None:
+            return False
+        updated = detect_graphics_protocol(self.output)
+        if updated == self._image_protocol:
+            return False
+        self.reset()
+        self._image_protocol = updated
+        return True
 
     def reset(self) -> None:
         """Forget the previous frame so the next render repaints everything."""

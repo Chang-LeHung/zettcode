@@ -21,7 +21,31 @@ POSIX = os.name == "posix"
 #: OSC 11 with a question mark asks the terminal for its background colour; it
 #: answers on the input side with the same sequence carrying an ``rgb:`` value.
 BACKGROUND_QUERY = "\x1b]11;?\x07"
+#: XTVERSION asks the terminal for its name and version; modern terminals answer
+#: on the input side with ``DCS > | <version> ST`` (``ESC P > | ... ESC \``),
+#: even across SSH hops that strip ``TERM_PROGRAM``, ``COLORTERM``, and ``LC_TERMINAL``.
+VERSION_QUERY = "\x1b[>0q"
 _BACKGROUND_REPLY = re.compile(r"rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})")
+
+
+def parse_version(reply: str) -> str | None:
+    """Return the terminal name/version in an XTVERSION (``DCS > | ... ST``) reply, or ``None``.
+
+    Accepts either the decoder's stripped body (``>|iTerm2 3.5.11``) or a raw DCS sequence
+    (``\\x1bP>|iTerm2 3.5.11\\x1b\\\\``); ``\\x07`` is also stripped defensively if present.
+    """
+    text = reply
+    if text.startswith("\x1bP"):
+        text = text[2:]
+    if not text.startswith(">|"):
+        return None
+    body = text[2:]
+    for terminator in ("\x1b\\", "\x07"):
+        pos = body.find(terminator)
+        if pos >= 0:
+            body = body[:pos]
+    cleaned = "".join(character for character in body if character.isprintable()).strip()
+    return cleaned or None
 
 
 def parse_background(reply: str) -> str | None:
@@ -161,6 +185,14 @@ class Terminal:
         nothing simply never changes the palette.
         """
         self.write(BACKGROUND_QUERY)
+
+    def query_version(self) -> None:
+        """Ask the terminal for its name and version (XTVERSION) and return immediately.
+
+        Like :meth:`query_background`, the reply arrives asynchronously as a
+        ``REPLY`` event; terminals that do not implement ``CSI > 0 q`` ignore it.
+        """
+        self.write(VERSION_QUERY)
 
     def write(self, value: str) -> None:
         """Write and flush one control sequence."""

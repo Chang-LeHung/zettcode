@@ -18,6 +18,22 @@ RESIZE_POLL_SECONDS = 0.25
 #: How long the reader thread waits for input before checking whether to stop.
 POLL_SECONDS = 0.1
 
+#: Escape disambiguation timeout for ambiguous keypresses (bare ESC, Alt+<key>).
+ESCAPE_TIMEOUT_SECONDS = 0.03
+
+#: Timeout for an already-started terminal reply (OSC / DCS XTVERSION / Kitty APC),
+#: generous enough for high-latency SSH links that split a reply across TCP packets.
+REPLY_TIMEOUT_SECONDS = 0.5
+
+
+def _pending_timeout(pending: bytearray) -> float | None:
+    """Return the timeout before flushing an incomplete buffer, or ``None`` when no timer is needed."""
+    if pending.startswith((b"\x1bP>|", b"\x1b_G")) or (pending.startswith(b"\x1b]") and len(pending) > 2):
+        return REPLY_TIMEOUT_SECONDS
+    if pending.startswith(b"\x1b") or (len(pending) == 1 and 0x80 <= pending[0] <= 0xFF):
+        return ESCAPE_TIMEOUT_SECONDS
+    return None
+
 
 class AsyncInput:
     """Publish decoded terminal input into one application queue."""
@@ -100,13 +116,12 @@ class AsyncInput:
             self._escape_handle = None
         for event in self.decoder.feed(data):
             self.publish(event)
-        # A trailing ESC may still be growing into a control sequence, and a single
-        # high-bit byte may be iTerm2's Meta form of Alt+<key>; give either a moment
-        # (30 ms, the usual terminal timeout) before reporting it.
-        pending = self.decoder.buffer
-        high_bit_meta = len(pending) == 1 and 0x80 <= pending[0] <= 0xFF
-        if (pending.startswith(b"\x1b") or high_bit_meta) and self.loop is not None:
-            self._escape_handle = self.loop.call_later(0.03, self._flush_escape)
+        # A trailing ESC may still be growing into a control sequence, a single high-bit byte
+        # may be iTerm2's Meta form of Alt+<key>, and an in-flight terminal reply may be split
+        # across SSH packets; pick the matching timeout before flushing.
+        timeout = _pending_timeout(self.decoder.buffer)
+        if timeout is not None and self.loop is not None:
+            self._escape_handle = self.loop.call_later(timeout, self._flush_escape)
 
     def _pump(self) -> None:
         """Read the console from a thread and hand each chunk to the loop."""
@@ -151,4 +166,4 @@ class AsyncInput:
         # re-arm so a Meta byte that is really Option+<key> is not left waiting for a key.
         pending = self.decoder.buffer
         if len(pending) == 1 and 0x80 <= pending[0] <= 0xFF and self.loop is not None:
-            self._escape_handle = self.loop.call_later(0.03, self._flush_escape)
+            self._escape_handle = self.loop.call_later(ESCAPE_TIMEOUT_SECONDS, self._flush_escape)

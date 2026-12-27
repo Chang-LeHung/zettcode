@@ -57,13 +57,14 @@ from time import monotonic, thread_time
 
 import pyperclip
 
+from .capabilities import identify_terminal_version
 from .clipboard import copy_route, osc52
 from .core.app import TuiApp
 from .core.events import AnyEvent, KeyEvent, MouseAction, MouseEvent, PasteEvent, ResizeEvent, TextEvent
 from .core.theme import scheme_named, theme_named
 from .input import AsyncInput, EventType, InputEvent, translate
-from .render import DifferentialRenderer
-from .terminal import Terminal, parse_background, title_sequence
+from .render import DifferentialRenderer, set_probed_image_capabilities
+from .terminal import Terminal, parse_background, parse_version, title_sequence
 
 #: Most queued events applied before the next frame is drawn. Large enough that a burst of wheel notches
 #: or a held key is one frame, small enough that a flood of input still gets painted.
@@ -124,6 +125,7 @@ class TerminalRunner:
         self._title = ""
         self._after_paint: list[Callable[[], None]] = []
         self._in_cooldown = False
+        self._probed_version = False
 
     def after_next_paint(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` once, right after the next frame has been written.
@@ -156,9 +158,10 @@ class TerminalRunner:
             # must not be the blank screen a reader stares at. Adopting a scheme
             # afterwards repaints every cell, so the palette still lands.
             self.paint()
-            # The query goes out now and its answer comes back as input, so a
+            # The queries go out now and their answers come back as input, so a
             # terminal that never answers delays nothing on screen.
             self._ask_terminal_scheme()
+            self._ask_terminal_version()
             self.reader = AsyncInput(self.terminal, self.queue.put_nowait)
             self.reader.start()
             # One long-lived reader task: cancelling a pending queue.get() can
@@ -245,6 +248,40 @@ class TerminalRunner:
         if self.app.auto_theme:
             self.terminal.query_background()
 
+    def _ask_terminal_version(self) -> None:
+        """Ask the terminal for its name and version so SSH sessions can upgrade capabilities."""
+        if os.environ.get("TERM", "").strip().lower() != "dumb":
+            self.terminal.query_version()
+
+    def _adopt_terminal_version(self, version: str) -> None:
+        """Upgrade colour depth and inline image capabilities from an XTVERSION reply."""
+        identity = identify_terminal_version(version)
+        if identity is None:
+            return
+        changed = False
+        protocol_reset = False
+        if identity.color_depth is not None and identity.color_depth > self.renderer.color_depth:
+            self.renderer.color_depth = identity.color_depth
+            self.app.color_depth = identity.color_depth
+            if self.app.on_color_depth_upgrade is not None:
+                self.app.on_color_depth_upgrade(identity.color_depth)
+            changed = True
+        if self.renderer._image_protocol_override is None:
+            self._probed_version = True
+            if set_probed_image_capabilities(
+                protocol=identity.graphics_protocol,
+                sextants=identity.sextants,
+                output=self.terminal.output,
+            ):
+                changed = True
+            if self.renderer.refresh_image_protocol():
+                changed = True
+                protocol_reset = True
+        if changed:
+            if not protocol_reset:
+                self.renderer.reset()
+            self.app.refresh()
+
     def _adopt_terminal_scheme(self, reply: str) -> None:
         """Take the palette the terminal's answer names, when it names one.
 
@@ -272,7 +309,12 @@ class TerminalRunner:
     def deliver(self, raw: InputEvent) -> None:
         """Translate one decoded terminal event and hand it to the app."""
         if raw.type is EventType.REPLY:
-            self._adopt_terminal_scheme(raw.text)
+            if raw.text.startswith(">|"):
+                version = parse_version(raw.text)
+                if version is not None:
+                    self._adopt_terminal_version(version)
+            else:
+                self._adopt_terminal_scheme(raw.text)
             return
         event = translate(raw)
         if isinstance(event, ResizeEvent):
@@ -345,6 +387,9 @@ class TerminalRunner:
         if self.reader is not None:
             self.reader.close()
             self.reader = None
+        if self._probed_version:
+            self._probed_version = False
+            set_probed_image_capabilities(protocol=None, sextants=None, output=self.terminal.output)
         self._title = ""
         self.terminal.write(title_sequence(""))
         self.app.close()

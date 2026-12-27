@@ -29,6 +29,7 @@ from zettcode.tui import (
     ELLIPSIS,
     PROMPT,
     SEPARATOR,
+    ColorDepth,
     CompletionItem,
     CompletionPopup,
     FocusEvent,
@@ -456,6 +457,7 @@ class ZettCodeApp(
         )
         terminal.inbox_badge = self._inbox_badge
         terminal.copy_flash = self._panel_copy_flash
+        terminal.on_color_depth_upgrade = self._on_color_depth_upgraded
         # The terminal tab says what this session is about, like any editor tab.
         self.app.title = self._terminal_title
         # Focus reports are about the window, not the widget under the pointer: watch them here, before routing.
@@ -871,6 +873,14 @@ class ZettCodeApp(
         self.warning(message)
         self.app.invalidate()
 
+    def _on_color_depth_upgraded(self, depth: ColorDepth) -> None:
+        """Note recovery when late XTVERSION probing upgrades a previously warned 16-color session."""
+        if not self._color_degraded_noticed or depth < ColorDepth.ANSI256:
+            return
+        self._color_degraded_noticed = False
+        self.notice("terminal identified \u2014 color upgraded to full color")
+        self.app.invalidate()
+
     def _warm_mentions(self, registry: MentionRegistry) -> None:
         """Pre-warm mention providers off the UI thread."""
         for provider in registry.mention_providers:
@@ -1009,6 +1019,7 @@ class ZettCodeApp(
         if isinstance(tui, TerminalApp):
             tui.inbox_badge = self._inbox_badge
             tui.copy_flash = self._panel_copy_flash
+        tui.on_color_depth_upgrade = self._on_color_depth_upgraded
         tui.title = self._terminal_title
         tui.reduced_motion = placeholder.reduced_motion
         tui.icons = placeholder.icons

@@ -80,6 +80,9 @@ class RenderedImage:
 
 _IMAGE_CACHE: OrderedDict[tuple[object, ...], RenderedImage] = OrderedDict()
 _INLINE_IMAGES_ENABLED: bool = True
+_PROBED_GRAPHICS_PROTOCOL: str | None = None
+_PROBED_SEXTANTS: bool | None = None
+_IMAGE_CAPABILITY_EPOCH: int = 0
 
 _KITTY_TERM_PROGRAMS = frozenset({"ghostty", "wezterm", "warpterminal", "kitty", "konsole"})
 _ITERM_TERM_PROGRAMS = frozenset({"iterm.app", "vscode", "tabby", "hyper", "mintty"})
@@ -110,8 +113,42 @@ def inline_images_enabled() -> bool:
 
 def set_inline_images_enabled(enabled: bool) -> None:
     """Enable or disable inline terminal image previews at runtime."""
-    global _INLINE_IMAGES_ENABLED
-    _INLINE_IMAGES_ENABLED = bool(enabled)
+    global _INLINE_IMAGES_ENABLED, _IMAGE_CAPABILITY_EPOCH
+    flag = bool(enabled)
+    if flag != _INLINE_IMAGES_ENABLED:
+        _INLINE_IMAGES_ENABLED = flag
+        _IMAGE_CAPABILITY_EPOCH += 1
+
+
+def image_capability_epoch() -> int:
+    """Return a monotonic counter that bumps whenever probed image capabilities or toggle change."""
+    return _IMAGE_CAPABILITY_EPOCH
+
+
+def set_probed_image_capabilities(
+    *,
+    protocol: str | None,
+    sextants: bool | None,
+    output: object | None = None,
+) -> bool:
+    """Record image capabilities discovered via active terminal probing (e.g. ``XTVERSION``).
+
+    Passing ``None`` clears a probed value (used on runner shutdown and between tests).
+    Only bumps :func:`image_capability_epoch` and returns ``True`` when the *effective*
+    graphics protocol or sextant support actually changes, so a local launch whose
+    environment already identified the terminal never incurs a redundant cache wipe or repaint.
+    """
+    global _PROBED_GRAPHICS_PROTOCOL, _PROBED_SEXTANTS, _IMAGE_CAPABILITY_EPOCH
+    normalized_protocol = protocol if protocol in ("kitty", "iterm2", "none") else None
+    normalized_sextants = None if sextants is None else bool(sextants)
+    before = (detect_graphics_protocol(output), supports_unicode_sextants())
+    _PROBED_GRAPHICS_PROTOCOL = normalized_protocol
+    _PROBED_SEXTANTS = normalized_sextants
+    after = (detect_graphics_protocol(output), supports_unicode_sextants())
+    if after == before:
+        return False
+    _IMAGE_CAPABILITY_EPOCH += 1
+    return True
 
 
 def detect_graphics_protocol(output: object | None = None) -> str:
@@ -157,7 +194,7 @@ def detect_graphics_protocol(output: object | None = None) -> str:
 
     # When TERM_PROGRAM is unset, check explicit TERM / terminal-family markers before inherited
     # parent variables (e.g. Alacritty, GNOME Terminal/VTE, or Windows Terminal launched from Kitty/Ghostty).
-    term = os.environ.get("TERM", "").lower()
+    term = os.environ.get("TERM", "").strip().lower()
     if "alacritty" in term or "foot" in term or term in ("linux", "dumb"):
         return "none"
     if "kitty" in term or "ghostty" in term:
@@ -171,6 +208,8 @@ def detect_graphics_protocol(output: object | None = None) -> str:
         return "kitty"
     if os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
         return "iterm2"
+    if not term.startswith(("tmux", "screen")) and _PROBED_GRAPHICS_PROTOCOL in ("kitty", "iterm2"):
+        return _PROBED_GRAPHICS_PROTOCOL
     return "none"
 
 
@@ -199,7 +238,7 @@ def supports_unicode_sextants() -> bool:
     # When TERM_PROGRAM is unset, corroborate against explicit TERM / VTE / Windows Terminal markers
     # so terminals that don't set TERM_PROGRAM (Alacritty, GNOME Terminal, xterm, WT) aren't fooled by
     # inherited parent env vars like KITTY_WINDOW_ID or GHOSTTY_RESOURCES_DIR.
-    term = os.environ.get("TERM", "").lower()
+    term = os.environ.get("TERM", "").strip().lower()
     if "alacritty" in term or term in ("linux", "dumb"):
         return False
     if any(marker in term for marker in _SEXTANT_TERM_MARKERS):
@@ -212,7 +251,11 @@ def supports_unicode_sextants() -> bool:
         or os.environ.get("KONSOLE_VERSION")
     ):
         return True
-    return os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2"
+    if os.environ.get("LC_TERMINAL", "").strip().lower() == "iterm2":
+        return True
+    if not term.startswith(("tmux", "screen")) and _PROBED_SEXTANTS is not None:
+        return _PROBED_SEXTANTS
+    return False
 
 
 def image_rendering_available() -> bool:

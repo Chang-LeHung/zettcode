@@ -17,6 +17,11 @@ _OSC = b"\x1b]"
 #: A Kitty graphics protocol APC reply (``ESC _ G ... ESC \``).
 _KITTY_APC = b"\x1b_G"
 _APC_PREFIX = b"\x1b_"
+#: A Device Control String introducer, used by XTVERSION replies (``ESC P > | ... ESC \``).
+_DCS_PREFIX = b"\x1bP"
+_DCS_VERSION = b"\x1bP>|"
+#: Maximum length of a DCS XTVERSION reply before treating an unterminated sequence as malformed.
+_DCS_MAX_LENGTH = 256
 
 #: Focus reporting, asked for with DECSET 1004: ``CSI I`` means the window gained focus, ``CSI O`` that it lost it.
 _FOCUS_IN = b"\x1b[I"
@@ -121,6 +126,12 @@ class InputDecoder:
             return None
         if data == _APC_PREFIX:
             return InputEvent(EventType.KEY, key="_", alt=True)
+        # An incomplete XTVERSION DCS reply dropped on timeout so it never types into a draft;
+        # a bare ESC P is Alt+Shift+P as sent by terminals without the kitty keyboard protocol.
+        if data.startswith(_DCS_VERSION):
+            return None
+        if data == _DCS_PREFIX:
+            return InputEvent(EventType.KEY, key="P", alt=True)
         # "ESC <printable>" is how a terminal spells Alt-<key>; anything else
         # left over is the Escape key on its own.
         if len(data) >= 2 and 0x20 <= data[1] < 0x7F:
@@ -169,6 +180,40 @@ class InputDecoder:
                     return None, 0, True
                 return None, terminator + 2, False
             return InputEvent(EventType.KEY, key="_", alt=True), 2, False
+
+        # Device Control String XTVERSION reply (``ESC P > | ... ESC \``): deliver its body
+        # (starting with ``>|``) as a REPLY, while preserving ``Alt+P`` (``ESC P`` followed by
+        # any non-XTVERSION bytes) and subsequent keystrokes.
+        if data.startswith(_DCS_PREFIX):
+            if len(data) == 2:
+                return None, 0, True
+            if data[2] != ord(">"):
+                return InputEvent(EventType.KEY, key="P", alt=True), 2, False
+            if len(data) == 3:
+                return None, 0, True
+            if data[3] != ord("|"):
+                return InputEvent(EventType.KEY, key="P", alt=True), 2, False
+            terminator = data.find(b"\x1b\\", 4)
+            if terminator >= 0:
+                return (
+                    InputEvent(EventType.REPLY, text=data[2:terminator].decode("utf-8", "replace")),
+                    terminator + 2,
+                    False,
+                )
+            # Guard against a broken/unterminated DCS swallowing subsequent keystrokes:
+            # abort on any unexpected control byte (except a lone trailing ESC waiting for '\')
+            # or once the body exceeds ``_DCS_MAX_LENGTH``.
+            for index in range(4, len(data)):
+                byte = data[index]
+                if byte == 0x1B:
+                    if index == len(data) - 1:
+                        return None, 0, True
+                    return None, index, False
+                if byte < 0x20:
+                    return None, index, False
+            if len(data) > _DCS_MAX_LENGTH:
+                return None, len(data), False
+            return None, 0, True
 
         # Focus reporting arrives as bare ``CSI I`` / ``CSI O``, which the general control-sequence table has no name
         # for; read before it, so the window losing focus is an event and not silence.
