@@ -1,0 +1,47 @@
+# ZettCode Microkernel Architecture Review & Simplification Plan
+
+Internal architecture plan for reducing cross-cutting $O(N^2)$ coupling in the core packages (`zettcode-app`,
+`zettcode-engine`, `zettcode-sdk`) back to additive $O(N)$ plugin composition.
+
+## Baseline Findings (`main` @ `2f6fb283b`)
+
+- **Core concentration**: `zettcode-app` reached 52,098 LOC (led by `workbench_mixin.py` 5,642 LOC,
+  `workspace_sidebar.py` 3,680 LOC, `app.py` 3,024 LOC, `workbench.py` 2,771 LOC, `providers.py` 1,472 LOC).
+- **Broken guard**: `packages/zettcode/tests/test_structure.py::_sources()` previously scanned only
+  `zettcode-app`, leaving 14 of 15 `LAYERS` rules unexecuted across the rest of the workspace.
+- **Inverted & leaked boundaries**:
+  - `zettcode-commands` depends upward on `zettcode-app`.
+  - `zettcode-sdk` transitively pulls in `zettcode-tui` and `zettcode-plugin-api` via `zettcode-jit-harness`.
+  - `zettcode-broker` depends on `zettcode-engine` only for 5 stdlib leaf modules (`filelock`, `wire`, `modes`,
+    `processes`, `logging_setup`).
+  - `zettcode-bots` is smeared across 5 packages (`engine`, `plugin-api`, `sdk`, `app`, `bots`) using duck-typed
+    `getattr(host, ...)` backdoors.
+- **Parallel stacks**: 3 external agent/bot systems, 3 inbox implementations, and 2 event projectors
+  (`projection.py` vs `session_driver.py::project_server_event`).
+
+## Shipped in Wave 1 (Phase 1 + Phase 2 Foundation)
+
+| Item | Status | Summary |
+|---|---|---|
+| Workspace-wide layering guard | **done** | Fixed `test_structure.py::_sources()` to scan all `packages/*/src/zettcode` (skipping static `if TYPE_CHECKING:` blocks in `_imports()`), enforcing all 15 `LAYERS` tuples across every distribution. |
+| Remove `plugin_cli -> app` & `server/daemon/gateway -> engine/config` runtime leaks | **done** | Moved `REQUIRED_TUI_PLUGINS`/`REQUIRED_NAMES` to `zettcode.sdk.builtins`; added SDK facade helpers (`config_for`, `store_root_for`, `persisted_session_mode`, `session_lock_filename`, `open_session_store`) and routed `daemon/cli.py`, `server/{app,runner}.py`, and `gateway/external_backend.py` through `zettcode.sdk`. |
+| Promote shared full-screen page chrome to `zettcode-tui` | **done** | Moved `DocumentPage`, `DetailPage`, `DetailSection`, `state_glyph`, `state_colour`, `context_colour`, and `cache_colour` into `zettcode-tui` (`tui/widgets/{document_page,chrome}.py`) with compat re-exports in `zettcode-app`; switched `zettcode-commands/{hub,hub_edit}.py` directly onto `zettcode.tui.widgets.chrome`. |
+| Formalize `Command.preview`, `CommandHost.flash`, `CommandHost.push_modal` | **done** | Exposed `preview=` on `TuiGroup.register_command` / `TuiGroups.register_command`; added `flash()` and `push_modal()` on `CommandHost` & `SecondaryCommandHost` and removed `getattr(host, "flash")` / `app.push_screen` backdoors from `zettcode-bots/tui_plugin.py`. |
+
+## Next Milestones (Phases 2–4)
+
+### Phase 2 — Break Remaining Dependency Inversions & Extract Standalone Plugins
+1. **Break `zettcode-commands -> zettcode-app`**: Move `PluginsPage`, `SessionsPage`, `BashPage`, and `commandline/` into `zettcode-commands`; expose `require_tui` via `zettcode-plugin-api`.
+2. **Break `zettcode-sdk -> zettcode-tui` transitive leak**: Split `zettcode-jit-harness` headless runtime from its `zettcode.tui` `/harness` page, and move `engine/harness_{library,workspace,paths}.py` + `sdk/harness_library.py` into it.
+3. **Stdlib leaf `zettcode-wire`**: Extract `filelock`, `logging_setup`, `modes`, `processes`, `wire`, `_compat` (~700 LOC) so `zettcode-broker` drops its `zettcode-engine` dependency.
+4. **Extract standalone TUI plugins**: Move self-updater (`UpdateMixin`/`UpdatePage`), `/tree` (`SessionTreePage`), `/inbox` (`OperatorInboxMixin`), `/pet` (`PetView`/`PetPage` via `register_overlay`), and unbundle `/hub` (6,508 LOC) from `REQUIRED_PLUGINS`.
+
+### Phase 3 — Decompose God Files & Complete `zettcode-bots` Decoupling
+1. Split `workbench_mixin.py` (5,642 LOC) into focused collaborator controllers (`RightPanelHost`, `SidebarController`, `SecondarySessionRouter`, `SessionLifecycleManager`, `WorkbenchDiscovery`, `WorkbenchApprovals`).
+2. Introduce `SidebarSectionProvider` and formal `WorkbenchHost` lifecycle hooks on `zettcode-plugin-api`; move `BOTS` sidebar UI, `BotEntry`, `engine/session_mode.py`, and `sdk/bots*.py` into `zettcode-bots`.
+3. Unify `project_server_event` (`session_driver.py`) with `TranscriptProjector` (`projection.py`) and extract `ForegroundHarnessController` from `app.py`.
+
+### Phase 4 — Microkernel Completion
+1. Add extensible session metadata bag, generic `ctx.contribute(...)` registry, `Plugin.warm_modules()`, and plugin-owned config `table=` declarations (eliminating `ZettCodeConfig` / `sdk.SETTINGS` / `providers.py` duplication).
+2. Converge `gateway/bots.py` + `roles.py` onto the unified `zettcode-harness` + daemon contract and unify the 3 inbox implementations onto one event-driven queue.
+3. Move offline usage projections (`engine/storage/ledger.py`, `engine/export/`) out of the turn-execution kernel.

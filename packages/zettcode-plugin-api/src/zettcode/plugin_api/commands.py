@@ -262,6 +262,19 @@ class CommandHost(ABC):
     def change_permission(self, name: str) -> str:
         """Set how much of the shell may run unasked and announce the change."""
 
+    def flash(self, message: str, *, level: str = "info") -> None:
+        """Show a transient pill notification on the shell chrome."""
+        del message, level
+
+    def push_modal(self, widget: Widget) -> None:
+        """Open a modal overlay widget above the conversation without poking into private screen internals."""
+        from zettcode.tui import Screen
+
+        app = getattr(self, "app", None)
+        if app is not None:
+            app.push_screen(Screen(widget, name="page", modal=True))
+            app.invalidate()
+
 
 @dataclass(frozen=True, slots=True)
 class CommandContext:
