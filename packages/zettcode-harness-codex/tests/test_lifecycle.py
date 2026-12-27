@@ -1092,14 +1092,18 @@ async def test_file_change_full_access_widens_later_turns(opening):
 @requires_workspace_write
 async def test_file_change_patch_update_withdraws_pending_approval(opening):
     cancelled = asyncio.Event()
+    seen_details: list[str] = []
 
-    async def callback(_request):
-        (opening.workspace / "review-open").touch()
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            cancelled.set()
-            return ApprovalDecision.ALLOW_ONCE
+    async def callback(request):
+        seen_details.append(request.details)
+        if len(seen_details) == 1:
+            (opening.workspace / "review-open").touch()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return ApprovalDecision.ALLOW_ONCE
+        return ApprovalDecision.ALLOW_ONCE
 
     async def exercise():
         options = replace(opening, workspace_write=True, request_approval=callback)
@@ -1107,6 +1111,9 @@ async def test_file_change_patch_update_withdraws_pending_approval(opening):
             end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
             assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
             await cancelled.wait()
+            assert len(seen_details) == 2
+            assert "+new" in seen_details[0]
+            assert "+changed" in seen_details[1]
 
     await asyncio.wait_for(exercise(), 8)
 

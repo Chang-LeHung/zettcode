@@ -332,6 +332,13 @@ def check_interaction():
         emit({"method": "item/fileChange/patchUpdated", "params": {"threadId": thread_id, "turnId": turn_id,
             "itemId": "file-item", "changes": [{"path": str(Path(cwd) / "hello.py"),
             "kind": {"type": "update", "move_path": None}, "diff": "@@ -1 +1 @@\n-old\n+changed\n"}]}})
+        # The superseded request must receive an explicit decline, and a fresh request for the updated patch must be reviewable.
+        superseded = json.loads(sys.stdin.readline())
+        assert superseded == {"id": interaction_id, "result": {"decision": "decline"}}, superseded
+        re_id = interaction_id + 100
+        emit({"method": method, "id": re_id, "params": params})
+        re_response = json.loads(sys.stdin.readline())
+        assert re_response == {"id": re_id, "result": {"decision": "accept"}}, re_response
         return
     if mode in ("plan-withdraw", "plan-terminal", "plan-disconnect") and turn_number == 1:
         # Wait until the callback is visible before withdrawing it (no response required to proceed).

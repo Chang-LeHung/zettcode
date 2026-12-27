@@ -1204,14 +1204,9 @@ async def serve_external(options: Options, harness: Harness) -> int:
         saved = daemon.history.daemon_resume(
             session_id, harness.id, require_existing=require_existing, allow_foreground=True
         )
-        # Preserve an existing journal title (e.g. from a foreground cold handoff) when no --title was supplied.
-        if (
-            saved is not None
-            and saved.title
-            and options.title is None
-            and daemon.record.state is not None
-            and daemon.record.state.title in (None, harness.title)
-        ):
+        # Treat the journal title as canonical when no explicit --title override was supplied (e.g. after a
+        # foreground cold handoff and rename, even if a stale stopped daemon record kept an older title).
+        if saved is not None and saved.title and options.title is None:
             daemon.broker.title = saved.title
             daemon._auto_titled = True
             saved_title = saved.title
@@ -1239,9 +1234,12 @@ async def serve_external(options: Options, harness: Harness) -> int:
         require_effort(harness, effort)
         has_turns = saved is not None and daemon.history.has_turns()
         handle = saved.handle if saved is not None else None
-        # An untouched thread has no saved rollout. A journaled turn must resume the exact thread,
-        # including older threads that were created without dynamic tool definitions.
-        resume = options.session is not None and (not exact or has_turns)
+        # A fresh foreground journal with no turns and no saved vendor handle has no vendor rollout to resume yet.
+        # Once a turn has been journaled (or a handle was already bound), resume the exact vendor conversation.
+        fresh_foreground = (
+            saved is not None and saved.foreground is True and not has_turns and not (handle and handle.strip())
+        )
+        resume = options.session is not None and not fresh_foreground and (not exact or has_turns)
         if exact and resume and (not handle or not handle.strip()):
             return _failed(f"No {harness.title} resume handle; refusing to create a replacement")
         saved_messaging = saved is not None and (

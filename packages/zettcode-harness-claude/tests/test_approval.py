@@ -1310,3 +1310,41 @@ async def test_foreground_auto_mode_unchecked_prompts_and_rechecks_mutation(tmp_
     slow_ctx = ToolPermissionContext(tool_use_id="toolu_fg_timeout")
     slow_ctx.auto_mode_unchecked = True
     assert isinstance(await slow.can_use_tool("Bash", {"command": "echo hi"}, slow_ctx), PermissionResultDeny)
+
+
+async def test_large_list_metadata_and_colliding_truncated_dict_keys_preserve_scope(tmp_path):
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, auto=False)
+    approvals.turn = object()
+
+    # 1. Many long extra_parameters (list-valued metadata) must stay bounded and preserve security metadata.
+    extra_bash = {"command": "echo ok", "run_in_background": True}
+    for i in range(60):
+        extra_bash[f"extra_param_{i:02d}_" + "k" * 100] = f"val-{i}"
+    ctx = ToolPermissionContext(tool_use_id="toolu_many_extras")
+    ctx.auto_mode_unchecked = True
+    result = await approvals.can_use_tool("Bash", extra_bash, ctx)
+    assert result == PermissionResultAllow(updated_input=extra_bash)
+    (req,) = present.call_args.args
+    assert len(req.details) <= _approval._DETAILS_LIMIT
+    details = json.loads(req.details)
+    assert details["truncated"] is True
+    assert details["effective_cwd"] == "not reported by Claude Code"
+    assert details["effective_sandbox"] == "not reported by Claude Code"
+    assert details["run_in_background"] is True
+    assert details["auto_mode_unchecked"] is True
+    assert isinstance(details["extra_parameters"], list)
+
+    # 2. Distinct long dict keys with the same prefix and length must not collide or hide values.
+    present.reset_mock()
+    colliding = {"x" * 130 + "A": "one", "x" * 130 + "B": "two", "pad": "z" * 4500}
+    auto_approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, auto=True)
+    auto_approvals.turn = object()
+    result2 = await auto_approvals.can_use_tool("CustomTool", colliding, ToolPermissionContext(tool_use_id="toolu_col"))
+    assert result2 == PermissionResultAllow(updated_input=colliding)
+    (req2,) = present.call_args.args
+    assert len(req2.details) <= _approval._DETAILS_LIMIT
+    details2 = json.loads(req2.details)
+    rendered_input = details2["input"]
+    assert "one" in rendered_input.values()
+    assert "two" in rendered_input.values()
