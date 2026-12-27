@@ -12,8 +12,10 @@ from zettcode.sdk.external_history import (
     LEGACY_TOOL,
     PLAN,
     REASONING,
+    SUBAGENT_ACTIVITY,
     TOOL_CALL,
     TOOL_RESULT,
+    TOOL_UPDATE,
     TURN_END,
     USER,
     HistoryEvent,
@@ -118,6 +120,14 @@ def replay_external(
             ):
                 on_plan(extracted)
             anchor = call
+        elif event.kind == TOOL_UPDATE:
+            raw_title = data.get("title")
+            raw_args = data.get("arguments")
+            transcript.update_external_tool(
+                call,
+                title=raw_title if isinstance(raw_title, str) and raw_title else None,
+                arguments=raw_args if isinstance(raw_args, dict) else None,
+            )
         elif event.kind == TOOL_RESULT:
             status = (
                 EntryStatus.FAILED
@@ -133,8 +143,31 @@ def replay_external(
                     anchors[call] = transcript.entries[-1]
             pending.pop(call, None)
             transcript.complete_tool(call, output if isinstance(output, str) else "", status=status, wait=False)
+        elif event.kind == SUBAGENT_ACTIVITY:
+            raw_call_id = data.get("call_id")
+            if isinstance(raw_call_id, str) and raw_call_id:
+                name = str(data.get("name") or "subagent")
+                status_str = str(data.get("status") or "progress")
+                detail = str(data.get("detail") or "").strip()
+                label = (
+                    detail
+                    if status_str == "progress" and detail
+                    else f"{name} ({status_str}): {detail}"
+                    if detail
+                    else f"{name} ({status_str})"
+                )
+                transcript.update_external_task_activity(f"{event.turn}:{raw_call_id}", label)
         elif event.kind == COMPACTION:
-            transcript.restore_compaction(str(data.get("text", "")))
+            text = str(data.get("text", "") or "Context compacted")
+            before = data.get("tokens_before")
+            after = data.get("tokens_after")
+            if type(before) is int and type(after) is int:
+                text = f"{text} ({before:,} → {after:,} tokens)"
+            elif type(before) is int:
+                text = f"{text} (from {before:,} tokens)"
+            elif type(after) is int:
+                text = f"{text} ({after:,} tokens)"
+            transcript.restore_compaction(text)
         elif event.kind == LEGACY_TOOL:
             transcript.notice(f"{data.get('name')} (older record; no details)")
         elif event.kind == TURN_END:

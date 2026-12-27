@@ -5,7 +5,20 @@ from pathlib import Path
 
 import pytest
 
-from zettcode.harness import Capabilities, Conversation, Harness, OpenOptions, TurnTelemetry
+from zettcode.harness import (
+    Capabilities,
+    Compaction,
+    Conversation,
+    Harness,
+    OpenOptions,
+    ReasoningPreview,
+    SubagentActivity,
+    ToolProgress,
+    ToolUpdate,
+    TurnEnd,
+    TurnTelemetry,
+    UsageUpdated,
+)
 
 
 def test_missing_required_operations_prevent_construction():
@@ -40,3 +53,17 @@ def test_turn_telemetry_speed_and_call_defaults_are_unreported_and_keep_position
     assert (telemetry.context_tokens, telemetry.context_window) == (10, 1000)
     assert telemetry.generation_seconds is None and telemetry.requests is None
     assert telemetry.generation_total_seconds is None
+    assert telemetry.cost_usd is None
+    assert telemetry.cache_creation_input_tokens is None
+    assert telemetry.reasoning_output_tokens is None
+
+
+def test_contract_v2_events_have_conservative_defaults():
+    assert ToolUpdate("c1") == ToolUpdate("c1", None, None, None)
+    assert Compaction() == Compaction("Context compacted", None, None)
+    assert SubagentActivity("a1", "Explore", "started") == SubagentActivity("a1", "Explore", "started", "", None)
+    assert ReasoningPreview("step").delta == "step"
+    assert ToolProgress("c1", "ok\n").stream == "stdout"
+    assert UsageUpdated(context_tokens=500, context_window=100_000).input_tokens is None
+    assert TurnEnd().stop_reason is None
+    assert TurnEnd("done", stop_reason="end_turn").stop_reason == "end_turn"

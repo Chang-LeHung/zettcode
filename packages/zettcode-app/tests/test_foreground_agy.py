@@ -1059,3 +1059,114 @@ async def test_primary_external_followup_queue_and_local_title_bash_usage_comman
         assert primary_state is not None and primary_state.follow_ups_held is True
     finally:
         await app.stop_background()
+
+
+async def test_foreground_renders_and_replays_contract_v2_events(tmp_path, monkeypatch):
+    """Contract v2 live ephemeral/visible events render in TUI and replay cleanly from ExternalHistory."""
+    from zettcode.app.agent.conversation.external_replay import replay_external
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.harness import (
+        Compaction,
+        HarnessModel,
+        ReasoningPreview,
+        SubagentActivity,
+        ToolCall,
+        ToolOutcome,
+        ToolProgress,
+        ToolUpdate,
+        UsageUpdated,
+    )
+    from zettcode.plugin_api.entries import EntryStatus, ShellEntry, TaskEntry, ThinkingEntry
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    app.app.resize(120, 30)
+
+    mid_turn_context: list[tuple[int | None, int | None]] = []
+    mid_turn_live_output: list[str] = []
+    mid_turn_thinking_preview: list[str] = []
+    mid_turn_task_activity: list[str] = []
+
+    class _V2Conversation(Conversation):
+        resume_handle = "vendor-v2"
+
+        async def turn(self, _prompt):
+            yield ReasoningPreview("pondering...")
+            mid_turn_thinking_preview.extend(
+                e.text for e in app._primary_transcript.entries if isinstance(e, ThinkingEntry)
+            )
+            yield UsageUpdated(context_tokens=4_500, context_window=200_000)
+            mid_turn_context.append((app._foreground_usage.context, app._foreground_usage.window))
+            yield ToolCall("sh-1", "Bash", {"command": "echo hi"})
+            yield ToolProgress("sh-1", "hi\n")
+            mid_turn_live_output.extend(
+                e.live_output for e in app._primary_transcript.entries if isinstance(e, ShellEntry)
+            )
+            yield ToolUpdate("sh-1", title="Run echo", arguments={"command": "echo hi!"})
+            yield ToolOutcome("sh-1", "hi\n")
+            yield ToolCall("task-1", "Task", {"subagent_type": "Explore", "description": "Inspect"})
+            yield SubagentActivity("a1", "Explore", "progress", "Reading app.py", "task-1")
+            mid_turn_task_activity.extend(
+                e.activity for e in app._primary_transcript.entries if isinstance(e, TaskEntry)
+            )
+            yield ToolOutcome("task-1", "Done")
+            yield Compaction("Context compacted", tokens_before=60_000, tokens_after=10_000)
+            yield TurnEnd(
+                "All set.",
+                stop_reason="end_turn",
+                telemetry=TurnTelemetry(model="claude-v2", context_tokens=10_000, context_window=200_000),
+            )
+
+        async def interrupt(self):
+            return None
+
+    class _V2Harness(Harness):
+        id = "claude-code"
+        title = "Claude Code"
+        capabilities = Capabilities(resume=True, select_model=True, foreground_preview=True)
+
+        @asynccontextmanager
+        async def open(self, options):
+            del options
+            yield _V2Conversation()
+
+    model = HarnessModel("claude-v2", "Claude V2")
+    backend = ExternalBackend(
+        HarnessDescriptor("claude-code", "Claude Code", _V2Harness.capabilities, (model,)),
+        _V2Harness,
+    )
+    monkeypatch.setattr("zettcode.sdk.harnesses.external_backends", lambda: {"claude-code": backend})
+    monkeypatch.setattr("zettcode.sdk.external_session.external_backends", lambda: {"claude-code": backend})
+    monkeypatch.setattr("zettcode.app.ui.app.external_backends", lambda: {"claude-code": backend})
+    try:
+        choice = ForegroundChoice("claude-code", "Claude Code", model.id, model.label)
+        app._foreground_catalog = (choice,)
+        app._use_foreground(choice)
+        assert app.submit("run v2") is True
+        await eventually(lambda: not app._busy)
+
+        assert mid_turn_thinking_preview == ["pondering..."]
+        assert mid_turn_context == [(4_500, 200_000)]
+        assert mid_turn_live_output == ["hi\n"]
+        assert mid_turn_task_activity == ["Reading app.py"]
+        assert (app._foreground_usage.context, app._foreground_usage.window) == (10_000, 200_000)
+
+        shell_entries = [e for e in app._primary_transcript.entries if isinstance(e, ShellEntry)]
+        assert shell_entries and shell_entries[0].title == "Run echo" and shell_entries[0].command == "echo hi!"
+        task_entries = [e for e in app._primary_transcript.entries if isinstance(e, TaskEntry)]
+        assert task_entries and task_entries[0].status == EntryStatus.COMPLETED
+        assert any(
+            isinstance(e, ThinkingEntry) and "60,000 → 10,000 tokens" in e.text for e in app._primary_transcript.entries
+        )
+
+        # Replay from persisted ExternalHistory preserves ToolUpdate, SubagentActivity, and Compaction.
+        assert app._foreground_session is not None
+        page = app._foreground_session.history(limit=50)
+        replayed = Transcript()
+        replay_external(replayed, page.events, harness="claude-code", has_older=False)
+        replayed_shells = [e for e in replayed.entries if isinstance(e, ShellEntry)]
+        assert replayed_shells and replayed_shells[0].title == "Run echo"
+        assert any(isinstance(e, ThinkingEntry) and "60,000 → 10,000 tokens" in e.text for e in replayed.entries)
+    finally:
+        await app.stop_background()

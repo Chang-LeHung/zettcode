@@ -22,6 +22,7 @@ from zettcode.harness import (
     Conversation,
     EffortOption,
     EffortOptions,
+    EphemeralEvent,
     Harness,
     HarnessCatalog,
     HarnessCommand,
@@ -34,9 +35,11 @@ from zettcode.harness import (
     ReasoningText,
     ToolCall,
     ToolOutcome,
+    ToolUpdate,
     TurnEnd,
     TurnEvent,
     TurnTelemetry,
+    UsageUpdated,
     VisibleEvent,
 )
 
@@ -331,17 +334,17 @@ _MAX_QUEUED_EVENTS = 8192
 
 
 class _EventQueue:
-    """Bounded event queue that coalesces adjacent text/reasoning deltas while waiting."""
+    """Bounded event queue that coalesces adjacent text/reasoning/usage deltas while waiting."""
 
     def __init__(self, max_events: int = _MAX_QUEUED_EVENTS) -> None:
         self._max_events = max_events
-        self._items: deque[VisibleEvent] = deque()
+        self._items: deque[VisibleEvent | EphemeralEvent] = deque()
         self._ready = asyncio.Event()
 
     def empty(self) -> bool:
         return not self._items
 
-    def put_nowait(self, item: VisibleEvent) -> None:
+    def put_nowait(self, item: VisibleEvent | EphemeralEvent) -> None:
         if self._items:
             tail = self._items[-1]
             if isinstance(item, AssistantText) and isinstance(tail, AssistantText):
@@ -350,25 +353,29 @@ class _EventQueue:
             if isinstance(item, ReasoningText) and isinstance(tail, ReasoningText):
                 self._items[-1] = ReasoningText(tail.text + item.text)
                 return
+            if isinstance(item, UsageUpdated) and isinstance(tail, UsageUpdated):
+                self._items[-1] = item
+                return
         if len(self._items) >= self._max_events:
             raise asyncio.QueueFull("AGY event queue exceeded limit")
         self._items.append(item)
         self._ready.set()
 
-    def get_nowait(self) -> VisibleEvent:
+    def get_nowait(self) -> VisibleEvent | EphemeralEvent:
         item = self._items.popleft()
         if not self._items:
             self._ready.clear()
         return item
 
-    async def get(self) -> VisibleEvent:
+    async def get(self) -> VisibleEvent | EphemeralEvent:
         while not self._items:
             await self._ready.wait()
         return self.get_nowait()
 
 
 class _Turn:
-    def __init__(self) -> None:
+    def __init__(self, *, preview_text: bool = False) -> None:
+        self.preview_text = preview_text
         self.events = _EventQueue()
         self.active = False
         self.interrupted = False
@@ -406,6 +413,8 @@ class _Turn:
             used, size = update.get("used"), update.get("size")
             if type(used) is type(size) is int and 0 <= used < 2**53 and 0 < size < 2**53:
                 self.context_tokens, self.context_window = used, size
+                if self.preview_text:
+                    self.events.put_nowait(UsageUpdated(context_tokens=used, context_window=size))
             return
         if kind == "agent_message_chunk":
             content = update.get("content")
@@ -491,6 +500,22 @@ class _Turn:
                 if self.pending is not None and self.pending.tool_id == ident:
                     self.pending.revoke()
             self.calls[ident] = merged
+            if kind == "tool_call_update" and status not in ("completed", "failed", "cancelled"):
+                raw_title = update.get("title")
+                updated_title = raw_title if _text(raw_title) and raw_title != previous.get("title") else None
+                updated_status = (
+                    status if isinstance(status, str) and status and status != previous.get("status") else None
+                )
+                raw_args = update.get("rawInput")
+                updated_args = (
+                    deepcopy(raw_args)
+                    if isinstance(raw_args, dict) and raw_args != previous.get("rawInput")
+                    else None
+                )
+                if updated_title is not None or updated_status is not None or updated_args is not None:
+                    self.events.put_nowait(
+                        ToolUpdate(ident, title=updated_title, status=updated_status, arguments=updated_args)
+                    )
         if status in ("completed", "failed", "cancelled"):
             if self.pending is not None and self.pending.tool_id == ident:
                 self.pending.revoke()
@@ -853,9 +878,9 @@ class AgyConversation(Conversation):
     async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         if self.current is not None or self._poisoned:
             raise HarnessUnavailable("connection", "The AGY connection is busy or cannot continue")
-        turn = self.current = _Turn()
+        turn = self.current = _Turn(preview_text=self.options.preview_text)
         pending: asyncio.Task[Json] | None = None
-        event: asyncio.Task[VisibleEvent] | None = None
+        event: asyncio.Task[VisibleEvent | EphemeralEvent] | None = None
         end: TurnEnd
         try:
             if self.rpc is None:
@@ -898,7 +923,7 @@ class AgyConversation(Conversation):
             if turn.cancel_task is not None:
                 await asyncio.shield(turn.cancel_task)
             if not turn.sent and turn.interrupted:
-                end = TurnEnd(interrupted=True)
+                end = TurnEnd(interrupted=True, stop_reason="cancelled")
             else:
                 reason = reply.get("stopReason")
                 if turn.cancel_sent and reason != "cancelled":
@@ -916,6 +941,7 @@ class AgyConversation(Conversation):
                         context_tokens=turn.context_tokens,
                         context_window=turn.context_window,
                     ),
+                    stop_reason=reason,
                 )
         except RpcError as exc:
             self._poisoned = True

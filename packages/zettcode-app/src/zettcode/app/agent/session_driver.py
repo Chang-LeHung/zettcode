@@ -17,6 +17,7 @@ from zettcode.harness import (
     ApprovalCapability,
     ApprovalDecision,
     ApprovalRequest,
+    EphemeralEvent,
     HarnessCommand,
     Prompt,
     QuestionAnswer,
@@ -24,7 +25,7 @@ from zettcode.harness import (
     VisibleEvent,
 )
 from zettcode.modes import approval_mode_for_permission
-from zettcode.plugin_api.entries import EntryStatus, MarkdownEntry
+from zettcode.plugin_api.entries import EntryStatus, MarkdownEntry, ThinkingEntry
 from zettcode.plugin_api.state import TurnContext
 from zettcode.presenters.text import clock_text, elapsed_text
 from zettcode.prompt import PromptPart, carries_image
@@ -794,6 +795,24 @@ class NativeServerDriver(SessionDriver):
                     logger.warning("driver.close_incomplete", extra={"session": sid})
 
 
+def _format_compaction_text(text: str, tokens_before: int | None, tokens_after: int | None) -> str:
+    base = text.strip() or "Context compacted"
+    if isinstance(tokens_before, int) and isinstance(tokens_after, int):
+        return f"{base} ({tokens_before:,} → {tokens_after:,} tokens)"
+    if isinstance(tokens_before, int):
+        return f"{base} (from {tokens_before:,} tokens)"
+    if isinstance(tokens_after, int):
+        return f"{base} ({tokens_after:,} tokens)"
+    return base
+
+
+def _format_subagent_activity(name: str, status: str, detail: str) -> str:
+    summary = detail.strip()
+    if summary:
+        return f"{name} ({status}): {summary}" if status != "progress" else summary
+    return f"{name} ({status})"
+
+
 def draw_external_event(
     transcript: Transcript,
     event: VisibleEvent,
@@ -802,7 +821,16 @@ def draw_external_event(
     on_plan: Callable[[tuple[tuple[str, str], ...]], None] | None = None,
 ) -> None:
     """Project one external harness visible event onto ``transcript``."""
-    from zettcode.harness import AssistantText, PlanUpdate, ReasoningText, ToolCall
+    from zettcode.harness import (
+        AssistantText,
+        Compaction,
+        PlanUpdate,
+        ReasoningText,
+        SubagentActivity,
+        ToolCall,
+        ToolOutcome,
+        ToolUpdate,
+    )
 
     transcript.heard()
     if isinstance(event, AssistantText):
@@ -818,11 +846,20 @@ def draw_external_event(
         transcript.start_external_tool(harness, event.call_id, event.name, event.arguments)
         if on_plan is not None and (plan := extract_external_plan(harness, event.name, event.arguments)) is not None:
             on_plan(plan)
-    else:
+    elif isinstance(event, ToolUpdate):
+        transcript.update_external_tool(event.call_id, title=event.title, arguments=event.arguments)
+    elif isinstance(event, ToolOutcome):
         status = (
             EntryStatus.FAILED if event.error else EntryStatus.SKIPPED if event.cancelled else EntryStatus.COMPLETED
         )
         transcript.complete_tool(event.call_id, event.text or "", status=status, wait=False)
+    elif isinstance(event, Compaction):
+        transcript.complete_thinking()
+        transcript.restore_compaction(_format_compaction_text(event.text, event.tokens_before, event.tokens_after))
+    elif isinstance(event, SubagentActivity):
+        label = _format_subagent_activity(event.name, event.status, event.detail)
+        if event.call_id:
+            transcript.update_external_task_activity(event.call_id, label)
 
 
 @dataclass
@@ -928,6 +965,7 @@ class ExternalSessionDriver(SessionDriver):
             self.external_usage if isinstance(self.external_usage, ExternalUsage) else ExternalUsage(complete=True)
         )
         preview: MarkdownEntry | None = None
+        thinking_preview: ThinkingEntry | None = None
         session: ForegroundSession | None = None
 
         def on_preview(delta: str | None) -> None:
@@ -935,6 +973,31 @@ class ExternalSessionDriver(SessionDriver):
             if preview is not None or delta is not None:
                 preview = self.transcript.preview_answer(preview, delta)
                 self.sink.on_changed(self.session_key)
+
+        def clear_thinking_preview() -> None:
+            nonlocal thinking_preview
+            if thinking_preview is not None:
+                thinking_preview = self.transcript.preview_thinking(thinking_preview, None)
+                self.sink.on_changed(self.session_key)
+
+        def on_ephemeral(event: EphemeralEvent) -> None:
+            nonlocal thinking_preview
+            from zettcode.harness import ReasoningPreview, ToolProgress, UsageUpdated
+
+            if isinstance(event, ReasoningPreview):
+                if thinking_preview is not None or event.delta is not None:
+                    thinking_preview = self.transcript.preview_thinking(thinking_preview, event.delta)
+                    self.sink.on_changed(self.session_key)
+            elif isinstance(event, ToolProgress):
+                self.transcript.append_tool_progress(event.call_id, event.text)
+                self.sink.on_changed(self.session_key)
+            elif isinstance(event, UsageUpdated):
+                current = self.external_usage if isinstance(self.external_usage, ExternalUsage) else before_usage
+                updated = current.with_live(event)
+                if updated != self.external_usage:
+                    self.external_usage = updated
+                    self.sink.on_external_usage(self.session_key, updated)
+                    self.sink.on_changed(self.session_key)
 
         def on_plan(items: tuple[tuple[str, str], ...]) -> None:
             self.sink.on_tasks(self.session_key, items)
@@ -944,6 +1007,7 @@ class ExternalSessionDriver(SessionDriver):
             from zettcode.harness import AssistantText, ToolCall, ToolOutcome
 
             on_preview(None)
+            clear_thinking_preview()
             if isinstance(event, AssistantText) and event.text:
                 streamed = True
             elif isinstance(event, ToolCall):
@@ -1018,6 +1082,7 @@ class ExternalSessionDriver(SessionDriver):
                 Prompt(text, prompt_images),
                 on_event=on_event,
                 on_preview=present_preview,
+                on_ephemeral=on_ephemeral,
                 on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds, workspace=self.workspace),
                 on_approval=on_approval,
                 on_question=on_question,
@@ -1093,12 +1158,13 @@ class ExternalSessionDriver(SessionDriver):
         finally:
             if not observed and self.external_usage is not None:
                 if isinstance(self.external_usage, ExternalUsage):
-                    self.external_usage = self.external_usage.observe(None)
+                    self.external_usage = before_usage.observe(None)
                     self.sink.on_external_usage(self.session_key, self.external_usage)
             self._running = False
             self._stop = None
             self._abort_pending_interactions()
             on_preview(None)
+            clear_thinking_preview()
             self.transcript.finish_running_rows("Result unavailable (request ended)")
             elapsed = max(0.0, asyncio.get_running_loop().time() - started)
             outcome = (

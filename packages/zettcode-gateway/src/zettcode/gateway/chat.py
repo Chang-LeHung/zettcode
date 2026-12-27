@@ -23,7 +23,15 @@ import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
 
-from zettcode.sdk.external_history import ASSISTANT, COMPACTION, TOOL_CALL, TOOL_RESULT, USER, HistoryEvent
+from zettcode.sdk.external_history import (
+    ASSISTANT,
+    COMPACTION,
+    TOOL_CALL,
+    TOOL_RESULT,
+    TOOL_UPDATE,
+    USER,
+    HistoryEvent,
+)
 from zettcode.sdk.types import Message, brief_of
 
 #: The line added after what the reader typed, asking the agent to answer with ``send_message``. A daemon answers a
@@ -106,13 +114,18 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
         handle: The name the others call this gateway by, which a daemon's journal records in place of the id.
     """
     results: dict[str, tuple[bool, str | None]] = {}
+    updates: dict[str, dict[str, object]] = {}
     for event in events:
-        if event.kind != TOOL_RESULT:
-            continue
         payload = _event_payload(event)
         call_id = payload.get("call_id")
-        if isinstance(call_id, str) and call_id:
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if event.kind == TOOL_RESULT:
             results[call_id] = _event_result(payload)
+        elif event.kind == TOOL_UPDATE:
+            merged = updates.setdefault(call_id, {})
+            if isinstance(args := payload.get("arguments"), Mapping):
+                merged.update(args)
     ours = {value for value in (gateway_id, handle) if value}
     items: list[dict[str, object]] = []
     said: list[str] = []
@@ -141,6 +154,12 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
             if isinstance(summary, str) and summary.strip():
                 items.append({"kind": "note", "text": summary.strip()})
         elif event.kind == TOOL_CALL:
+            call_id = payload.get("call_id")
+            if isinstance(call_id, str) and call_id in updates:
+                base_args = payload.get("arguments")
+                merged_args: dict[str, object] = dict(base_args) if isinstance(base_args, Mapping) else {}
+                merged_args.update(updates[call_id])
+                payload = {**payload, "arguments": merged_args}
             tool_item = _event_tool_item(payload, results, ours)
             if tool_item is not None:
                 items.append(tool_item)

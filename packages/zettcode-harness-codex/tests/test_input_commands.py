@@ -11,7 +11,7 @@ import pytest
 from openai_codex import CodexRpcError, TransportClosedError
 from pydantic import BaseModel
 
-from zettcode.harness import AssistantText, HarnessCommand, HarnessInputCatalog, HarnessMention, Prompt, TurnEnd
+from zettcode.harness import Compaction, HarnessCommand, HarnessInputCatalog, HarnessMention, Prompt, TurnEnd
 from zettcode.harness_codex import discover_input
 from zettcode.harness_codex.catalog import CODEX, registration
 from zettcode.harness_codex.lifecycle import _Conversation
@@ -45,8 +45,8 @@ async def test_codex_conversation_routes_compact_to_thread_compact_and_resets_ba
     assert conv._usage_baseline is None
     assert conv._closed is False
     assert events == [
-        AssistantText("Compacted Codex thread context."),
-        TurnEnd(text="Compacted Codex thread context."),
+        Compaction("Compacted Codex thread context."),
+        TurnEnd(text="Compacted Codex thread context.", stop_reason="completed"),
     ]
 
 
@@ -243,3 +243,120 @@ async def test_discover_catalog_reads_models_and_skills_in_single_probe(
             mentions=(HarnessMention("@audit", "Audit repo", kind="skill"),),
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path: Path) -> None:
+    from threading import Event
+
+    from openai_codex.generated.v2_all import (
+        ThreadTokenUsage,
+        ThreadTokenUsageUpdatedNotification,
+        TokenUsageBreakdown,
+        Turn,
+    )
+    from openai_codex.models import (
+        CommandExecutionOutputDeltaNotification,
+        ContextCompactedNotification,
+        Notification,
+        ReasoningTextDeltaNotification,
+        TurnCompletedNotification,
+    )
+    from openai_codex.types import TurnStatus
+
+    from zettcode.harness import ReasoningPreview, ToolProgress, UsageUpdated
+
+    usage_payload = ThreadTokenUsage(
+        last=TokenUsageBreakdown(
+            input_tokens=400, cached_input_tokens=100, output_tokens=50, reasoning_output_tokens=20, total_tokens=450
+        ),
+        total=TokenUsageBreakdown(
+            input_tokens=400, cached_input_tokens=100, output_tokens=50, reasoning_output_tokens=20, total_tokens=450
+        ),
+        model_context_window=128_000,
+    )
+    notifications = iter(
+        [
+            Notification(
+                method="item/reasoning/textDelta",
+                payload=ReasoningTextDeltaNotification(
+                    threadId="t1", turnId="turn-1", itemId="r1", contentIndex=0, delta="thinking..."
+                ),
+            ),
+            Notification(
+                method="item/commandExecution/outputDelta",
+                payload=CommandExecutionOutputDeltaNotification(
+                    threadId="t1", turnId="turn-1", itemId="cmd-1", delta="line 1\n"
+                ),
+            ),
+            Notification(
+                method="thread/tokenUsage/updated",
+                payload=ThreadTokenUsageUpdatedNotification(
+                    threadId="t1", turnId="turn-1", tokenUsage=usage_payload
+                ),
+            ),
+            Notification(
+                method="thread/compacted",
+                payload=ContextCompactedNotification(threadId="t1", turnId="turn-1"),
+            ),
+            Notification(
+                method="turn/completed",
+                payload=TurnCompletedNotification(
+                    threadId="t1", turn=Turn(id="turn-1", items=[], status=TurnStatus.completed, error=None)
+                ),
+            ),
+        ]
+    )
+
+    class _FakeStreamingClient:
+        protocol_error = Event()
+
+        def expect_turn(self) -> None:
+            return None
+
+        def turn_start(self, _thread: str, _prompt: str, _params: Any) -> Any:
+            return SimpleNamespace(turn=SimpleNamespace(id="turn-1"))
+
+        def confirm_turn(self, _turn_id: str) -> None:
+            return None
+
+        def next_turn_notification(self, _turn_id: str) -> Any:
+            return next(notifications)
+
+        def tool_events(self) -> tuple[Any, ...]:
+            return ()
+
+        def revoke_turn(self) -> None:
+            return None
+
+        def unregister_turn_notifications(self, _turn_id: str) -> None:
+            return None
+
+    conv = _Conversation(
+        client=_FakeStreamingClient(),  # type: ignore[arg-type]
+        thread_id="t1",
+        turn_params={"cwd": str(tmp_path)},
+        model="gpt-5.4",
+        effort=None,
+        resumed=False,
+        preview_text=True,
+    )
+    events = [event async for event in conv.turn(Prompt("run"))]
+    assert ReasoningPreview("thinking...") in events
+    assert ToolProgress("codex:commandExecution:cmd-1", "line 1\n") in events
+    assert (
+        UsageUpdated(
+            context_tokens=450,
+            context_window=128_000,
+            input_tokens=400,
+            output_tokens=50,
+            cached_input_tokens=100,
+        )
+        in events
+    )
+    assert Compaction("Context compacted") in events
+    end = events[-1]
+    assert isinstance(end, TurnEnd)
+    assert end.stop_reason == "completed"
+    assert end.telemetry is not None
+    assert end.telemetry.reasoning_output_tokens == 20

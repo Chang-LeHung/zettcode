@@ -25,6 +25,7 @@ from zettcode.harness import (
     ApprovalRequest,
     AssistantText,
     Conversation,
+    EphemeralEvent,
     Harness,
     HarnessUnavailable,
     Image,
@@ -32,6 +33,7 @@ from zettcode.harness import (
     Prompt,
     QuestionAnswer,
     QuestionRequest,
+    ReasoningPreview,
     ReasoningText,
     Tool,
     ToolCall,
@@ -764,6 +766,8 @@ class ExternalDaemon:
                 raise HarnessUnavailable("connection", f"{self.harness.title} changed the open conversation")
             self.history.set_resume_handle(conversation.resume_handle)
             detail: dict[str, object] = {"error_kind": end.error_kind} if end.error_kind is not None else {}
+            if end.stop_reason is not None:
+                detail["stop_reason"] = end.stop_reason
             report = end.telemetry
             model = model_id(report.model) if report is not None else None
             if report is not None and model is None:
@@ -879,6 +883,12 @@ class ExternalDaemon:
                 if self.broker.watched:
                     self.broker.stream("tool_end", id=event.call_id, ok=not (event.error or event.cancelled))
 
+        def ephemeral(event: EphemeralEvent) -> None:
+            if not self.broker.watched:
+                return
+            if isinstance(event, ReasoningPreview) and event.delta:
+                self.broker.stream("thinking")
+
         async def stream() -> TurnEnd:
             self._tool_turn = message
             try:
@@ -889,6 +899,7 @@ class ExternalDaemon:
                     number,
                     on_event=forward,
                     on_preview=preview if self.harness.capabilities.foreground_preview else None,
+                    on_ephemeral=ephemeral,
                     on_terminal=close_tools,
                 )
             finally:

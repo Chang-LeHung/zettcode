@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, replace
 from unicodedata import category
 
-from zettcode.harness import TurnTelemetry
+from zettcode.harness import TurnTelemetry, UsageUpdated
 from zettcode.sdk.external_effort import valid_effort_id
 from zettcode.wire import SessionCache
 
@@ -21,6 +21,15 @@ def generation_seconds(value: object) -> float | None:
         seconds = float(value)
         if math.isfinite(seconds) and 0 < seconds < 2**53:
             return seconds
+    return None
+
+
+def nonnegative_float(value: object) -> float | None:
+    """Accept a finite non-negative float (such as cost_usd); ignore booleans, negatives and NaN/Inf."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        amount = float(value)
+        if math.isfinite(amount) and 0.0 <= amount < 1e9:
+            return amount
     return None
 
 
@@ -64,6 +73,21 @@ class ExternalUsage:
     requests: int | None = None
     generation_total: float | None = None
     output_baseline: int | None = None
+    cost_usd: float | None = None
+    cache_creation_tokens: int | None = None
+    reasoning_tokens: int | None = None
+
+    def with_live(self, update: UsageUpdated) -> ExternalUsage:
+        """Apply a transient mid-turn context reading without mutating cumulative spend counters."""
+        live_context = tokens(update.context_tokens)
+        live_window = tokens(update.context_window) or None
+        if live_context is None and live_window is None:
+            return self
+        return replace(
+            self,
+            context=live_context if live_context is not None else self.context,
+            window=live_window if live_window is not None else self.window,
+        )
 
     @property
     def output_rate(self) -> float | None:
@@ -139,6 +163,9 @@ class ExternalUsage:
         seconds = generation_seconds(report.generation_seconds)
         total = generation_seconds(report.generation_total_seconds)
         calls = tokens(report.requests)
+        cost = nonnegative_float(report.cost_usd)
+        cache_created = tokens(report.cache_creation_input_tokens)
+        reasoning = tokens(report.reasoning_output_tokens)
         cache = self.cache
         if report.thread_totals is True:
             if sent is None or read is None or read > sent:
@@ -172,6 +199,11 @@ class ExternalUsage:
                 requests=requests,
                 generation_total=total,
                 output_baseline=made if valid and made is not None else None,
+                cost_usd=cost if valid and cost is not None else (self.cost_usd if valid else None),
+                cache_creation_tokens=(
+                    cache_created if valid and cache_created is not None else (self.cache_creation_tokens if valid else None)
+                ),
+                reasoning_tokens=reasoning if valid else None,
             )
         # A vendor that reports its conversation's cumulative generation time instead of a turn window is
         # paired by delta; an explicit per-turn window wins when both are supplied. Either way a turn with
@@ -193,6 +225,9 @@ class ExternalUsage:
                 timed_output=self.timed_output,
                 requests=requests,
                 generation_total=total,
+                cost_usd=self._add_float(self.cost_usd, cost),
+                cache_creation_tokens=self._add(self.cache_creation_tokens, cache_created),
+                reasoning_tokens=self._add(self.reasoning_tokens, reasoning),
             )
         prior_cache = cache if cache is not None and cache.scope == "turn" else SessionCache(scope="turn")
         measured = sent is not None and sent > 0 and read is not None and read <= sent
@@ -218,12 +253,20 @@ class ExternalUsage:
             timed_output=timed_output,
             requests=requests,
             generation_total=total,
+            cost_usd=self._add_float(self.cost_usd, cost),
+            cache_creation_tokens=self._add(self.cache_creation_tokens, cache_created),
+            reasoning_tokens=self._add(self.reasoning_tokens, reasoning),
         )
 
     def _add(self, before: int | None, now: int | None) -> int | None:
         if now is None:
             return before
         return tokens((before or 0) + now)
+
+    def _add_float(self, before: float | None, now: float | None) -> float | None:
+        if now is None:
+            return before
+        return nonnegative_float((before or 0.0) + now)
 
     def _timed(
         self,
@@ -257,6 +300,12 @@ class ExternalUsage:
             data["context"] = self.context
         if self.window is not None:
             data["window"] = self.window
+        if self.cost_usd is not None:
+            data["cost_usd"] = self.cost_usd
+        if self.cache_creation_tokens is not None:
+            data["cache_creation_tokens"] = self.cache_creation_tokens
+        if self.reasoning_tokens is not None:
+            data["reasoning_tokens"] = self.reasoning_tokens
         return data
 
     @classmethod
@@ -282,6 +331,9 @@ class ExternalUsage:
             requests=tokens(raw.get("requests")),
             generation_total=generation_seconds(raw.get("generation_total")),
             output_baseline=tokens(raw.get("output_baseline")),
+            cost_usd=nonnegative_float(raw.get("cost_usd")),
+            cache_creation_tokens=tokens(raw.get("cache_creation_tokens")),
+            reasoning_tokens=tokens(raw.get("reasoning_tokens")),
         )
 
 
