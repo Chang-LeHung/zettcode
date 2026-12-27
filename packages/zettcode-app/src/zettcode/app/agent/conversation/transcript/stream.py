@@ -167,6 +167,19 @@ class StreamMixin(TurnMixin):
         self._changed(row)
         return row
 
+    def preview_thinking(self, row: ThinkingEntry | None, delta: str | None) -> ThinkingEntry | None:
+        """Grow a disposable thinking row without modifying committed reasoning."""
+        if delta is None:
+            if row is not None:
+                self._remove(row)
+            return None
+        if row is None:
+            row = self._add(ThinkingEntry(id=self._next_id, started_at=self.clock()))
+        self.heard()
+        row.text += self.renderers.text(THINKING, delta, opening=not row.text)
+        self._changed(row)
+        return row
+
     # -- tools ----------------------------------------------------------------
     def start_tool(self, call_id: str, name: str, arguments: Mapping[str, object]) -> None:
         """Open a tool row, closing the reasoning span it interrupts.
@@ -202,6 +215,21 @@ class StreamMixin(TurnMixin):
                     self._changed(entry)
                 break
 
+    def update_external_task_activity(self, call_id: str, activity: str) -> None:
+        """Update one live external task/subagent row without touching native task entries."""
+        for index in range(len(self.entries) - 1, self._turn_from - 1, -1):
+            entry = self.entries[index]
+            if isinstance(entry, ToolEntry) and entry.call_id == call_id:
+                if (
+                    isinstance(entry, TaskEntry)
+                    and entry.running
+                    and entry.external_arguments is not None
+                    and entry.activity != activity
+                ):
+                    entry.activity = activity
+                    self._changed(entry)
+                break
+
     def update_tool_progress(self, call_id: str, output: str) -> None:
         """Update one running shell tool's bounded live stdout/stderr tail in place."""
         for index in range(len(self.entries) - 1, self._turn_from - 1, -1):
@@ -211,6 +239,23 @@ class StreamMixin(TurnMixin):
                     entry.live_output = output
                     self._touch(index, in_place=True)
                     self.version += 1
+                break
+
+    def append_tool_progress(self, call_id: str, chunk: str, *, max_chars: int = 8192) -> None:
+        """Append an incremental live output chunk to a running shell tool's bounded tail."""
+        if not chunk:
+            return
+        for index in range(len(self.entries) - 1, self._turn_from - 1, -1):
+            entry = self.entries[index]
+            if isinstance(entry, ToolEntry) and entry.call_id == call_id:
+                if isinstance(entry, ShellEntry) and entry.running:
+                    combined = entry.live_output + chunk
+                    if len(combined) > max_chars:
+                        combined = combined[-max_chars:]
+                    if entry.live_output != combined:
+                        entry.live_output = combined
+                        self._touch(index, in_place=True)
+                        self.version += 1
                 break
 
     def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
@@ -223,6 +268,44 @@ class StreamMixin(TurnMixin):
             if not raw_path.is_absolute():
                 entry.path = str(workspace / raw_path)
         self._add(entry)
+
+    def update_external_tool(
+        self,
+        call_id: str,
+        *,
+        title: str | None = None,
+        arguments: Mapping[str, object] | None = None,
+    ) -> None:
+        """Refine a running external tool row when the vendor streams updated title or arguments."""
+        from zettcode.presenters.text import terminal_safe
+
+        from ..external_tools import _literal
+
+        entry = self._find_tool(call_id)
+        if entry is None or entry.external_arguments is None:
+            return
+        changed = False
+        if title:
+            safe_title = terminal_safe(title).replace("\n", " ⏎ ")
+            if safe_title and entry.title != safe_title:
+                entry.title = safe_title
+                changed = True
+        if arguments:
+            formatted = _literal(dict(arguments))
+            if formatted != entry.external_arguments:
+                entry.external_arguments = formatted
+                changed = True
+            if isinstance(entry, ShellEntry):
+                cmd = argument(arguments, "command") or argument(arguments, "CommandLine")
+                if cmd and entry.command != cmd:
+                    entry.command = cmd
+                    changed = True
+                desc = argument(arguments, "description") or argument(arguments, "toolSummary")
+                if desc and entry.description != desc:
+                    entry.description = desc
+                    changed = True
+        if changed:
+            self._changed(entry)
 
     def restate_tool(self, call_id: str, arguments: Mapping[str, object]) -> None:
         """Phrase a row again with arguments that arrived after it opened.

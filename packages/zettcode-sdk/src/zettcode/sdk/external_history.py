@@ -20,7 +20,9 @@ REASONING = "reasoning"
 PLAN = "plan"
 COMPACTION = "compaction"
 TOOL_CALL = "tool_call"
+TOOL_UPDATE = "tool_update"
 TOOL_RESULT = "tool_result"
+SUBAGENT_ACTIVITY = "subagent_activity"
 TURN_END = "end"
 LEGACY_TOOL = "tool"
 
@@ -393,7 +395,10 @@ class ExternalHistory:
         return turn
 
     def append(
-        self, turn: int, kind: Literal["assistant", "reasoning", "plan", "compaction", "end"], **payload: object
+        self,
+        turn: int,
+        kind: Literal["assistant", "reasoning", "plan", "compaction", "tool_update", "subagent_activity", "end"],
+        **payload: object,
     ) -> None:
         self._append(turn, kind, payload)
 

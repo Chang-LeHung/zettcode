@@ -22,6 +22,7 @@ from openai_codex.generated.v2_all import (
     CommandExecutionThreadItem,
     ConfigReadResponse,
     ConfigRequirementsReadResponse,
+    ContextCompactionThreadItem,
     FileChangeThreadItem,
     FunctionCallOutputResponseItem,
     FunctionCallResponseItem,
@@ -31,6 +32,7 @@ from openai_codex.generated.v2_all import (
     ProjectConfigLayerSource,
     RawResponseItemCompletedNotification,
     ReasoningThreadItem,
+    SubAgentActivityThreadItem,
     SystemConfigLayerSource,
     ThreadResumeResponse,
     ThreadStartResponse,
@@ -45,6 +47,8 @@ from openai_codex.generated.v2_all import (
 )
 from openai_codex.models import (
     AgentMessageDeltaNotification,
+    CommandExecutionOutputDeltaNotification,
+    ContextCompactedNotification,
     ErrorNotification,
     ItemCompletedNotification,
     ItemStartedNotification,
@@ -57,6 +61,7 @@ from pydantic import ValidationError
 
 from zettcode.harness import (
     AssistantText,
+    Compaction,
     Conversation,
     EffortOption,
     EffortOptions,
@@ -65,12 +70,16 @@ from zettcode.harness import (
     OpenOptions,
     PlanUpdate,
     Prompt,
+    ReasoningPreview,
     ReasoningText,
+    SubagentActivity,
     ToolCall,
     ToolOutcome,
+    ToolProgress,
     TurnEnd,
     TurnEvent,
     TurnTelemetry,
+    UsageUpdated,
 )
 
 from . import _model_pages
@@ -504,6 +513,7 @@ def _turn_telemetry(
         output_tokens=total.output_tokens if has_totals else None,
         thread_totals=True,
         generation_seconds=generation_seconds,
+        reasoning_output_tokens=total.reasoning_output_tokens if has_totals else None,
     )
 
 
@@ -517,8 +527,10 @@ class _Conversation(Conversation):
         effort: str | None,
         *,
         resumed: bool,
+        preview_text: bool = False,
     ) -> None:
         self._client = client
+        self._preview_text = preview_text
         # A fresh thread has no spend. On resume, the first notification may replay older occupancy
         # under the current turn ID; use it as a baseline, not proof of a fresh model response.
         self._usage_baseline: tuple[int, TokenUsageBreakdown] | None = (
@@ -605,8 +617,8 @@ class _Conversation(Conversation):
                 if not self._finished:
                     self._closed = True
             message = "Compacted Codex thread context."
-            yield AssistantText(message)
-            yield TurnEnd(text=message)
+            yield Compaction(message)
+            yield TurnEnd(text=message, stop_reason="completed")
             return
         self._active = True
         self._finished = False
@@ -641,6 +653,24 @@ class _Conversation(Conversation):
                         usage = payload.token_usage
                         if baseline is None and _accounted(usage):
                             baseline = (usage.total.total_tokens, usage.last)
+                        if self._preview_text and _accounted(usage):
+                            yield UsageUpdated(
+                                context_tokens=usage.last.total_tokens,
+                                context_window=usage.model_context_window,
+                                input_tokens=usage.total.input_tokens,
+                                output_tokens=usage.total.output_tokens,
+                                cached_input_tokens=usage.total.cached_input_tokens,
+                            )
+                elif isinstance(payload, ContextCompactedNotification):
+                    if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
+                        self._usage_baseline = None
+                        baseline = None
+                        yield Compaction("Context compacted")
+                elif isinstance(payload, CommandExecutionOutputDeltaNotification):
+                    if (payload.thread_id, payload.turn_id) != (self._thread_id, turn_id):
+                        raise HarnessUnavailable("connection", "Codex returned command output for another turn")
+                    if self._preview_text and payload.delta:
+                        yield ToolProgress(commands._canonical(payload.item_id), payload.delta)
                 elif isinstance(payload, ModelReroutedNotification):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
                         model, effort = payload.to_model, None
@@ -667,6 +697,8 @@ class _Conversation(Conversation):
                             window.delta(
                                 ("reasoning", payload.item_id, "text", payload.content_index), _received_at(event)
                             )
+                            if self._preview_text:
+                                yield ReasoningPreview(payload.delta)
                     elif isinstance(payload, ReasoningSummaryTextDeltaNotification):
                         if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
                             raise HarnessUnavailable("connection", "Codex returned reasoning for another turn")
@@ -674,6 +706,8 @@ class _Conversation(Conversation):
                             window.delta(
                                 ("reasoning", payload.item_id, "summary", payload.summary_index), _received_at(event)
                             )
+                            if self._preview_text:
+                                yield ReasoningPreview(payload.delta)
                 elif isinstance(payload, TurnPlanUpdatedNotification):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
                         items = tuple(
@@ -708,6 +742,26 @@ class _Conversation(Conversation):
                             item, started=isinstance(payload, ItemStartedNotification)
                         ):
                             yield search_event
+                    elif isinstance(payload, ItemCompletedNotification) and isinstance(
+                        item, ContextCompactionThreadItem
+                    ):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a compaction item for another turn")
+                        if item.id not in seen_items:
+                            seen_items.add(item.id)
+                            self._usage_baseline = None
+                            baseline = None
+                            yield Compaction("Context compacted")
+                    elif isinstance(item, SubAgentActivityThreadItem):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a subagent item for another turn")
+                        started_item = isinstance(payload, ItemStartedNotification)
+                        yield SubagentActivity(
+                            agent_id=item.agent_thread_id or item.id,
+                            name=item.agent_path or "subagent",
+                            status="started" if started_item else "completed",
+                            detail=str(item.kind or ""),
+                        )
                     elif isinstance(payload, ItemCompletedNotification) and isinstance(item, ReasoningThreadItem):
                         if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
                             raise HarnessUnavailable("connection", "Codex returned a reasoning item for another turn")
@@ -812,6 +866,7 @@ class _Conversation(Conversation):
                             error_kind="unknown",
                             conversation_closed=True,
                             telemetry=invalidation,
+                            stop_reason=payload.turn.status.value,
                         )
                     else:
                         if self._client.protocol_error.is_set():
@@ -828,7 +883,12 @@ class _Conversation(Conversation):
                                 fresh=fresh and model == self._model,
                                 generation_seconds=window.seconds() if usage is not None else None,
                             )
-                        yield TurnEnd(text="".join(visible) or None, interrupted=interrupted, telemetry=telemetry)
+                        yield TurnEnd(
+                            text="".join(visible) or None,
+                            interrupted=interrupted,
+                            telemetry=telemetry,
+                            stop_reason=payload.turn.status.value,
+                        )
                     return
         except (CodexError, OSError, ValidationError) as error:
             raise HarnessUnavailable("connection", "Codex lost its stream before completing the turn") from error
@@ -1147,7 +1207,13 @@ class CodexHarness(Harness):
                 client.interactions = (options, loop)
             client.thread_id = thread.id
             conversation = _Conversation(
-                client, thread.id, turn_params, opened.model, effective, resumed=handle is not None
+                client,
+                thread.id,
+                turn_params,
+                opened.model,
+                effective,
+                resumed=handle is not None,
+                preview_text=options.preview_text,
             )
             client.on_full_access = conversation.enable_full_access
             try:

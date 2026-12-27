@@ -1,32 +1,40 @@
 """Translate the raw Claude stream without turning provisional text into history."""
 
-from collections.abc import Mapping
+from __future__ import annotations
 
-from zettcode.harness import AssistantPreview
+from collections.abc import Mapping
+from typing import Literal
+
+from zettcode.harness import AssistantPreview, ReasoningPreview
+
+PreviewUpdate = AssistantPreview | ReasoningPreview
 
 
 class ClaudePreview:
     def __init__(self) -> None:
         self._message: str | None = None
         self._index: int | None = None
-        self._shown = False
+        self._block_kind: Literal["text", "thinking"] | None = None
+        self._shown_kind: Literal["text", "thinking"] | None = None
 
     def committed(self) -> None:
         # The typed block can precede its raw block_stop. Do not reopen it on a late delta.
         self._index = None
-        self._shown = False
+        self._block_kind = None
+        self._shown_kind = None
 
-    def reset(self) -> AssistantPreview | None:
-        self._message = self._index = None
+    def reset(self) -> PreviewUpdate | None:
+        self._message = self._index = self._block_kind = None
         return self.clear()
 
-    def clear(self) -> AssistantPreview | None:
-        if not self._shown:
+    def clear(self) -> PreviewUpdate | None:
+        kind = self._shown_kind
+        if kind is None:
             return None
-        self._shown = False
-        return AssistantPreview(None)
+        self._shown_kind = None
+        return AssistantPreview(None) if kind == "text" else ReasoningPreview(None)
 
-    def see(self, event: Mapping[str, object], *, bound: bool) -> AssistantPreview | None:
+    def see(self, event: Mapping[str, object], *, bound: bool) -> PreviewUpdate | None:
         kind = event.get("type")
         if kind == "message_start":
             clear = self.reset()
@@ -38,24 +46,36 @@ class ClaudePreview:
             return None
         if kind == "message_stop":
             # The authoritative typed block may follow. Leave the preview in place for it.
-            self._message = self._index = None
+            self._message = self._index = self._block_kind = None
             return None
         index = event.get("index")
         if type(index) is not int or index < 0:
             return None
         if kind == "content_block_start":
             block = event.get("content_block")
-            self._index = index if isinstance(block, dict) and block.get("type") == "text" else None
+            block_type = block.get("type") if isinstance(block, dict) else None
+            if block_type in ("text", "thinking"):
+                self._index = index
+                self._block_kind = "text" if block_type == "text" else "thinking"
+            else:
+                self._index = None
+                self._block_kind = None
             # A start snapshot is not a delta; the typed block will carry it.
             return self.clear()
         if index != self._index:
             return None
         if kind == "content_block_stop":
             self._index = None
+            self._block_kind = None
         elif kind == "content_block_delta" and bound:
             delta = event.get("delta")
-            if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                if isinstance(text := delta.get("text"), str) and text:
-                    self._shown = True
-                    return AssistantPreview(text)
+            if isinstance(delta, dict):
+                if self._block_kind == "text" and delta.get("type") == "text_delta":
+                    if isinstance(text := delta.get("text"), str) and text:
+                        self._shown_kind = "text"
+                        return AssistantPreview(text)
+                elif self._block_kind == "thinking" and delta.get("type") == "thinking_delta":
+                    if isinstance(thinking := delta.get("thinking"), str) and thinking:
+                        self._shown_kind = "thinking"
+                        return ReasoningPreview(thinking)
         return None

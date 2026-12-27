@@ -8444,7 +8444,7 @@ async def test_foreground_page_in_flight_keeps_live_turn_or_is_discarded(tmp_pat
             assert release.wait(2)
         return original(self, **kwargs)
 
-    async def prompt(self, prompt, *, on_event, on_preview=None, on_commands=None):
+    async def prompt(self, prompt, *, on_event, on_preview=None, on_commands=None, **_kwargs):
         on_event(AssistantText(f"answer to {prompt.text}"))
         return TurnEnd()
 

@@ -190,11 +190,44 @@ class ToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolUpdate:
+    """Incremental refinement to an active tool call (e.g. updated title, status, or arguments)."""
+
+    call_id: str
+    title: str | None = None
+    status: str | None = None
+    arguments: dict[str, object] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ToolOutcome:
     call_id: str
     text: str | None
     error: bool = False
     cancelled: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Compaction:
+    """Committed context-compaction boundary observed during a vendor turn."""
+
+    text: str = "Context compacted"
+    tokens_before: int | None = None
+    tokens_after: int | None = None
+
+
+SubagentStatus = Literal["started", "progress", "completed", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentActivity:
+    """Lifecycle or progress update from a vendor-managed subagent/background task."""
+
+    agent_id: str
+    name: str
+    status: SubagentStatus
+    detail: str = ""
+    call_id: str | None = None
 
 
 FailureKind = Literal[
@@ -245,6 +278,9 @@ class TurnTelemetry:
     generation_seconds: float | None = None
     requests: int | None = None
     generation_total_seconds: float | None = None
+    cost_usd: float | None = None
+    cache_creation_input_tokens: int | None = None
+    reasoning_output_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +292,7 @@ class TurnEnd:
     # This result is complete, but the vendor connection cannot accept another turn.
     conversation_closed: bool = False
     telemetry: TurnTelemetry | None = None
+    stop_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,8 +306,41 @@ class AssistantPreview:
     delta: str | None
 
 
-VisibleEvent = AssistantText | ReasoningText | PlanUpdate | ToolCall | ToolOutcome
-TurnEvent = VisibleEvent | AssistantPreview | TurnEnd
+@dataclass(frozen=True, slots=True)
+class ReasoningPreview:
+    """Append provisional reasoning/thinking text, or discard it with None.
+
+    Never journaled; a host discards the preview when committed reasoning or another visible event arrives.
+    """
+
+    delta: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolProgress:
+    """Transient live output chunk streamed by an active tool call (never journaled)."""
+
+    call_id: str
+    text: str
+    stream: Literal["stdout", "stderr"] = "stdout"
+
+
+@dataclass(frozen=True, slots=True)
+class UsageUpdated:
+    """Transient mid-turn context or token reading reported by the vendor (never journaled)."""
+
+    context_tokens: int | None = None
+    context_window: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cached_input_tokens: int | None = None
+
+
+VisibleEvent = (
+    AssistantText | ReasoningText | PlanUpdate | ToolCall | ToolUpdate | ToolOutcome | Compaction | SubagentActivity
+)
+EphemeralEvent = AssistantPreview | ReasoningPreview | ToolProgress | UsageUpdated
+TurnEvent = VisibleEvent | EphemeralEvent | TurnEnd
 
 
 class Conversation(ABC):

@@ -2265,8 +2265,20 @@ class ZettCodeApp(
         """Open the bound harness and stream into the transcript without calling the native client."""
         import base64
 
-        from zettcode.harness import ApprovalDecision, AssistantText, Prompt, ToolCall, ToolOutcome, VisibleEvent
+        from zettcode.harness import (
+            ApprovalDecision,
+            AssistantText,
+            EphemeralEvent,
+            Prompt,
+            ReasoningPreview,
+            ToolCall,
+            ToolOutcome,
+            ToolProgress,
+            UsageUpdated,
+            VisibleEvent,
+        )
         from zettcode.harness import Image as HarnessImage
+        from zettcode.plugin_api.entries import ThinkingEntry
         from zettcode.sdk.external_session import ForegroundSession, ForegroundStop
 
         raw_images = tuple(part for part in parts if isinstance(part, tuple))
@@ -2284,6 +2296,7 @@ class ZettCodeApp(
         completed = False
         streamed = False
         preview: MarkdownEntry | None = None
+        thinking_preview: ThinkingEntry | None = None
         tool_calls = 0
         failed_tools = 0
         before_usage = self._foreground_usage
@@ -2295,6 +2308,28 @@ class ZettCodeApp(
                 preview = self._primary_transcript.preview_answer(preview, delta)
                 self.app.invalidate()
 
+        def clear_thinking_preview() -> None:
+            nonlocal thinking_preview
+            if thinking_preview is not None:
+                thinking_preview = self._primary_transcript.preview_thinking(thinking_preview, None)
+                self.app.invalidate()
+
+        def on_ephemeral(event: EphemeralEvent) -> None:
+            nonlocal thinking_preview
+            if isinstance(event, ReasoningPreview):
+                if thinking_preview is not None or event.delta is not None:
+                    thinking_preview = self._primary_transcript.preview_thinking(thinking_preview, event.delta)
+                    self.app.invalidate()
+            elif isinstance(event, ToolProgress):
+                self._primary_transcript.append_tool_progress(event.call_id, event.text)
+                self.app.invalidate()
+            elif isinstance(event, UsageUpdated):
+                if session is not None and self._foreground_session is session:
+                    updated = self._foreground_usage.with_live(event)
+                    if updated != self._foreground_usage:
+                        self._foreground_usage = updated
+                        self.app.invalidate()
+
         def on_plan(items: tuple[tuple[str, str], ...]) -> None:
             if self._foreground_choice is choice:
                 self._foreground_tasks = items
@@ -2303,6 +2338,7 @@ class ZettCodeApp(
         def on_event(event: VisibleEvent) -> None:
             nonlocal streamed, tool_calls, failed_tools
             on_preview(None)
+            clear_thinking_preview()
             streamed |= isinstance(event, AssistantText) and bool(event.text)
             if isinstance(event, ToolCall):
                 tool_calls += 1
@@ -2409,6 +2445,7 @@ class ZettCodeApp(
                     tools=tools,
                     relayed=relayed,
                     on_preview=present_preview,
+                    on_ephemeral=on_ephemeral,
                     on_ready=ready if choice.harness == "codex" else None,
                     on_commands=on_commands,
                 )
@@ -2420,6 +2457,7 @@ class ZettCodeApp(
                     on_question=ask if self.app.presenting else None,
                     stop=stop,
                     on_preview=present_preview,
+                    on_ephemeral=on_ephemeral,
                     on_ready=ready if fresh_codex_write else None,
                     on_commands=on_commands,
                 )
@@ -2430,15 +2468,21 @@ class ZettCodeApp(
                     on_approval=approve,
                     on_question=ask,
                     on_preview=present_preview,
+                    on_ephemeral=on_ephemeral,
                     on_commands=on_commands,
                 )
             else:
                 end = await session.prompt(
-                    prompt_payload, on_event=on_event, on_preview=present_preview, on_commands=on_commands
+                    prompt_payload,
+                    on_event=on_event,
+                    on_preview=present_preview,
+                    on_ephemeral=on_ephemeral,
+                    on_commands=on_commands,
                 )
             on_preview(None)
+            clear_thinking_preview()
             if self._foreground_session is session:
-                self._foreground_usage = self._foreground_usage.observe(end.telemetry)
+                self._foreground_usage = before_usage.observe(end.telemetry)
                 if end.telemetry is not None:
                     self._foreground_model = end.telemetry.model or self._foreground_model
                     self._foreground_effort = end.telemetry.effort or self._foreground_effort
@@ -2486,8 +2530,9 @@ class ZettCodeApp(
                 )
         finally:
             on_preview(None)
+            clear_thinking_preview()
             if not observed and session is not None and self._foreground_session is session:
-                self._foreground_usage = self._foreground_usage.observe(None)
+                self._foreground_usage = before_usage.observe(None)
             if detach is not None:
                 detach()
             if messenger is not None:

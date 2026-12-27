@@ -106,7 +106,9 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
         assert conversation.confirmed_effort == "low"
         handle = conversation.resume_handle
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort))
+        assert end == TurnEnd(
+            "mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort), stop_reason="completed"
+        )
     resumed = replace(opening, resuming=True, has_turns=True, resume_handle=handle, effort="high")
     with pytest.raises(HarnessUnavailable, match="did not confirm"):
         await _FakeServerHarness("effort-coerced").effort_options(resumed)
@@ -118,7 +120,9 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
     async with adapter.open(resumed) as conversation:
         assert conversation.resume_handle == handle and conversation.confirmed_effort == "high"
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort))
+        assert end == TurnEnd(
+            "mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort), stop_reason="completed"
+        )
 
     question = AsyncMock(return_value=((0,),))
     plan = replace(resumed, collaboration_mode="plan", request_question=question)
@@ -141,8 +145,15 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
             "mock answer",
             # The first resumed snapshot includes spend but does not establish fresh context occupancy.
             telemetry=TurnTelemetry(
-                "opening-model", "high", input_tokens=600, cached_input_tokens=0, output_tokens=100, thread_totals=True
+                "opening-model",
+                "high",
+                input_tokens=600,
+                cached_input_tokens=0,
+                output_tokens=100,
+                thread_totals=True,
+                reasoning_output_tokens=0,
             ),
+            stop_reason="completed",
         )
     question.assert_awaited_once()
 
@@ -202,7 +213,12 @@ async def test_lifecycle_uses_exact_policy_and_correlated_turns(opening, mode):
                 telemetry = None if interrupted else TurnTelemetry("opening-model")
                 assert events == [
                     AssistantText("mock answer"),
-                    TurnEnd("mock answer", interrupted=interrupted, telemetry=telemetry),
+                    TurnEnd(
+                        "mock answer",
+                        interrupted=interrupted,
+                        telemetry=telemetry,
+                        stop_reason="interrupted" if interrupted else "completed",
+                    ),
                 ]
 
     await asyncio.wait_for(exercise(), 10)
@@ -220,6 +236,7 @@ async def test_telemetry_uses_callback_for_the_exact_turn_and_keeps_totals_separ
             cached_input_tokens=0,
             output_tokens=100,
             thread_totals=True,
+            reasoning_output_tokens=0,
         )
         # Codex can attach the same occupied context to a new turn when the backend sent no usage.
         repeated = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
@@ -306,6 +323,7 @@ async def test_failed_overflow_invalidates_an_existing_thread_snapshot(opening):
             error_kind="unknown",
             conversation_closed=True,
             telemetry=TurnTelemetry(thread_totals=True),
+            stop_reason="failed",
         )
 
 
@@ -378,7 +396,7 @@ async def test_future_vendor_versions_unknown_notifications_and_additive_fields(
         async with _FakeServerHarness("future-additive").open(opening) as conversation:
             assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
                 AssistantText("mock answer"),
-                TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+                TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
             ]
 
     await asyncio.wait_for(exercise(), 10)
@@ -391,7 +409,12 @@ async def test_failed_turn_is_terminal_and_does_not_reuse_connection(opening, mo
             events = [event async for event in conversation.turn(Prompt("mock prompt"))]
             assert events == [
                 AssistantText("mock answer"),
-                TurnEnd(error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True),
+                TurnEnd(
+                    error="Codex reported a failed turn",
+                    error_kind="unknown",
+                    conversation_closed=True,
+                    stop_reason="completed" if mode == "turn-error" else "failed",
+                ),
             ]
             with pytest.raises(HarnessUnavailable, match="closed"):
                 await anext(conversation.turn(Prompt("mock prompt")))
@@ -405,7 +428,7 @@ async def test_completed_items_supply_missing_text_without_repeating_deltas(open
             assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
                 AssistantText("mock answer"),
                 AssistantText("second message"),
-                TurnEnd("mock answersecond message", telemetry=TurnTelemetry("opening-model")),
+                TurnEnd("mock answersecond message", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
             ]
 
     await asyncio.wait_for(exercise(), 10)
@@ -460,9 +483,11 @@ async def test_native_command_items_are_observed_once_without_dispatch(opening, 
         ]
     )
     if mode == "command-failed-turn":
-        expected.append(TurnEnd(error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True))
+        expected.append(TurnEnd(
+    error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True, stop_reason="failed"
+))
     else:
-        expected.append(TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")))
+        expected.append(TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"))
     assert events == expected
 
 
@@ -485,7 +510,7 @@ async def test_raw_exec_command_only_projects_one_call_and_outcome(opening):
             "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\n"
             "Original token count: 1\nOutput:\nsample\n",
         ),
-        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
     ]
 
 
@@ -502,7 +527,7 @@ async def test_raw_exec_command_preserves_output_and_exit_status(opening):
         "Chunk ID: abc\nWall time: 0.05 seconds\nProcess exited with code 7\nFinal output:\nsample\n",
         error=True,
     )
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_sandbox_refusal_is_a_failed_row(opening):
@@ -517,14 +542,14 @@ async def test_raw_exec_sandbox_refusal_is_a_failed_row(opening):
         "Original token count: 9\nOutput:\ncat: /root/secret: Operation not permitted\n",
         error=True,
     )
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_abort_without_exit_code_is_a_failed_row(opening):
     events = await _turn_events("exec-command-aborted", opening)
     call_id = "codex:commandExecution:call-1"
     assert events[2] == ToolOutcome(call_id, "Wall time: 5.5 seconds\naborted by user", error=True)
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_exit_lookalikes_never_raise(opening):
@@ -538,7 +563,7 @@ async def test_raw_exec_exit_lookalikes_never_raise(opening):
     assert outcomes[1].error is True  # A long nonzero header still classifies without int().
     assert "Exit code: " + "9" * 5000 in (outcomes[0].text or "")
     assert "Process exited with code " + "9" * 5000 in (outcomes[1].text or "")
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_windows_exit_code_is_a_failed_row(opening):
@@ -547,7 +572,7 @@ async def test_raw_exec_windows_exit_code_is_a_failed_row(opening):
     assert isinstance(outcome, ToolOutcome)
     assert outcome.error is True
     assert "Process exited with code -1073741819" in (outcome.text or "")
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_negative_zero_exit_is_success(opening):
@@ -555,7 +580,7 @@ async def test_raw_exec_negative_zero_exit_is_success(opening):
     outcome = events[2]
     assert isinstance(outcome, ToolOutcome)
     assert outcome.error is False
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_stdout_exit_lookalike_is_not_a_failure(opening):
@@ -564,7 +589,7 @@ async def test_raw_exec_stdout_exit_lookalike_is_not_a_failure(opening):
     assert isinstance(outcome, ToolOutcome)
     assert outcome.error is False
     assert "Exit code: 1" in (outcome.text or "")
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_bare_stdout_is_not_a_status_header(opening):
@@ -573,7 +598,7 @@ async def test_raw_exec_bare_stdout_is_not_a_status_header(opening):
     assert isinstance(outcome, ToolOutcome)
     assert outcome.error is False
     assert (outcome.text or "").startswith("Process exited with code 1\nthis is stdout")
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_output_before_call_is_buffered_by_exact_id(opening):
@@ -596,7 +621,7 @@ async def test_raw_and_native_exact_ids_are_deduped(opening):
         AssistantText("mock answer"),
         ToolCall(call_id, "commandExecution", {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())}),
         ToolOutcome(call_id, "sample\n"),
-        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
     ]
 
 
@@ -611,7 +636,7 @@ async def test_native_then_raw_exact_id_does_not_duplicate(opening):
             {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve() / "subdir")},
         ),
         ToolOutcome(call_id, "sample\n"),
-        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
     ]
 
 
@@ -637,7 +662,7 @@ async def test_distinct_command_ids_keep_distinct_rows(opening):
             "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\n"
             "Original token count: 1\nOutput:\nsample\n",
         ),
-        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
     ]
 
 
@@ -654,7 +679,7 @@ async def test_exact_ids_never_cross_between_same_command_calls(opening):
         "Chunk ID: a\nWall time: 0.0 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nA ok\n",
     )
     assert outcomes[b_id] == ToolOutcome(b_id, "B failed\n", error=True)
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_repeats_keep_distinct_rows(opening):
@@ -669,7 +694,7 @@ async def test_raw_exec_repeats_keep_distinct_rows(opening):
         "codex:commandExecution:call-1",
         "codex:commandExecution:call-2",
     ]
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_rows_keep_assistant_text_order(opening):
@@ -682,7 +707,7 @@ async def test_raw_exec_rows_keep_assistant_text_order(opening):
         "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\nOutput:\nsample\n",
     )
     assert events[3] == AssistantText("after")
-    assert events[-1] == TurnEnd("mock answerafter", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answerafter", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_raw_exec_call_before_interrupt_has_no_outcome(opening):
@@ -703,7 +728,7 @@ async def test_raw_exec_call_before_interrupt_has_no_outcome(opening):
             "commandExecution",
             {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())},
         ),
-        TurnEnd("mock answer", interrupted=True),
+        TurnEnd("mock answer", interrupted=True, stop_reason="interrupted"),
     ]
 
 
@@ -719,7 +744,9 @@ async def test_raw_exec_rows_precede_a_failed_terminal(opening):
             error=True,
         ),
     ]
-    assert events[-1] == TurnEnd(error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True)
+    assert events[-1] == TurnEnd(
+    error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True, stop_reason="failed"
+)
 
 
 @pytest.mark.parametrize(
@@ -765,7 +792,7 @@ async def test_daemon_tools_are_exactly_scoped_and_not_replayed(opening, mode):
             ToolCall("call-1", "send_message", args),
             ToolOutcome("call-1", "accepted"),
         ]
-    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 async def test_malformed_tool_envelope_never_dispatches(opening):
@@ -804,7 +831,7 @@ async def test_interrupt_revokes_pending_host_tool(opening):
         assert cancelled.is_set()
         assert any(isinstance(event, ToolCall) for event in events)
         assert not any(isinstance(event, ToolOutcome) for event in events)
-        assert events[-1] == TurnEnd("mock answer", interrupted=True)
+        assert events[-1] == TurnEnd("mock answer", interrupted=True, stop_reason="interrupted")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="checks the production gate on Windows")
@@ -846,7 +873,7 @@ async def test_workspace_write_reviews_only_one_literal_command(opening, case, d
     options = replace(opening, workspace_write=True, request_approval=callback)
     async with _FakeServerHarness(f"review-{case}").open(options) as conversation:
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
     if dispatch:
         callback.assert_awaited_once()
         request = callback.await_args.args[0]
@@ -866,7 +893,7 @@ async def test_full_access_widens_later_turns_and_auto_accepts_requests(opening)
     async with harness.open(options) as conversation:
         first = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
         second = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-    assert first == second == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert first == second == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
     callback.assert_awaited_once()
     assert harness.client.full_access is False
 
@@ -876,7 +903,7 @@ async def test_full_access_widens_later_turns_and_auto_accepts_requests(opening)
         replace(opening, workspace_write=True, request_approval=reopens)
     ) as conversation:
         assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd(
-            "mock answer", telemetry=TurnTelemetry("opening-model")
+            "mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"
         )
     reopens.assert_awaited_once()
 
@@ -886,7 +913,7 @@ async def test_operator_approval_runs_read_only_with_auto_review(opening):
     options = replace(opening, operator_approval=True, request_approval=callback)
     async with _FakeServerHarness("auto-read-only").open(options) as conversation:
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
     callback.assert_awaited_once()
 
 
@@ -895,7 +922,7 @@ async def test_workspace_write_denies_escalations_without_a_presenter(opening):
     options = replace(opening, workspace_write=True)
     async with _FakeServerHarness("review-decline").open(options) as conversation:
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
 
 @requires_workspace_write
@@ -912,7 +939,7 @@ async def test_revoked_full_access_never_widens_the_connection(opening):
         assert not harness.client.full_access
         second = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
         assert not harness.client.full_access
-    expected = TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    expected = TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
     assert first == second == expected
     callback.assert_awaited()
 
@@ -927,7 +954,7 @@ async def test_auto_review_notifications_are_ignored_without_poisoning_the_conne
     async with _FakeServerHarness("review-auto-notifications").open(options) as conversation:
         first = [event async for event in conversation.turn(Prompt("mock prompt"))]
         second = [event async for event in conversation.turn(Prompt("mock prompt"))]
-    expected = TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+    expected = TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
     assert first[-1] == second[-1] == expected
     assert callback.await_count == 2
 
@@ -994,7 +1021,7 @@ async def test_host_can_deny_an_answer_at_transport_commit_time(opening):
     async with _FakeServerHarness("review-decline-effort").open(options) as conversation:
         assert conversation.confirmed_effort == "low"
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model", "low"))
+        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model", "low"), stop_reason="completed")
     approve.assert_awaited_once()
     commit.assert_called_once()
 
@@ -1008,7 +1035,7 @@ async def test_plan_routes_only_nonsecret_blocking_questions(opening, case, answ
     options = replace(opening, collaboration_mode="plan", request_question=callback)
     async with _FakeServerHarness(f"plan-{case}").open(options) as conversation:
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
-        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
     if case in {"secret", "extra-field"}:
         callback.assert_not_awaited()
     else:
@@ -1063,10 +1090,10 @@ async def test_plan_withdrawal_cancels_pending_review_without_stale_reply(openin
                 with pytest.raises(HarnessUnavailable, match="lost its stream"):
                     await read_turn()
             else:
-                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
             await cancelled.wait()
             if case != "disconnect":
-                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
 
     await asyncio.wait_for(exercise(), 8)
 
@@ -1099,9 +1126,9 @@ async def test_interrupt_declines_the_pending_command_before_next_turn(opening):
             try:
                 await shown.wait()
                 await conversation.interrupt()
-                assert (await task)[-1] == TurnEnd("mock answer", interrupted=True)
+                assert (await task)[-1] == TurnEnd("mock answer", interrupted=True, stop_reason="interrupted")
                 await cancelled.wait()
-                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
                 assert calls == 2
             finally:
                 task.cancel()
@@ -1117,7 +1144,7 @@ async def test_refuses_images_before_submitting_a_turn(opening):
                 await anext(conversation.turn(Prompt("mock prompt", (Image("image/png", ""),))))
             assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
                 AssistantText("mock answer"),
-                TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+                TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"),
             ]
 
     await asyncio.wait_for(exercise(), 10)

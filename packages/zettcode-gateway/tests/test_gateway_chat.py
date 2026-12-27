@@ -298,6 +298,20 @@ def test_a_repeated_journal_call_id_pairs_deterministically_with_the_last_result
     ]
 
 
+def test_journal_tool_update_refines_brief_and_compaction_renders_note():
+    events = [
+        journal(1, "tool_call", call_id="c1", name="run_command", arguments={}),
+        journal(1, "tool_update", call_id="c1", title="Run tests", arguments={"command": "pytest -q"}),
+        journal(1, "tool_result", call_id="c1", text="ok", error=False),
+        journal(1, "compaction", text="Context compacted", tokens_before=40_000, tokens_after=9_000),
+    ]
+    items = items_of_events(events, GATEWAY)
+    assert items == [
+        {"kind": "tool", "name": "run_command", "brief": "pytest -q", "ok": True, "output": "ok"},
+        {"kind": "note", "text": "Context compacted"},
+    ]
+
+
 def test_journal_items_count_only_the_agents_words_as_spoken_and_preview_our_last_line():
     items = items_of_events(
         [

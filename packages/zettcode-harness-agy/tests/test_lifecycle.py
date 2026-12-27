@@ -254,7 +254,7 @@ async def test_any_acp_v1_vendor_version_opens_and_turns(fake, version):
         )
         assert await running == [
             AssistantText("ok"),
-            TurnEnd(text="ok", telemetry=TurnTelemetry("other", "low")),
+            TurnEnd(text="ok", telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn"),
         ]
         assert agent.closed
 
@@ -348,7 +348,7 @@ async def test_settings_in_order_on_new_and_exact_resume(fake):
             )
             assert await running == [
                 AssistantText("last"),
-                TurnEnd(text="last", telemetry=TurnTelemetry("picked", "high")),
+                TurnEnd(text="last", telemetry=TurnTelemetry("picked", "high"), stop_reason="end_turn"),
             ]
             assert agent.closed
     first, second = (agent.setup for agent in agents)
@@ -404,7 +404,7 @@ async def test_default_selection_and_context_use_only_this_sessions_active_turn(
         foreign = update(sessionUpdate="usage_update", used=900, size=1000)
         foreign["params"]["sessionId"] = "foreign"
         agent.feed(valid, foreign, reply(prompt, {"stopReason": "end_turn"}), foreign)
-        assert await running == [TurnEnd(telemetry=TurnTelemetry("other", "low", 0, 1000))]
+        assert await running == [TurnEnd(telemetry=TurnTelemetry("other", "low", 0, 1000), stop_reason="end_turn")]
         running = asyncio.create_task(consume(conversation))
         while len(agents) < 2:
             await asyncio.sleep(0)
@@ -416,7 +416,7 @@ async def test_default_selection_and_context_use_only_this_sessions_active_turn(
             update(sessionUpdate="config_option_update", **agent.settings()),
             reply(prompt, {"stopReason": "end_turn"}),
         )
-        assert await running == [TurnEnd(telemetry=TurnTelemetry("picked", "low"))]
+        assert await running == [TurnEnd(telemetry=TurnTelemetry("picked", "low"), stop_reason="end_turn")]
 
 
 @run_async
@@ -431,7 +431,7 @@ async def test_same_read_config_update_supersedes_mode_reply(fake):
             update(sessionUpdate="usage_update", used=250, size=1000),
             reply(prompt, {"stopReason": "end_turn"}),
         )
-        assert await running == [TurnEnd(telemetry=TurnTelemetry("picked", "low", 250, 1000))]
+        assert await running == [TurnEnd(telemetry=TurnTelemetry("picked", "low", 250, 1000), stop_reason="end_turn")]
 
 
 @pytest.mark.parametrize("failure", ["model", "thought_level", "mode", "no-auto", "different-id"])
@@ -500,7 +500,9 @@ async def test_wire_settlement_or_consumer_close_disarms_bridge(fake, close_cons
                 await asyncio.sleep(0)
                 assert not bridge.armed
                 assert not agent.closed  # The turn consumer has not resumed or run cleanup.
-                assert await anext(stream) == TurnEnd(text="first", telemetry=TurnTelemetry("other", "low"))
+                assert await anext(stream) == TurnEnd(
+                    text="first", telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn"
+                )
         finally:
             await stream.aclose()
 
@@ -561,7 +563,7 @@ async def test_once_only_and_cross_requests(fake, monkeypatch):
         for rid in ("again", "first"):
             assert await agent.next() == {"jsonrpc": "2.0", **reply({"id": rid}, CANCELLED)}
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
-        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"))
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")
         assert shown.empty()
 
 
@@ -592,7 +594,7 @@ async def test_full_access_allows_following_requests_on_the_connection_and_reset
         )
         assert (await agent.next())["result"] == DENY
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
-        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"))
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")
         assert len(shown) == 1
 
         # A new turn opens a fresh ACP connection at vendor Auto; host-side Full is not carried over.
@@ -604,7 +606,7 @@ async def test_full_access_allows_following_requests_on_the_connection_and_reset
         agent.feed(update(**tool("d")), permission("third", tool("d")))
         assert (await agent.next())["result"] == ALLOW
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
-        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"))
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")
     assert len(shown) == 2
 
 
@@ -921,7 +923,9 @@ async def test_interrupt_requires_matching_prompt_ack_and_retires_transport(fake
         await interrupt
         agent.feed(reply(prompt, {"stopReason": reason}))
         if reason == "cancelled":
-            assert await running == [TurnEnd(interrupted=True, telemetry=TurnTelemetry("other", "low"))]
+            assert await running == [
+                TurnEnd(interrupted=True, telemetry=TurnTelemetry("other", "low"), stop_reason="cancelled")
+            ]
             assert agent.closed
             again = asyncio.create_task(consume(conversation))
             while len(agents) < 2:
@@ -929,7 +933,7 @@ async def test_interrupt_requires_matching_prompt_ack_and_retires_transport(fake
             resumed = agents[-1]
             new_prompt = await resumed.next()
             resumed.feed(reply(new_prompt, {"stopReason": "end_turn"}))
-            assert await again == [TurnEnd(telemetry=TurnTelemetry("other", "low"))]
+            assert await again == [TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")]
             assert resumed.setup[1][0] == "session/resume"
         else:
             with pytest.raises(HarnessUnavailable, match="acknowledge"):
@@ -1084,3 +1088,31 @@ async def test_acp_diff_block_renders_unified_diff_and_falls_back_when_no_text(f
         assert "+a = 2" in (outcomes["t-diff"] or "")
         assert outcomes["t-fallback"] == "Updated src/plain.py"
         assert outcomes["t-noop"] == "Updated src/same.py"
+
+
+@run_async
+async def test_agy_emits_live_usage_updated_and_tool_update_and_stop_reason(fake):
+    from zettcode.harness import ToolUpdate, UsageUpdated
+
+    context, agents = fake(preview_text=True)
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(
+            update(sessionUpdate="usage_update", used=12_345, size=200_000),
+            update(**tool(ident="t-1", name="run_command", status="pending")),
+            update(
+                sessionUpdate="tool_call_update",
+                toolCallId="t-1",
+                title="Run tests",
+                status="in_progress",
+                rawInput={"CommandLine": "pytest"},
+            ),
+            update(sessionUpdate="tool_call_update", toolCallId="t-1", status="completed"),
+            reply(prompt, {"stopReason": "end_turn"}),
+        )
+        events = await running
+        assert UsageUpdated(context_tokens=12_345, context_window=200_000) in events
+        assert ToolUpdate("t-1", title="Run tests", status="in_progress", arguments={"CommandLine": "pytest"}) in events
+        assert events[-1].stop_reason == "end_turn"

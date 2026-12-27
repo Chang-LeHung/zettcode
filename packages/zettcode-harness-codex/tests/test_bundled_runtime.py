@@ -180,7 +180,7 @@ async def test_pinned_runtime_custom_provider_turn_interrupt_and_exact_resume(co
             events = [event async for event in conversation.turn(Prompt("Reply only PONG."))]
             assert "".join(event.text for event in events if isinstance(event, AssistantText)) == "PONG"
             # The provider emits no token usage. Keep the model without inventing usage for either turn.
-            assert events[-1] == TurnEnd("PONG", telemetry=TurnTelemetry(model="gpt-5.4"))
+            assert events[-1] == TurnEnd("PONG", telemetry=TurnTelemetry(model="gpt-5.4"), stop_reason="completed")
 
         async def exercise():
             async with _registered_adapter().open(options) as conversation:
@@ -199,7 +199,7 @@ async def test_pinned_runtime_custom_provider_turn_interrupt_and_exact_resume(co
                 try:
                     await asyncio.wait_for(arrived.wait(), 10)
                     await conversation.interrupt()
-                    assert (await asyncio.wait_for(task, 5))[-1] == TurnEnd(interrupted=True)
+                    assert (await asyncio.wait_for(task, 5))[-1] == TurnEnd(interrupted=True, stop_reason="interrupted")
                 finally:
                     released.set()
                     if not task.done():

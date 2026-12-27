@@ -305,7 +305,9 @@ async def test_aborted_error_result_is_still_an_interruption(reason):
 
     client.receive_messages = events
     conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
-    assert [event async for event in conversation.turn(Prompt("hello"))] == [TurnEnd("cancelled", interrupted=True)]
+    assert [event async for event in conversation.turn(Prompt("hello"))] == [
+        TurnEnd("cancelled", interrupted=True, stop_reason=reason)
+    ]
 
 
 class _TwoTurnClient:
@@ -431,6 +433,7 @@ async def test_telemetry_uses_bound_main_agent_step_and_result_not_cumulative_mo
                 # duration_api_ms (2.5 s) is the conversation's cumulative API time, not duration_ms (999 s);
                 # num_turns is this turn's main-loop round-trips and covers only the exact usage block.
                 generation_total_seconds=2.5,
+                cache_creation_input_tokens=50 if scope == "single" else None,
             ),
         )
     ]
@@ -525,7 +528,13 @@ async def test_raw_attribution_never_changes_committed_text_or_telemetry(raw_is_
     )
     for preview_text in (False, True):
         conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=preview_text)
-        assert [event async for event in conversation.turn(Prompt("hello"))] == expected
+        actual = [event async for event in conversation.turn(Prompt("hello"))]
+        if preview_text and not raw_is_current:
+            from zettcode.harness import UsageUpdated
+
+            assert actual == [UsageUpdated(context_tokens=10), *expected]
+        else:
+            assert actual == expected
 
 
 async def test_open_startup_timeout_raises_harness_unavailable_and_disconnects(tmp_path, monkeypatch):
@@ -595,3 +604,123 @@ async def test_discover_catalog_reads_models_and_commands_in_single_probe(tmp_pa
     client.connect.assert_awaited_once_with()
     client.get_server_info.assert_awaited_once_with()
     client.disconnect.assert_awaited_once_with()
+
+
+async def test_claude_contract_v2_events_and_telemetry():
+    from claude_agent_sdk import TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage
+
+    from zettcode.harness import Compaction, ReasoningPreview, SubagentActivity, UsageUpdated
+
+    client = AsyncMock()
+    prompt_id = None
+
+    async def query(messages):
+        nonlocal prompt_id
+        prompt_id = [msg async for msg in messages][0]["uuid"]
+
+    async def events():
+        assert prompt_id is not None
+        yield StreamEvent(
+            uuid="u0",
+            session_id=VENDOR_ID,
+            event={"type": "message_start", "message": {"id": "m1"}},
+            user_message_uuid=prompt_id,
+        )
+        yield StreamEvent(
+            uuid="u1",
+            session_id=VENDOR_ID,
+            event={"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+            user_message_uuid=prompt_id,
+        )
+        yield StreamEvent(
+            uuid="u2",
+            session_id=VENDOR_ID,
+            event={"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "step"}},
+            user_message_uuid=prompt_id,
+        )
+        yield StreamEvent(
+            uuid="u3",
+            session_id=VENDOR_ID,
+            event={"type": "content_block_stop", "index": 0},
+            user_message_uuid=prompt_id,
+        )
+        yield SystemMessage(
+            subtype="compact_boundary",
+            data={"session_id": VENDOR_ID, "compact_metadata": {"pre_tokens": 90_000, "post_tokens": 12_000}},
+        )
+        yield TaskStartedMessage(
+            subtype="task_started",
+            data={},
+            task_id="task-1",
+            description="Inspect repo",
+            uuid="u4",
+            session_id=VENDOR_ID,
+            tool_use_id="tool-1",
+            task_type="Explore",
+        )
+        yield TaskProgressMessage(
+            subtype="task_progress",
+            data={},
+            task_id="task-1",
+            description="Reading files",
+            usage={},  # type: ignore[arg-type]
+            uuid="u5",
+            session_id=VENDOR_ID,
+            tool_use_id="tool-1",
+            last_tool_name="Read",
+        )
+        yield TaskNotificationMessage(
+            subtype="task_notification",
+            data={},
+            task_id="task-1",
+            status="completed",
+            output_file="",
+            summary="Done",
+            uuid="u6",
+            session_id=VENDOR_ID,
+            tool_use_id="tool-1",
+        )
+        yield AssistantMessage(
+            [TextBlock("ok")],
+            "claude-opus",
+            session_id=VENDOR_ID,
+            message_id="m1",
+            user_message_uuid=prompt_id,
+            usage={"input_tokens": 50, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 30},
+        )
+        yield ResultMessage(
+            "success",
+            500,
+            250,
+            False,
+            1,
+            VENDOR_ID,
+            stop_reason="end_turn",
+            total_cost_usd=0.0125,
+            result="ok",
+            usage={
+                "input_tokens": 50,
+                "cache_read_input_tokens": 20,
+                "cache_creation_input_tokens": 30,
+                "output_tokens": 15,
+            },
+            model_usage={"claude-opus": {"contextWindow": 200_000}},
+            user_message_uuid=prompt_id,
+        )
+
+    client.query = query
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=True)
+    got = [event async for event in conversation.turn(Prompt("hi"))]
+    assert ReasoningPreview("step") in got
+    assert Compaction("Context compacted", tokens_before=90_000, tokens_after=12_000) in got
+    assert SubagentActivity("task-1", "Explore", "started", "Inspect repo", "tool-1") in got
+    assert SubagentActivity("task-1", "subagent", "progress", "Read: Reading files", "tool-1") in got
+    assert SubagentActivity("task-1", "subagent", "completed", "Done", "tool-1") in got
+    assert UsageUpdated(context_tokens=100) in got
+    end = got[-1]
+    assert isinstance(end, TurnEnd)
+    assert end.stop_reason == "end_turn"
+    assert end.telemetry is not None
+    assert end.telemetry.cost_usd == pytest.approx(0.0125)
+    assert end.telemetry.cache_creation_input_tokens == 30

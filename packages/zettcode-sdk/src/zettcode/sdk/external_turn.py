@@ -9,13 +9,20 @@ from typing import Any
 from zettcode.harness import (
     AssistantPreview,
     AssistantText,
+    Compaction,
     Conversation,
+    EphemeralEvent,
     PlanUpdate,
     Prompt,
+    ReasoningPreview,
     ReasoningText,
+    SubagentActivity,
     ToolCall,
     ToolOutcome,
+    ToolProgress,
+    ToolUpdate,
     TurnEnd,
+    UsageUpdated,
     VisibleEvent,
 )
 
@@ -58,6 +65,7 @@ async def read_external_turn(
     *,
     on_event: Callable[[VisibleEvent], None] | None = None,
     on_preview: Callable[[str | None], None] | None = None,
+    on_ephemeral: Callable[[EphemeralEvent], None] | None = None,
     on_terminal: Callable[[], None] | None = None,
 ) -> TurnEnd:
     """Record visible events and return the terminal event only after validating the stream has ended.
@@ -78,6 +86,12 @@ async def read_external_turn(
             if isinstance(event, AssistantPreview):
                 if on_preview is not None:
                     on_preview(event.delta)
+                if on_ephemeral is not None:
+                    on_ephemeral(event)
+                continue
+            if isinstance(event, (ReasoningPreview, ToolProgress, UsageUpdated)):
+                if on_ephemeral is not None:
+                    on_ephemeral(event)
                 continue
             if isinstance(event, AssistantText):
                 history.append(turn, "assistant", text=event.text)
@@ -87,6 +101,32 @@ async def read_external_turn(
                 history.append(turn, "plan", items=[list(pair) for pair in event.items])
             elif isinstance(event, (ToolCall, ToolOutcome)):
                 history.append_tool(turn, event)
+            elif isinstance(event, ToolUpdate):
+                update_payload: dict[str, object] = {"call_id": event.call_id}
+                if event.title is not None:
+                    update_payload["title"] = event.title
+                if event.status is not None:
+                    update_payload["status"] = event.status
+                if event.arguments is not None:
+                    update_payload["arguments"] = event.arguments
+                history.append(turn, "tool_update", **update_payload)
+            elif isinstance(event, Compaction):
+                compaction_payload: dict[str, object] = {"text": event.text}
+                if event.tokens_before is not None:
+                    compaction_payload["tokens_before"] = event.tokens_before
+                if event.tokens_after is not None:
+                    compaction_payload["tokens_after"] = event.tokens_after
+                history.append(turn, "compaction", **compaction_payload)
+            elif isinstance(event, SubagentActivity):
+                activity_payload: dict[str, object] = {
+                    "agent_id": event.agent_id,
+                    "name": event.name,
+                    "status": event.status,
+                    "detail": event.detail,
+                }
+                if event.call_id is not None:
+                    activity_payload["call_id"] = event.call_id
+                history.append(turn, "subagent_activity", **activity_payload)
             else:
                 raise RuntimeError("external harness emitted an unknown turn event")
             if on_event is not None:

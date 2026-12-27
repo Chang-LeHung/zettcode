@@ -24,6 +24,7 @@ from zettcode.harness import (
     ApprovalRequest,
     Capabilities,
     EffortOptions,
+    EphemeralEvent,
     HarnessCommand,
     HarnessUnavailable,
     OpenOptions,
@@ -751,6 +752,7 @@ class ForegroundSession:
         *,
         on_event: Callable[[VisibleEvent], None] | None = None,
         on_preview: Callable[[str | None], None] | None = None,
+        on_ephemeral: Callable[[EphemeralEvent], None] | None = None,
         on_ready: Callable[[], None] | None = None,
         on_commands: Callable[[tuple[HarnessCommand, ...]], None] | None = None,
         on_approval: ForegroundApproval | None = None,
@@ -918,7 +920,7 @@ class ForegroundSession:
                 workspace_write=self.workspace_write,
                 collaboration_mode=self.collaboration_mode,
                 commit_interaction=commit.commit if commit is not None else None,
-                preview_text=on_preview is not None,
+                preview_text=on_preview is not None or on_ephemeral is not None,
             )
             async with AsyncExitStack() as stack:
                 if stop is None:
@@ -994,6 +996,7 @@ class ForegroundSession:
                         number,
                         on_event=on_event,
                         on_preview=on_preview,
+                        on_ephemeral=on_ephemeral,
                         on_terminal=close_interactions,
                     )
                     if stop is None or capabilities.interrupt_timeout is None:
@@ -1022,6 +1025,9 @@ class ForegroundSession:
                 measured_effort = effort_id(telemetry.effort) or effort_id(conversation.confirmed_effort)
                 end = replace(end, telemetry=replace(telemetry, model=measured_model, effort=measured_effort))
                 usage = previous.observe(end.telemetry)
+                end_extra: dict[str, object] = {}
+                if end.stop_reason is not None:
+                    end_extra["stop_reason"] = end.stop_reason
                 journal.append(
                     number,
                     "end",
@@ -1036,6 +1042,7 @@ class ForegroundSession:
                         "model": measured_model or previous_model,
                         "effort": measured_effort or previous_effort,
                     },
+                    **end_extra,
                 )
             return end
         finally:

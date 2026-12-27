@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -21,6 +22,9 @@ from claude_agent_sdk import (
     SdkMcpTool,
     StreamEvent,
     SystemMessage,
+    TaskNotificationMessage,
+    TaskProgressMessage,
+    TaskStartedMessage,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
@@ -34,6 +38,7 @@ from claude_agent_sdk.types import PermissionResult, PermissionResultDeny, Syste
 
 from zettcode.harness import (
     AssistantText,
+    Compaction,
     Conversation,
     FailureKind,
     Harness,
@@ -45,12 +50,15 @@ from zettcode.harness import (
     OpenOptions,
     Prompt,
     ReasoningText,
+    SubagentActivity,
+    SubagentStatus,
     Tool,
     ToolCall,
     ToolOutcome,
     TurnEnd,
     TurnEvent,
     TurnTelemetry,
+    UsageUpdated,
     VisibleEvent,
 )
 from zettcode.harness_claude_catalog import CLAUDE_CODE
@@ -347,6 +355,20 @@ def _positive_int(value: object) -> int | None:
     return value if type(value) is int and 0 < value < 2**53 else None
 
 
+def _cost_usd(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        amount = float(value)
+        if math.isfinite(amount) and 0.0 <= amount < 1e9:
+            return amount
+    return None
+
+
+def _subagent_status(raw: object) -> SubagentStatus:
+    if raw == "failed" or raw == "stopped":
+        return "failed"
+    return "completed"
+
+
 def _input(usage: dict[str, Any] | None) -> tuple[int | None, int | None]:
     # Anthropic's input_tokens excludes both cache reads and writes.
     fresh = _tokens(usage, "input_tokens")
@@ -432,11 +454,45 @@ class ClaudeConversation(Conversation):
                         update = preview.clear()
                     if update is not None:
                         yield update
+                elif isinstance(event, TaskStartedMessage):
+                    if event.session_id in (None, self._resume_handle) and not unrelated:
+                        yield SubagentActivity(
+                            agent_id=event.task_id,
+                            name=_clean_text(event.task_type) or "subagent",
+                            status="started",
+                            detail=_clean_text(event.description),
+                            call_id=event.tool_use_id,
+                        )
+                elif isinstance(event, TaskProgressMessage):
+                    if event.session_id in (None, self._resume_handle) and not unrelated:
+                        parts = [p for p in (_clean_text(event.last_tool_name), _clean_text(event.description)) if p]
+                        yield SubagentActivity(
+                            agent_id=event.task_id,
+                            name="subagent",
+                            status="progress",
+                            detail=": ".join(parts),
+                            call_id=event.tool_use_id,
+                        )
+                elif isinstance(event, TaskNotificationMessage):
+                    if event.session_id in (None, self._resume_handle) and not unrelated:
+                        yield SubagentActivity(
+                            agent_id=event.task_id,
+                            name="subagent",
+                            status=_subagent_status(event.status),
+                            detail=_clean_text(event.summary),
+                            call_id=event.tool_use_id,
+                        )
                 elif isinstance(event, SystemMessage) and event.subtype == "init":
                     if event.data.get("session_id") == self._resume_handle:
                         if model is None:
                             model = _catalog_text(event.data.get("model"))
                         self._merge_commands(_parse_init_commands(event.data))
+                elif isinstance(event, SystemMessage) and event.subtype == "compact_boundary":
+                    if event.data.get("session_id") in (None, self._resume_handle) and not unrelated:
+                        meta = event.data.get("compact_metadata")
+                        before = _tokens(meta, "pre_tokens") if isinstance(meta, Mapping) else None
+                        after = _tokens(meta, "post_tokens") if isinstance(meta, Mapping) else None
+                        yield Compaction("Context compacted", tokens_before=before, tokens_after=after)
                 elif isinstance(event, (AssistantMessage, UserMessage)):
                     assistant = isinstance(event, AssistantMessage)
                     if isinstance(event, AssistantMessage):
@@ -462,6 +518,8 @@ class ClaudeConversation(Conversation):
                         ):
                             model = _catalog_text(event.model)
                             context = _input(event.usage)[0]
+                            if self._preview_text and context is not None:
+                                yield UsageUpdated(context_tokens=context)
                     if isinstance(event.content, str):
                         continue
                     for block in event.content:
@@ -540,6 +598,8 @@ class ClaudeConversation(Conversation):
                             # block above: a merged or injected result also covers other prompts' calls and time.
                             api_ms = _positive_int(event.duration_api_ms)
                             turn_calls = _positive_int(event.num_turns) if usage is not None else None
+                            cache_created = _tokens(usage, "cache_creation_input_tokens")
+                            cost = _cost_usd(event.total_cost_usd) if usage is not None else None
                             telemetry = TurnTelemetry(
                                 model=model,
                                 context_tokens=context,
@@ -549,8 +609,16 @@ class ClaudeConversation(Conversation):
                                 output_tokens=_tokens(usage, "output_tokens"),
                                 requests=turn_calls,
                                 generation_total_seconds=api_ms / 1000 if api_ms is not None else None,
+                                cost_usd=cost,
+                                cache_creation_input_tokens=cache_created,
                             )
-                        yield TurnEnd(event.result, interrupted=interrupted, telemetry=telemetry)
+                        stop_reason = _catalog_text(event.stop_reason) or _catalog_text(event.terminal_reason)
+                        yield TurnEnd(
+                            event.result,
+                            interrupted=interrupted,
+                            telemetry=telemetry,
+                            stop_reason=stop_reason,
+                        )
                     return
         except ClaudeSDKError as error:
             raise HarnessUnavailable(
