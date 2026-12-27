@@ -244,3 +244,48 @@ async def test_session_rename_notifies_broker_and_coordinator_title_subscriber(t
         # Auto-title must not overwrite the Bot-set manual title.
         assert await client._agent.title_session(sid, question="Something else") is None
         assert client.session.title == "API rate-limit audit"
+
+
+async def test_primary_title_sync_does_not_leak_secondary_title_to_broker(tmp_path: Path):
+    """When viewing a secondary session, syncing messaging advertises the primary session's own title, not the secondary's."""
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.agent.runtime.persistence.store = SessionPersistenceMixin(
+        workspace=app.client.workspace, root=tmp_path / "store", move=False
+    )
+    app.app.resize(120, 28)
+    primary_sid = app.client.session.id
+    await app.client.session.rename("Primary Bot title")
+
+    sec_ws = (tmp_path / "other-repo").resolve()
+    sec_ws.mkdir()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:sec-view",
+        workspace=sec_ws,
+        session_id="sec-view",
+        title="Secondary viewport title",
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+    assert app._session_title == "Secondary viewport title"
+    assert not app._visible_is_primary()
+
+    described: list[tuple[str, str | None]] = []
+
+    class _FakeMessenger:
+        started = True
+
+        def describe(self, session: str, title: str | None, **kwargs: object) -> None:
+            del kwargs
+            described.append((session, title))
+
+        def retire(self) -> None:
+            pass
+
+    app.messenger = _FakeMessenger()  # type: ignore[assignment]
+    app._messaging_live = True
+    app.notify_session_title(primary_sid, "Primary Bot title")
+    assert described == [(primary_sid, "Primary Bot title")]

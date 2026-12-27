@@ -21,7 +21,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from zettcode.broker.text import clean_text
 from zettcode.engine.storage import MAX_TITLE
+from zettcode.engine.storage.locks import LOCK_FILE
+from zettcode.filelock import is_held
 from zettcode.session_mode import MODE_BOT, normalize_bot_id
 from zettcode.wire import HARNESS_ZETTCODE
 
@@ -34,7 +37,7 @@ from .bots import (
     _normalize_permission_for_harness,
     detach_bot_session_metadata,
 )
-from .errors import ConfigurationError, SendError, SessionNotFoundError, ZettCodeError
+from .errors import ConfigurationError, SendError, SessionLockedError, SessionNotFoundError, ZettCodeError
 from .types import DaemonInfo
 from .worktrees import WorktreeInfo, WorktreeManager
 
@@ -898,6 +901,7 @@ class BotCoordinator:
         *,
         expected_session_id: str | None = None,
         fallback_store: Any | None = None,
+        holds_session_lock: Callable[[str], bool] | None = None,
     ) -> tuple[str | None, str]:
         """Persist a new conversation title for ``bot_id``'s own session and notify live listeners.
 
@@ -906,7 +910,7 @@ class BotCoordinator:
         """
         if not isinstance(title, str):
             raise ValueError(f"Session title must contain between 1 and {MAX_TITLE} characters")
-        cleaned = " ".join(title.splitlines()).strip()
+        cleaned = " ".join(clean_text(title).split())
         if not cleaned or len(cleaned) > MAX_TITLE:
             raise ValueError(f"Session title must contain between 1 and {MAX_TITLE} characters")
 
@@ -950,8 +954,21 @@ class BotCoordinator:
                 )
                 if stored_bot is not None and stored_bot != bot.bot_id:
                     raise ValueError(f"Session {bot.session_id!r} belongs to Bot {stored_bot!r}, not {bot.bot_id!r}.")
-                if stored_mode is not None and stored_mode != MODE_BOT and stored_bot is not None:
-                    raise ValueError(f"Session {bot.session_id!r} is not in bot mode.")
+                if stored_mode != MODE_BOT or stored_bot != bot.bot_id:
+                    raise ValueError(f"Session {bot.session_id!r} is not in bot mode for Bot {bot.bot_id!r}.")
+                holds = (
+                    bool(holds_session_lock(bot.session_id))
+                    if holds_session_lock is not None
+                    else (
+                        bool(fallback_store.holds_session_lock(bot.session_id))
+                        if callable(getattr(fallback_store, "holds_session_lock", None))
+                        else False
+                    )
+                )
+                if not holds and callable(getattr(fallback_store, "session_dir", None)):
+                    lock_path = fallback_store.session_dir(bot.session_id) / LOCK_FILE
+                    if is_held(lock_path):
+                        raise SessionLockedError(f"Session {bot.session_id!r} is open in another process.")
                 previous = (
                     fallback_store.session_title(bot.session_id)
                     if callable(getattr(fallback_store, "session_title", None))
