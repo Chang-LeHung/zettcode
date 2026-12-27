@@ -259,8 +259,12 @@ async def test_auto_safety_check_flag_is_visible_and_rechecked(tmp_path):
     foreground_context.auto_mode_unchecked = True
     assert isinstance(
         await foreground.can_use_tool("Bash", arguments, foreground_context),
-        PermissionResultDeny,
+        PermissionResultAllow,
     )
+    (fg_request,) = present.call_args.args
+    fg_details = json.loads(fg_request.details)
+    assert fg_details["input"] == arguments
+    assert fg_details["auto_mode_unchecked"] is True
 
     changed = ToolPermissionContext(tool_use_id="toolu_auto_changed")
     changed_present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
@@ -278,16 +282,27 @@ async def test_auto_safety_check_flag_is_visible_and_rechecked(tmp_path):
 
 
 async def test_foreground_auto_and_full_fail_closed_on_an_unchecked_safety_result(tmp_path):
-    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    deny_present = AsyncMock(return_value=ApprovalDecision.DENY)
     arguments = {"command": "echo ok"}
+    # Foreground Auto routes auto_mode_unchecked=True to the presenter and fails closed when denied.
+    auto_approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, deny_present, auto=True)
+    auto_approvals.turn = object()
+    context = ToolPermissionContext(tool_use_id="toolu_foreground_unchecked")
+    context.auto_mode_unchecked = True
+    assert isinstance(await auto_approvals.can_use_tool("Bash", arguments, context), PermissionResultDeny)
+    deny_present.assert_awaited_once()
+    assert json.loads(deny_present.call_args.args[0].details)["auto_mode_unchecked"] is True
+
+    # Non-bool auto_mode_unchecked always fails closed without prompting, even when Full access is active.
+    allow_present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
     for kwargs, full in (({"auto": True}, False), ({"auto": True}, True), ({}, True)):
-        approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, **kwargs)
+        approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, allow_present, **kwargs)
         approvals.full = full
         approvals.turn = object()
-        context = ToolPermissionContext(tool_use_id="toolu_foreground_unchecked")
-        context.auto_mode_unchecked = True
-        assert isinstance(await approvals.can_use_tool("Bash", arguments, context), PermissionResultDeny)
-    present.assert_not_awaited()
+        bad_context = ToolPermissionContext(tool_use_id="toolu_foreground_bad_unchecked")
+        bad_context.auto_mode_unchecked = "yes"
+        assert isinstance(await approvals.can_use_tool("Bash", arguments, bad_context), PermissionResultDeny)
+    allow_present.assert_not_awaited()
 
 
 async def test_hosted_full_access_allows_unchecked_residual_requests_after_the_flag_was_reviewed(tmp_path):
@@ -330,7 +345,7 @@ async def test_auto_denies_internal_confirmations_and_unrenderable_inputs(tmp_pa
     present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
     gate = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, operator=True)
     gate.turn = object()
-    for n, input_ in enumerate(({"long": "x" * 4096}, {"bad": float("nan")}, {"bad": (1,)}, {"bad": {0: 1}})):
+    for n, input_ in enumerate(({"bad": float("nan")}, {"bad": (1,)}, {"bad": {0: 1}}, {"bad": "\ud800"})):
         assert isinstance(
             await gate.can_use_tool("McpTool", input_, ToolPermissionContext(tool_use_id=f"toolu_{n}")),
             PermissionResultDeny,
@@ -384,20 +399,19 @@ async def test_malformed_or_unsupported_scoped_requests_do_not_reach_the_present
         [
             ("Bash", {"command": " "}),
             ("Bash", {"command": "mkdir fixture", "timeout": True}),
-            ("Bash", {"command": "mkdir fixture", "cwd": str(tmp_path)}),
             ("Bash", {"command": "mkdir fixture", "dangerouslyDisableSandbox": True}),
-            ("Bash", {"command": "mkdir fixture", "run_in_background": True}),
-            ("Bash", {"command": "echo " + "x" * 4096}),
+            ("Bash", {"command": "mkdir fixture", "dangerouslyDisableSandbox": "no"}),
+            ("Bash", {"command": "mkdir fixture", "run_in_background": "yes"}),
+            ("Bash", {"command": "echo hi\x00"}),
             ("Write", args),
-            ("Write", {"file_path": str(tmp_path.parent / "outside.txt"), "content": "fixture"}),
+            ("Write", {**args, "content": "fixture\x00"}),
             ("Write", {**args, "content": "fixture", "unexpected": "field"}),
-            ("Write", {**args, "content": "x" * 4096}),
             ("Read", {"file_path": "relative.txt"}),
-            ("Read", {"file_path": str(tmp_path.parent / "outside.txt")}),
             ("Read", {**args, "offset": True}),
             ("Read", {**args, "unexpected": "field"}),
             ("Edit", {**args, "new_string": "not shown as a complete edit"}),
-            ("Edit", {**args, "old_string": "a", "new_string": "x" * 4096}),
+            ("Edit", {**args, "old_string": "a\x00", "new_string": "b"}),
+            ("Edit", {**args, "old_string": "a", "new_string": "b\x00"}),
         ]
     ):
         assert isinstance(
@@ -413,7 +427,7 @@ async def test_malformed_or_unsupported_scoped_requests_do_not_reach_the_present
         ToolPermissionContext(tool_use_id="subagent-nul", agent_id="child\x00"),
         ToolPermissionContext(tool_use_id="bad-reason", decision_reason={"reason": "not a string"}),
         ToolPermissionContext(tool_use_id="bad-suggestions", suggestions=[{}]),
-        ToolPermissionContext(tool_use_id="outside", blocked_path=str(tmp_path.parent / "outside.txt")),
+        ToolPermissionContext(tool_use_id="relative-blocked", blocked_path="relative/outside.txt"),
     ):
         assert isinstance(await approvals.can_use_tool("Read", args, context), PermissionResultDeny)
     present.assert_not_awaited()
@@ -472,7 +486,7 @@ async def test_foreground_reviews_exact_top_level_vendor_requests(tmp_path, name
         ("Skill", {"bad": (1,)}, {}),
         ("Skill", {"bad": {0: "no coercion"}}, {}),
         ("Skill", {"bad": float("nan")}, {}),
-        ("Skill", {"long": "é" * 800}, {}),
+        ("Skill", {"bad": "\ud800"}, {}),
         ("Skill", {}, {"blocked_path": "x" * 4097}),
         ("Skill", {}, {"decision_reason": {"bad": "expected text"}}),
     ],
@@ -565,13 +579,34 @@ async def test_foreground_subagent_keeps_scoped_safety_boundaries(tmp_path):
     for index, (name, args) in enumerate(
         [
             ("Bash", {"command": "echo hi", "dangerouslyDisableSandbox": True}),
-            ("Bash", {"command": "echo hi", "run_in_background": True}),
-            ("Write", {"file_path": str(tmp_path.parent / "outside.txt"), "content": "x"}),
+            ("Read", {"file_path": "relative.txt"}),
+            ("Write", {"file_path": str(tmp_path / "bad.txt"), "content": "x\x00"}),
         ]
     ):
         context = ToolPermissionContext(tool_use_id=f"toolu_sub_deny_{index}", agent_id="subagent-42")
         assert isinstance(await approvals.can_use_tool(name, args, context), PermissionResultDeny)
     present.assert_not_awaited()
+
+    # Subagent run_in_background and external writes route to operator review with full attribution.
+    bg_ctx = ToolPermissionContext(tool_use_id="toolu_sub_bg", agent_id="subagent-42")
+    bg_result = await approvals.can_use_tool("Bash", {"command": "echo hi", "run_in_background": True}, bg_ctx)
+    assert isinstance(bg_result, PermissionResultAllow)
+    (bg_req,) = present.call_args.args
+    assert bg_req.action == "Subagent: Bash"
+    bg_details = json.loads(bg_req.details)
+    assert bg_details["agent_id"] == "subagent-42"
+    assert bg_details["run_in_background"] is True
+
+    ext_args = {"file_path": str(tmp_path.parent / "outside.txt"), "content": "x"}
+    ext_ctx = ToolPermissionContext(tool_use_id="toolu_sub_ext", agent_id="subagent-42")
+    ext_result = await approvals.can_use_tool("Write", ext_args, ext_ctx)
+    assert isinstance(ext_result, PermissionResultAllow)
+    (ext_req,) = present.call_args.args
+    assert ext_req.action == "Subagent: Write"
+    assert ext_req.work_dir is None
+    ext_details = json.loads(ext_req.details)
+    assert ext_details["agent_id"] == "subagent-42"
+    assert ext_details["outside_workspace"] is True
 
 
 @pytest.mark.parametrize("action", ["Bash", "Write"])
@@ -630,7 +665,14 @@ async def test_foreground_file_approval_checks_resolved_paths(tmp_path, alias_fi
     async def present(request):
         details = json.loads(request.details)
         assert details["input"] == args
-        assert details["resolved_paths"] == {str(alias): str(original)}
+        expected_target = outside if retarget == "before" else original
+        assert details["resolved_paths"] == {str(alias): str(expected_target)}
+        if retarget == "before":
+            assert details["outside_workspace"] is True
+            assert request.work_dir is None
+        else:
+            assert "outside_workspace" not in details
+            assert request.work_dir == str(workspace)
         if retarget in {"inside", "outside"}:
             alias.unlink()
             alias.symlink_to(workspace / "another.txt" if retarget == "inside" else outside)
@@ -640,11 +682,11 @@ async def test_foreground_file_approval_checks_resolved_paths(tmp_path, alias_fi
     approvals = _approval.ClaudeApprovals(HOST_ID, workspace, presenter)
     approvals.turn = object()
     result = await approvals.can_use_tool("Write", args, context)
-    if retarget == "none":
+    if retarget in {"none", "before"}:
         assert result == PermissionResultAllow(updated_input=args)
     else:
         assert isinstance(result, PermissionResultDeny)
-    assert presenter.await_count == (0 if retarget == "before" else 1)
+    assert presenter.await_count == 1
 
 
 @pytest.mark.parametrize("answer", [ApprovalDecision.DENY, "allow_once", None, ValueError()])
@@ -702,9 +744,9 @@ async def test_pending_request_denies_despite_late_yes(tmp_path, monkeypatch, wi
     waiting = asyncio.create_task(approvals.can_use_tool("Skill", args, ToolPermissionContext(tool_use_id="waiting")))
     await started.wait()
     presenter = approvals.pending
-    assert isinstance(
-        await approvals.can_use_tool("Skill", args, ToolPermissionContext(tool_use_id="parallel")), PermissionResultDeny
-    )
+    parallel = asyncio.create_task(approvals.can_use_tool("Skill", args, ToolPermissionContext(tool_use_id="parallel")))
+    await asyncio.sleep(0)
+    assert not parallel.done()
     if withdraw != "timeout":
         if withdraw == "interrupt":
             client = AsyncMock()
@@ -712,9 +754,11 @@ async def test_pending_request_denies_despite_late_yes(tmp_path, monkeypatch, wi
             client.interrupt.assert_awaited_once()
         else:
             approvals.end_turn()
+        assert isinstance(await parallel, PermissionResultDeny)
         await cancelled.wait()
         release.set()
     assert isinstance(await waiting, PermissionResultDeny)
+    assert isinstance(await parallel, PermissionResultDeny)
     release.set()
     assert await presenter is ApprovalDecision.ALLOW_ONCE
 
@@ -809,3 +853,460 @@ async def test_full_access_is_not_carried_to_a_new_connection(tmp_path, capture_
     assert configs[1].permission_mode == "auto"
     present.assert_awaited_once()
     client.set_permission_mode.assert_not_called()
+
+
+@pytest.mark.parametrize("answer", [ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY])
+async def test_large_write_and_edit_payloads_prompt_with_truncated_details_and_return_full_input(tmp_path, answer):
+    present = AsyncMock(return_value=answer)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+
+    large_content = ("line \x1b[31mcafé\x1b[0m\n" * 400) + "TAIL_MARKER"
+    assert len(large_content) > _approval._DETAILS_LIMIT
+    write_args = {"file_path": str(tmp_path / "large.py"), "content": large_content}
+    write_result = await approvals.can_use_tool("Write", write_args, ToolPermissionContext(tool_use_id="toolu_big_w"))
+    (write_req,) = present.call_args.args
+    assert len(write_req.details) <= _approval._DETAILS_LIMIT
+    assert write_req.details.isascii() and write_req.details.isprintable()
+    assert write_req.work_dir == str(tmp_path.resolve())
+    write_details = json.loads(write_req.details)
+    assert write_details["truncated"] is True
+    assert write_details["input"]["file_path"] == write_args["file_path"]
+    assert f"{len(large_content)} chars" in write_details["input"]["content"]
+    assert f"{len(large_content.encode('utf-8'))} bytes" in write_details["input"]["content"]
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert write_result == PermissionResultAllow(updated_input=write_args)
+    else:
+        assert isinstance(write_result, PermissionResultDeny)
+
+    old_str = "old_" + ("a" * 5000)
+    new_str = "new_" + ("b" * 6000)
+    edit_args = {"file_path": str(tmp_path / "large.py"), "old_string": old_str, "new_string": new_str}
+    edit_result = await approvals.can_use_tool("Edit", edit_args, ToolPermissionContext(tool_use_id="toolu_big_e"))
+    (edit_req,) = present.call_args.args
+    assert len(edit_req.details) <= _approval._DETAILS_LIMIT
+    assert edit_req.details.isascii() and edit_req.details.isprintable()
+    edit_details = json.loads(edit_req.details)
+    assert edit_details["truncated"] is True
+    assert edit_details["input"]["file_path"] == edit_args["file_path"]
+    assert f"{len(old_str)} chars" in edit_details["input"]["old_string"]
+    assert f"{len(new_str)} chars" in edit_details["input"]["new_string"]
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert edit_result == PermissionResultAllow(updated_input=edit_args)
+    else:
+        assert isinstance(edit_result, PermissionResultDeny)
+
+    big_cmd = "echo " + ("z" * 6000)
+    bash_args = {"command": big_cmd}
+    bash_result = await approvals.can_use_tool("Bash", bash_args, ToolPermissionContext(tool_use_id="toolu_big_b"))
+    (bash_req,) = present.call_args.args
+    assert len(bash_req.details) <= _approval._DETAILS_LIMIT
+    assert bash_req.details.isascii() and bash_req.details.isprintable()
+    bash_details = json.loads(bash_req.details)
+    assert bash_details["truncated"] is True
+    assert bash_details["effective_cwd"] == "not reported by Claude Code"
+    assert f"{len(big_cmd)} chars" in bash_details["input"]["command"]
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert bash_result == PermissionResultAllow(updated_input=bash_args)
+    else:
+        assert isinstance(bash_result, PermissionResultDeny)
+
+
+async def test_large_auto_and_generic_payloads_truncate_safely_and_detect_tail_mutation(tmp_path):
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    for kwargs in ({"operator": True}, {"auto": True}, {}):
+        gate = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, **kwargs)
+        gate.turn = object()
+        for idx, payload in enumerate(
+            [
+                {"long": "x" * 6000},
+                {"long": "é" * 1000},
+                {f"key_{i}": "v" * 200 for i in range(60)},
+                {"items": ["item" * 50 for _ in range(100)]},
+            ]
+        ):
+            ctx = ToolPermissionContext(tool_use_id=f"toolu_auto_big_{idx}", decision_reason="Check large payload")
+            result = await gate.can_use_tool("McpTool", payload, ctx)
+            assert result == PermissionResultAllow(updated_input=payload)
+            (req,) = present.call_args.args
+            assert len(req.details) <= _approval._DETAILS_LIMIT
+            assert req.details.isascii() and req.details.isprintable()
+            parsed = json.loads(req.details)
+            assert parsed["truncated"] is True
+
+    # Mutating the truncated tail during foreground generic review must still fail closed.
+    mutable_args = {"data": ["a" * 6000, "tail_original"]}
+
+    async def mutate_tail(request):
+        assert len(request.details) <= _approval._DETAILS_LIMIT
+        assert json.loads(request.details)["truncated"] is True
+        mutable_args["data"][1] = "tail_tampered"
+        return ApprovalDecision.ALLOW_ONCE
+
+    fg_gate = _approval.ClaudeApprovals(HOST_ID, tmp_path, mutate_tail, auto=True)
+    fg_gate.turn = object()
+    assert isinstance(
+        await fg_gate.can_use_tool("McpTool", mutable_args, ToolPermissionContext(tool_use_id="toolu_tail_mut")),
+        PermissionResultDeny,
+    )
+
+
+async def test_concurrent_approvals_queue_in_fifo_order_and_prompt_sequentially(tmp_path):
+    order: list[str] = []
+    in_flight = 0
+    max_in_flight = 0
+    gates = {
+        "toolu_1": (asyncio.Event(), asyncio.Event(), ApprovalDecision.ALLOW_ONCE),
+        "toolu_2": (asyncio.Event(), asyncio.Event(), ApprovalDecision.DENY),
+        "toolu_3": (asyncio.Event(), asyncio.Event(), ApprovalDecision.ALLOW_ONCE),
+    }
+
+    async def present(request):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        order.append(request.request_id)
+        started, release, decision = gates[request.request_id]
+        started.set()
+        try:
+            await release.wait()
+            return decision
+        finally:
+            in_flight -= 1
+
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    t1 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 1"}, ToolPermissionContext(tool_use_id="toolu_1"))
+    )
+    await gates["toolu_1"][0].wait()
+    t2 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 2"}, ToolPermissionContext(tool_use_id="toolu_2"))
+    )
+    await asyncio.sleep(0)
+    t3 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 3"}, ToolPermissionContext(tool_use_id="toolu_3"))
+    )
+    await asyncio.sleep(0)
+
+    assert order == ["toolu_1"]
+    assert not t2.done() and not t3.done()
+
+    gates["toolu_1"][1].set()
+    r1 = await t1
+    assert r1 == PermissionResultAllow(updated_input={"command": "echo 1"})
+
+    await gates["toolu_2"][0].wait()
+    assert order == ["toolu_1", "toolu_2"]
+    gates["toolu_2"][1].set()
+    r2 = await t2
+    assert isinstance(r2, PermissionResultDeny)
+
+    await gates["toolu_3"][0].wait()
+    assert order == ["toolu_1", "toolu_2", "toolu_3"]
+    gates["toolu_3"][1].set()
+    r3 = await t3
+    assert r3 == PermissionResultAllow(updated_input={"command": "echo 3"})
+    assert max_in_flight == 1
+
+
+@pytest.mark.parametrize("trigger", ["end_turn", "interrupt"])
+async def test_concurrent_queued_waiters_cancel_and_deny_on_turn_end_and_interrupt(tmp_path, trigger):
+    started = asyncio.Event()
+    presented: list[str] = []
+
+    async def present(request):
+        presented.append(request.request_id)
+        started.set()
+        await asyncio.Future()
+
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    t1 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 1"}, ToolPermissionContext(tool_use_id="toolu_q1"))
+    )
+    await started.wait()
+    t2 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 2"}, ToolPermissionContext(tool_use_id="toolu_q2"))
+    )
+    t3 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 3"}, ToolPermissionContext(tool_use_id="toolu_q3"))
+    )
+    await asyncio.sleep(0)
+
+    if trigger == "interrupt":
+        client = AsyncMock()
+        await harness_claude.ClaudeConversation(client, VENDOR_ID, approvals).interrupt()
+        client.interrupt.assert_awaited_once()
+    else:
+        approvals.end_turn()
+
+    results = await asyncio.gather(t1, t2, t3)
+    assert all(isinstance(result, PermissionResultDeny) for result in results)
+    assert presented == ["toolu_q1"]
+
+    # Starting a new turn after cleanup must not be wedged by the previous turn's cancellation.
+    approvals.present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    approvals.turn = object()
+    next_res = await approvals.can_use_tool(
+        "Bash", {"command": "echo ok"}, ToolPermissionContext(tool_use_id="toolu_q4")
+    )
+    assert next_res == PermissionResultAllow(updated_input={"command": "echo ok"})
+
+
+async def test_concurrent_queued_waiter_allows_immediately_when_earlier_call_grants_full_access(tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def present(request):
+        started.set()
+        await release.wait()
+        return ApprovalDecision.FULL
+
+    presenter = AsyncMock(side_effect=present)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, presenter)
+    approvals.turn = object()
+    t1 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 1"}, ToolPermissionContext(tool_use_id="toolu_f1"))
+    )
+    await started.wait()
+    t2 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 2"}, ToolPermissionContext(tool_use_id="toolu_f2"))
+    )
+    await asyncio.sleep(0)
+    release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert isinstance(r1, PermissionResultAllow)
+    assert r1.updated_permissions == [PermissionUpdate(type="setMode", mode="bypassPermissions", destination="session")]
+    assert isinstance(r2, PermissionResultAllow)
+    presenter.assert_awaited_once()
+
+
+async def test_concurrent_queued_waiter_rechecks_symlink_retargeting_before_presenting(tmp_path):
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    original = workspace / "original.txt"
+    another = workspace / "another.txt"
+    alias = workspace / "alias.txt"
+    try:
+        alias.symlink_to(original)
+    except (NotImplementedError, OSError):
+        pytest.skip("file symlinks are unavailable")
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    presented: list[str] = []
+
+    async def present(request):
+        presented.append(request.request_id)
+        if request.request_id == "toolu_first":
+            started.set()
+            await release.wait()
+        return ApprovalDecision.ALLOW_ONCE
+
+    approvals = _approval.ClaudeApprovals(HOST_ID, workspace, present)
+    approvals.turn = object()
+    t1 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 1"}, ToolPermissionContext(tool_use_id="toolu_first"))
+    )
+    await started.wait()
+    t2 = asyncio.create_task(
+        approvals.can_use_tool(
+            "Write",
+            {"file_path": str(alias), "content": "hi"},
+            ToolPermissionContext(tool_use_id="toolu_symlink_queued"),
+        )
+    )
+    await asyncio.sleep(0)
+    # Retarget the symlink while toolu_symlink_queued is waiting in the queue.
+    alias.unlink()
+    alias.symlink_to(another)
+    release.set()
+
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert isinstance(r1, PermissionResultAllow)
+    assert isinstance(r2, PermissionResultDeny)
+    assert presented == ["toolu_first"]
+
+
+async def test_concurrent_queued_waiter_times_out_in_queue_without_leaking_slot(tmp_path, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    presented: list[str] = []
+
+    async def present(request):
+        presented.append(request.request_id)
+        if request.request_id == "toolu_slow":
+            started.set()
+            await release.wait()
+        return ApprovalDecision.ALLOW_ONCE
+
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    t1 = asyncio.create_task(
+        approvals.can_use_tool("Bash", {"command": "echo 1"}, ToolPermissionContext(tool_use_id="toolu_slow"))
+    )
+    await started.wait()
+
+    monkeypatch.setattr(_approval, "_TIMEOUT", 0.01)
+    r_queued = await approvals.can_use_tool(
+        "Bash", {"command": "echo 2"}, ToolPermissionContext(tool_use_id="toolu_timeout")
+    )
+    assert isinstance(r_queued, PermissionResultDeny)
+    assert presented == ["toolu_slow"]
+
+    monkeypatch.setattr(_approval, "_TIMEOUT", 5.0)
+    release.set()
+    assert await t1 == PermissionResultAllow(updated_input={"command": "echo 1"})
+
+    # The slot must be cleanly released so later requests in the same turn proceed.
+    r_after = await approvals.can_use_tool(
+        "Bash", {"command": "echo 3"}, ToolPermissionContext(tool_use_id="toolu_after")
+    )
+    assert r_after == PermissionResultAllow(updated_input={"command": "echo 3"})
+    assert presented == ["toolu_slow", "toolu_after"]
+
+
+@pytest.mark.parametrize(
+    "name, make_args",
+    [
+        ("Read", lambda outside: {"file_path": str(outside)}),
+        ("Write", lambda outside: {"file_path": str(outside), "content": "external data"}),
+        ("Edit", lambda outside: {"file_path": str(outside), "old_string": "old", "new_string": "new"}),
+    ],
+)
+@pytest.mark.parametrize("answer", [ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY])
+async def test_external_paths_prompt_operator_with_outside_workspace_details(tmp_path, name, make_args, answer):
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    outside = (tmp_path / "outside.txt").resolve()
+    args = make_args(outside)
+
+    present = AsyncMock(return_value=answer)
+    approvals = _approval.ClaudeApprovals(HOST_ID, workspace, present)
+    approvals.turn = object()
+    result = await approvals.can_use_tool(name, args, ToolPermissionContext(tool_use_id="toolu_ext"))
+    present.assert_awaited_once()
+    (request,) = present.call_args.args
+    assert request.action == name
+    assert request.work_dir is None
+    assert request.details.isascii() and request.details.isprintable()
+    details = json.loads(request.details)
+    assert details["input"] == args
+    assert details["outside_workspace"] is True
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert result == PermissionResultAllow(updated_input=args)
+    else:
+        assert isinstance(result, PermissionResultDeny)
+
+
+async def test_external_blocked_path_prompts_and_fails_closed_without_presenter(tmp_path, capture_client):
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    inside = workspace / "inside.txt"
+    outside = (tmp_path / "outside.txt").resolve()
+
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    approvals = _approval.ClaudeApprovals(HOST_ID, workspace, present)
+    approvals.turn = object()
+    result = await approvals.can_use_tool(
+        "Read",
+        {"file_path": str(inside)},
+        ToolPermissionContext(tool_use_id="toolu_ext_blocked", blocked_path=str(outside)),
+    )
+    assert result == PermissionResultAllow(updated_input={"file_path": str(inside)})
+    (request,) = present.call_args.args
+    assert request.work_dir is None
+    details = json.loads(request.details)
+    assert details["outside_workspace"] is True
+    assert details["blocked_path"] == str(outside)
+
+    # Without an approval handler, external paths still fail closed.
+    _client, configs = capture_client
+    opening = OpenOptions(HOST_ID, workspace, vendor_managed_tools=True, request_approval=None)
+    async with harness_claude.ClaudeHarness().open(opening):
+        (config,) = configs
+        denied = await config.can_use_tool(
+            "Write",
+            {"file_path": str(outside), "content": "x"},
+            ToolPermissionContext(tool_use_id="toolu_no_handler"),
+        )
+        assert isinstance(denied, PermissionResultDeny)
+
+
+@pytest.mark.parametrize("answer", [ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY])
+async def test_bash_run_in_background_and_extra_benign_parameters_prompt_operator(tmp_path, answer):
+    present = AsyncMock(return_value=answer)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+
+    bg_args = {"command": "pytest -q", "run_in_background": True}
+    bg_result = await approvals.can_use_tool("Bash", bg_args, ToolPermissionContext(tool_use_id="toolu_bg"))
+    (bg_req,) = present.call_args.args
+    assert bg_req.work_dir is None
+    bg_details = json.loads(bg_req.details)
+    assert bg_details["input"] == bg_args
+    assert bg_details["run_in_background"] is True
+    assert bg_details["effective_cwd"] == "not reported by Claude Code"
+    assert bg_details["effective_sandbox"] == "not reported by Claude Code"
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert bg_result == PermissionResultAllow(updated_input=bg_args)
+    else:
+        assert isinstance(bg_result, PermissionResultDeny)
+
+    extra_args = {"command": "ls -la", "cwd": str(tmp_path), "meta": {"tags": ["fast"]}}
+    mutated = {"command": "ls -la", "cwd": str(tmp_path), "meta": {"tags": ["fast"]}}
+
+    async def present_and_mutate(request):
+        details = json.loads(request.details)
+        assert details["extra_parameters"] == ["cwd", "meta"]
+        assert details["input"] == extra_args
+        assert details["effective_cwd"] == "not reported by Claude Code"
+        mutated["meta"]["tags"].append("tampered")
+        return answer
+
+    approvals.present = AsyncMock(side_effect=present_and_mutate)
+    extra_result = await approvals.can_use_tool("Bash", mutated, ToolPermissionContext(tool_use_id="toolu_extra"))
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert extra_result == PermissionResultAllow(updated_input=extra_args)
+    else:
+        assert isinstance(extra_result, PermissionResultDeny)
+
+
+async def test_foreground_auto_mode_unchecked_prompts_and_rechecks_mutation(tmp_path, monkeypatch):
+    for auto in (False, True):
+        present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+        approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, auto=auto)
+        approvals.turn = object()
+        ctx = ToolPermissionContext(tool_use_id="toolu_fg_unchecked", decision_reason="Safety check skipped")
+        ctx.auto_mode_unchecked = True
+        args = {"file_path": str(tmp_path / "a.txt"), "content": "hello"}
+        result = await approvals.can_use_tool("Write", args, ctx)
+        assert result == PermissionResultAllow(updated_input=args)
+        (req,) = present.call_args.args
+        details = json.loads(req.details)
+        assert details["auto_mode_unchecked"] is True
+        assert details["input"] == args
+
+        # Flipping auto_mode_unchecked during foreground review must fail closed.
+        mut_ctx = ToolPermissionContext(tool_use_id="toolu_fg_mut")
+
+        async def flip_flag(request, target_ctx=mut_ctx):
+            assert "auto_mode_unchecked" not in json.loads(request.details)
+            target_ctx.auto_mode_unchecked = True
+            return ApprovalDecision.ALLOW_ONCE
+
+        approvals.present = flip_flag
+        assert isinstance(await approvals.can_use_tool("Write", args, mut_ctx), PermissionResultDeny)
+
+    # Timeout on foreground auto_mode_unchecked still fails closed.
+    monkeypatch.setattr(_approval, "_TIMEOUT", 0.01)
+
+    async def hang(_request):
+        await asyncio.Future()
+
+    slow = _approval.ClaudeApprovals(HOST_ID, tmp_path, hang, auto=True)
+    slow.turn = object()
+    slow_ctx = ToolPermissionContext(tool_use_id="toolu_fg_timeout")
+    slow_ctx.auto_mode_unchecked = True
+    assert isinstance(await slow.can_use_tool("Bash", {"command": "echo hi"}, slow_ctx), PermissionResultDeny)
