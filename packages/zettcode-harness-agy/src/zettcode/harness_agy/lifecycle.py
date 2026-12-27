@@ -55,6 +55,7 @@ _DECLINE: Json = {"action": "decline"}
 _CLOSE_TIMEOUT = 2
 _CANCEL_TIMEOUT = 3
 _BRIDGE_TIMEOUT = 2
+_MAX_CONNECTION_SEEN = 16384
 _SCOPE_EXCLUDED = {"toolCallId", "sessionUpdate", "status", "content"}
 _CALL_SCOPE_EXCLUDED = _SCOPE_EXCLUDED | {"_meta"}
 _REVIEW_FIELDS = {"mode", "decision", "trigger"}
@@ -254,11 +255,16 @@ async def _setup_request(rpc: Rpc, method: str, params: Json, *, settled: Settle
     try:
         return await asyncio.wait_for(rpc.request(method, params, settled=settled), timeout=15)
     except RpcError as exc:
+        suffix = f": {exc.message}" if exc.message else ""
         if exc.code == -32000:
-            raise HarnessUnavailable("authentication", "Antigravity CLI needs its existing local login") from exc
+            raise HarnessUnavailable(
+                "authentication", f"Antigravity CLI needs its existing local login{suffix}"
+            ) from exc
         if exc.code == -32002:
-            raise HarnessUnavailable("configuration", "AGY could not find the exact saved conversation") from exc
-        raise HarnessUnavailable("configuration", f"AGY rejected {method}") from exc
+            raise HarnessUnavailable(
+                "configuration", f"AGY could not find the exact saved conversation{suffix}"
+            ) from exc
+        raise HarnessUnavailable("configuration", f"AGY rejected {method}{suffix}") from exc
     except asyncio.TimeoutError as exc:
         raise HarnessUnavailable("connection", f"AGY did not respond to {method}") from exc
 
@@ -575,6 +581,7 @@ class AgyConversation(Conversation):
         self._available_commands: tuple[HarnessCommand, ...] = ()
         self._connection_seen: set[int | str] = set()
         self._interaction_serial = 0
+        self._had_turns = False
         # Full access is a host-side property of this open ACP connection only; never saved on resume.
         self._full_access = False
 
@@ -605,7 +612,7 @@ class AgyConversation(Conversation):
             if method == "session/update" and same_session and isinstance(update := params.get("update"), dict):
                 if update.get("sessionUpdate") == "available_commands_update":
                     self._available_commands = _parse_acp_commands(update.get("availableCommands"))
-                if self._configured and (turn is None or not turn.settled):
+                if self._configured:
                     match update.get("sessionUpdate"):
                         case "current_mode_update" if update.get("currentModeId") != "auto":
                             self._poisoned = True
@@ -630,7 +637,7 @@ class AgyConversation(Conversation):
             deny = _DECLINE
         else:
             return None
-        if rid in self._connection_seen or len(self._connection_seen) >= 1024:
+        if rid in self._connection_seen or len(self._connection_seen) >= _MAX_CONNECTION_SEEN:
             return deny
         self._connection_seen.add(rid)
         if (
@@ -832,6 +839,13 @@ class AgyConversation(Conversation):
             raise
         self.rpc, self.bridge, self.connection = rpc, bridge, stack
 
+    def _needs_reconnect(self) -> bool:
+        if self.rpc is not None and self.rpc.closed:
+            return True
+        if self.bridge is not None and not getattr(self.bridge, "alive", True):
+            return True
+        return self.connection is not None and self.rpc is None
+
     async def stop(self) -> None:
         stack, self.connection = self.connection, None
         rpc, self.rpc = self.rpc, None
@@ -840,14 +854,20 @@ class AgyConversation(Conversation):
         try:
             if bridge is not None:
                 await _revoke_bridge(bridge)
-            if rpc is not None and self.vendor_id is not None and not self._poisoned:
+            if rpc is not None and not rpc.closed and self.vendor_id is not None and not self._poisoned:
                 try:
                     await asyncio.wait_for(rpc.request("session/close", {"sessionId": self.vendor_id}), _CLOSE_TIMEOUT)
-                except (RpcError, asyncio.TimeoutError) as exc:
+                except RpcError as exc:
+                    suffix = f": {exc.message}" if exc.message else ""
+                    raise HarnessUnavailable("connection", f"AGY did not close its conversation{suffix}") from exc
+                except asyncio.TimeoutError as exc:
                     raise HarnessUnavailable("connection", "AGY did not close its conversation") from exc
         finally:
             if stack is not None:
                 await stack.aclose()
+
+    async def close(self) -> None:
+        await self.stop()
 
     async def _cancel(self, turn: _Turn, rpc: Rpc, vendor_id: str) -> None:
         if not turn.settled:
@@ -876,12 +896,17 @@ class AgyConversation(Conversation):
     async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         if self.current is not None or self._poisoned:
             raise HarnessUnavailable("connection", "The AGY connection is busy or cannot continue")
+        self._had_turns = True
         turn = self.current = _Turn(preview_text=self.options.preview_text)
         pending: asyncio.Task[Json] | None = None
         event: asyncio.Task[VisibleEvent | EphemeralEvent] | None = None
         end: TurnEnd
+        keep_alive = False
         try:
-            if self.rpc is None:
+            if self._needs_reconnect():
+                await self.stop()
+                await self.start()
+            elif self.rpc is None:
                 await self.start()
             assert self.rpc is not None and self.vendor_id is not None
             rpc, sid = self.rpc, self.vendor_id
@@ -932,6 +957,8 @@ class AgyConversation(Conversation):
                     yield turn.events.get_nowait()
                 end = TurnEnd(
                     text="".join(turn.fragments) or None,
+                    error="AGY refused the request" if reason == "refusal" else None,
+                    error_kind="permission" if reason == "refusal" else None,
                     interrupted=reason == "cancelled",
                     telemetry=TurnTelemetry(
                         model=self.confirmed_model,
@@ -941,9 +968,29 @@ class AgyConversation(Conversation):
                     ),
                     stop_reason=reason,
                 )
+            keep_alive = (
+                not self._poisoned
+                and not turn.interrupted
+                and not turn.cancel_sent
+                and turn.cancel_task is None
+                and turn.settled
+                and not end.interrupted
+                and not end.conversation_closed
+                and self.rpc is not None
+                and not self.rpc.closed
+                and (
+                    self.bridge is None
+                    or (not getattr(self.bridge, "busy", False) and getattr(self.bridge, "alive", True))
+                )
+            )
         except RpcError as exc:
             self._poisoned = True
-            raise HarnessUnavailable("connection", "AGY rejected the prompt") from exc
+            suffix = f": {exc.message}" if exc.message else ""
+            if exc.code == -32000:
+                raise HarnessUnavailable(
+                    "authentication", f"Antigravity CLI needs its existing local login{suffix}"
+                ) from exc
+            raise HarnessUnavailable("connection", f"AGY rejected the prompt{suffix}") from exc
         except BaseException:
             self._poisoned = True
             raise
@@ -956,10 +1003,11 @@ class AgyConversation(Conversation):
                 if not task.done():
                     task.cancel()
             try:
-                # Retire the whole vendor connection and bridge before allowing another prompt.
+                # Keep the live vendor connection across normal turns; retire it on error, interruption or close.
                 async def cleanup() -> None:
                     await asyncio.gather(*tasks, return_exceptions=True)
-                    await self.stop()
+                    if not keep_alive:
+                        await self.stop()
 
                 closing = asyncio.create_task(cleanup())
                 cancelled = False
@@ -1086,9 +1134,8 @@ class AgyHarness(Harness):
         try:
             yield conversation
         finally:
-            # A turn retires its own RPC (and reports its own failures). If the initial connection
-            # is still open, its settings must survive idle close for the readback to count.
-            closing_idle = conversation.rpc is not None
-            await conversation.stop()
+            # An idle open (no turns run) must preserve its settings through close for readback to count.
+            closing_idle = conversation.rpc is not None and not conversation._had_turns
+            await conversation.close()
         if closing_idle and conversation._poisoned:
             raise HarnessUnavailable("configuration", "AGY did not preserve the requested settings through close")

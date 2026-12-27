@@ -291,3 +291,63 @@ def test_oversized_frame_closes_authenticated_connection():
             assert not bridge._initialized
 
     asyncio.run(run())
+
+
+def test_bridge_rearms_across_turns_blocks_while_disarmed_and_cancels_inflight(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        calls = []
+
+        async def listen(*_args, **_kwargs):
+            return _Listener()
+
+        async def echo(arguments: Mapping[str, object]) -> ToolResult:
+            calls.append(dict(arguments))
+            if arguments.get("block"):
+                started.set()
+                await asyncio.Future()
+            return ToolResult(str(arguments.get("v", "ok")))
+
+        monkeypatch.setattr(asyncio, "start_unix_server", listen)
+        monkeypatch.setattr(_mcp, "_CALL_LIMIT", 1)
+        async with _mcp.McpBridge((Tool("echo", "", {}, echo),)) as bridge:
+            reader, writer = asyncio.StreamReader(), _Writer()
+            bridge._accept(reader, writer)
+            reader.feed_data(bytes.fromhex(bridge.server["args"][-1]))
+
+            async def rpc(method, params=None):
+                reader.feed_data(_wire(_request(method, params)))
+                return await asyncio.wait_for(writer.responses.get(), 2)
+
+            await rpc("initialize", {"protocolVersion": _VERSION})
+
+            # Turn 1: arm, call succeeds, budget enforces 1 call, disarm blocks further calls.
+            bridge.arm()
+            assert (await rpc("tools/call", {"name": "echo", "arguments": {"v": "one"}}))["result"]["content"][0][
+                "text"
+            ] == "one"
+            assert (await rpc("tools/call", {"name": "echo", "arguments": {"v": "over"}}))["error"]["code"] == -32000
+            bridge.disarm()
+            assert bridge.alive and not bridge.busy
+            assert (await rpc("tools/call", {"name": "echo", "arguments": {"v": "idle"}}))["error"]["code"] == -32000
+
+            # Turn 2: re-arm resets budget and allows tool calls again on the same bridge.
+            bridge.arm()
+            assert (await rpc("tools/call", {"name": "echo", "arguments": {"v": "two"}}))["result"]["content"][0][
+                "text"
+            ] == "two"
+            bridge.disarm()
+
+            # Turn 3: disarming mid-tool cancels the in-flight closure without killing the peer.
+            bridge.arm()
+            reader.feed_data(_wire(_request("tools/call", {"name": "echo", "arguments": {"block": True}})))
+            await asyncio.wait_for(started.wait(), 2)
+            assert bridge.busy
+            bridge.disarm()
+            response = await asyncio.wait_for(writer.responses.get(), 2)
+            assert response["error"]["code"] == -32000
+            assert not bridge.busy and bridge.alive
+        assert not bridge.alive
+        assert calls == [{"v": "one"}, {"v": "two"}, {"block": True}]
+
+    asyncio.run(run())

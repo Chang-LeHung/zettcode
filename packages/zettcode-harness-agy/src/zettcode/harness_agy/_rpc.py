@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeGuard
+from unicodedata import category
 
 from zettcode.harness import HarnessUnavailable
 
@@ -28,6 +30,77 @@ Handler = Callable[[str, Json, int | str | None], Json | Answer | None]
 # The reader invokes settlement before it can consume another frame. None means no successful result.
 Settlement = Callable[[Json | None], None]
 _LIMIT = 8 * 1024 * 1024
+_STDERR_MAX_BYTES = 4096
+_STDERR_MAX_LINES = 40
+_STDERR_EXCERPT_CHARS = 512
+_ERROR_MESSAGE_LIMIT = 256
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])")
+
+
+def sanitize_diagnostic(value: object, *, limit: int = _ERROR_MESSAGE_LIMIT) -> str:
+    """Return a single-line, control-character-free, bounded diagnostic string."""
+    if not isinstance(value, str):
+        return ""
+    stripped = _ANSI_RE.sub("", value)
+    cleaned = "".join(" " if category(ch).startswith("C") else ch for ch in stripped)
+    compact = " ".join(cleaned.split())
+    if not compact:
+        return ""
+    if len(compact) <= limit:
+        return compact
+    return compact[: max(1, limit - 1)].rstrip() + "…"
+
+
+class _StderrTail:
+    """Continuously drain subprocess stderr while retaining only a bounded tail."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        *,
+        max_bytes: int = _STDERR_MAX_BYTES,
+        max_lines: int = _STDERR_MAX_LINES,
+    ) -> None:
+        self._reader = reader
+        self._max_bytes = max_bytes
+        self._max_lines = max_lines
+        self._buf = bytearray()
+        self._task = asyncio.create_task(self._drain())
+
+    async def _drain(self) -> None:
+        try:
+            while chunk := await self._reader.read(4096):
+                if len(chunk) >= self._max_bytes:
+                    self._buf = bytearray(chunk[-self._max_bytes :])
+                else:
+                    self._buf.extend(chunk)
+                    overflow = len(self._buf) - self._max_bytes
+                    if overflow > 0:
+                        del self._buf[:overflow]
+        except (OSError, asyncio.CancelledError):
+            pass
+
+    def excerpt(self, *, max_chars: int = _STDERR_EXCERPT_CHARS) -> str:
+        if not self._buf:
+            return ""
+        text = self._buf.decode("utf-8", errors="replace")
+        lines = [clean for raw in text.splitlines() if (clean := sanitize_diagnostic(raw, limit=self._max_bytes))]
+        if not lines:
+            return ""
+        joined = " | ".join(lines[-self._max_lines :])
+        if len(joined) <= max_chars:
+            return joined
+        return "…" + joined[-(max_chars - 1) :].lstrip()
+
+    async def settle(self, timeout: float = 0.05) -> None:
+        if self._task.done():
+            return
+        with suppress(asyncio.TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout)
+
+    async def close(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
 
 
 def _negative(method: str) -> Json | None:
@@ -52,9 +125,11 @@ class _Incoming:
 
 
 class RpcError(Exception):
-    def __init__(self, code: object) -> None:
+    def __init__(self, code: object, message: object = None) -> None:
         self.code = code
-        super().__init__(f"AGY ACP request failed ({code if type(code) is int else 'unknown code'})")
+        self.message = sanitize_diagnostic(message, limit=_ERROR_MESSAGE_LIMIT)
+        detail = f": {self.message}" if self.message else ""
+        super().__init__(f"AGY ACP request failed ({code if type(code) is int else 'unknown code'}){detail}")
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> Json:
@@ -75,19 +150,46 @@ def _request_id(value: object) -> TypeGuard[int | str]:
 
 
 class Rpc:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, handle: Handler) -> None:
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        handle: Handler,
+        *,
+        stderr: asyncio.StreamReader | None = None,
+        process: asyncio.subprocess.Process | None = None,
+    ) -> None:
         self._reader = reader
         self._writer = writer
         self._handle = handle
+        self._stderr = _StderrTail(stderr) if stderr is not None else None
+        self._process = process
         self._serial = 0
         self._outgoing: dict[int, tuple[asyncio.Future[Json], Settlement | None]] = {}
         self._incoming: dict[int | str, _Incoming] = {}
         self._closed = False
         self._loop = asyncio.create_task(self._read())
 
+    @property
+    def closed(self) -> bool:
+        return self._closed or (self._process is not None and self._process.returncode is not None)
+
+    def stderr_excerpt(self) -> str:
+        return self._stderr.excerpt() if self._stderr is not None else ""
+
+    def _disconnect_message(self, base: str) -> str:
+        parts: list[str] = []
+        code = self._process.returncode if self._process is not None else None
+        if code is not None and code != 0:
+            parts.append(f"exit {code}")
+        excerpt = self.stderr_excerpt()
+        if excerpt:
+            parts.append(f"stderr: {excerpt}")
+        return f"{base} ({'; '.join(parts)})" if parts else base
+
     async def _send(self, row: Json, *, sent: Callable[[], None] | None = None) -> None:
         if self._closed:
-            raise HarnessUnavailable("connection", "AGY's ACP connection closed")
+            raise HarnessUnavailable("connection", self._disconnect_message("AGY's ACP connection closed"))
         wire = json.dumps({"jsonrpc": "2.0", **row}, ensure_ascii=True, allow_nan=False).encode() + b"\n"
         if len(wire) > _LIMIT:
             raise HarnessUnavailable("configuration", "AGY ACP request exceeds the frame limit")
@@ -97,8 +199,9 @@ class Rpc:
         try:
             await asyncio.wait_for(self._writer.drain(), 2)
         except (OSError, asyncio.TimeoutError) as exc:
+            message = self._disconnect_message("AGY stopped accepting ACP frames")
             self._abort()
-            raise HarnessUnavailable("connection", "AGY stopped accepting ACP frames") from exc
+            raise HarnessUnavailable("connection", message) from exc
 
     async def request(
         self,
@@ -158,11 +261,12 @@ class Rpc:
         if self._closed:
             return
         self._closed = True
+        message = self._disconnect_message("AGY's ACP stream closed or was malformed")
         for future, settled in self._outgoing.values():
             if not future.done():
                 if settled is not None:
                     settled(None)
-                future.set_exception(HarnessUnavailable("connection", "AGY's ACP stream closed or was malformed"))
+                future.set_exception(HarnessUnavailable("connection", message))
         for incoming in self._incoming.values():
             incoming.withdraw()
 
@@ -202,7 +306,7 @@ class Rpc:
                 if isinstance(error := row.get("error"), dict) and "result" not in row:
                     if settled is not None:
                         settled(None)
-                    future.set_exception(RpcError(error.get("code")))
+                    future.set_exception(RpcError(error.get("code"), error.get("message")))
                 elif isinstance(result := row.get("result"), dict) and "error" not in row:
                     if settled is not None:
                         settled(result)
@@ -212,6 +316,12 @@ class Rpc:
         except (ValueError, RecursionError, OSError, asyncio.QueueFull):
             pass
         finally:
+            if not self._closed:
+                if self._stderr is not None:
+                    await self._stderr.settle()
+                if self._process is not None and self._process.returncode is None:
+                    with suppress(asyncio.TimeoutError, asyncio.CancelledError):
+                        await asyncio.wait_for(self._process.wait(), timeout=0.05)
             self._abort()
 
     def _retire(self, key: int | str, task: asyncio.Task[None]) -> None:
@@ -222,9 +332,13 @@ class Rpc:
     async def close(self) -> None:
         self._abort()
         self._loop.cancel()
-        self._writer.transport.abort()
+        transport = self._writer.transport
+        if not getattr(transport, "is_closing", lambda: False)():
+            transport.abort()
         tasks = [self._loop, *(row.task for row in self._incoming.values() if row.task is not None)]
         _, remaining = await asyncio.wait(tasks, timeout=1)
+        if self._stderr is not None:
+            await self._stderr.close()
         if remaining:
             raise HarnessUnavailable("connection", "AGY ACP handlers did not quiesce")
 
@@ -240,7 +354,9 @@ async def _shutdown(process: asyncio.subprocess.Process, rpc: Rpc) -> None:
     finally:
         # A leader exiting is not proof its process group is gone. Signal descendants even then.
         assert process.stdout is not None
-        drain = asyncio.create_task(_discard(process.stdout))
+        drains = [asyncio.create_task(_discard(process.stdout))]
+        if process.stderr is not None:
+            drains.append(asyncio.create_task(_discard(process.stderr)))
         try:
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGTERM)
@@ -250,12 +366,13 @@ async def _shutdown(process: asyncio.subprocess.Process, rpc: Rpc) -> None:
                 os.killpg(process.pid, signal.SIGKILL)
             try:
                 await asyncio.wait_for(process.wait(), 1)
-                await asyncio.wait_for(asyncio.shield(drain), 1)
+                await asyncio.wait_for(asyncio.shield(asyncio.gather(*drains)), 1)
             except asyncio.TimeoutError as exc:
                 raise HarnessUnavailable("connection", "Could not stop the AGY ACP worker") from exc
         finally:
-            drain.cancel()
-            await asyncio.gather(drain, return_exceptions=True)
+            for drain in drains:
+                drain.cancel()
+            await asyncio.gather(*drains, return_exceptions=True)
 
 
 @asynccontextmanager
@@ -276,13 +393,13 @@ async def connect(binary: str, cwd: Path, env: dict[str, str], handle: Handler) 
             start_new_session=True,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             limit=_LIMIT,
         )
     except OSError as exc:
         raise HarnessUnavailable("unavailable", "Could not start local agy acp") from exc
-    assert process.stdout is not None and process.stdin is not None
-    rpc = Rpc(process.stdout, process.stdin, handle)
+    assert process.stdout is not None and process.stdin is not None and process.stderr is not None
+    rpc = Rpc(process.stdout, process.stdin, handle, stderr=process.stderr, process=process)
     try:
         yield rpc
     finally:
