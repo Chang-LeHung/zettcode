@@ -10,7 +10,7 @@ from zettcode.session_mode import MODE_GENERAL
 from zettcode.tui import Screen, Widget
 
 from .shell import PAGE_SCREEN, TOAST_SCREEN
-from .workbench_state import MIN_SIDEBAR_TERMINAL_WIDTH, WorkbenchStateBase
+from .workbench_state import WorkbenchStateBase
 
 logger = logging.getLogger("zettcode.terminal.workbench")
 
@@ -374,8 +374,9 @@ class WorkbenchRightPanelMixin(WorkbenchStateBase):
         if matched is None:
             self.flash("No right panel available for this session", level="info")
             return
-        if self.app.width < MIN_SIDEBAR_TERMINAL_WIDTH:
-            self.flash(f"Terminal too narrow for right panel (< {MIN_SIDEBAR_TERMINAL_WIDTH} cols)", level="info")
+        min_width = self._min_sidebar_terminal_width()
+        if self.app.width < min_width:
+            self.flash(f"Terminal too narrow for right panel (< {min_width} cols)", level="info")
             return
         self._right_panel_session_identity = (context.session_id, context.mode, context.bot_id)
         self._right_panel_failed_key = None
@@ -401,7 +402,8 @@ class WorkbenchRightPanelMixin(WorkbenchStateBase):
             self._toggle_right_panel()
             return
         if not self._right_panel_shown_now() or self._right_panel_container is None:
-            self.flash(f"Terminal too narrow for right panel (< {MIN_SIDEBAR_TERMINAL_WIDTH} cols)", level="info")
+            min_width = self._min_sidebar_terminal_width()
+            self.flash(f"Terminal too narrow for right panel (< {min_width} cols)", level="info")
             return
         self.app.focus(self._right_panel_container.focus_target())
         self.app.invalidate()

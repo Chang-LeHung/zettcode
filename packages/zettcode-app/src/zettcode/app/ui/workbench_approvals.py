@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Callable
-from time import time
 from typing import TYPE_CHECKING, Any, cast
 
 from zettcode.harness import ApprovalDecision, QuestionAnswer
@@ -71,7 +70,7 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
             native_event=event,
         )
         session.status = "waiting_approval"
-        session.attention_since = time()
+        session.attention_since = self._now()
         self.flash(f"Approval needed in {session.title} (Ctrl+X ! to jump)", level="info")
         self._invalidate_workbench()
 
@@ -94,7 +93,7 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
             native_event=event,
         )
         session.status = "waiting_question"
-        session.attention_since = time()
+        session.attention_since = self._now()
         self.flash(f"Question waiting in {session.title} (Ctrl+X ! to jump)", level="info")
         self._invalidate_workbench()
 
@@ -131,7 +130,7 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
         )
         session.pending_approval = pending
         session.status = "waiting_approval"
-        session.attention_since = time()
+        session.attention_since = self._now()
         self.flash(f"Approval needed in {session.title} (Ctrl+X ! to jump)", level="info")
         self._invalidate_workbench()
         try:
@@ -184,7 +183,7 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
         )
         session.pending_question = pending
         session.status = "waiting_question"
-        session.attention_since = time()
+        session.attention_since = self._now()
         self.flash(f"Question waiting in {session.title} (Ctrl+X ! to jump)", level="info")
         self._invalidate_workbench()
         try:

@@ -10,8 +10,10 @@ so each mixin type-checks cleanly on its own without circular imports.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Callable
 from pathlib import Path
+from time import time
 from typing import TYPE_CHECKING, Any, Literal
 
 from zettcode.tui import Canvas, Constraints, Rect, Screen, Size, Widget
@@ -280,3 +282,17 @@ class WorkbenchStateBase(ShellState):
 
     def _clear_primary_side_answer(self) -> asyncio.Task[None] | None:
         raise NotImplementedError
+
+    @staticmethod
+    def _now() -> float:
+        """Read the shared workbench clock so tests monkeypatching ``workbench_mixin.time`` affect all mixins."""
+        mod = sys.modules.get("zettcode.app.ui.workbench_mixin")
+        clock = getattr(mod, "time", None) if mod is not None else None
+        return float(clock()) if callable(clock) else time()
+
+    @staticmethod
+    def _min_sidebar_terminal_width() -> int:
+        """Read ``MIN_SIDEBAR_TERMINAL_WIDTH`` via ``workbench_mixin`` so monkeypatches propagate across mixins."""
+        mod = sys.modules.get("zettcode.app.ui.workbench_mixin")
+        value = getattr(mod, "MIN_SIDEBAR_TERMINAL_WIDTH", None) if mod is not None else None
+        return value if type(value) is int else MIN_SIDEBAR_TERMINAL_WIDTH
