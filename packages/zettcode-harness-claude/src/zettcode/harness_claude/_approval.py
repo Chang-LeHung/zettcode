@@ -170,9 +170,16 @@ def _bound_value(value: Any, str_budget: int, max_items: int) -> Any:
             selected = (priority + rest)[:max_items]
         else:
             selected = keys
-        bounded: dict[str, Any] = {
-            _truncate_string(k, min(str_budget, 128)): _bound_value(value[k], str_budget, max_items) for k in selected
-        }
+        key_budget = min(str_budget, 128)
+        bounded: dict[str, Any] = {}
+        for index, k in enumerate(selected):
+            display_key = _truncate_string(k, key_budget)
+            if display_key in bounded:
+                digest = hashlib.sha256(k.encode("utf-8")).hexdigest()[:6]
+                display_key = f"{_truncate_string(k, max(16, key_budget - 12))}#{index}:{digest}"
+                while display_key in bounded:
+                    display_key += "_"
+            bounded[display_key] = _bound_value(value[k], str_budget, max_items)
         if len(keys) > max_items:
             bounded["__truncated_keys__"] = f"{len(keys) - max_items} more keys ({len(keys)} total)"
         return bounded
@@ -193,7 +200,15 @@ def _render_details(scope: dict[str, Any], *, compact: bool, input_wrapped: bool
     envelope: dict[str, Any] = dict(scope) if input_wrapped else {"input": scope}
     raw_input = envelope["input"]
     envelope["truncated"] = True
-    meta = {key: val for key, val in envelope.items() if key != "input"}
+    raw_meta = {key: val for key, val in envelope.items() if key != "input"}
+    meta: dict[str, Any] = {}
+    for key, val in raw_meta.items():
+        if type(val) is list:
+            meta[key] = _bound_value(val, 128, 8)
+        elif type(val) is dict:
+            meta[key] = _bound_value(val, 128, 8)
+        else:
+            meta[key] = val
     meta_len = len(_dump_scope({**meta, "input": {}}, compact=compact))
     avail = _DETAILS_LIMIT - meta_len
     if avail >= 128:
@@ -213,10 +228,10 @@ def _render_details(scope: dict[str, Any], *, compact: bool, input_wrapped: bool
                 return rendered
     raw_json = json.dumps(raw_input, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     safe_meta: dict[str, Any] = {}
-    for key, val in meta.items():
+    for key, val in raw_meta.items():
         if type(val) is str:
             safe_meta[key] = _truncate_string(val, 256)
-        elif type(val) is dict:
+        elif type(val) in (dict, list):
             safe_meta[key] = _bound_value(val, 128, 4)
         else:
             safe_meta[key] = val
@@ -226,7 +241,21 @@ def _render_details(scope: dict[str, Any], *, compact: bool, input_wrapped: bool
     rendered = _dump_scope(safe_meta, compact=compact)
     if len(rendered) <= _DETAILS_LIMIT:
         return rendered
-    minimal: dict[str, Any] = {"truncated": True, "input_preview": ""}
+    minimal: dict[str, Any] = {"truncated": True}
+    for key in (
+        "outside_workspace",
+        "run_in_background",
+        "auto_mode_unchecked",
+        "agent_id",
+        "effective_cwd",
+        "effective_sandbox",
+        "blocked_path",
+        "file_path",
+    ):
+        if key in raw_meta:
+            val = raw_meta[key]
+            minimal[key] = _truncate_string(val, 128) if type(val) is str else val
+    minimal["input_preview"] = ""
     minimal_overhead = len(_dump_scope(minimal, compact=True))
     minimal["input_preview"] = _truncate_string(raw_json, max(32, _DETAILS_LIMIT - minimal_overhead))
     return _dump_scope(minimal, compact=True)

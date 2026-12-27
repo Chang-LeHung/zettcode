@@ -220,7 +220,9 @@ class Daemons:
                     permission = inherited_permission
                 elif saved_state is None and fg_summary is not None and backend is not None:
                     caps = backend.descriptor.capabilities
-                    if fg_summary.foreground_workspace_write and "workspace-write" in _external_modes(harness, caps):
+                    if fg_summary.foreground_workspace_write is True and "workspace-write" in _external_modes(
+                        harness, caps
+                    ):
                         permission = "workspace-write"
                     elif caps.daemon_read_only:
                         permission = "read-only"
@@ -1263,13 +1265,15 @@ class Daemons:
         if not lifecycle.acquire(wait=2.0):
             raise UpdateFailed("the external session is open in another process, so its name is not ours to write")
         try:
-            if not journal.path.is_file() or journal.summary(session_id) is None:
+            summary = journal.summary(session_id)
+            if not journal.path.is_file() or summary is None or summary.foreground is True:
                 return
             lock = journal.writer_lock()
             if not lock.acquire():
                 raise UpdateFailed("the external session is open in another process, so its name is not ours to write")
             try:
-                if journal.summary(session_id) is not None:
+                summary = journal.summary(session_id)
+                if summary is not None and summary.foreground is not True:
                     journal.set_title(title)
             except (OSError, ValueError) as error:
                 raise UpdateFailed(str(error)) from error

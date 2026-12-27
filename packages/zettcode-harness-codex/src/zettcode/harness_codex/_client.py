@@ -344,10 +344,12 @@ class DenyClient(CodexClient):
             if self._turn_revoked or params.get("threadId") != self.thread_id or params.get("turnId") != self._turn_id:
                 return
             if self._pending is not None and ident == self._pending.item:
-                self._withdraw_locked()
+                self._withdraw_locked(deny=True)
             changes = self._copy_file_changes(params.get("changes"))
             if ident in self._file_changes and changes is not None:
                 self._file_changes[ident] = changes
+                # Allow a fresh approval request for the updated patch to be presented.
+                self._interaction_items.discard((FILE_CHANGE, ident))
             else:
                 self._file_changes.pop(ident, None)
 

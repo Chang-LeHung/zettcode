@@ -634,3 +634,124 @@ async def test_foreground_export_markdown_renders_rich_external_history(tmp_path
     assert "**Subagent** `reviewer` (completed): all clean" in md
     assert "**Compaction**: Older turns summarized (120,000 → 18,000 tokens)" in md
     assert "All tests passed!" in md
+
+
+async def test_handoff_title_canonicality_stopped_rename_isolation_fresh_agy_and_metadata_validation(
+    tmp_path, monkeypatch
+):
+    import json
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    workspace = (tmp_path / "work").resolve()
+    workspace.mkdir()
+    reg = state.Registry()
+
+    # 1. Stopped daemon record must NOT overwrite a foreground-adopted journal title on Daemons.update.
+    sid = str(uuid4())
+    harness = _ScriptedHarness()
+    _install_backend(monkeypatch, harness)
+    journal = external.history_for(reg, workspace, sid)
+    journal.initialize(sid, harness.id, "model-a", foreground=False, handle="vendor:h1", title="Daemon Old")
+    rec = reg.record(workspace, sid, create=True)
+    rec.save(
+        state.State(
+            session_id=sid,
+            workspace=str(workspace),
+            pid=0,
+            token="old-tok",
+            status="idle",
+            started_at=1.0,
+            model="model-a",
+            title="Daemon Old",
+            harness=harness.id,
+            permission="auto",
+            live_title=True,
+        )
+    )
+    fg = ForegroundSession.adopt_daemon(workspace, sid)
+    external_session.rename_foreground_session(workspace, sid, "Foreground New")
+    assert fg.saved_title() == "Foreground New"
+    process.Daemons(reg).update(rec, title="Stale Daemon Title")
+    assert fg.saved_title() == "Foreground New"
+
+    # 2. Handoff back to daemon with no --title override must sync canonical journal title into record & broker.
+    seen_open: list[OpenOptions] = []
+
+    class _RecordingHarness(_ScriptedHarness):
+        @asynccontextmanager
+        async def open(self, opening: OpenOptions):
+            seen_open.append(opening)
+            yield _ScriptedConversation(opening.resume_handle or "vendor:h1", self._responder)
+
+    rec_harness = _RecordingHarness()
+    orig_daemon_cls = external.ExternalDaemon
+    daemon = orig_daemon_cls(
+        Options(workspace, "tok-roundtrip", session=sid, model="model-a", permission="auto", harness=rec_harness.id),
+        sid,
+        rec_harness,
+    )
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(external, "_stop_on_signals", lambda *_: None)
+    monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "set_status", AsyncMock())
+    worker = asyncio.create_task(external.serve_external(daemon.options, rec_harness))
+    try:
+        for _ in range(200):
+            if daemon.accepting or worker.done():
+                break
+            await asyncio.sleep(0.01)
+        assert daemon.accepting
+        assert daemon.broker.title == "Foreground New"
+        loaded = state.State.load(daemon.record.folder)
+        assert loaded is not None and loaded.title == "Foreground New"
+    finally:
+        daemon.stopping.set()
+        assert await asyncio.wait_for(worker, 2) == EXIT_OK
+
+    # 3. Fresh untitled/handle-less non-exact harness (AGY-like) handed off to daemon opens with resuming=False.
+    fresh_sid = str(uuid4())
+    fresh_journal = external.history_for(reg, workspace, fresh_sid)
+    fresh_journal.initialize(fresh_sid, rec_harness.id, "model-a", foreground=True, handle=None)
+    seen_open.clear()
+    fresh_daemon = orig_daemon_cls(
+        Options(workspace, "tok-fresh", session=fresh_sid, model="model-a", permission="auto", harness=rec_harness.id),
+        fresh_sid,
+        rec_harness,
+    )
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: fresh_daemon)
+    monkeypatch.setattr(fresh_daemon.broker, "connect", AsyncMock())
+    monkeypatch.setattr(fresh_daemon.broker, "close", AsyncMock())
+    monkeypatch.setattr(fresh_daemon.broker, "set_status", AsyncMock())
+    worker2 = asyncio.create_task(external.serve_external(fresh_daemon.options, rec_harness))
+    try:
+        for _ in range(200):
+            if fresh_daemon.accepting or worker2.done():
+                break
+            await asyncio.sleep(0.01)
+        assert fresh_daemon.accepting
+        assert len(seen_open) == 1 and seen_open[0].resuming is False
+    finally:
+        fresh_daemon.stopping.set()
+        assert await asyncio.wait_for(worker2, 2) == EXIT_OK
+
+    # 4. Malformed metadata in summary() returns None and adopt_foreground() raises ValueError cleanly.
+    bad_sid = str(uuid4())
+    bad_journal = external.history_for(reg, workspace, bad_sid)
+    bad_journal.path.parent.mkdir(parents=True, exist_ok=True)
+    bad_journal.path.write_text("", encoding="utf-8")
+    bad_journal._metadata_path.write_text(
+        json.dumps(
+            {
+                "session_id": bad_sid,
+                "harness": "agy",
+                "model": 123,
+                "foreground": False,
+                "foreground_workspace_write": "false",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bad_journal.summary(bad_sid) is None
+    with pytest.raises(ValueError, match="needs a model"):
+        bad_journal.adopt_foreground(bad_sid)

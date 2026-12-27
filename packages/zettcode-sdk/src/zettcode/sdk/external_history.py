@@ -221,7 +221,9 @@ class ExternalHistory:
         if metadata.foreground is True:
             return metadata
         explicit = model.strip() if isinstance(model, str) else ""
-        resolved_model = explicit or (metadata.model or "").strip() or (metadata.effective_model or "").strip()
+        stored_model = metadata.model.strip() if isinstance(metadata.model, str) else ""
+        stored_effective = metadata.effective_model.strip() if isinstance(metadata.effective_model, str) else ""
+        resolved_model = explicit or stored_model or stored_effective
         if not resolved_model:
             raise ValueError("an interactive external conversation needs a model")
         updated = replace(
@@ -320,6 +322,13 @@ class ExternalHistory:
                 or metadata.session_id != session_id
                 or not isinstance(metadata.harness, str)
                 or type(metadata.foreground) is not bool
+                or (metadata.model is not None and not isinstance(metadata.model, str))
+                or (metadata.effective_model is not None and not isinstance(metadata.effective_model, str))
+                or (metadata.effort is not None and not isinstance(metadata.effort, str))
+                or type(metadata.daemon_messaging) is not bool
+                or type(metadata.foreground_workspace_write) is not bool
+                or metadata.foreground_collaboration_mode not in ("default", "plan")
+                or type(metadata.foreground_messaging) is not bool
                 or (metadata.parent_session_id is not None and not isinstance(metadata.parent_session_id, str))
                 or (metadata.title is not None and not isinstance(metadata.title, str))
             ):
