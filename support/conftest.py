@@ -30,11 +30,16 @@ PROGRAM_PARTS = (
     ("context", "zettcode.commands.context:ContextPagePlugin"),
     ("harness-command", "zettcode.jit_harness_tui.command:HarnessCommand"),
     ("help", "zettcode.commands.help:HelpCommand"),
+    ("hub", "zettcode.commands.hub_plugin:HubPlugin"),
+    ("inbox", "zettcode.app.plugins.inbox:InboxPlugin"),
+    ("pet-overlay", "zettcode.app.plugins.pet_overlay:PetOverlayPlugin"),
     ("pets", "zettcode.pets.plugin:PetsPlugin"),
     ("presenters", "zettcode.presenters.plugin:PresentersPlugin"),
     ("shell", "zettcode.presenters.rows:ShellRows"),
     ("themes", "zettcode.app.plugins.builtins:BuiltinThemes"),
+    ("tree", "zettcode.app.plugins.tree:TreePlugin"),
     ("turn-line", "zettcode.presenters.rows:TurnLine"),
+    ("updater", "zettcode.app.plugins.updater:UpdaterPlugin"),
     ("usage", "zettcode.commands.usage:UsageCommand"),
 )
 
@@ -200,9 +205,14 @@ _OWNER = {
     "tool-output": "zettcode-tool-output",
     "commands": "zettcode-commands",
     "help": "zettcode-commands",
+    "hub": "zettcode-commands",
+    "inbox": "zettcode-app",
+    "pet-overlay": "zettcode-app",
     "pets": "zettcode-pets",
     "presenters": "zettcode-presenters",
     "themes": "zettcode-app",
+    "tree": "zettcode-app",
+    "updater": "zettcode-app",
 }
 
 

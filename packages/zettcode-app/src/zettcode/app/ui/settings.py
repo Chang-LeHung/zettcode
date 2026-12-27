@@ -148,7 +148,8 @@ class SettingsMixin(ShellState):
         """
         pet = self.agent.pets.load(name)
         self._pet_before = None  # what is applied is not a preview to be put back
-        self.pet.set_pet(pet)
+        if self.pet is not None:
+            self.pet.set_pet(pet)
         self.app.invalidate()
         return pet
 
@@ -162,6 +163,8 @@ class SettingsMixin(ShellState):
         Args:
             name: The pet to show, or ``None`` to end the preview and restore.
         """
+        if self.pet is None:
+            return
         if name is None:
             if self._pet_before is not None:
                 self.pet.set_pet(self._pet_before)

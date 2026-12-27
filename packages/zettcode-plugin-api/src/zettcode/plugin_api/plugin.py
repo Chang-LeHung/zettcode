@@ -19,6 +19,7 @@ from zettcode.plugin_tui import TuiGroup
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
     from zettcode.plugin_api.commands import Command
+    from zettcode.plugin_api.overlay import OverlayProvider
     from zettcode.plugin_api.presenters import Presenter
     from zettcode.plugin_api.right_panel import RightPanelProvider
     from zettcode.tui import ThemeSource
@@ -80,3 +81,4 @@ class TuiPlugins(Plugins):
     turn_start_handlers: tuple[Callable[[], None], ...] = ()
     turn_end_handlers: tuple[Callable[[bool], None], ...] = ()
     right_panels: tuple[RightPanelProvider, ...] = ()
+    overlays: tuple[OverlayProvider, ...] = ()

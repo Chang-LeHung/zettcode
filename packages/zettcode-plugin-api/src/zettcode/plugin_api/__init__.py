@@ -94,6 +94,10 @@ _EXPORTS = {
     "TextEvent": "zettcode.tui",
     "PasteEvent": "zettcode.tui",
     "NextPresenter": ".presenters",
+    "OVERLAY_NAME": ".overlay",
+    "OverlayContext": ".overlay",
+    "OverlayProvider": ".overlay",
+    "CallableOverlayProvider": ".overlay",
     "ToolDisplayMode": ".presenters",
     "current_tool_display": ".presenters",
     "NoticeLevel": ".entries",
@@ -367,6 +371,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .help import HELP, HelpService, add_help
     from .host import HOST_LINK, HostLink
     from .mixins import PluginUiMixin
+    from .overlay import OVERLAY_NAME, CallableOverlayProvider, OverlayContext, OverlayProvider
     from .panels import bottom_panel, pressed
     from .pets import Pet, PetSource
     from .plugin import TuiPlugin, TuiPlugins, require_tui
@@ -490,6 +495,10 @@ __all__ = [
     "TextEvent",
     "NextPresenter",
     "NoticeLevel",
+    "OVERLAY_NAME",
+    "OverlayContext",
+    "OverlayProvider",
+    "CallableOverlayProvider",
     "Pet",
     "PetSource",
     "PlainCommandContext",

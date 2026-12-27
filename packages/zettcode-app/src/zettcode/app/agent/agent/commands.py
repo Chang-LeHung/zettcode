@@ -14,6 +14,7 @@ from zettcode.engine.agent.exports import ExportsMixin
 from zettcode.engine.plugins.settings import PluginSettings
 from zettcode.plugin_api.commands import Command, CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.host import HOST_LINK, HostLink
+from zettcode.plugin_api.overlay import OverlayProvider
 from zettcode.plugin_api.pets import PetCatalog
 from zettcode.plugin_api.plugin import TuiPlugins
 from zettcode.plugin_api.presenters import Presenters
@@ -77,6 +78,11 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
     def plugin_right_panels(self) -> tuple[RightPanelProvider, ...]:
         """Return the right-sidebar providers plugins registered, sorted by ascending priority."""
         return self.terminal_plugins.right_panels
+
+    @property
+    def plugin_overlays(self) -> tuple[OverlayProvider, ...]:
+        """Return the floating overlay providers plugins registered, sorted by ascending priority."""
+        return self.terminal_plugins.overlays
 
     @property
     def themes(self) -> ThemeCatalog:

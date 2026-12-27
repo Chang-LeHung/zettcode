@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from zettcode.tui import AnyEvent, HBox, Host, Overlay, Padding, Rect, TuiApp, VBox, Widget
@@ -31,12 +32,26 @@ class ZettCodeRoot(Widget):
     body, so it is painted last and is the first thing a click on its cells finds.
     """
 
-    def __init__(self, controller: ZettCodeApp, body: VBox, pet: PetView | None = None) -> None:
-        """Keep the controller reachable from the tick hook."""
+    def __init__(
+        self,
+        controller: ZettCodeApp,
+        body: VBox,
+        pet: PetView | None = None,
+        *,
+        overlays: Sequence[Widget] = (),
+    ) -> None:
+        """Keep the controller reachable from the tick hook and mount floating overlays above ``body``."""
         super().__init__()
         self.controller = controller
         self.body = body
         self.pet = pet
+        mounted: list[Widget] = []
+        if pet is not None:
+            mounted.append(pet)
+        for overlay in overlays:
+            if overlay not in mounted:
+                mounted.append(overlay)
+        self.overlays: tuple[Widget, ...] = tuple(mounted)
         self.shortcut_index = 0
         self._shortcut_timer: asyncio.TimerHandle | None = None
         self._breathe_token = f"{ULTRA_BREATHE_TOKEN}:{id(self)}"
@@ -132,22 +147,22 @@ class ZettCodeRoot(Widget):
 
     @property
     def children(self) -> tuple[Widget, ...]:
-        """Expose the body widget the root lays out, and the pet over it."""
-        return (self.body,) if self.pet is None else (self.body, self.pet)
+        """Expose the body widget the root lays out, and any floating overlays mounted above it."""
+        return (self.body, *self.overlays)
 
     def layout(self, rect) -> None:
-        """Give the body the full application rectangle, then let the pet stand in the conversation it left."""
+        """Give the body the full application rectangle, then lay out each floating overlay over it."""
         super().layout(rect)
         self.body.layout(rect)
-        if self.pet is not None:
-            self.pet.layout(rect)
+        for overlay in self.overlays:
+            overlay.layout(rect)
 
     def render(self, canvas) -> None:
-        """Paint the body into the shared canvas, and the pet over it."""
+        """Paint the body into the shared canvas, then each floating overlay over it."""
         self.sync_ultra_breathe()
         self.body.render(canvas)
-        if self.pet is not None:
-            self.pet.render(canvas)
+        for overlay in self.overlays:
+            overlay.render(canvas)
 
     def cursor(self):
         """Forward the cursor request to the body."""

@@ -18,7 +18,6 @@ from .handlers import (
     ShellControl,
     SideQuestion,
 )
-from .hub import HubCommand
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
@@ -42,7 +41,6 @@ class CommandsPlugin(TuiPlugin):
             SideQuestion(),
             BashCommand(),
             ShellControl(),
-            HubCommand(),
         )
 
     def activate(self, ctx: PluginContext) -> None:

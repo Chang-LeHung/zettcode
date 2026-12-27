@@ -6,6 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from zettcode.app.plugins.loader import terminal_context
+from zettcode.commands.hub import HubCommand
+from zettcode.commands.hub_plugin import HubPlugin
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.config import ModelConfig, ZettCodeConfig
 
@@ -22,10 +24,28 @@ def test_the_commands_are_registered_in_the_order_help_lists_them(tmp_path: Path
     names = [command.name for command in ctx.tui.registered_commands]
     assert names[0] == "/plugins"
     assert "/help" not in names, "the help plugin registers its own command"
-    assert names[-1:] == ["/hub"]
-    assert {"/resume", "/model", "/btw", "/bash", "/clear", "/quit", "/hub"} <= set(names)
+    assert "/hub" not in names, "the hub plugin is optional and registers /hub separately"
+    assert not any(isinstance(group, HubCommand) for group in CommandsPlugin().groups)
+    assert {"/resume", "/model", "/btw", "/bash", "/clear", "/quit"} <= set(names)
     assert next(command for command in ctx.tui.registered_commands if command.name == "/btw").when_busy == "now"
     assert ctx.commands.commands == (), "`/code-review` is the SDK's plain command, not a page of this plugin"
+
+
+def test_hub_plugin_registers_hub_command_and_skips_headless(tmp_path: Path):
+    from zettcode.engine.plugins.context import PluginContext
+
+    headless = PluginContext(_config(tmp_path), {})
+    HubPlugin().activate(headless)
+    assert headless.tui is None and headless.commands.commands == ()
+
+    ctx = terminal_context(_config(tmp_path))
+    plugin = HubPlugin()
+    plugin.activate(ctx)
+
+    assert plugin.name == "hub"
+    assert [command.name for command in ctx.tui.registered_commands] == ["/hub"]
+    assert ctx.tui.registered_commands[0].when_busy == "now"
+    assert plugin.tips == HubCommand.tips
 
 
 def test_without_a_screen_it_registers_nothing_and_does_not_fail(tmp_path: Path):

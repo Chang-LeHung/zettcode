@@ -46,6 +46,7 @@ from zettcode.tui import (
     Theme,
     TuiApp,
     VBox,
+    Widget,
     degraded_color_notice,
     icons_named,
     walk,
@@ -73,6 +74,7 @@ from zettcode.plugin_api.commands import (
     CommandList,
     CommandResult,
 )
+from zettcode.plugin_api.overlay import OverlayContext
 from zettcode.plugin_api.pets import DEFAULT_PET_NAME, IDLE, Pet
 from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.text import clock_text, elapsed_text
@@ -292,6 +294,7 @@ class ZettCodeApp(
         """
         self._agent = agent
         self._client = agent.client
+        self._startup_hooks: list[Callable[[], None]] = []
         self._init_operator_inbox(InboxStore())
         self._harness_draft = fresh_session
         # The launcher builds this shell off the input loop. A restored native shell defers static catalog
@@ -398,20 +401,14 @@ class ZettCodeApp(
         self.status = StatusBar(self._status_left, self._status_right, fit_left=self._fit_status_left, surface=True)
         self.side_answer_panel = SideAnswerPanel()
         self.panel = TaskPanel()
-        #: The companion over the conversation and the composer, which the reader can drag, choose with ``/pet`` and
-        #: switch off in ``/statusline``.
+        #: The companion over the conversation and the composer, contributed by the ``pet-overlay`` plugin via
+        #: ``ctx.tui.register_overlay(...)``. ``None`` when that plugin is disabled.
         self._pet_before: Pet | None = None
         #: Whether the pet's place failed to be saved and the reader was told, so it is said once.
         self._pet_unsaved = False
-        self.pet = PetView(
-            self._starting_pet(),
-            area=self._pet_area,
-            shown=lambda: "pet" not in self.agent.statusline_hidden,
-            busy=lambda: self._busy,
-            forward=self.view,
-            position=self.agent.runtime.config.pet_position,
-            on_moved=self._remember_pet_position,
-        )
+        self._overlays: dict[str, Widget] = self._build_overlays()
+        pet_overlay = self._overlays.get("pet")
+        self.pet: PetView | None = pet_overlay if isinstance(pet_overlay, PetView) else None
         self._main_pane = main_pane = VBox(
             [
                 Slot(self.view, flex=1),
@@ -442,7 +439,7 @@ class ZettCodeApp(
                 Slot(self.status, size=1),
             ]
         )
-        self.root = ZettCodeRoot(self, body, self.pet)
+        self.root = ZettCodeRoot(self, body, overlays=tuple(self._overlays.values()))
         # The listener is installed here for a shell that runs its own app, and
         # again by :meth:`adopt` for one that hands its tree to the boot frame's:
         # the copy is handled by whichever app ends up running. Installing it
@@ -551,6 +548,40 @@ class ZettCodeApp(
         agent.attach_host(self)
         if self._registered_right_panels():
             self._sync_right_panel()
+
+    def _build_overlays(self) -> dict[str, Widget]:
+        """Build every floating overlay contributed by loaded plugins, isolating plugin errors."""
+        context = OverlayContext(
+            area=self._pet_area,
+            busy=lambda: self._busy,
+            scroll_target=self.view,
+            request_layout=lambda: self.app.request_layout() if hasattr(self, "app") else None,
+            invalidate=lambda: self.app.invalidate() if hasattr(self, "app") else None,
+            host=self,
+        )
+        mounted: dict[str, Widget] = {}
+        for provider in self.agent.plugin_overlays:
+            try:
+                widget = provider.build(context)
+            except Exception as error:  # noqa: BLE001 - isolate plugin overlay failures from shell startup
+                logger.warning("overlay.build_failed", extra={"overlay": provider.name, "reason": str(error)})
+                continue
+            if isinstance(widget, Widget):
+                mounted[provider.name] = widget
+        return mounted
+
+    def _register_startup_hook(self, hook: Callable[[], None]) -> None:
+        """Register a callback invoked once when :meth:`start_background` runs."""
+        if hook not in self._startup_hooks:
+            self._startup_hooks.append(hook)
+
+    def _run_startup_hooks(self) -> None:
+        """Run plugin-registered background startup hooks, isolating failures."""
+        for hook in tuple(self._startup_hooks):
+            try:
+                hook()
+            except Exception as error:  # noqa: BLE001 - isolate plugin startup failures from shell startup
+                logger.warning("startup_hook.failed", extra={"reason": str(error)})
 
     @property
     def busy(self) -> bool:
@@ -852,10 +883,8 @@ class ZettCodeApp(
         self.collector.rest()
         self._background_started = True
         self._announce_degraded_color()
-        self._start_operator_inbox_watch()
         self._warm_runtime()
-        self.start_update_check()
-        self.offer_update()
+        self._run_startup_hooks()
         if self.client.session.locked:
             self._start_lock_watch()
         self._start_messaging()

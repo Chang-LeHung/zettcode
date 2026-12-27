@@ -351,3 +351,25 @@ def test_a_presenter_block_keeps_the_right_margin_and_clamps_on_narrow_widths():
             assert row.width == width - right_margin(width, left=left), (width, gutter, row.text)
             assert seen[-1] == (gutter, content_width(width, left=left)), (width, gutter)
             assert row.width >= 1
+
+
+def test_overlay_provider_is_an_abc_and_callable_adapter_handles_zero_and_one_arg_factories():
+    from zettcode.plugin_api import CallableOverlayProvider, OverlayContext, OverlayProvider
+    from zettcode.tui import Rect, Widget
+
+    class DummyWidget(Widget):
+        pass
+
+    with pytest.raises(TypeError):
+        OverlayProvider()  # type: ignore[abstract]
+
+    ctx = OverlayContext(area=lambda: Rect(0, 0, 80, 24), busy=lambda: False)
+    seen: list[OverlayContext] = []
+
+    zero_arg = CallableOverlayProvider("zero", lambda: DummyWidget(), priority=10)
+    one_arg = CallableOverlayProvider("one", lambda c: (seen.append(c), DummyWidget())[1], priority=20)
+
+    assert isinstance(zero_arg, OverlayProvider)
+    assert isinstance(zero_arg.build(ctx), DummyWidget)
+    assert isinstance(one_arg.build(ctx), DummyWidget)
+    assert seen == [ctx]

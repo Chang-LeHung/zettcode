@@ -29,16 +29,13 @@ from zettcode.plugin_api.commands import (
     subcommand_words,
 )
 from zettcode.presenters.statusline import NAMES, Part
-from zettcode.wire import HARNESS_ZETTCODE
 
 from .foreground import codex_workspace_write_supported
 from .widgets import (
     KeybindsPage,
-    PetPage,
     StatuslinePage,
     bottom_panel,
     keybinds_rows,
-    pet_rows,
     statusline_rows,
 )
 
@@ -73,6 +70,26 @@ def _missing_file(error: BaseException) -> bool:
             return True
         current = current.__cause__ or current.__context__
     return False
+
+
+def report_unkept_config(shell: ZettCodeApp, what: str, error: Exception, *, applied: bool) -> None:
+    """Report a setting the config file could not persist: a notice on a fresh machine, else an error row."""
+    unwritten = _unwritten_config(shell, what, error, applied=applied)
+    if unwritten is not None:
+        shell.transcript.notice(unwritten)
+    elif applied:
+        shell.transcript.error(f"{what} will not be remembered: {error}")
+    else:
+        shell.transcript.error(f"{what} is not saved: {error}")
+
+
+def _unwritten_config(shell: ZettCodeApp, what: str, error: Exception, *, applied: bool) -> str | None:
+    if shell.model is not None or not _missing_file(error):
+        return None
+    path = shell.client.config_file
+    if applied:
+        return f"{what} is on for this run; it is kept for next time once `/config` writes {path}"
+    return f"{what} is not saved; `/config` writes {path}, and it can be set again then"
 
 
 if TYPE_CHECKING:  # pragma: no cover - only needed for the annotation
@@ -118,32 +135,11 @@ class ShellCommands(CommandProvider):
                 preview=self.shell.preview_theme,
             ),
             Command(
-                "/pet",
-                "choose the pet: /pet opens a panel, /pet <name> picks one",
-                "app",
-                self.pet,
-                when_busy="now",
-            ),
-            Command(
                 "/codex",
                 "show or set the sandbox and collaboration mode before binding a Codex session",
                 "app",
                 self.codex,
                 subcommands=self.codex_words,
-            ),
-            Command(
-                "/inbox",
-                "read and handle local inbox items: /inbox opens a panel",
-                "app",
-                self.inbox,
-                when_busy="now",
-            ),
-            Command(
-                "/tree",
-                "browse active and historical sessions by parent: /tree opens a panel",
-                "app",
-                self.tree,
-                when_busy="now",
             ),
             Command(
                 "/statusline",
@@ -297,103 +293,13 @@ class ShellCommands(CommandProvider):
             return CommandResult(relayout=True)
         return CommandResult(relayout=True, notification=f"theme {name} \u2014 remembered for next time")
 
-    async def pet(self, context: CommandContext) -> CommandResult:
-        """Open the panel of pets, or switch straight to a named one; either way the choice is remembered.
-
-        The panel lists the pets with the marked one shown beside the list and over the conversation; Enter
-        chooses and Escape puts the old one back. The choice is written to ``[ui] pet`` in the config file so the
-        next start opens with it. A file that cannot take the line does not undo the switch: the pet is there,
-        and the reader is told it will not be next time and why. A pet that is switched off in ``/statusline`` is
-        still chosen, and the reader is told why nothing appeared. With no pet offered at all, either way, the reader
-        is told that and why, instead of being shown a panel with nothing in it or an "unknown pet" for a name that
-        could never exist.
-        """
-        shell = self.shell
-        if not shell.agent.pets.names():
-            # No plugin offers a pet: there is nothing to choose from, and a panel of no rows has nowhere for the mark
-            # to stand. What the reader can do depends on why, so the config says which of the two it is.
-            if shell.agent.pets_switched_off:
-                return CommandResult(
-                    message="The pets plugin is left out: remove `pets` from [plugins] disable, or set "
-                    "[plugins] enabled = true, in the configuration file."
-                )
-            return CommandResult(message="No pets are installed. They come with the program: reinstall zettcode.")
-        if not context.argument:
-
-            def choose(name: str) -> None:
-                shell.close_page()
-                try:
-                    shell.apply_pet(name)
-                    shell.agent.remember_pet(name)
-                except ConfigEditError as error:
-                    # Before ValueError: the file editor's refusal is a ValueError too, and it is the one a
-                    # machine with no file yet should hear about without the word "failure".
-                    self._unkept(f"pet {name}", error, applied=True)
-                    return
-                except ValueError as error:
-                    shell.transcript.error(str(error))
-                    return
-                shell.transcript.notice(self._pet_chosen(name))
-
-            def cancel() -> None:
-                shell.preview_pet(None)
-                shell.close_page()
-
-            catalog = shell.agent.pets
-            page = PetPage(catalog, shell.pet.pet.name, on_move=shell.preview_pet, on_select=choose, on_cancel=cancel)
-            return CommandResult(widget=bottom_panel(page, rows=pet_rows(len(catalog.names()), shell.app.height)))
-        name = context.argument.strip()
-        shell.apply_pet(name)
-        try:
-            shell.agent.remember_pet(name)
-        except ConfigEditError as error:
-            self._unkept(f"pet {name}", error, applied=True)
-            return CommandResult(relayout=True)
-        return CommandResult(relayout=True, notification=self._pet_chosen(name))
-
-    def _pet_chosen(self, name: str) -> str:
-        """Say which pet was chosen, and why nothing shows if the reader has switched the pet off."""
-        if "pet" in self.shell.agent.statusline_hidden:
-            return f"pet {name} \u2014 remembered, but the pet is hidden: /statusline show pet"
-        return f"pet {name} \u2014 remembered for next time"
-
     def _unwritten_config(self, what: str, error: Exception, *, applied: bool) -> str | None:
-        """Return the sentence for a setting the missing file could not keep, or ``None`` when it is another failure.
-
-        A machine that has never been set up has no config file at all, and none of the commands that write one
-        line creates it: a file holding a palette and no models is worse than none, and ``/config`` is what writes
-        it. So on that machine the line names what brings the file rather than reporting a missing file as a
-        failure, and the branch is chosen on *why* the write failed — a file that is not there, however deeply the
-        error was wrapped — rather than on what the path looks like now.
-
-        Args:
-            what: The setting, as a noun phrase the sentence can start with ("theme nord", "the status line").
-            error: What the write raised; anything not caused by a missing file is the caller's failure to report.
-            applied: Whether the change is in force for this run. ``/theme`` and ``/pet`` apply before they write,
-                so they are on now; the compaction default and the status line write first and are not, and their
-                sentence must not claim a change the run does not have. ``/config`` writes the models, not this
-                setting, so what it brings is the file the setting can be saved into.
-        """
-        if self.shell.model is not None or not _missing_file(error):
-            return None
-        path = self.shell.client.config_file
-        if applied:
-            return f"{what} is on for this run; it is kept for next time once `/config` writes {path}"
-        return f"{what} is not saved; `/config` writes {path}, and it can be set again then"
+        """Return the sentence for a setting the missing file could not keep, or ``None`` when it is another failure."""
+        return _unwritten_config(self.shell, what, error, applied=applied)
 
     def _unkept(self, what: str, error: Exception, *, applied: bool) -> None:
-        """Say what became of a setting the file could not keep: a notice on a fresh machine, else the failure.
-
-        The failure follows ``applied`` for the same reason the fresh branch does: "will not be remembered" says
-        the change is in force and only its memory failed, which is untrue of the pair that writes first.
-        """
-        unwritten = self._unwritten_config(what, error, applied=applied)
-        if unwritten is not None:
-            self.shell.transcript.notice(unwritten)
-        elif applied:
-            self.shell.transcript.error(f"{what} will not be remembered: {error}")
-        else:
-            self.shell.transcript.error(f"{what} is not saved: {error}")
+        """Say what became of a setting the file could not keep: a notice on a fresh machine, else the failure."""
+        report_unkept_config(self.shell, what, error, applied=applied)
 
     def _or_reason(self, what: str, error: Exception, *, applied: bool) -> str:
         """The sentence a command reports a failed setting with: the fresh machine's, or what became of it."""
@@ -401,118 +307,6 @@ class ShellCommands(CommandProvider):
         if unwritten is not None:
             return unwritten
         return f"{what} will not be remembered: {error}" if applied else f"{what} is not saved: {error}"
-
-    async def inbox(self, context: CommandContext) -> CommandResult:
-        """Open the operator inbox without sending its contents to the conversation."""
-        if context.argument:
-            raise ValueError("Usage: /inbox")
-        return CommandResult(widget=await self.shell.operator_inbox_page())
-
-    async def tree(self, context: CommandContext) -> CommandResult:
-        """Open a read-only ancestry snapshot for the visible conversation."""
-        import asyncio
-        import math
-
-        from zettcode.sdk.session_tree import TreeSession, TreeTelemetry, read_session_tree
-
-        from .widgets.session_tree import SessionTreePage
-
-        if context.argument:
-            raise ValueError("Usage: /tree")
-        shell = self.shell
-        host = context.host
-        config = shell.client.config
-
-        def _wb_updated_at(wb: object, sid: str) -> float | None:
-            if wb is None or getattr(wb, "session_id", None) != sid:
-                return None
-            stamp = getattr(wb, "last_activity_at", 0.0)
-            return stamp if isinstance(stamp, (int, float)) and stamp > 0 and math.isfinite(stamp) else None
-
-        local = None
-        if host is not None and getattr(host, "is_remote", False):
-            remote_session = host.client.session
-            current_id = remote_session.id or None
-            if current_id is not None:
-                remote_model = host.client.active_model
-                active_wb = shell._workbench.active_session() if shell._workbench is not None else None
-                harness_name = (
-                    (active_wb.harness_id or HARNESS_ZETTCODE)
-                    if active_wb is not None and active_wb.runtime_kind == "external"
-                    else HARNESS_ZETTCODE
-                )
-                ctx_tokens: int | None = None
-                ctx_window: int | None = None
-                if (
-                    active_wb is not None
-                    and active_wb.runtime_kind == "external"
-                    and active_wb.external_usage is not None
-                ):
-                    ctx_tokens = active_wb.external_usage.context
-                    ctx_window = active_wb.external_usage.window
-                elif active_wb is not None and active_wb.usage.requests and active_wb.usage.context_tokens:
-                    ctx_tokens = active_wb.usage.context_tokens
-                    ctx_window = remote_model.context_window if remote_model is not None else None
-                local = TreeSession(
-                    session_id=current_id,
-                    workspace=str(host.client.workspace),
-                    harness=harness_name,
-                    active=not remote_session.locked,
-                    telemetry=TreeTelemetry(
-                        model=(
-                            remote_model.name
-                            if remote_model is not None
-                            else (active_wb.model if active_wb is not None else None)
-                        ),
-                        effort=(host.client.effort or None) if remote_model is not None else None,
-                        context_tokens=ctx_tokens,
-                        context_window=ctx_window,
-                    )
-                    if not remote_session.locked
-                    else TreeTelemetry(),
-                    updated_at=None if remote_session.locked else _wb_updated_at(active_wb, current_id),
-                )
-        elif shell.native_session_visible:
-            session = shell.client.session
-            current_id = session.id
-            model = shell.model
-            active_wb = shell._workbench.active_session() if shell._workbench is not None else None
-            local = TreeSession(
-                session_id=current_id,
-                workspace=str(config.workspace),
-                harness=HARNESS_ZETTCODE,
-                active=not session.locked,
-                telemetry=TreeTelemetry(
-                    model=model.name if model is not None else None,
-                    effort=(shell.client.effort or None) if model is not None else None,
-                    context_tokens=shell.client.measured_context_tokens,
-                    context_window=model.context_window if model is not None else None,
-                    session_cache=shell.client.session_cache,
-                )
-                if not session.locked
-                else TreeTelemetry(),
-                updated_at=None if session.locked else _wb_updated_at(active_wb, current_id),
-            )
-        elif (foreground := shell.foreground_session) is not None:
-            current_id = foreground.id
-            active_wb = shell._workbench.active_session() if shell._workbench is not None else None
-            local = TreeSession(
-                session_id=current_id,
-                workspace=str(foreground.workspace),
-                harness=foreground.harness,
-                active=True,
-                telemetry=TreeTelemetry(model=foreground.model),
-                updated_at=_wb_updated_at(active_wb, current_id),
-            )
-        else:
-            current_id = None  # An external draft does not yet have its own session ID.
-        snapshot = await asyncio.to_thread(read_session_tree, store=config.store, current_id=current_id, local=local)
-        # An approval or question may have arrived while the snapshot was being read. Do not cover it.
-        screens = shell.app.screens
-        if next(screen for screen in reversed(screens) if screen.interactive) is not screens.base:
-            shell.flash("Session tree not opened: another panel is open", level="info")
-            return CommandResult()
-        return CommandResult(widget=SessionTreePage(snapshot, on_cancel=shell.close_page))
 
     async def sidebar(self, context: CommandContext) -> CommandResult:
         """Toggle the left workspace/bots sidebar or the plugin-supplied right sidebar."""
