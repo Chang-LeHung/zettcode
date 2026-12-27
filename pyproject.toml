@@ -42,8 +42,7 @@ dev = [
   "zettcode-code-agents",
   "zettcode-ssh",
   "zettcode-git-status",
-  # The chat bridge is a program of its own, not a dependency of `zettcode`, but its suite runs in this environment
-  # like every other member's.
+  # Multi-platform IM hub for Bots (included with `zettcode`).
   "zettcode-im",
 ]
 

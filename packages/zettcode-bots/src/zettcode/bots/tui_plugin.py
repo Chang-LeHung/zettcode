@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from zettcode.im.bindings import BindingsStore
 from zettcode.plugin_api import (
     HOST_LINK,
     HostLink,
@@ -26,6 +27,7 @@ from zettcode.sdk.bots import BotRecord
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import MODE_GENERAL
 
+from .connections_page import BotConnectionsPage
 from .editor import BotEditorDraft, BotEditorPage
 from .panel import BotTasksPanel
 from .plugin import (
@@ -34,6 +36,7 @@ from .plugin import (
     parse_bot_command_args,
     parse_dispatch_args,
     render_bots_markdown,
+    render_connections_markdown,
     render_tasks_markdown,
 )
 from .presenters import BotToolsPresenter
@@ -178,10 +181,16 @@ class BotsTuiPlugin(TuiPlugin):
 
     name = "bots-ui"
     description = "Interactive Bot Tasks right sidebar, /bot command, and BOTS sidebar creation/editing"
-    tips = ("/bot new creates an orchestrator Bot; Ctrl+X r toggles the right-hand Bot Tasks sidebar.",)
+    tips = ("/bot new creates a Bot; /connect links external IM channels; Ctrl+X r toggles Bot Tasks.",)
 
-    def __init__(self, *, coordinator_provider: Callable[[], BotCoordinator] = get_bot_coordinator) -> None:
+    def __init__(
+        self,
+        *,
+        coordinator_provider: Callable[[], BotCoordinator] = get_bot_coordinator,
+        bindings_store_provider: Callable[[], BindingsStore] = BindingsStore,
+    ) -> None:
         self._coordinator_provider = coordinator_provider
+        self._bindings_store_provider = bindings_store_provider
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._host_buckets: dict[int, set[asyncio.Task[object]]] = {}
         self._panel: BotTasksPanel | None = None
@@ -207,7 +216,10 @@ class BotsTuiPlugin(TuiPlugin):
         if ctx.tui is None:
             return
         tui = require_tui(ctx)
-        self._panel = BotTasksPanel(coordinator_provider=self._coordinator_provider)
+        self._panel = BotTasksPanel(
+            coordinator_provider=self._coordinator_provider,
+            bindings_store=self._bindings_store_provider(),
+        )
         tui.register_right_panel(self._panel)
         tui.register_sidebar_section(
             BotsSidebarSectionProvider(
@@ -232,6 +244,12 @@ class BotsTuiPlugin(TuiPlugin):
             "tasks",
             "show Running / Completed / Failed / Cancelled tasks for this Bot",
             self._handle_bot_tasks_shortcut,
+            when_busy="now",
+        )
+        tui.register_bot_command(
+            "connect",
+            "bind WeChat, WeCom, Feishu, Telegram, Slack, or Discord to this Bot: /connect [status | pair <code>]",
+            self._handle_bot_connect_shortcut,
             when_busy="now",
         )
         tui.register_bot_command(
@@ -334,6 +352,7 @@ class BotsTuiPlugin(TuiPlugin):
         host.set_on_edit_bot(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
         if self._panel is not None:
             self._panel.set_on_edit_bot(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
+            self._panel.set_on_connect_bot(lambda bot_id: self._open_connect_bot_modal(host, bot_id))
             self._panel.set_store_root_provider(lambda workspace: _host_store_root(host, workspace))
             # A ledger write made by the workspace server process refreshes the task panel; re-sync the left
             # sidebar's BOTS running counts from the same refresh instead of waiting for a manual action.
@@ -487,6 +506,45 @@ class BotsTuiPlugin(TuiPlugin):
 
         self._spawn_bg(_open(), bucket=self._bucket_for(host))
 
+    def _connections_panel_rows(self, host: CommandHost) -> int:
+        height = host.screen_height
+        if height >= 26:
+            return min(24, max(18, height - 6))
+        return 18
+
+    def _build_connections_widget(self, host: CommandHost, bot: BotRecord) -> BotConnectionsPage:
+        host.ensure_bot_hosted(bot.bot_id)
+        store = self._bindings_store_provider()
+
+        def _is_bot_online() -> bool:
+            return host.is_bot_session_online(bot.bot_id, bot.session_id)
+
+        def _on_changed() -> None:
+            if self._panel is not None:
+                self._panel.refresh_channels()
+
+        return BotConnectionsPage(
+            bot=bot,
+            store=store,
+            on_close=host.close_page,
+            on_changed=_on_changed,
+            bot_online_checker=_is_bot_online,
+        )
+
+    def _open_connect_bot_modal(self, host: CommandHost, bot_id: str) -> None:
+        coordinator = self._coordinator_provider()
+
+        async def _open() -> None:
+            bot = await asyncio.to_thread(coordinator.registry.find, bot_id)
+            if bot is None:
+                await _sync_host_bots(host, coordinator)
+                host.flash(f"Bot '{bot_id}' no longer exists", level="info")
+                return
+            page = self._build_connections_widget(host, bot)
+            host.push_modal(bottom_panel(page, rows=self._connections_panel_rows(host)))
+
+        self._spawn_bg(_open(), bucket=self._bucket_for(host))
+
     def _confirm_delete_bot(
         self,
         host: CommandHost,
@@ -555,6 +613,8 @@ class BotsTuiPlugin(TuiPlugin):
             await _sync_host_bots(host, coordinator)
             host.flash(f"Could not delete Bot '{bot_id}': {error}", level="error")
             return
+        with contextlib.suppress(OSError, TimeoutError):
+            await asyncio.to_thread(self._bindings_store_provider().delete_for_bot, bot_id)
         leave_error: str | None = None
         try:
             result = await host.leave_deleted_bot_session(
@@ -680,6 +740,42 @@ class BotsTuiPlugin(TuiPlugin):
                     return CommandResult(notification="Usage: /bot tasks <bot_id>")
                 return CommandResult(message=await asyncio.to_thread(render_tasks_markdown, coordinator, bot_id))
 
+            if sub == "connect":
+                bot_id = opts.get("bot_id") or _active_bot_id(host) or ""
+                if not bot_id:
+                    return CommandResult(notification="Switch to a Bot session to manage external connections.")
+                bot = await asyncio.to_thread(coordinator.get_bot, bot_id)
+                store = self._bindings_store_provider()
+                if pos and pos[0].lower() == "status":
+                    return CommandResult(
+                        message=await asyncio.to_thread(
+                            render_connections_markdown, coordinator, bot.bot_id, store=store
+                        )
+                    )
+                if pos and pos[0].lower() == "pair":
+                    if len(pos) < 2 or pos[1].lower() == "list":
+                        return CommandResult(
+                            message=await asyncio.to_thread(
+                                render_connections_markdown, coordinator, bot.bot_id, store=store
+                            )
+                        )
+                    approved = await asyncio.to_thread(store.approve_pairing_code, pos[1], bot_id=bot.bot_id)
+                    if approved is None:
+                        return CommandResult(notification=f"No active pairing code matching {pos[1]!r}")
+                    binding, sender = approved
+                    if self._panel is not None:
+                        self._panel.refresh_channels()
+                    who = f"{sender.user_name} ({sender.user_id})" if sender.user_name else sender.user_id
+                    return CommandResult(notification=f"Approved {who} on {binding.platform} for Bot '{bot.name}'")
+                if host is None:
+                    return CommandResult(
+                        message=await asyncio.to_thread(
+                            render_connections_markdown, coordinator, bot.bot_id, store=store
+                        )
+                    )
+                page = self._build_connections_widget(host, bot)
+                return CommandResult(widget=bottom_panel(page, rows=self._connections_panel_rows(host)))
+
             if sub == "dispatch":
                 bot_id = opts.get("bot_id") or _active_bot_id(host) or ""
                 if not bot_id:
@@ -731,6 +827,8 @@ class BotsTuiPlugin(TuiPlugin):
                     )
                 cleanup = opts.get("cleanup_worktrees", "").lower() in ("1", "true", "yes")
                 deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup)
+                with contextlib.suppress(OSError, TimeoutError):
+                    await asyncio.to_thread(self._bindings_store_provider().delete_for_bot, bot_id)
                 leave_error: str | None = None
                 if host is not None:
                     try:
@@ -752,13 +850,17 @@ class BotsTuiPlugin(TuiPlugin):
                 return CommandResult(notification=f"Deleted Bot '{deleted.name}' ({deleted.bot_id})")
 
             return CommandResult(
-                notification="Usage: /bot [list | new | edit | open | tasks | dispatch | cancel | delete]"
+                notification="Usage: /bot [list | new | edit | open | tasks | connect | dispatch | cancel | delete]"
             )
         except (ZettCodeError, OSError, ValueError) as error:
             return CommandResult(notification=str(error))
 
     async def _handle_bot_tasks_shortcut(self, context: CommandContext) -> CommandResult:
         arg = f"tasks {context.argument}".strip()
+        return await self._handle_bot_command(CommandContext(argument=arg, ui=context.ui, host=context.host))
+
+    async def _handle_bot_connect_shortcut(self, context: CommandContext) -> CommandResult:
+        arg = f"connect {context.argument}".strip()
         return await self._handle_bot_command(CommandContext(argument=arg, ui=context.ui, host=context.host))
 
     async def _handle_bot_dispatch_shortcut(self, context: CommandContext) -> CommandResult:

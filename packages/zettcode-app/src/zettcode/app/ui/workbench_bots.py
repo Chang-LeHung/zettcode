@@ -507,6 +507,101 @@ class WorkbenchBotsMixin(WorkbenchStateBase):
                 workbench.remove_bot(stale_id)
         self._invalidate_workbench()
 
+    def _can_host_secondary_bot(self, session: TuiSessionState) -> bool:
+        if (
+            self._workbench_stopped
+            or session.is_primary_local
+            or session.runtime_kind != "native"
+            or session.mode != MODE_BOT
+            or not session.bot_id
+            or not session.session_id
+            or session.locked
+            or self._session_is_closing(session)
+        ):
+            return False
+        return bool(getattr(self, "_messaging_live", False) or self._worker_pool is not None)
+
+    async def _ensure_secondary_bot_hosted(self, session: TuiSessionState) -> None:
+        """Open and pin a secondary Bot session on its workspace server so it joins the broker with ``direct=True``."""
+        from ..agent.session_driver import NativeServerDriver
+
+        if not self._can_host_secondary_bot(session):
+            return
+        sid = session.session_id
+        bot_id = session.bot_id
+        if not sid or not bot_id:
+            return
+        try:
+            pool = self._ensure_worker_pool()
+            worker = await pool.acquire(session.workspace)
+            if self._workbench_stopped or self._session_is_closing(session) or not getattr(worker, "usable", True):
+                return
+            open_fn = getattr(worker, "open_session", None)
+            if callable(open_fn):
+                await open_fn(sid, pin=True)
+                if self._workbench_stopped or self._session_is_closing(session):
+                    close_fn = getattr(worker, "close_session", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            await close_fn(sid)
+                    return
+                if isinstance(session.driver, NativeServerDriver):
+                    session.driver.mark_opened(worker)
+            mode_fn = getattr(worker, "set_session_mode", None)
+            if callable(mode_fn) and not self._workbench_stopped and not self._session_is_closing(session):
+                await mode_fn(sid, MODE_BOT, bot_id=bot_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - best-effort hosting; never break viewing the Bot transcript
+            from ..agent.worker_pool import StdioServerError
+
+            if isinstance(error, StdioServerError) and getattr(error, "code", "") == "locked":
+                session.locked = True
+                self._invalidate_workbench()
+            else:
+                logger.debug("workbench.host_secondary_bot_failed bot=%s error=%s", bot_id, error)
+
+    def _schedule_host_secondary_bot(self, session: TuiSessionState) -> None:
+        """Host a secondary Bot session on its workspace worker in the background without blocking transcript render."""
+        if not self._can_host_secondary_bot(session):
+            return
+        existing = self._bot_host_tasks.get(session.key)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._ensure_secondary_bot_hosted(session))
+        self._bot_host_tasks[session.key] = task
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            if self._bot_host_tasks.get(session.key) is finished:
+                self._bot_host_tasks.pop(session.key, None)
+
+        task.add_done_callback(_done)
+
+    def ensure_bot_hosted(self, bot_id: str) -> None:
+        """Ensure an open secondary Bot session for ``bot_id`` is hosted on its workspace server and broker."""
+        workbench = self._workbench
+        if workbench is None:
+            return
+        linked = workbench.session_for_bot(bot_id)
+        if linked is not None and not linked.is_primary_local:
+            self._schedule_host_secondary_bot(linked)
+
+    def is_bot_session_online(self, bot_id: str, session_id: str | None = None) -> bool:
+        """Return whether ``bot_id`` is hosted by this process or present on the live broker roster."""
+        if self.bot_session_client(bot_id) is not None:
+            return True
+        if not session_id:
+            return False
+        messenger = getattr(self, "messenger", None)
+        if messenger is None or not getattr(messenger, "connected", False):
+            return False
+        roster = getattr(getattr(messenger, "client", None), "roster", ()) or ()
+        return any(getattr(peer, "session_id", None) == session_id for peer in roster)
+
     async def _ensure_secondary_bot_mode(self, session: TuiSessionState, bot_id: str) -> None:
         """Re-apply ``mode="bot"`` and ``bot_id`` on a secondary session, its driver, and its worker after load."""
 
@@ -517,11 +612,23 @@ class WorkbenchBotsMixin(WorkbenchStateBase):
         if isinstance(session.driver, NativeServerDriver):
             session.driver.mode = MODE_BOT
             session.driver.bot_id = bot_id
-        if session.session_id and self._worker_pool is not None:
-            worker = self._worker_pool.get(session.workspace)
-            if worker is not None and worker.usable:
-                with contextlib.suppress(Exception):
-                    await worker.set_session_mode(session.session_id, MODE_BOT, bot_id=bot_id)
+        if session.session_id and not session.is_primary_local and not self._session_is_closing(session):
+            if self._worker_pool is not None and (worker := self._worker_pool.get(session.workspace)) is not None:
+                if worker.usable:
+                    with contextlib.suppress(Exception):
+                        open_fn = getattr(worker, "open_session", None)
+                        if callable(open_fn) and not session.locked:
+                            await open_fn(session.session_id, pin=True)
+                            if self._workbench_stopped or self._session_is_closing(session):
+                                close_fn = getattr(worker, "close_session", None)
+                                if callable(close_fn):
+                                    await close_fn(session.session_id)
+                                return
+                            if isinstance(session.driver, NativeServerDriver):
+                                session.driver.mark_opened(worker)
+                        await worker.set_session_mode(session.session_id, MODE_BOT, bot_id=bot_id)
+                    return
+            self._schedule_host_secondary_bot(session)
 
     async def open_bot_session(
         self,

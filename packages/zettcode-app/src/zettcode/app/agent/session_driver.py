@@ -709,6 +709,11 @@ class NativeServerDriver(SessionDriver):
             self.sink.on_status(self.session_key, "working")
         return resolved
 
+    def mark_opened(self, worker: StdioServerClient) -> None:
+        """Record that ``worker`` has opened and pinned this session so :meth:`close` releases its lock."""
+        self._worker = worker
+        self._opened = True
+
     async def close(self) -> None:
         self._closing = True
         self._cancelled = True

@@ -906,6 +906,16 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def app(self) -> Any:
         return self._shell.app
 
+    @property
+    def messenger(self) -> Any:
+        return self._shell.messenger
+
+    def ensure_bot_hosted(self, bot_id: str) -> None:
+        self._shell.ensure_bot_hosted(bot_id)
+
+    def is_bot_session_online(self, bot_id: str, session_id: str | None = None) -> bool:
+        return self._shell.is_bot_session_online(bot_id, session_id)
+
     def flash(self, message: str, *, level: str = "info") -> None:
         self._shell.flash(message, level=level)
 

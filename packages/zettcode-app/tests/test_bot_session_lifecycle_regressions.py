@@ -255,3 +255,125 @@ async def test_activate_bot_uses_callback_only_for_linked_not_found_error(
 
     assert activated == (["planner"] if not_found else [])
     assert requested == ([] if not_found else [secondary.key])
+
+
+async def test_secondary_bot_session_is_opened_and_pinned_on_worker_for_broker_routing(
+    app: ZettCodeApp, tmp_path: Path
+) -> None:
+    other_ws = tmp_path / "other-repo"
+    other_ws.mkdir()
+    secondary = _secondary(app, other_ws, "bot-sec-1", bot_id="planner")
+
+    opened: list[tuple[str, bool]] = []
+    closed: list[str] = []
+    modes: list[tuple[str, str, str | None]] = []
+
+    class _FakeWorker:
+        usable = True
+
+        async def open_session(self, session_id: str, *, pin: bool = False) -> dict[str, object]:
+            opened.append((session_id, pin))
+            return {"id": session_id}
+
+        async def close_session(self, session_id: str) -> bool:
+            closed.append(session_id)
+            return True
+
+        async def set_session_mode(self, session_id: str, mode: str, *, bot_id: str | None = None) -> dict[str, object]:
+            modes.append((session_id, mode, bot_id))
+            return {"id": session_id, "mode": mode, "bot_id": bot_id}
+
+    worker = _FakeWorker()
+
+    class _FakePool:
+        def get(self, _ws: Path) -> _FakeWorker:
+            return worker
+
+        async def acquire(self, ws: Path) -> _FakeWorker:
+            assert ws.resolve() == other_ws.resolve()
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app._worker_pool = _FakePool()  # type: ignore[assignment]
+    secondary.driver = app._build_native_driver(secondary)
+    await app._ensure_secondary_bot_hosted(secondary)
+
+    assert opened == [("bot-sec-1", True)]
+    assert modes == [("bot-sec-1", MODE_BOT, "planner")]
+    assert secondary.driver._opened is True
+    # Detaching later releases the server slot and OS lock cleanly via driver.close().
+    await secondary.driver.close()
+    assert closed == ["bot-sec-1"]
+
+
+async def test_load_unloaded_secondary_bot_schedules_hosting_after_idle_transition(
+    app: ZettCodeApp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from zettcode.app.agent.conversation.transcript import Transcript
+
+    other_ws = tmp_path / "other-repo-2"
+    other_ws.mkdir()
+    secondary = _secondary(app, other_ws, "bot-sec-load", bot_id="planner")
+    secondary.status = "unloaded"
+
+    opened: list[tuple[str, bool]] = []
+    modes: list[tuple[str, str, str | None]] = []
+
+    class _FakeWorker:
+        usable = True
+
+        async def open_session(self, session_id: str, *, pin: bool = False) -> dict[str, object]:
+            opened.append((session_id, pin))
+            return {"id": session_id}
+
+        async def set_session_mode(self, session_id: str, mode: str, *, bot_id: str | None = None) -> dict[str, object]:
+            modes.append((session_id, mode, bot_id))
+            return {"id": session_id, "mode": mode, "bot_id": bot_id}
+
+    worker = _FakeWorker()
+
+    class _FakePool:
+        def get(self, _ws: Path) -> _FakeWorker:
+            return worker
+
+        async def acquire(self, _ws: Path) -> _FakeWorker:
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app._worker_pool = _FakePool()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        "zettcode.app.agent.workbench.load_native_session_snapshot",
+        lambda *_a, **_kw: SimpleNamespace(
+            transcript=Transcript(),
+            usage=None,
+            title="Planner",
+            model=None,
+            effort=None,
+            mode=MODE_BOT,
+            bot_id="planner",
+            conversation_bytes=0,
+            updated_at=1.0,
+        ),
+    )
+
+    async def _no_lock(_s: TuiSessionState) -> None:
+        return None
+
+    monkeypatch.setattr(app, "_sync_secondary_lock", _no_lock)
+
+    await app._load_unloaded_session(secondary)
+    task = app._bot_host_tasks.get(secondary.key)
+    assert task is not None
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert secondary.status == "idle"
+    assert opened == [("bot-sec-load", True)]
+    assert modes == [("bot-sec-load", MODE_BOT, "planner")]
+    assert secondary.driver is not None and secondary.driver._opened is True

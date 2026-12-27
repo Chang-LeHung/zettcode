@@ -34,6 +34,7 @@ from zettcode.bots.panel import BotTasksPanel
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.core import ZettCodeEngine
 from zettcode.engine.plugins.loader import screen_entry_points
+from zettcode.im.bindings import BindingsStore
 from zettcode.plugin_api.pets import WORKING
 from zettcode.plugin_api.right_panel import RightPanelContext
 from zettcode.plugin_api.rows import Row
@@ -281,7 +282,10 @@ def seed_sidebar(app: ZettCodeApp) -> None:
     app._sidebar_visible = True
     # Mount the real BotTasksPanel on the right sidebar using the deterministic offline coordinator.
     preview_coord = _PreviewBotCoordinator(api, web)
-    panel = BotTasksPanel(coordinator_provider=lambda: preview_coord)  # type: ignore[arg-type,return-value]
+    panel = BotTasksPanel(
+        coordinator_provider=lambda: preview_coord,  # type: ignore[arg-type]
+        bindings_store=BindingsStore(api / ".preview-im"),
+    )
     app._right_panel_width = RIGHT_SIDEBAR_WIDTH
     app._right_panel_prefs_loaded = True
     app._right_panel_user_override = True
