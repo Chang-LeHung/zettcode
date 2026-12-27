@@ -1348,3 +1348,10 @@ async def test_large_list_metadata_and_colliding_truncated_dict_keys_preserve_sc
     rendered_input = details2["input"]
     assert "one" in rendered_input.values()
     assert "two" in rendered_input.values()
+
+    # 3. A real input key named "__truncated_keys__" must not be overwritten by the synthetic count marker.
+    marker_inp = {"__truncated_keys__": "SECRET"}
+    marker_inp.update({f"arg_{i:02d}": f"v{i}" for i in range(40)})
+    bounded_marker = _approval._bound_value(marker_inp, 128, 32)
+    assert bounded_marker["__truncated_keys__"] == "SECRET"
+    assert bounded_marker["__truncated_keys___"] == "9 more keys (41 total)"

@@ -181,7 +181,10 @@ def _bound_value(value: Any, str_budget: int, max_items: int) -> Any:
                     display_key += "_"
             bounded[display_key] = _bound_value(value[k], str_budget, max_items)
         if len(keys) > max_items:
-            bounded["__truncated_keys__"] = f"{len(keys) - max_items} more keys ({len(keys)} total)"
+            marker = "__truncated_keys__"
+            while marker in bounded:
+                marker += "_"
+            bounded[marker] = f"{len(keys) - max_items} more keys ({len(keys)} total)"
         return bounded
     return value
 
