@@ -270,6 +270,19 @@ class CommandHost(ABC):
         """Return the active session's title, supporting both native and external foreground sessions."""
         return self.client.session.title
 
+    def session_usage_snapshot(self) -> tuple[str | None, str, str, object | None]:
+        """Return ``(session_id, title, model_name, live_usage)`` for the active session."""
+        client = self.client
+        session_obj = getattr(client, "session", None)
+        session_id = getattr(session_obj, "id", None)
+        session_title = self.session_title or ""
+        live_usage = getattr(self, "usage", None)
+        if live_usage is None:
+            live_usage = getattr(client, "usage", None)
+        active_model = getattr(client, "model", None)
+        model_name = getattr(active_model, "name", "") if active_model is not None else ""
+        return session_id, session_title, model_name, live_usage
+
     def flash(self, message: str, *, level: str = "info") -> None:
         """Show a transient pill notification on the shell chrome."""
         del message, level

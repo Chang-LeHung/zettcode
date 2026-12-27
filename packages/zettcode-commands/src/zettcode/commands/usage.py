@@ -87,37 +87,21 @@ class UsageCommand(TuiPlugin):
                 active_workspace = config.workspace
 
             active_path = Path(active_workspace).expanduser().resolve()
-            client = getattr(host, "client", None) if host is not None else None
-            fg_choice = getattr(host, "_foreground_choice", None) if host is not None else None
-            if fg_choice is not None:
-                fg_session = getattr(host, "_foreground_session", None)
-                session_id = getattr(fg_session, "id", None)
-                session_title = getattr(host, "session_title", None) or fg_choice.title
-                fg_usage = getattr(host, "_foreground_usage", None)
-                from zettcode.sdk.types import Usage
-
-                live_usage = (
-                    Usage(
-                        input_tokens=getattr(fg_usage, "sent", None) or 0,
-                        output_tokens=getattr(fg_usage, "made", None) or 0,
-                        cache_read_tokens=(getattr(getattr(fg_usage, "cache", None), "read_tokens", 0) or 0),
-                        seconds=getattr(fg_usage, "seconds", None) or 0.0,
-                        requests=getattr(fg_usage, "requests", None) or 0,
-                        cache_reported=getattr(fg_usage, "cache", None) is not None,
-                    )
-                    if fg_usage is not None
-                    else None
-                )
-                model_name = getattr(host, "_foreground_model", None) or fg_choice.model
+            if host is not None:
+                snapshot_fn = getattr(host, "session_usage_snapshot", None)
+                if callable(snapshot_fn):
+                    session_id, session_title, model_name, live_usage = snapshot_fn()
+                else:
+                    session_obj = getattr(host.client, "session", None)
+                    session_id = getattr(session_obj, "id", None)
+                    session_title = getattr(session_obj, "title", None) or ""
+                    live_usage = getattr(host, "usage", None)
+                    if live_usage is None:
+                        live_usage = getattr(host.client, "usage", None)
+                    active_model = getattr(host.client, "model", None)
+                    model_name = getattr(active_model, "name", "") if active_model is not None else ""
             else:
-                session_obj = getattr(client, "session", None) if client is not None else None
-                session_id = getattr(session_obj, "id", None)
-                session_title = getattr(session_obj, "title", None) or ""
-                live_usage = getattr(host, "usage", None) if host is not None else None
-                if live_usage is None and client is not None:
-                    live_usage = getattr(client, "usage", None)
-                active_model = getattr(client, "model", None) if client is not None else None
-                model_name = getattr(active_model, "name", "") if active_model is not None else ""
+                session_id, session_title, model_name, live_usage = None, "", "", None
             current_session_usage = (
                 session_usage_for(
                     usage,

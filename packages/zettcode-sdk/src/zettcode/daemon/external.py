@@ -651,13 +651,15 @@ class ExternalDaemon:
                 await self.report("idle")
 
     def _auto_title(self, text: str) -> None:
-        """Set a concise initial title from the first prompt when no explicit title or name was given."""
+        """Set a concise initial title from the first non-empty prompt when no explicit title or name was given."""
         if self._auto_titled:
             return
-        self._auto_titled = True
         current = self.record.state
         placeholder = (None, self.harness.title)
-        if current is None or current.title not in placeholder:
+        if current is None:
+            return
+        if current.title not in placeholder:
+            self._auto_titled = True
             return
         cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())[:64].strip()
         if not cleaned:
@@ -672,6 +674,7 @@ class ExternalDaemon:
 
         try:
             self.record.change(apply_title, wait=0)
+            self._auto_titled = True
             if self.record.state is not None and self.record.state.title == cleaned:
                 self.broker.title = cleaned
                 self.history.set_title(cleaned)
@@ -803,26 +806,39 @@ class ExternalDaemon:
         def close_tools() -> None:
             self._tool_turn = None
 
-        preview_chunks: list[str] = []
+        preview_blocks: deque[list[str]] = deque()
+        block_open = False
 
         def preview(delta: str | None) -> None:
-            # The broker stream has no retract operation: keep everything already streamed in
-            # ``preview_chunks`` across ``AssistantPreview(None)`` boundaries so the subsequent
-            # committed ``AssistantText`` never re-emits already-sent text.
+            nonlocal block_open
+            # Track streamed deltas per provisional text block so multi-block messages
+            # (e.g. [TextBlock, TextBlock] or [TextBlock, ToolUseBlock, TextBlock]) match
+            # their committed AssistantText blocks in order without duplicating text.
             if not self.broker.watched:
+                preview_blocks.clear()
+                block_open = False
+                return
+            if delta is None:
+                block_open = False
                 return
             if delta:
-                preview_chunks.append(delta)
+                if not block_open or not preview_blocks:
+                    preview_blocks.append([])
+                    block_open = True
+                preview_blocks[-1].append(delta)
                 self.broker.stream("text", text=delta)
 
         def forward(event: VisibleEvent) -> None:
+            nonlocal block_open
             # The broker stream is a view only; the journal above is what the turn actually left behind.
             if not self.broker.watched:
-                preview_chunks.clear()
+                preview_blocks.clear()
+                block_open = False
                 return
             if isinstance(event, AssistantText):
-                shown = "".join(preview_chunks)
-                preview_chunks.clear()
+                shown = "".join(preview_blocks.popleft()) if preview_blocks else ""
+                if not preview_blocks:
+                    block_open = False
                 if not shown:
                     self.broker.stream("text", text=event.text)
                 elif event.text.startswith(shown):
@@ -831,10 +847,6 @@ class ExternalDaemon:
                         self.broker.stream("text", text=tail)
                 elif shown.startswith(event.text):
                     pass
-                elif shown in event.text:
-                    tail = event.text[event.text.index(shown) + len(shown) :]
-                    if tail:
-                        self.broker.stream("text", text=tail)
                 else:
                     self.broker.stream("text", text=event.text)
             elif isinstance(event, ReasoningText):

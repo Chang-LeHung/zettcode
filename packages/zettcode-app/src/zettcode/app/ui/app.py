@@ -2241,9 +2241,9 @@ class ZettCodeApp(
     def _foreground_done(self, task: asyncio.Task[None]) -> None:
         # A cancellation before the coroutine first runs cannot execute its finally block.
         if task.cancelled() and self._task is task:
+            self._settle_queues(completed=False, turn=True)
             if (choice := self._foreground_choice) is not None:
                 self._settle_wait(f"{choice.title} stopped")
-            self._settle_queues(completed=False, turn=True)
             self._finish_foreground()
 
     def _finish_foreground(self) -> None:
@@ -2493,9 +2493,9 @@ class ZettCodeApp(
             if messenger is not None:
                 messenger.answering = None
             self._close_run()
+            self._settle_queues(completed=completed, turn=True)
             self._settle_wait(outcome, turn=turn_summary)
             self._clear_primary_pending()
-            self._settle_queues(completed=completed, turn=True)
             self._finish_foreground()
 
     @staticmethod

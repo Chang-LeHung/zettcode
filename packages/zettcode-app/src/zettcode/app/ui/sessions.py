@@ -169,6 +169,33 @@ class SessionMixin(ShellState):
             return self._session_title or self._foreground_draft_title
         return self.client.session.title
 
+    def session_usage_snapshot(self) -> tuple[str | None, str, str, Usage | None]:
+        """Return ``(session_id, title, model_name, live_usage)`` for the primary session."""
+        if (choice := self._foreground_choice) is not None:
+            fg_session = self._foreground_session
+            fg_usage = self._foreground_usage
+            live_usage = Usage(
+                input_tokens=fg_usage.sent or 0,
+                output_tokens=fg_usage.made or 0,
+                cache_read_tokens=(fg_usage.cache.read_tokens if fg_usage.cache is not None else 0),
+                seconds=fg_usage.seconds or 0.0,
+                requests=fg_usage.requests or 0,
+                cache_reported=fg_usage.cache is not None,
+            )
+            return (
+                fg_session.id if fg_session is not None else None,
+                self.session_title or choice.title,
+                self._foreground_model or choice.model,
+                live_usage,
+            )
+        active_model = self.client.model
+        return (
+            self.client.session.id,
+            self.client.session.title or "",
+            active_model.name if active_model is not None else "",
+            self._usage,
+        )
+
     async def rename_session(self, title: str) -> str:
         """Name the active session and show it in the status line.
 

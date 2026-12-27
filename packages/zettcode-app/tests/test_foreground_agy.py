@@ -989,6 +989,24 @@ async def test_primary_external_followup_queue_and_local_title_bash_usage_comman
         # Saved title survives reload via ForegroundSession.saved_title() / _install_foreground.
         assert app._foreground_session.saved_title() == "External Bound"
 
+        # /usage session uses CommandHost.session_usage_snapshot() and works even when requests is None (Codex-style).
+        from zettcode.commands.usage_page import UsagePage
+        from zettcode.daemon.external_usage import ExternalUsage
+        from zettcode.tui import walk
+
+        app._foreground_usage = ExternalUsage(complete=True).observe(
+            TurnTelemetry(model="vendor-model", input_tokens=500, output_tokens=120, cached_input_tokens=100)
+        )
+        assert app._foreground_usage.requests is None
+        assert app.submit("/usage session") is True
+        await eventually(lambda: any(isinstance(w, UsagePage) for w in walk(app.app.screens.top.widget)))
+        usage_page = next(w for w in walk(app.app.screens.top.widget) if isinstance(w, UsagePage))
+        assert usage_page.session_ledger is not None
+        assert usage_page.session_ledger.total.input_tokens == 500
+        assert usage_page.session_ledger.total.output_tokens == 120
+        assert usage_page.session_label == "External Bound"
+        app.close_page()
+
         # Primary external steering is explicitly blocked with the external message.
         assert app._steer_blocked() == "external sessions cannot be steered"
 

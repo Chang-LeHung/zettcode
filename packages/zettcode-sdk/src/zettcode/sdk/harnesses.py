@@ -41,6 +41,14 @@ _INPUT_DISCOVERY_TIMEOUT = 8.0
 
 @dataclass(frozen=True, slots=True)
 class ExternalBackend:
+    """Installed harness descriptor plus lazy adapter factory and optional discovery hooks.
+
+    When ``catalog_discovery`` is set, :meth:`discover_catalog` (and foreground catalog discovery)
+    prefer the single-probe ``catalog_discovery`` hook over separate ``model_discovery`` /
+    ``input_discovery`` calls. Callers replacing only ``model_discovery`` on an installed backend
+    (e.g. via ``dataclasses.replace``) should also pass ``catalog_discovery=None``.
+    """
+
     descriptor: HarnessDescriptor
     factory: Callable[[], Harness]
     model_discovery: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
