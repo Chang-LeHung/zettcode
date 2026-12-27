@@ -5,11 +5,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from zettcode.plugin_api import HOST_LINK, HostLink, PluginContext, TuiPlugin, bottom_panel
+from zettcode.plugin_api import (
+    HOST_LINK,
+    HostLink,
+    PluginContext,
+    SidebarSectionContext,
+    SidebarSectionItem,
+    SidebarSectionProvider,
+    TuiPlugin,
+    bottom_panel,
+    require_tui,
+)
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult, Subcommand
 from zettcode.sdk.bot_runner import BotCoordinator
 from zettcode.sdk.bots import BotRecord
@@ -32,7 +42,7 @@ from .runtime import get_bot_coordinator
 
 logger = logging.getLogger("zettcode.bots.tui")
 
-__all__ = ["BotsTuiPlugin"]
+__all__ = ["BotsSidebarSectionProvider", "BotsTuiPlugin"]
 
 _SUBCOMMANDS = (
     Subcommand("list", "list registered Bots and their task summaries"),
@@ -44,14 +54,11 @@ _SUBCOMMANDS = (
 )
 
 
-def _host_store_root(host: Any, workspace: Path) -> Path | None:
-    client = getattr(host, "client", None)
-    if client is None or client.workspace.resolve() != workspace.resolve():
+def _host_store_root(host: CommandHost | None, workspace: Path) -> Path | None:
+    if host is None or host.client.workspace.resolve() != workspace.resolve():
         # Let the coordinator resolve the target workspace's own configuration.
         return None
-    persistence = getattr(getattr(getattr(client, "_agent", None), "runtime", None), "persistence", None)
-    root = getattr(persistence, "root", None)
-    return root if isinstance(root, Path) else None
+    return host.session_store_root
 
 
 def _bot_entries(coordinator: BotCoordinator) -> list[tuple[str, str, Path, str, str | None, int, int, bool]]:
@@ -75,17 +82,95 @@ def _bot_entries(coordinator: BotCoordinator) -> list[tuple[str, str, Path, str,
     return entries
 
 
-async def _sync_host_bots(host: Any, coordinator: BotCoordinator) -> None:
-    sync = getattr(host, "sync_bot_entries", None)
-    if sync is not None:
-        sync(await asyncio.to_thread(_bot_entries, coordinator))
+async def _sync_host_bots(host: CommandHost, coordinator: BotCoordinator) -> None:
+    host.sync_bot_entries(await asyncio.to_thread(_bot_entries, coordinator))
 
 
 def _active_bot_id(host: CommandHost | None) -> str | None:
     if host is None:
         return None
-    session = getattr(host.client, "session", None)
-    return getattr(session, "bot_id", None)
+    return host.client.session.bot_id
+
+
+class BotsSidebarSectionProvider(SidebarSectionProvider):
+    """Left-sidebar ``BOTS`` section contributed by :class:`BotsTuiPlugin`."""
+
+    id = "bots"
+    title = "BOTS"
+    priority = 10
+    empty_action_label = "New bot"
+
+    def __init__(
+        self,
+        *,
+        coordinator_provider: Callable[[], BotCoordinator],
+        on_activate: Callable[[CommandHost, str], None],
+        on_new: Callable[[CommandHost], None],
+        on_edit: Callable[[CommandHost, str], None],
+        on_delete: Callable[[CommandHost, str], None],
+        on_toggle_pin: Callable[[CommandHost, str], None],
+    ) -> None:
+        self._coordinator_provider = coordinator_provider
+        self._on_activate_cb = on_activate
+        self._on_new_cb = on_new
+        self._on_edit_cb = on_edit
+        self._on_delete_cb = on_delete
+        self._on_toggle_pin_cb = on_toggle_pin
+
+    @property
+    def can_create(self) -> bool:
+        return True
+
+    @property
+    def can_edit(self) -> bool:
+        return True
+
+    @property
+    def can_delete(self) -> bool:
+        return True
+
+    @property
+    def can_pin(self) -> bool:
+        return True
+
+    def items(self) -> Sequence[SidebarSectionItem]:
+        coordinator = self._coordinator_provider()
+        out: list[SidebarSectionItem] = []
+        for bot in coordinator.list_bots(include_deleting=True):
+            tasks = coordinator.tasks.list_tasks(bot.bot_id)
+            running = sum(1 for task in tasks if task.status == "running")
+            display_name = f"{bot.name} (deleting)" if bot.deleting else bot.name
+            out.append(
+                SidebarSectionItem(
+                    id=bot.bot_id,
+                    label=display_name,
+                    badge=f"{running}" if running > 0 else "",
+                    pinned=bot.pinned,
+                    status="working" if running > 0 else "idle",
+                    workspace=bot.workspace,
+                )
+            )
+        return tuple(out)
+
+    def on_activate(self, item_id: str, context: SidebarSectionContext) -> None:
+        if context.host is not None:
+            self._on_activate_cb(context.host, item_id)
+
+    def on_new(self, context: SidebarSectionContext) -> None:
+        if context.host is not None:
+            self._on_new_cb(context.host)
+
+    def on_edit(self, item_id: str, context: SidebarSectionContext) -> None:
+        if context.host is not None:
+            self._on_edit_cb(context.host, item_id)
+
+    def on_delete(self, item_id: str, context: SidebarSectionContext) -> None:
+        if context.host is not None:
+            self._on_delete_cb(context.host, item_id)
+
+    def on_toggle_pin(self, item_id: str, context: SidebarSectionContext) -> None:
+        if context.host is not None:
+            self._on_toggle_pin_cb(context.host, item_id)
 
 
 class BotsTuiPlugin(TuiPlugin):
@@ -119,11 +204,21 @@ class BotsTuiPlugin(TuiPlugin):
         task.add_done_callback(target.discard)
 
     def activate(self, ctx: PluginContext) -> None:
-        tui = ctx.tui
-        if tui is None:
+        if ctx.tui is None:
             return
+        tui = require_tui(ctx)
         self._panel = BotTasksPanel(coordinator_provider=self._coordinator_provider)
         tui.register_right_panel(self._panel)
+        tui.register_sidebar_section(
+            BotsSidebarSectionProvider(
+                coordinator_provider=self._coordinator_provider,
+                on_activate=lambda host, bot_id: self._schedule_open_bot(host, bot_id),
+                on_new=lambda host: self._open_editor_modal(host, existing=None),
+                on_edit=lambda host, bot_id: self._open_edit_bot_modal(host, bot_id),
+                on_delete=lambda host, bot_id: self._confirm_delete_bot(host, bot_id),
+                on_toggle_pin=lambda host, bot_id: self._toggle_pin_bot(host, bot_id),
+            )
+        )
         tui.register_presenter(BotToolsPresenter())
         tui.register_command(
             "bot",
@@ -156,6 +251,18 @@ class BotsTuiPlugin(TuiPlugin):
         if link is not None:
             link.on_attach(self._attach_shell)
 
+    def _toggle_pin_bot(self, host: CommandHost, bot_id: str) -> None:
+        coordinator = self._coordinator_provider()
+
+        async def _pin() -> None:
+            with contextlib.suppress(ZettCodeError, OSError):
+                bot = await asyncio.to_thread(coordinator.registry.find, bot_id)
+                if bot is not None:
+                    await asyncio.to_thread(coordinator.update_bot, bot_id, pinned=not bot.pinned)
+                    await _sync_host_bots(host, coordinator)
+
+        self._spawn_bg(_pin(), bucket=self._bucket_for(host))
+
     def _attach_shell(self, host: CommandHost) -> None:
         coordinator = self._coordinator_provider()
         host_key = id(host)
@@ -164,13 +271,9 @@ class BotsTuiPlugin(TuiPlugin):
 
         # Only a host that holds the Bot conversation in this process can dispatch its tasks; a secondary session is
         # hosted by its workspace's server process, which binds its own hooks.
-        client_hook: Callable[[str], Any] | None = getattr(host, "bot_session_client", None)
-        host_binds = client_hook is not None
-        if client_hook is not None:
-            coordinator.bind_host(bot_client=lambda bot: client_hook(bot.bot_id))
-        add_cleanup = getattr(host, "add_workbench_cleanup", None)
-        add_async_cleanup = getattr(host, "add_workbench_async_cleanup", None)
-        add_startup = getattr(host, "add_workbench_startup", None)
+        host_binds = not host.is_remote
+        if host_binds:
+            coordinator.bind_host(bot_client=lambda bot: host.bot_session_client(bot.bot_id))
         refresh_requested = False
         refreshing = False
 
@@ -202,44 +305,33 @@ class BotsTuiPlugin(TuiPlugin):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            if add_startup is not None:
-                add_startup(_request_refresh)
+            host.add_workbench_startup(_request_refresh)
         else:
             _request_refresh()
-        if add_cleanup is not None:
-            add_cleanup(unsub)
 
-            def _detach() -> None:
-                self._host_buckets.pop(host_key, None)
-                if host_binds:
-                    coordinator.bind_host()
-                if add_async_cleanup is None:
-                    for task in tuple(host_tasks):
-                        task.cancel()
+        host.add_workbench_cleanup(unsub)
 
-            add_cleanup(_detach)
+        def _detach() -> None:
+            self._host_buckets.pop(host_key, None)
+            if host_binds:
+                coordinator.bind_host()
 
-        if add_async_cleanup is not None:
+        host.add_workbench_cleanup(_detach)
 
-            async def _async_teardown() -> None:
-                self._host_buckets.pop(host_key, None)
-                if host_binds:
-                    coordinator.bind_host()
-                if host_tasks:
-                    _, pending = await asyncio.wait(tuple(host_tasks), timeout=5.0)
-                    for task in pending:
-                        task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
+        async def _async_teardown() -> None:
+            self._host_buckets.pop(host_key, None)
+            if host_binds:
+                coordinator.bind_host()
+            if host_tasks:
+                _, pending = await asyncio.wait(tuple(host_tasks), timeout=5.0)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
-            add_async_cleanup(_async_teardown)
+        host.add_workbench_async_cleanup(_async_teardown)
 
-        set_new = getattr(host, "set_on_new_bot", None)
-        if set_new is not None:
-            set_new(lambda: self._open_editor_modal(host, existing=None))
-
-        set_edit = getattr(host, "set_on_edit_bot", None)
-        if set_edit is not None:
-            set_edit(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
+        host.set_on_new_bot(lambda: self._open_editor_modal(host, existing=None))
+        host.set_on_edit_bot(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
         if self._panel is not None:
             self._panel.set_on_edit_bot(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
             self._panel.set_store_root_provider(lambda workspace: _host_store_root(host, workspace))
@@ -256,53 +348,39 @@ class BotsTuiPlugin(TuiPlugin):
 
             self._panel.set_on_mount(_sync_on_mount)
 
-        set_delete = getattr(host, "set_on_delete_bot", None)
-        if set_delete is not None:
-            set_delete(lambda bot_id: self._confirm_delete_bot(host, bot_id, tasks_bucket=host_tasks))
+        host.set_on_delete_bot(lambda bot_id: self._confirm_delete_bot(host, bot_id, tasks_bucket=host_tasks))
+        host.set_on_activate_bot(lambda bot_id: self._schedule_open_bot(host, bot_id, tasks_bucket=host_tasks))
 
-        set_activate = getattr(host, "set_on_activate_bot", None)
-        if set_activate is not None:
-            set_activate(lambda bot_id: self._schedule_open_bot(host, bot_id, tasks_bucket=host_tasks))
+        def _on_bound(bot_id: str, session_id: str) -> None:
+            if not session_id or session_id.startswith("draft:"):
+                return
 
-        set_bound = getattr(host, "set_on_bot_session_bound", None)
-        if set_bound is not None:
+            async def _bind() -> None:
+                with contextlib.suppress(ZettCodeError, OSError):
+                    await asyncio.to_thread(coordinator.update_bot, bot_id, session_id=session_id)
+                    await _sync_host_bots(host, coordinator)
 
-            def _on_bound(bot_id: str, session_id: str) -> None:
-                if not session_id or session_id.startswith("draft:"):
-                    return
+            self._spawn_bg(_bind(), bucket=host_tasks)
 
-                async def _bind() -> None:
-                    with contextlib.suppress(ZettCodeError, OSError):
-                        await asyncio.to_thread(coordinator.update_bot, bot_id, session_id=session_id)
-                        await _sync_host_bots(host, coordinator)
+        host.set_on_bot_session_bound(_on_bound)
 
-                self._spawn_bg(_bind(), bucket=host_tasks)
+        def _on_session_deleted(session_id: str, workspace: Path) -> None:
+            async def _unbind() -> None:
+                with contextlib.suppress(ZettCodeError, OSError):
+                    await asyncio.to_thread(coordinator.unbind_session, workspace, session_id)
 
-            set_bound(_on_bound)
+            self._spawn_bg(_unbind(), bucket=host_tasks)
 
-        set_sess_deleted = getattr(host, "set_on_session_deleted", None)
-        if set_sess_deleted is not None:
+        host.set_on_session_deleted(_on_session_deleted)
 
-            def _on_session_deleted(session_id: str, workspace: Path) -> None:
-                async def _unbind() -> None:
-                    with contextlib.suppress(ZettCodeError, OSError):
-                        await asyncio.to_thread(coordinator.unbind_session, workspace, session_id)
+        def _on_pin(bot_id: str, pinned: bool) -> None:
+            async def _pin() -> None:
+                with contextlib.suppress(ZettCodeError, OSError):
+                    await asyncio.to_thread(coordinator.update_bot, bot_id, pinned=pinned)
 
-                self._spawn_bg(_unbind(), bucket=host_tasks)
+            self._spawn_bg(_pin(), bucket=host_tasks)
 
-            set_sess_deleted(_on_session_deleted)
-
-        set_pin = getattr(host, "set_on_toggle_pin_bot", None)
-        if set_pin is not None:
-
-            def _on_pin(bot_id: str, pinned: bool) -> None:
-                async def _pin() -> None:
-                    with contextlib.suppress(ZettCodeError, OSError):
-                        await asyncio.to_thread(coordinator.update_bot, bot_id, pinned=pinned)
-
-                self._spawn_bg(_pin(), bucket=host_tasks)
-
-            set_pin(_on_pin)
+        host.set_on_toggle_pin_bot(_on_pin)
 
     def _schedule_open_bot(
         self,
@@ -322,10 +400,9 @@ class BotsTuiPlugin(TuiPlugin):
     async def _activate_bot(self, host: CommandHost, bot_id: str) -> tuple[BotRecord, bool]:
         coordinator = self._coordinator_provider()
         bot = await asyncio.to_thread(coordinator.get_bot, bot_id)
-        opener = getattr(host, "open_bot_session", None)
-        if opener is None:
+        sid = await host.open_bot_session(bot.bot_id, workspace=bot.workspace, name=bot.name, session_id=bot.session_id)
+        if sid is None:
             return bot, False
-        sid = await opener(bot.bot_id, workspace=bot.workspace, name=bot.name, session_id=bot.session_id)
         if sid and sid != bot.session_id and not sid.startswith("draft:"):
             bot = await asyncio.to_thread(coordinator.update_bot, bot.bot_id, session_id=sid)
         await _sync_host_bots(host, coordinator)
@@ -333,16 +410,11 @@ class BotsTuiPlugin(TuiPlugin):
 
     def _build_editor_widget(self, host: CommandHost, *, existing: BotRecord | None) -> BotEditorPage:
         coordinator = self._coordinator_provider()
-        roles = getattr(host.client, "bot_roles", None) or BUILTIN_BOT_ROLES
+        roles = host.bot_roles or BUILTIN_BOT_ROLES
         page_holder: list[BotEditorPage] = []
-        app = getattr(host, "app", None)
         submit_pending = False
 
-        def _close_submitted_page(screen: object) -> None:
-            if app is None or app.screens.top is screen:
-                host.close_page()
-
-        async def _submit(draft: BotEditorDraft, screen: object) -> None:
+        async def _submit(draft: BotEditorDraft, modal_token: object | None) -> None:
             nonlocal submit_pending
             try:
                 if existing is None:
@@ -355,7 +427,7 @@ class BotsTuiPlugin(TuiPlugin):
                         max_concurrency=draft.max_concurrency,
                         custom_prompt=draft.custom_prompt,
                     )
-                    _close_submitted_page(screen)
+                    host.close_modal(modal_token)
                     self._schedule_open_bot(host, created.bot_id)
                 else:
                     await asyncio.to_thread(
@@ -369,7 +441,7 @@ class BotsTuiPlugin(TuiPlugin):
                         custom_prompt=draft.custom_prompt,
                         store_root=_host_store_root(host, existing.workspace),
                     )
-                    _close_submitted_page(screen)
+                    host.close_modal(modal_token)
             except (ZettCodeError, OSError, ValueError) as error:
                 page_holder[0].set_error(str(error))
             finally:
@@ -379,8 +451,7 @@ class BotsTuiPlugin(TuiPlugin):
             nonlocal submit_pending
             if not submit_pending:
                 submit_pending = True
-                screen = app.screens.top if app is not None else None
-                self._spawn_bg(_submit(draft, screen), bucket=self._bucket_for(host))
+                self._spawn_bg(_submit(draft, host.top_modal), bucket=self._bucket_for(host))
 
         page = BotEditorPage(
             default_workspace=host.client.workspace,
@@ -393,10 +464,9 @@ class BotsTuiPlugin(TuiPlugin):
         return page
 
     @staticmethod
-    def _editor_panel_rows(host: Any) -> int:
-        app = getattr(host, "app", None)
-        height = getattr(app, "height", 0) if app is not None else 0
-        if isinstance(height, int) and height >= 26:
+    def _editor_panel_rows(host: CommandHost) -> int:
+        height = host.screen_height
+        if height >= 26:
             return min(22, max(16, height - 6))
         return 16
 
@@ -440,8 +510,7 @@ class BotsTuiPlugin(TuiPlugin):
         if bot is None:
             await _sync_host_bots(host, coordinator)
             return
-        is_busy = getattr(host, "is_bot_session_busy", None)
-        if callable(is_busy) and is_busy(bot_id):
+        if host.is_bot_session_busy(bot_id):
             host.flash(f"Wait for Bot '{bot.name}' to finish its active turn before deleting", level="info")
             return
         tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, bot_id)
@@ -477,8 +546,7 @@ class BotsTuiPlugin(TuiPlugin):
 
     async def _run_delete_bot(self, host: CommandHost, bot_id: str, *, cleanup_worktrees: bool = False) -> None:
         coordinator = self._coordinator_provider()
-        is_busy = getattr(host, "is_bot_session_busy", None)
-        if callable(is_busy) and is_busy(bot_id):
+        if host.is_bot_session_busy(bot_id):
             host.flash(f"Wait for Bot '{bot_id}' to finish its active turn before deleting", level="info")
             return
         try:
@@ -488,14 +556,14 @@ class BotsTuiPlugin(TuiPlugin):
             host.flash(f"Could not delete Bot '{bot_id}': {error}", level="error")
             return
         leave_error: str | None = None
-        leave = getattr(host, "leave_deleted_bot_session", None)
-        if callable(leave):
-            try:
-                result = await leave(bot_id, session_id=deleted.session_id, workspace=deleted.workspace)
-                if isinstance(result, str) and result.strip():
-                    leave_error = result.strip()
-            except Exception as error:  # noqa: BLE001
-                leave_error = str(error)
+        try:
+            result = await host.leave_deleted_bot_session(
+                bot_id, session_id=deleted.session_id, workspace=deleted.workspace
+            )
+            if isinstance(result, str) and result.strip():
+                leave_error = result.strip()
+        except Exception as error:  # noqa: BLE001
+            leave_error = str(error)
         await _sync_host_bots(host, coordinator)
         if leave_error:
             host.flash(f"Deleted Bot '{deleted.name}', but could not remove its session: {leave_error}", level="error")
@@ -509,7 +577,7 @@ class BotsTuiPlugin(TuiPlugin):
 
         try:
             sub, pos, opts = parse_bot_command_args(context.argument)
-            mode = getattr(getattr(host.client, "session", None), "mode", MODE_GENERAL) if host else MODE_GENERAL
+            mode = host.client.session.mode if host is not None else MODE_GENERAL
             if mode_error := bot_subcommand_mode_error(sub, mode):
                 return CommandResult(notification=mode_error)
             if sub in ("list", "ls"):
@@ -657,24 +725,22 @@ class BotsTuiPlugin(TuiPlugin):
                 bot_id = pos[0] if pos else (opts.get("bot_id") or _active_bot_id(host) or "")
                 if not bot_id:
                     return CommandResult(notification="Usage: /bot delete <bot_id> [--cleanup-worktrees true]")
-                if host is not None:
-                    is_busy = getattr(host, "is_bot_session_busy", None)
-                    if callable(is_busy) and is_busy(bot_id):
-                        return CommandResult(
-                            notification=f"Wait for Bot '{bot_id}' to finish its active turn before deleting"
-                        )
+                if host is not None and host.is_bot_session_busy(bot_id):
+                    return CommandResult(
+                        notification=f"Wait for Bot '{bot_id}' to finish its active turn before deleting"
+                    )
                 cleanup = opts.get("cleanup_worktrees", "").lower() in ("1", "true", "yes")
                 deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup)
                 leave_error: str | None = None
                 if host is not None:
-                    leave = getattr(host, "leave_deleted_bot_session", None)
-                    if callable(leave):
-                        try:
-                            result = await leave(bot_id, session_id=deleted.session_id, workspace=deleted.workspace)
-                            if isinstance(result, str) and result.strip():
-                                leave_error = result.strip()
-                        except Exception as error:  # noqa: BLE001
-                            leave_error = str(error)
+                    try:
+                        result = await host.leave_deleted_bot_session(
+                            bot_id, session_id=deleted.session_id, workspace=deleted.workspace
+                        )
+                        if isinstance(result, str) and result.strip():
+                            leave_error = result.strip()
+                    except Exception as error:  # noqa: BLE001
+                        leave_error = str(error)
                     await _sync_host_bots(host, coordinator)
                 if leave_error:
                     return CommandResult(

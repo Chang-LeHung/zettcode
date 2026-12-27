@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from test_bots_plugin import _init_git_repo
+from test_bots_plugin import _init_git_repo, _StubCommandHost
 
 from zettcode.bots import BotTasksPanel
 from zettcode.bots.tui_plugin import BotsTuiPlugin
@@ -80,12 +80,10 @@ async def test_a_host_that_holds_the_bot_conversation_binds_dispatch(tmp_path: P
 
     plugin = BotsTuiPlugin(coordinator_provider=lambda: coordinator)
     cleanups: list[Callable[[], None]] = []
-    interceptors: list[Callable[[str, str], bool]] = []
     client = _FakeClient("sess-1")
-    host = SimpleNamespace(
-        bot_session_client=lambda bot_id: client if bot_id == "rel" else None,
-        add_workbench_cleanup=cleanups.append,
-        add_relay_interceptor=lambda callback: interceptors.append(callback) or (lambda: None),
+    host = _StubCommandHost(
+        bot_client=lambda bot_id: client if bot_id == "rel" else None,
+        on_cleanup=cleanups.append,
     )
 
     plugin._attach_shell(host)
@@ -96,8 +94,6 @@ async def test_a_host_that_holds_the_bot_conversation_binds_dispatch(tmp_path: P
     assert client.sent[0][0] == task.daemon_session_id
     assert client.sent[0][2] is True, "the execution brief is delivered as a direct prompt"
     assert "Build it" in client.sent[0][1]
-    # No relay interceptor is registered: worker replies arrive as ordinary messages in the Bot conversation.
-    assert interceptors == []
 
     for cleanup in cleanups:
         cleanup()
@@ -111,7 +107,7 @@ def test_a_host_without_the_bot_client_hook_does_not_bind_dispatch(tmp_path: Pat
     bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id="sess-1")
     plugin = BotsTuiPlugin(coordinator_provider=lambda: coordinator)
     cleanups: list[Callable[[], None]] = []
-    plugin._attach_shell(SimpleNamespace(add_workbench_cleanup=cleanups.append))
+    plugin._attach_shell(_StubCommandHost(on_cleanup=cleanups.append))
     assert coordinator.hosted(bot) is False
     for cleanup in cleanups:
         cleanup()
@@ -131,3 +127,25 @@ def test_the_panel_reports_the_bot_it_was_mounted_for(tmp_path: Path):
     )
     panel.build(context)
     assert seen == ["rel"]
+
+
+def test_bots_tui_plugin_registers_sidebar_section_and_has_no_host_getattr_backdoors(tmp_path: Path):
+    import inspect
+
+    import zettcode.bots.tui_plugin as tui_mod
+    from zettcode.app.plugins.loader import terminal_context
+    from zettcode.bots.tui_plugin import BotsSidebarSectionProvider
+    from zettcode.config import ZettCodeConfig
+    from zettcode.plugin_api import require_tui
+
+    source = inspect.getsource(tui_mod)
+    assert "getattr(host" not in source
+    assert "_agent.runtime.persistence" not in source
+
+    ctx = terminal_context(ZettCodeConfig(models=(), workspace=tmp_path), name="bots-ui")
+    BotsTuiPlugin(coordinator_provider=lambda: _coordinator(tmp_path)).activate(ctx)
+    sections = require_tui(ctx).sidebar_sections
+    assert len(sections) == 1
+    assert isinstance(sections[0], BotsSidebarSectionProvider)
+    assert sections[0].id == "bots"
+    assert sections[0].title == "BOTS"

@@ -5,11 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from test_bots_plugin import _context, _eventually, _make_coordinator
+from test_bots_plugin import _context, _eventually, _make_coordinator, _StubCommandHost
 
 import zettcode.bots.panel as panel_module
 from zettcode.bots import BotTaskDetailWidget, BotTasksPanel, BotTasksWidget
@@ -279,7 +278,7 @@ async def test_plugin_refreshes_left_sidebar_bot_counts_on_a_cross_process_ledge
     plugin._panel = panel
     synced: list[list[tuple[Any, ...]]] = []
     cleanups: list[Callable[[], None]] = []
-    host = SimpleNamespace(add_workbench_cleanup=cleanups.append, sync_bot_entries=synced.append)
+    host = _StubCommandHost(on_cleanup=cleanups.append, on_sync_bots=synced.append)
     plugin._attach_shell(host)
     widget: BotTasksWidget | None = None
     try:

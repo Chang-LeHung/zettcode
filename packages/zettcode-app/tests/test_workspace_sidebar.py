@@ -4999,8 +4999,20 @@ def test_sidebar_footer_keeps_focus_and_session_keys_fixed_while_the_rest_slides
     _, focused_step3 = _sidebar_footer(app)
     assert "3/" in focused_step3 and "i rename" in focused_step3
     # Option+Up/Down (alt+up/down) adjusts the Bots/Workspaces split when both sections are visible and focused.
-    from zettcode.app.agent.workbench import BotEntry
+    from dataclasses import replace as _replace
 
+    from zettcode.app.agent.workbench import BotEntry
+    from zettcode.plugin_api.sidebar import SidebarSectionItem, SidebarSectionProvider
+
+    class _SplitBotsSection(SidebarSectionProvider):
+        id = "bots"
+        title = "BOTS"
+        priority = 10
+
+        def items(self) -> tuple[SidebarSectionItem, ...]:
+            return ()
+
+    app.agent.runtime.plugins = _replace(app.agent.runtime.plugins, sidebar_sections=(_SplitBotsSection(),))
     app._workbench.upsert_bot(BotEntry(bot_id="b-split", name="SplitBot", workspace=app.client.workspace))
     _sidebar_footer(app)
     app.app.dispatch(KeyEvent(key="down", alt=True))
