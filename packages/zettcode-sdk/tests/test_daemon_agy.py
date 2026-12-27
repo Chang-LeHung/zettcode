@@ -327,6 +327,7 @@ async def test_reply_guidance_projects_one_private_followup_and_no_automatic_rel
     monkeypatch.setattr(daemon.broker, "reply", reply)
     prompts = []
     finished = asyncio.Event()
+    turn_done = asyncio.Event()
     args = {"to": peer.session_id, "message": "95", "mode": "followup"}
     example = f'send_message(to="{peer.session_id}", message=..., mode="followup")'
 
@@ -350,6 +351,7 @@ async def test_reply_guidance_projects_one_private_followup_and_no_automatic_rel
             if message is direct:
                 connected.return_value = False
             yield TurnEnd(text="95")
+            turn_done.set()
             if message is disconnected:
                 finished.set()
 
@@ -383,7 +385,9 @@ async def test_reply_guidance_projects_one_private_followup_and_no_automatic_rel
             await asyncio.sleep(0.001)
         assert daemon.accepting
         for message in messages:
+            turn_done.clear()
             assert daemon.take(message).accepted
+            await turn_done.wait()
         await finished.wait()
 
     monkeypatch.setattr(Agy, "open", open_)
