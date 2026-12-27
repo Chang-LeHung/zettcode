@@ -7,6 +7,7 @@ import pytest
 
 from zettcode.tui import Canvas, ColorDepth, DifferentialRenderer, Span, Style, TextLine
 from zettcode.tui.capabilities import (
+    degraded_color_notice,
     detect_capabilities,
     detect_color_depth,
     detect_reduced_motion,
@@ -172,6 +173,111 @@ def test_capability_detection_reads_the_environment():
     assert detect_reduced_motion({}) is False
     assert detect_reduced_motion({"ZETTCODE_REDUCED_MOTION": "1"}) is True
     assert detect_reduced_motion({"NO_MOTION": "1"}) is True
+
+
+def test_color_depth_autodetects_modern_terminals_and_guards_multiplexers():
+    # Explicit COLORTERM spellings and case insensitivity.
+    assert detect_color_depth({"COLORTERM": "24bit"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"COLORTERM": "TrueColor"}) is ColorDepth.TRUECOLOR
+    # Empty NO_COLOR must not disable color (per no-color.org).
+    assert detect_color_depth({"NO_COLOR": "", "TERM_PROGRAM": "iTerm.app"}) is ColorDepth.TRUECOLOR
+    # iTerm2 does not export COLORTERM by default and may report TERM=xterm.
+    assert detect_color_depth({"TERM_PROGRAM": "iTerm.app", "TERM": "xterm"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERM_PROGRAM": "iTerm.app", "TERM": "xterm-256color"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"LC_TERMINAL": "iTerm2", "TERM": "xterm"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"ITERM_SESSION_ID": "w0t0p0:abc", "TERM": "xterm"}) is ColorDepth.TRUECOLOR
+    # Other modern 24-bit terminals without COLORTERM.
+    assert detect_color_depth({"TERM_PROGRAM": "vscode", "TERM": "xterm-256color"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERM_PROGRAM": "ghostty"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERM_PROGRAM": "WezTerm"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERM_PROGRAM": "WarpTerminal"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERMINAL_EMULATOR": "JetBrains-JediTerm", "TERM": "xterm"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERM": "xterm-kitty"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERM": "alacritty"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"TERM": "foot"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"WT_SESSION": "win-term-id"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"KITTY_WINDOW_ID": "1"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"GHOSTTY_RESOURCES_DIR": "/usr/share/ghostty"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"VTE_VERSION": "7600"}) is ColorDepth.TRUECOLOR
+    assert detect_color_depth({"VTE_VERSION": "3400"}) is ColorDepth.ANSI16
+    assert detect_color_depth({"VTE_VERSION": "invalid"}) is ColorDepth.ANSI16
+    # Apple Terminal.app supports 256 colours, not 24-bit truecolor, and must ignore inherited parent env vars.
+    assert detect_color_depth({"TERM_PROGRAM": "Apple_Terminal", "TERM": "xterm-256color"}) is ColorDepth.ANSI256
+    assert (
+        detect_color_depth({"TERM_PROGRAM": "Apple_Terminal", "TERM": "xterm", "KITTY_WINDOW_ID": "1"})
+        is ColorDepth.ANSI256
+    )
+    # Bare TERM=xterm / putty / rxvt-unicode (e.g. Xshell or SSH with stripped env vars) default to 256 colours,
+    # while explicit 16-color terminfo stays at ANSI16.
+    assert detect_color_depth({"TERM": "xterm"}) is ColorDepth.ANSI256
+    assert detect_color_depth({"TERM": "putty"}) is ColorDepth.ANSI256
+    assert detect_color_depth({"TERM": "rxvt-unicode"}) is ColorDepth.ANSI256
+    assert detect_color_depth({"TERM": "xterm-16color"}) is ColorDepth.ANSI16
+    assert detect_color_depth({"TMUX": "/tmp/tmux-1000/default,1,0", "TERM": "xterm"}) is ColorDepth.ANSI16
+    # Bare consoles must not trust inherited parent terminal flags or TERM_PROGRAM.
+    assert detect_color_depth({"TERM": "linux", "KITTY_WINDOW_ID": "1"}) is ColorDepth.ANSI16
+    assert detect_color_depth({"TERM": "linux", "TERM_PROGRAM": "iTerm.app"}) is ColorDepth.ANSI16
+    assert detect_color_depth({"TERM": "vt100", "TERM_PROGRAM": "Apple_Terminal"}) is ColorDepth.ANSI16
+    assert detect_color_depth({"TERM": "ansi", "TERM_PROGRAM": "ghostty"}) is ColorDepth.ANSI16
+    # Inside tmux/screen (or over SSH from inside tmux/screen), inherited parent terminal vars cannot over-claim truecolor.
+    assert (
+        detect_color_depth({"TMUX": "/tmp/tmux-1000/default,1,0", "TERM": "screen", "TERM_PROGRAM": "iTerm.app"})
+        is ColorDepth.ANSI16
+    )
+    assert (
+        detect_color_depth({"STY": "1234.pts-0.host", "TERM": "screen", "TERM_PROGRAM": "iTerm.app"})
+        is ColorDepth.ANSI16
+    )
+    assert detect_color_depth({"TERM": "screen", "LC_TERMINAL": "iTerm2"}) is ColorDepth.ANSI16
+    assert detect_color_depth({"TERM": "tmux-256color", "LC_TERMINAL": "iTerm2"}) is ColorDepth.ANSI256
+    assert (
+        detect_color_depth({"TMUX": "/tmp/tmux-1000/default,1,0", "TERM": "tmux-256color", "LC_TERMINAL": "iTerm2"})
+        is ColorDepth.ANSI256
+    )
+    assert (
+        detect_color_depth({"TMUX": "/tmp/tmux-1000/default,1,0", "TERM": "tmux-256color", "COLORTERM": "truecolor"})
+        is ColorDepth.TRUECOLOR
+    )
+    assert detect_color_depth({"TMUX": "/tmp/tmux-1000/default,1,0", "TERM": "tmux-direct"}) is ColorDepth.TRUECOLOR
+    # Explicit opt-outs always win.
+    assert detect_color_depth({"NO_COLOR": "1", "TERM_PROGRAM": "iTerm.app"}) is ColorDepth.MONO
+    assert detect_color_depth({"TERM": "dumb", "TERM_PROGRAM": "iTerm.app"}) is ColorDepth.MONO
+    assert detect_color_depth({"TERM": "dumb", "COLORTERM": "truecolor"}) is ColorDepth.MONO
+
+
+def test_degraded_color_notice_warns_only_below_256_colors():
+    assert degraded_color_notice(ColorDepth.TRUECOLOR, {}) is None
+    assert degraded_color_notice(ColorDepth.ANSI256, {}) is None
+
+    ansi16 = degraded_color_notice(ColorDepth.ANSI16, {"TERM": "xterm"})
+    assert ansi16 is not None
+    assert "16 colors" in ansi16 and "COLORTERM=truecolor" in ansi16
+
+    tmux_ansi16 = degraded_color_notice(ColorDepth.ANSI16, {"TMUX": "/tmp/tmux,1,0", "TERM": "screen"})
+    assert tmux_ansi16 is not None
+    assert "inside tmux" in tmux_ansi16 and "TERM=tmux-256color" in tmux_ansi16
+
+    screen_ansi16 = degraded_color_notice(ColorDepth.ANSI16, {"STY": "1234.pts-0.host", "TERM": "screen"})
+    assert screen_ansi16 is not None
+    assert "inside screen" in screen_ansi16 and "TERM=screen-256color" in screen_ansi16
+    assert "tmux-256color" not in screen_ansi16
+
+    no_color = degraded_color_notice(ColorDepth.MONO, {"NO_COLOR": "1"})
+    assert no_color is not None
+    assert "NO_COLOR" in no_color
+
+    dumb = degraded_color_notice(ColorDepth.MONO, {"TERM": "dumb", "COLORTERM": "truecolor"})
+    assert dumb is not None
+    assert "TERM=dumb" in dumb and "set TERM=xterm-256color" in dumb
+    assert "set COLORTERM=truecolor or" not in dumb
+
+    both = degraded_color_notice(ColorDepth.MONO, {"NO_COLOR": "1", "TERM": "dumb"})
+    assert both is not None
+    assert "NO_COLOR" in both and "TERM=dumb" in both
+
+    generic_mono = degraded_color_notice(ColorDepth.MONO, {})
+    assert generic_mono is not None
+    assert "monochrome" in generic_mono
 
 
 def test_character_width_counts_wide_combining_and_unsafe_glyphs():

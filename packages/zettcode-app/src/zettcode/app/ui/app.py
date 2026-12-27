@@ -45,6 +45,7 @@ from zettcode.tui import (
     Theme,
     TuiApp,
     VBox,
+    degraded_color_notice,
     icons_named,
     walk,
 )
@@ -500,6 +501,7 @@ class ZettCodeApp(
         self._warm: asyncio.Task[object] | None = None
         #: Whether :meth:`start_background` ran: the warm-up belongs to a shell with a first frame to warm behind.
         self._background_started = False
+        self._color_degraded_noticed = False
         self._busy = False
         #: When the garbage collector may run: while work is in flight, and not while the reader types.
         self.collector = CollectorPolicy()
@@ -847,6 +849,7 @@ class ZettCodeApp(
         """
         self.collector.rest()
         self._background_started = True
+        self._announce_degraded_color()
         self._start_operator_inbox_watch()
         self._warm_runtime()
         self.start_update_check()
@@ -856,6 +859,17 @@ class ZettCodeApp(
         self._start_messaging()
         self._warm_mentions(self.mentions)
         self._run_workbench_startup()
+
+    def _announce_degraded_color(self) -> None:
+        """Warn once on startup when the attached terminal degraded below 256 colours."""
+        if self._color_degraded_noticed or self.app.color_depth is None:
+            return
+        message = degraded_color_notice(self.app.color_depth)
+        if message is None:
+            return
+        self._color_degraded_noticed = True
+        self.warning(message)
+        self.app.invalidate()
 
     def _warm_mentions(self, registry: MentionRegistry) -> None:
         """Pre-warm mention providers off the UI thread."""

@@ -165,8 +165,12 @@ layer's mode switches (`terminal.py`) and the input decoder's key tables are
 documented the same way, because a bare `ESC[?...h` is unreadable on its own.
 
 `capabilities.py` derives a `TerminalCapabilities` record from the environment.
-Detection only consults variables such as `TERM`, `COLORTERM`, `NO_COLOR`, and
-the locale, and every default errs toward the weaker terminal. The mouse and
+Detection consults `NO_COLOR`, `COLORTERM`, `TERM`, modern terminal identity
+variables (`TERM_PROGRAM`, `LC_TERMINAL`, `WT_SESSION`, `KITTY_WINDOW_ID`,
+`GHOSTTY_RESOURCES_DIR`, `WEZTERM_*`, `VTE_VERSION`, etc., skipped inside
+`tmux`/`screen` multiplexers so inherited parent variables do not over-claim
+24-bit support), and the locale, while still erring toward the weaker terminal
+when nothing identifies it. The mouse and
 bracketed-paste flags decide which modes `terminal.py` enables and restores, so
 a caller can describe a plainer terminal and have the layer speak only what it
 understands; `unicode` is advisory until widgets grow ASCII glyph fallbacks.

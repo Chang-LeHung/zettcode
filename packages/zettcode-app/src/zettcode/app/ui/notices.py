@@ -417,6 +417,10 @@ class NoticesMixin(CommandUi, ShellState):
         """Append a muted one-line remark to the primary transcript."""
         getattr(self, "_primary_transcript", self.transcript).notice(text)
 
+    def warning(self, text: str) -> None:
+        """Append a one-line warning to the primary transcript."""
+        getattr(self, "_primary_transcript", self.transcript).warning(text)
+
     def error(self, text: str) -> None:
         """Append a one-line failure, painted as an error, to the primary transcript."""
         getattr(self, "_primary_transcript", self.transcript).error(text)

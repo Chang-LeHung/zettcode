@@ -8,7 +8,7 @@ from collections.abc import Callable
 from time import monotonic
 
 from ..icons import NERD_ICONS, IconSet, use_icons
-from ..render import Canvas, Style
+from ..render import Canvas, ColorDepth, Style
 from .events import AnyEvent, FocusEvent, MouseAction, MouseEvent, ResizeEvent
 from .focus import FocusManager, walk
 from .geometry import Point, Rect
@@ -64,6 +64,7 @@ class TuiApp(Host):
         on_copy: Callable[[str], None] | None = None,
         reduced_motion: bool = False,
         icons: IconSet | None = None,
+        color_depth: ColorDepth | None = None,
     ) -> None:
         """Build an app around ``root`` at the given size, theme, and frame budget.
 
@@ -85,6 +86,9 @@ class TuiApp(Host):
             commands: Commands the bindings may name; same default as ``keymap``.
             on_copy: Sink that mirrors copied text to the system clipboard.
             reduced_motion: Suppress decorative animation for the whole tree.
+            icons: Icon set widgets and presenters draw with; defaults to ``NERD_ICONS``.
+            color_depth: Effective terminal colour depth attached by ``TerminalRunner``,
+                or ``None`` when running headlessly.
         """
         self.root = root
         self.width = max(1, width)
@@ -105,6 +109,8 @@ class TuiApp(Host):
         self.refreshed = False
         self.running = True
         self.reduced_motion = reduced_motion
+        #: Effective terminal colour depth attached by :class:`~zettcode.tui.TerminalRunner`, or ``None`` when headless.
+        self.color_depth: ColorDepth | None = color_depth
         #: Whether the terminal window holds focus (DECSET 1004 reports it). The
         #: cursor is hidden while it is false, so leaving the window darkens it.
         self.window_focused = True

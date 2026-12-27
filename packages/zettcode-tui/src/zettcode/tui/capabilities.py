@@ -15,6 +15,42 @@ from .render.color import ColorDepth
 OPTION = "option" if sys.platform == "darwin" else "alt"
 
 _TRUECOLOR_COLORTERM = {"truecolor", "24bit"}
+_TRUECOLOR_TERM_PROGRAMS = frozenset(
+    {
+        "alacritty",
+        "blackbox",
+        "contour",
+        "ghostty",
+        "hyper",
+        "iterm.app",
+        "kitty",
+        "konsole",
+        "mintty",
+        "rio",
+        "tabby",
+        "vscode",
+        "warpterminal",
+        "wezterm",
+        "zed",
+    }
+)
+_ANSI256_TERM_PROGRAMS = frozenset({"apple_terminal"})
+_ANSI256_TERMS = frozenset({"xterm", "putty", "rxvt-unicode"})
+_TRUECOLOR_TERM_MARKERS = ("kitty", "ghostty", "alacritty", "wezterm", "foot", "contour")
+_BASIC_TERMS = frozenset({"ansi", "cons25", "linux", "vt52", "vt100", "vt220"})
+_TRUECOLOR_ENV_FLAGS = (
+    "WT_SESSION",
+    "KITTY_WINDOW_ID",
+    "GHOSTTY_RESOURCES_DIR",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_PANE",
+    "KONSOLE_VERSION",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+    "ITERM_SESSION_ID",
+    "DOMTERM",
+)
+_VTE_TRUECOLOR_MIN = 3600
 _MOTION_VARIABLES = ("ZETTCODE_REDUCED_MOTION", "NO_MOTION", "REDUCED_MOTION")
 
 
@@ -63,6 +99,32 @@ def detect_capabilities(environ: Mapping[str, str] | None = None) -> TerminalCap
     )
 
 
+def _in_tmux(env: Mapping[str, str], term_lower: str) -> bool:
+    """Return whether the session runs inside tmux."""
+    return bool(env.get("TMUX")) or term_lower.startswith("tmux")
+
+
+def _in_screen(env: Mapping[str, str], term_lower: str) -> bool:
+    """Return whether the session runs inside GNU screen (and not tmux)."""
+    return not _in_tmux(env, term_lower) and (bool(env.get("STY")) or term_lower.startswith("screen"))
+
+
+def _in_multiplexer(env: Mapping[str, str], term_lower: str) -> bool:
+    """Return whether the session runs inside tmux or GNU screen."""
+    return _in_tmux(env, term_lower) or _in_screen(env, term_lower)
+
+
+def _vte_supports_truecolor(env: Mapping[str, str]) -> bool:
+    """Return whether ``VTE_VERSION`` advertises a VTE release with 24-bit colour (>= 0.36)."""
+    raw = env.get("VTE_VERSION", "").strip()
+    if not raw:
+        return False
+    try:
+        return int(raw) >= _VTE_TRUECOLOR_MIN
+    except ValueError:
+        return False
+
+
 def detect_color_depth(environ: Mapping[str, str] | None = None) -> ColorDepth:
     """Return the safest color depth the environment advertises.
 
@@ -70,15 +132,73 @@ def detect_color_depth(environ: Mapping[str, str] | None = None) -> ColorDepth:
         environ: Environment to read; defaults to ``os.environ``.
     """
     env = os.environ if environ is None else environ
-    term = env.get("TERM", "")
-    if env.get("NO_COLOR") or term == "dumb":
+    term_lower = env.get("TERM", "").strip().lower()
+    if env.get("NO_COLOR") or term_lower == "dumb":
         return ColorDepth.MONO
-    colorterm = env.get("COLORTERM", "").lower()
-    if colorterm in _TRUECOLOR_COLORTERM or "truecolor" in term or "direct" in term:
+    colorterm = env.get("COLORTERM", "").strip().lower()
+    if colorterm in _TRUECOLOR_COLORTERM or "truecolor" in term_lower or "direct" in term_lower:
         return ColorDepth.TRUECOLOR
-    if "256" in term or colorterm:
+    if not _in_multiplexer(env, term_lower) and term_lower not in _BASIC_TERMS:
+        if any(marker in term_lower for marker in _TRUECOLOR_TERM_MARKERS):
+            return ColorDepth.TRUECOLOR
+        term_program = env.get("TERM_PROGRAM", "").strip().lower()
+        if term_program:
+            if term_program in _TRUECOLOR_TERM_PROGRAMS:
+                return ColorDepth.TRUECOLOR
+            if term_program in _ANSI256_TERM_PROGRAMS:
+                return ColorDepth.ANSI256
+        else:
+            if env.get("LC_TERMINAL", "").strip().lower() == "iterm2":
+                return ColorDepth.TRUECOLOR
+            if env.get("TERMINAL_EMULATOR", "").strip().lower().startswith("jetbrains"):
+                return ColorDepth.TRUECOLOR
+            if any(env.get(name) for name in _TRUECOLOR_ENV_FLAGS) or _vte_supports_truecolor(env):
+                return ColorDepth.TRUECOLOR
+        if term_lower in _ANSI256_TERMS:
+            return ColorDepth.ANSI256
+    if "256" in term_lower or colorterm:
         return ColorDepth.ANSI256
     return ColorDepth.ANSI16
+
+
+def degraded_color_notice(
+    color_depth: ColorDepth,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return a startup notice when colour output degraded below 256 colours, or ``None``.
+
+    ``TRUECOLOR`` and ``ANSI256`` render the full palette with distinct surfaces and accents;
+    ``ANSI16`` collapses dark surfaces to black and subtle accents to grey, and ``MONO``
+    strips colour altogether.
+    """
+    if color_depth >= ColorDepth.ANSI256:
+        return None
+    env = os.environ if environ is None else environ
+    term_lower = env.get("TERM", "").strip().lower()
+    if color_depth is ColorDepth.MONO:
+        no_color = bool(env.get("NO_COLOR"))
+        dumb = term_lower == "dumb"
+        if no_color and dumb:
+            return (
+                "color degraded to monochrome (NO_COLOR is set and TERM=dumb) \u2014 "
+                "unset NO_COLOR and set TERM=xterm-256color for full color"
+            )
+        if no_color:
+            return "color degraded to monochrome (NO_COLOR is set) \u2014 unset NO_COLOR for full color"
+        if dumb:
+            return (
+                "color degraded to monochrome (TERM=dumb) \u2014 "
+                "set TERM=xterm-256color (and optionally COLORTERM=truecolor) for full color"
+            )
+        return "color degraded to monochrome \u2014 set TERM=xterm-256color or COLORTERM=truecolor for full color"
+    if _in_tmux(env, term_lower):
+        return (
+            "color degraded to 16 colors inside tmux \u2014 "
+            "set TERM=tmux-256color (and COLORTERM=truecolor if tmux RGB is enabled) for full color"
+        )
+    if _in_screen(env, term_lower):
+        return "color degraded to 16 colors inside screen \u2014 set TERM=screen-256color for full color"
+    return "color degraded to 16 colors \u2014 set COLORTERM=truecolor or TERM=xterm-256color for full color"
 
 
 def detect_unicode(environ: Mapping[str, str] | None = None) -> bool:

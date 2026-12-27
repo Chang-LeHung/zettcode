@@ -110,6 +110,7 @@ class TerminalRunner:
         """
         self.app = app
         self.terminal = terminal or Terminal()
+        self.app.color_depth = self.terminal.capabilities.color_depth
         self.renderer = DifferentialRenderer(
             self.terminal.output,
             color_depth=self.terminal.capabilities.color_depth,

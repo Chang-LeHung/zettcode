@@ -123,6 +123,7 @@ _EXPORTS = {
     "build_unified": ".widgets",
     "centered": ".layout",
     "current_icons": ".icons",
+    "degraded_color_notice": ".capabilities",
     "detect_capabilities": ".capabilities",
     "detect_reduced_motion": ".capabilities",
     "bundled_themes": ".theme_file",
@@ -153,7 +154,13 @@ _EXPORTS = {
 
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
-    from .capabilities import OPTION, TerminalCapabilities, detect_capabilities, detect_reduced_motion
+    from .capabilities import (
+        OPTION,
+        TerminalCapabilities,
+        degraded_color_notice,
+        detect_capabilities,
+        detect_reduced_motion,
+    )
     from .core import (
         DARK,
         LIGHT,
@@ -428,6 +435,7 @@ __all__ = [
     "Widget",
     "build_unified",
     "EXAMPLE",
+    "degraded_color_notice",
     "detect_capabilities",
     "bundled_themes",
     "file_theme",

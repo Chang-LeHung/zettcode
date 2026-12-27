@@ -220,8 +220,15 @@ class NoticePresenter(Presenter[TextEntry]):
 
     def lines(self, entry: TextEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Leave a blank separator and let the transcript gutter add the inset."""
-        colour = theme.error if entry.level == NoticeLevel.ERROR else theme.muted
-        return [TextLine(), *self.text_lines(entry.text, width, Style(foreground=colour), words=True)]
+        if entry.level == NoticeLevel.ERROR:
+            style = Style(foreground=theme.error)
+        elif entry.level == NoticeLevel.WARNING:
+            # Bold + warning colour stays legible under both 16-color palettes (including Solarized Dark,
+            # where ANSI 8 matches the background) and monochrome output where only text attributes survive.
+            style = Style(foreground=theme.warning, bold=True)
+        else:
+            style = Style(foreground=theme.muted)
+        return [TextLine(), *self.text_lines(entry.text, width, style, words=True)]
 
 
 class AnnouncementPresenter(Presenter[TextEntry]):

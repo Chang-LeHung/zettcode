@@ -23,6 +23,10 @@ class OneOffMixin(EntryLog):
         """Append a muted one-off status line."""
         self._add(TextEntry(id=self._next_id, kind=EntryKind.NOTICE, text=text))
 
+    def warning(self, text: str) -> None:
+        """Append a high-contrast one-off warning line."""
+        self._add(TextEntry(id=self._next_id, kind=EntryKind.NOTICE, text=text, level=NoticeLevel.WARNING))
+
     def error(self, text: str) -> None:
         """Append a one-off failure line, painted as an error."""
         self._add(TextEntry(id=self._next_id, kind=EntryKind.NOTICE, text=text, level=NoticeLevel.ERROR))
