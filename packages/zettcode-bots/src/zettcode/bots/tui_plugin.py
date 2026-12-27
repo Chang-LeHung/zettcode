@@ -405,14 +405,10 @@ class BotsTuiPlugin(TuiPlugin):
         return 16
 
     def _open_editor_modal(self, host: CommandHost, *, existing: BotRecord | None) -> None:
-        from zettcode.tui import Screen
-
-        app = getattr(host, "app", None)
-        if app is None:
+        if getattr(host, "app", None) is None:
             return
         editor = self._build_editor_widget(host, existing=existing)
-        app.push_screen(Screen(bottom_panel(editor, rows=self._editor_panel_rows(host)), name="page", modal=True))
-        app.invalidate()
+        host.push_modal(bottom_panel(editor, rows=self._editor_panel_rows(host)))
 
     def _open_edit_bot_modal(self, host: CommandHost, bot_id: str) -> None:
         coordinator = self._coordinator_provider()
@@ -421,9 +417,7 @@ class BotsTuiPlugin(TuiPlugin):
             bot = await asyncio.to_thread(coordinator.registry.find, bot_id)
             if bot is None:
                 await _sync_host_bots(host, coordinator)
-                flash = getattr(host, "flash", None)
-                if flash is not None:
-                    flash(f"Bot '{bot_id}' no longer exists", level="info")
+                host.flash(f"Bot '{bot_id}' no longer exists", level="info")
                 return
             self._open_editor_modal(host, existing=bot)
 
@@ -445,7 +439,7 @@ class BotsTuiPlugin(TuiPlugin):
         *,
         tasks_bucket: set[asyncio.Task[object]] | None,
     ) -> None:
-        from zettcode.tui import ConfirmAction, ConfirmDialog, Screen, centered
+        from zettcode.tui import ConfirmAction, ConfirmDialog, centered
 
         coordinator = self._coordinator_provider()
         bot = await asyncio.to_thread(coordinator.registry.find, bot_id, include_deleting=True)
@@ -454,12 +448,9 @@ class BotsTuiPlugin(TuiPlugin):
             return
         is_busy = getattr(host, "is_bot_session_busy", None)
         if callable(is_busy) and is_busy(bot_id):
-            flash = getattr(host, "flash", None)
-            if flash is not None:
-                flash(f"Wait for Bot '{bot.name}' to finish its active turn before deleting", level="info")
+            host.flash(f"Wait for Bot '{bot.name}' to finish its active turn before deleting", level="info")
             return
-        app = getattr(host, "app", None)
-        if app is None:
+        if getattr(host, "app", None) is None:
             return
         tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, bot_id)
         has_worktrees = any(t.worktree_path is not None for t in tasks)
@@ -490,26 +481,19 @@ class BotsTuiPlugin(TuiPlugin):
             actions=actions,
             on_cancel=host.close_page,
         )
-        app.push_screen(Screen(centered(dialog, scrim=True), name="page", modal=True))
-        app.invalidate()
+        host.push_modal(centered(dialog, scrim=True))
 
     async def _run_delete_bot(self, host: CommandHost, bot_id: str, *, cleanup_worktrees: bool = False) -> None:
         coordinator = self._coordinator_provider()
         is_busy = getattr(host, "is_bot_session_busy", None)
         if callable(is_busy) and is_busy(bot_id):
-            flash = getattr(host, "flash", None)
-            if flash is not None:
-                flash(f"Wait for Bot '{bot_id}' to finish its active turn before deleting", level="info")
+            host.flash(f"Wait for Bot '{bot_id}' to finish its active turn before deleting", level="info")
             return
         try:
             deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup_worktrees)
         except (ZettCodeError, OSError) as error:
             await _sync_host_bots(host, coordinator)
-            flash = getattr(host, "flash", None)
-            if flash is not None:
-                flash(f"Could not delete Bot '{bot_id}': {error}", level="error")
-            else:
-                logger.warning("bots_ui.delete_bot_failed", extra={"bot_id": bot_id, "reason": str(error)})
+            host.flash(f"Could not delete Bot '{bot_id}': {error}", level="error")
             return
         leave_error: str | None = None
         leave = getattr(host, "leave_deleted_bot_session", None)
@@ -521,12 +505,10 @@ class BotsTuiPlugin(TuiPlugin):
             except Exception as error:  # noqa: BLE001
                 leave_error = str(error)
         await _sync_host_bots(host, coordinator)
-        flash = getattr(host, "flash", None)
-        if flash is not None:
-            if leave_error:
-                flash(f"Deleted Bot '{deleted.name}', but could not remove its session: {leave_error}", level="error")
-            else:
-                flash(f"Deleted Bot '{deleted.name}'", level="info")
+        if leave_error:
+            host.flash(f"Deleted Bot '{deleted.name}', but could not remove its session: {leave_error}", level="error")
+        else:
+            host.flash(f"Deleted Bot '{deleted.name}'", level="info")
 
     async def _handle_bot_command(self, context: CommandContext) -> CommandResult:
         coordinator = self._coordinator_provider()
