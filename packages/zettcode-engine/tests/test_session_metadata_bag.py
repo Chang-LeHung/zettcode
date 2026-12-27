@@ -155,3 +155,39 @@ def test_engine_session_attr_api_and_lazy_persistence_wrappers(tmp_path: Path) -
     assert runtime.bot_id_of(sid) == "bot-7"
     assert runtime.new_session() != sid
     assert runtime.session_mode == MODE_GENERAL
+
+
+def test_custom_table_plugin_settings_roundtrip_across_restart_and_validate_table_names(tmp_path: Path):
+    """Custom `[table]` plugin settings survive `load_config` restart into `PluginContext` and reject dotted tables."""
+    from zettcode.config import load_config
+    from zettcode.engine.plugins.context import PluginContext
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        '[[models]]\nmodel = "m"\ntoken = "t"\n\n'
+        '[custom_ext]\nretries = 7\nmode = "thorough"\nenabled = false\n\n'
+        "[plugins.other-plugin]\nquiet = true\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_config(tmp_path, path=cfg_file)
+    assert loaded.config_tables["custom_ext"] == {"retries": 7, "mode": "thorough", "enabled": False}
+
+    ctx = PluginContext(loaded, name="third-party-table")
+    values = ctx.settings.declare(table="custom_ext", retries=3, mode="fast", enabled=True)
+    assert values == {"retries": 7, "mode": "thorough", "enabled": False}
+    other = ctx.settings.declare(table="plugins.other-plugin", quiet=False)
+    assert other == {"quiet": True}
+
+    # Unknown top-level scalar keys are still rejected as typos.
+    bad_file = tmp_path / "bad.toml"
+    bad_file.write_text('typo_scalar = 1\n[[models]]\nmodel = "m"\ntoken = "t"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown config keys"):
+        load_config(tmp_path, path=bad_file)
+
+    # Dotted non-plugins tables and reserved table names are rejected cleanly.
+    settings = PluginSettings("p")
+    for invalid in ("my.section", "plugins", "models", "plugins.", "   "):
+        with pytest.raises(ValueError):
+            settings.declare(table=invalid, x=1)

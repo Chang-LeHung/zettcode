@@ -584,6 +584,8 @@ class ZettCodeConfig:
     enabled_plugins: tuple[str, ...] = ()
     #: The reader's own keys for a plugin, from its ``[plugins.<name>]`` table; the plugin supplies the defaults.
     plugin_settings: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    #: Raw top-level TOML tables (excluding ``[plugins]``) for plugins declaring ``table=`` settings.
+    config_tables: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     subagent_enabled: bool = True
     subagent_max_iterations: int = DEFAULT_SUBAGENT_MAX_ITERATIONS
     subagent_messaging: bool = False
@@ -1137,7 +1139,7 @@ def load_config(
             data = tomllib.loads(source.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError as error:
             raise ValueError(f"Invalid config file {source}: {error}") from error
-        unknown = sorted(set(data) - CONFIGURABLE)
+        unknown = sorted(k for k in set(data) - CONFIGURABLE if not isinstance(data.get(k), dict))
         if unknown:
             raise ValueError(f"Unknown config keys in {source}: {', '.join(unknown)}")
 
@@ -1223,6 +1225,9 @@ def load_config(
         disabled_plugins=disabled_plugins,
         enabled_plugins=enabled_plugins,
         plugin_settings=plugin_settings,
+        config_tables={
+            name: dict(table) for name, table in data.items() if name != "plugins" and isinstance(table, dict)
+        },
         subagent_enabled=bool(_setting(harness, "subagent", bool, True)),
         subagent_max_iterations=_typed(
             harness.get("subagent_max_iterations", DEFAULT_SUBAGENT_MAX_ITERATIONS),

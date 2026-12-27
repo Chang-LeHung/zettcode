@@ -75,7 +75,13 @@ class PluginContext:
         self._config = config
         self._workspace = config.workspace
         #: The keys this plugin reads from the configuration, and the defaults it gives them.
-        self._settings = PluginSettings(name, config.plugin_settings.get(name) if name else None)
+        plugin_tables = getattr(config, "plugin_settings", None)
+        self._settings = PluginSettings(
+            name,
+            plugin_tables.get(name) if name and plugin_tables else None,
+            tables=getattr(config, "config_tables", None),
+            plugin_tables=plugin_tables,
+        )
         #: What every front end has: extensions, providers, ``@`` providers and services.
         self._agent = AgentGroups(self)
         #: Plain commands: text and a toast, no widget and no shell.

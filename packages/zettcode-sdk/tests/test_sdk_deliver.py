@@ -143,3 +143,48 @@ async def test_inbox_delivery_requeues_after_timeout_and_cancels_cleanly_on_clos
     client2._stream = None  # prevent aclose() trying to call sentinel2.aclose()
     await client2.aclose()
     assert requeued2 == []
+
+
+async def test_wait_until_free_keeps_waiting_across_spurious_wakeup_and_does_not_spin_on_streamless_busy(
+    tmp_path, monkeypatch
+):
+    """A concurrent claim right after release must not terminate `_wait_until_free` early, and streamless SessionBusyError yields cleanly."""
+    from zettcode.engine.inbox import Waiting
+    from zettcode.sdk import client as client_module
+    from zettcode.sdk.errors import SessionBusyError
+
+    wire(monkeypatch, ScriptedModel("ok"))
+    async with make(tmp_path) as client:
+        s1, s2 = object(), object()
+        client._claim(s1)  # type: ignore[arg-type]
+
+        waiter = asyncio.create_task(client._wait_until_free(1.0))
+        await asyncio.sleep(0)
+        # Release s1 and immediately re-claim with s2 before waiter resumes (spurious wakeup / stolen slot).
+        client._release(s1)  # type: ignore[arg-type]
+        client._claim(s2)  # type: ignore[arg-type]
+        await asyncio.sleep(0.02)
+        assert not waiter.done(), "_wait_until_free must keep waiting for remaining timeout after slot is re-claimed"
+
+        client._release(s2)  # type: ignore[arg-type]
+        assert await waiter is True
+
+    # If prompt() raises SessionBusyError while _stream is None, drive() yields and requeues without CPU spinning.
+    monkeypatch.setattr(client_module, "_INBOX_IDLE_TIMEOUT", 1.0)
+    async with make(tmp_path) as client:
+        calls = 0
+        requeued: list[object] = []
+
+        async def busy_prompt(*args: object, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            raise SessionBusyError("busy without stream")
+
+        monkeypatch.setattr(client, "prompt", busy_prompt)
+        monkeypatch.setattr(
+            client, "_inbox", lambda: type("I", (), {"deliver": lambda self, *a, **kw: requeued.append(a)})()
+        )
+        assert client._start_waiting(Waiting("msg", None, "event", None)) is True
+        await asyncio.wait_for(asyncio.gather(*list(client._delivering)), timeout=0.5)
+        assert calls == 1
+        assert len(requeued) == 1

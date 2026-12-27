@@ -11,7 +11,6 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -1151,47 +1150,6 @@ class BarsMixin(ShellState):
                 spans.append(Span(f" {SEPARATOR} ", style))
             spans.extend(line.spans)
         return TextLine(tuple(spans))
-
-    def _bar_state_key(self, context: ShellContext) -> tuple[object, ...]:
-        """Return every displayed input of a builtin header side, leaving out the animation frame."""
-        session = context.session
-        model = context.model
-        activity = context.activity
-        display = context.display
-        return (
-            tuple(context.config.statusline_hidden),
-            session.id,
-            session.title,
-            session.name,
-            # The displayed text, not the Path: Windows paths compare case-insensitively, so a
-            # workspace shown with different casing would otherwise reuse the old label.
-            str(session.workspace),
-            session.handle,
-            session.harness,
-            model.config,
-            model.name,
-            model.effort,
-            model.efforts,
-            activity.busy,
-            activity.status,
-            activity.note,
-            activity.auto_shell,
-            activity.permission,
-            activity.self_compact,
-            activity.usage,
-            activity.tasks,
-            activity.external_usage,
-            activity.external_mode,
-            activity.external_tokens,
-            activity.external_speed,
-            display.theme,
-            display.width,
-            display.height,
-            display.screen,
-            display.scrolled_up,
-            self._plugin_rows,
-            str(Path.home()),
-        )
 
     def _shell_context(self) -> ShellContext:
         """Snapshot what a plugin's segment builder reads, shared across one render pass."""

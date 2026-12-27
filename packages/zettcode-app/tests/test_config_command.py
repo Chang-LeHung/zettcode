@@ -2424,3 +2424,69 @@ async def test_config_panel_plugins_tab_surfaces_custom_table_settings_from_sett
     assert fx.panel.values["mode"] == "thorough"
     assert fx.panel.values["enabled"] is False
     assert fx.panel.values["quiet"] is True
+
+    # Simulate a fresh process restart via load_config + PluginContext: [custom_ext] values must survive restart.
+    from zettcode.config import load_config
+    from zettcode.engine.plugins.context import PluginContext
+
+    restarted_cfg = load_config(fx.app.client.workspace, path=fx.path, require_models=False)
+    restarted_ctx = PluginContext(restarted_cfg, name="third-party-table")
+    assert restarted_ctx.settings.declare(table="custom_ext", retries=3, mode="fast", enabled=True) == {
+        "retries": 7,
+        "mode": "thorough",
+        "enabled": False,
+    }
+    assert restarted_ctx.settings.declare(quiet=False) == {"quiet": True}
+
+
+async def test_config_panel_plugin_save_disambiguates_same_key_across_plugin_setting_and_declared_schema(
+    shell, monkeypatch
+):
+    """When Plugin.setting (`[foo] enabled`) and `ctx.settings.declare(enabled=...)` share a key, saving keeps them distinct."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.engine.plugins.plugin import Plugin, PluginSetting
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    fx = shell()
+    applied: list[dict[str, object]] = []
+
+    class DualEnabledPlugin(Plugin):
+        name = "dual-enabled"
+        description = "Has both a Plugin.setting switch and a declared plugin setting with the same key name."
+        setting = PluginSetting("custom_switch", "custom_switch", "enabled")
+
+        def activate(self, ctx) -> None:
+            pass
+
+    schema = PluginSettings("dual-enabled")
+    schema.declare(enabled=False)
+    schema.on_change(lambda vals: applied.append(dict(vals)) or True)
+
+    from zettcode.engine.plugins.extension import PluginExtension
+
+    host = PluginExtension((*fx.app.agent.runtime.plugins.plugins, DualEnabledPlugin()))
+    bundle = dataclass_replace(
+        fx.app.agent.runtime.plugins,
+        host=host,
+        plugin_settings={"dual-enabled": schema},
+    )
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.write("5")
+    fx.choose("dual-enabled")
+
+    # Row 0 is `[plugins.dual-enabled] enabled` (initially off); toggle it on while leaving `[custom_switch] enabled` off.
+    fx.harness.press("right")
+    fx.act("save")
+
+    assert fx.errors() == []
+    assert applied == [{"enabled": True}], (
+        "schema.apply must receive the [plugins.dual-enabled] value, not [custom_switch]"
+    )
+    parsed = tomllib.loads(fx.text)
+    assert parsed["plugins"]["dual-enabled"]["enabled"] is True

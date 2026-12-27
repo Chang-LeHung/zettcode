@@ -348,15 +348,6 @@ def read_toml_setting(
             section = plugins_tbl.get(table.removeprefix("plugins."))
     else:
         section = data.get(table)
-        if section is None and "." in table:
-            cursor: object = data
-            for segment in table.split("."):
-                if isinstance(cursor, Mapping) and segment in cursor:
-                    cursor = cursor[segment]
-                else:
-                    cursor = None
-                    break
-            section = cursor
     if isinstance(section, Mapping) and key in section:
         return True, section[key]
     return False, None
