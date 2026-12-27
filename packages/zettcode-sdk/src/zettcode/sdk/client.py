@@ -141,6 +141,7 @@ SETTINGS: tuple[str, ...] = (
     "disabled_plugins",
     "enabled_plugins",
     "plugin_settings",
+    "config_tables",
     "plugins_file",
     "plugins_dir",
     "subagent_enabled",
@@ -410,7 +411,7 @@ class Client:
         store, theme_file, theme, themes_dir, pet, pet_position, icons, inline_images, reasoning_effort, shell_approval, reduced_motion,
         parallel_tool_call, max_iterations, transcript_max_entries, mouse_scroll_speed, tips, agents_md_enabled,
         ask_user_enabled, skills_enabled, skill_roots, skills_scope, mcp_enabled, mcp_config, mcp_scope,
-        self_compaction, statusline_hidden, plugins_enabled, disabled_plugins, enabled_plugins, plugin_settings, plugins_file, plugins_dir, subagent_enabled,
+        self_compaction, statusline_hidden, plugins_enabled, disabled_plugins, enabled_plugins, plugin_settings, config_tables, plugins_file, plugins_dir, subagent_enabled,
         subagent_max_iterations, subagent_messaging, todowrite_enabled, jit_harness, shell_network,
         sessions_enabled, trusted_foreground_harnesses, update_enabled, update_file, harness_dir, harness_use: One
             :class:`~zettcode.config.ZettCodeConfig` field each, laid over the configuration this client read. Every
@@ -482,6 +483,7 @@ class Client:
         disabled_plugins: Sequence[str] = _UNSET,
         enabled_plugins: Sequence[str] = _UNSET,
         plugin_settings: Mapping[str, Mapping[str, object]] = _UNSET,
+        config_tables: Mapping[str, Mapping[str, object]] = _UNSET,
         plugins_file: str | Path = _UNSET,
         plugins_dir: str | Path = _UNSET,
         subagent_enabled: bool = _UNSET,
@@ -817,22 +819,29 @@ class Client:
             self._stream_mark("end")
 
     async def _wait_until_free(self, timeout: float) -> bool:
-        """Wait until the busy stream slot is released, returning ``False`` if ``timeout`` elapses first."""
+        """Wait until the busy stream slot is released, returning ``False`` if ``timeout`` elapses or closed."""
+        if self._closed:
+            return False
         if self._stream is None:
             return True
         if timeout <= 0:
             return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         if self._idle_event is None:
             self._idle_event = asyncio.Event()
-        if self._stream is None:
-            self._idle_event.set()
-            return True
-        self._idle_event.clear()
-        try:
-            await asyncio.wait_for(self._idle_event.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            return self._stream is None
-        return self._stream is None
+        while self._stream is not None and not self._closed:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            self._idle_event.clear()
+            if self._stream is None or self._closed:
+                break
+            try:
+                await asyncio.wait_for(self._idle_event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return self._stream is None and not self._closed
+        return self._stream is None and not self._closed
 
     @staticmethod
     def _same_compact_model(entry: ModelConfig, target: ModelConfig) -> bool:
@@ -1822,7 +1831,7 @@ class Client:
                     return
                 except SessionBusyError:
                     remaining = deadline - loop.time()
-                    if remaining <= 0 or not await self._wait_until_free(remaining):
+                    if remaining <= 0 or self._stream is None or not await self._wait_until_free(remaining):
                         break
             if self._closed:
                 return

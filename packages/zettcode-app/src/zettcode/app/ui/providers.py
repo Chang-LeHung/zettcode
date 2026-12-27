@@ -950,9 +950,9 @@ class ConfigMixin(ShellState):
 
         schema_updates: dict[str, _PluginValue] = {}
         if schema is not None:
-            declared_keys = schema.defaults()
+            declared_targets = {(desc.table, desc.key) for desc in schema.descriptors()}
             for field_key, desc in descriptors.items():
-                if desc.key in declared_keys:
+                if (desc.table, desc.key) in declared_targets:
                     schema_updates[desc.key] = parsed[field_key]
             refusal = schema.check(schema_updates)
             if refusal is not None:
@@ -998,15 +998,27 @@ class ConfigMixin(ShellState):
                 return None
 
         config_updates: dict[str, object] = {}
-        plugin_table_changes = [(desc.key, value) for desc, value in changed if desc.table == f"plugins.{plugin_name}"]
+        plugin_table_changes = [
+            (desc.table, desc.key, value) for desc, value in changed if desc.table.startswith("plugins.")
+        ]
         if plugin_table_changes:
             merged_plugins: dict[str, dict[str, object]] = {
                 name: dict(values) for name, values in self.agent.runtime.config.plugin_settings.items()
             }
-            plugin_table = merged_plugins.setdefault(plugin_name, {})
-            for key, value in plugin_table_changes:
-                plugin_table[key] = value
+            for table_name, key, value in plugin_table_changes:
+                sub = table_name.removeprefix("plugins.")
+                merged_plugins.setdefault(sub, {})[key] = value
             config_updates["plugin_settings"] = merged_plugins
+        custom_table_changes = [
+            (desc.table, desc.key, value) for desc, value in changed if not desc.table.startswith("plugins.")
+        ]
+        if custom_table_changes:
+            merged_tables: dict[str, dict[str, object]] = {
+                name: dict(values) for name, values in getattr(self.agent.runtime.config, "config_tables", {}).items()
+            }
+            for table_name, key, value in custom_table_changes:
+                merged_tables.setdefault(table_name, {})[key] = value
+            config_updates["config_tables"] = merged_tables
         for desc, value in changed:
             field_name = self._plugin_setting_field(plugin_name, desc.table, desc.key)
             if field_name is not None and hasattr(self.agent.runtime.config, field_name):

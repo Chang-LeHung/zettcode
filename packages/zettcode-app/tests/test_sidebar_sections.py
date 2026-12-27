@@ -327,3 +327,54 @@ def test_bots_tui_plugin_registers_sidebar_section_and_shell_exposes_formal_host
     rows = app._sidebar.build_rows()
     assert any(row.kind == "section" and row.session_key == "bots" for row in rows)
     assert any(row.kind == "bot" and row.session_key == "b1" for row in rows)
+
+
+def test_multiple_custom_sections_share_height_hide_split_hint_with_bots_and_guard_scrollbar(tmp_path: Path):
+    """Two expanded custom sections do not starve each other, bots+custom hides split hint, and scrollbar clicks ignore rows."""
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    wb = WorkbenchState(repo, now=10.0)
+    wb.add_session(TuiSessionState("native:s1", repo, session_id="s1", title="Main session", last_activity_at=10.0))
+    wb.upsert_bot(BotEntry(bot_id="b1", name="Planner", workspace=repo))
+
+    first = _BookmarksSection(
+        section_id="sec-a",
+        title="ALPHA",
+        priority=10,
+        items=[SidebarSectionItem(id=f"a-{i}", label=f"Alpha {i}") for i in range(12)],
+    )
+    second = _BookmarksSection(
+        section_id="sec-b",
+        title="BETA",
+        priority=20,
+        items=[SidebarSectionItem(id=f"b-{i}", label=f"Beta {i}") for i in range(12)],
+    )
+    bots_provider = _BookmarksSection(section_id="bots", title="BOTS", priority=0)
+    sidebar = _sidebar(wb, section_providers=(bots_provider, first, second))
+    h = Harness(sidebar, width=32, height=20)
+    h.render()
+
+    rows = sidebar.build_rows()
+    bots_header, bots_items, custom_sections, _ws_header, ws_items = sidebar._split_rows(rows)
+    list_y, list_height = sidebar._list_bounds()
+    layout = sidebar._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+
+    # Both custom sections receive visible rows instead of the first starving the second.
+    assert len(layout.custom_panes) == 2
+    assert layout.custom_panes[0].body_h > 0
+    assert layout.custom_panes[1].body_h > 0
+    assert layout.splitter_y is None
+
+    # Split-resize hint is omitted when bots coexists with custom sections (splitter disabled).
+    _pinned, flow = sidebar._focused_footer_pairs(bots_header)
+    assert sidebar._split_hint() not in flow
+
+    # Clicking or hovering the custom pane's scrollbar column must not activate the underlying row.
+    pane0 = layout.custom_panes[0]
+    assert len(pane0.items) > pane0.body_h
+    scrollbar_x = sidebar.rect.right - 1
+    row_y = pane0.body_y
+    sidebar._pointer_pos = (scrollbar_x, row_y)
+    assert sidebar._row_under_pointer() is None
+    h.dispatch(MouseEvent(x=scrollbar_x, y=row_y, action=MouseAction.DOWN, button=0))
+    assert first.events == []

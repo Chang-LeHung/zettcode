@@ -42,12 +42,29 @@ def _value_type_name(default: Value) -> str:
 
 
 def _clean_table(table: object) -> str | None:
-    """Validate and normalize an optional TOML table name."""
+    """Validate and normalize an optional TOML table name.
+
+    Accepts either a single-segment top-level table name (e.g. ``"skills"`` or ``"custom_ext"``) or a plugin
+    subtable ``"plugins.<name>"``. Dotted non-``plugins.`` table paths and the reserved ``"plugins"`` / ``"models"``
+    table names are rejected so reading, formatting, and atomic config editing stay consistent.
+    """
     if table is None:
         return None
     if not isinstance(table, str) or not table.strip():
         raise ValueError("Config table name must be a non-empty string")
-    return table.strip()
+    cleaned = table.strip()
+    if cleaned in ("plugins", "models"):
+        raise ValueError(f"Config table name {cleaned!r} is reserved")
+    if cleaned.startswith("plugins."):
+        sub = cleaned.removeprefix("plugins.")
+        if not sub or not sub.strip() or sub != sub.strip():
+            raise ValueError(f"Config table name {cleaned!r} must name a plugin after 'plugins.'")
+        return cleaned
+    if "." in cleaned:
+        raise ValueError(
+            f"Config table name {cleaned!r} must be a single top-level table name or start with 'plugins.'"
+        )
+    return cleaned
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,11 +179,17 @@ class PluginSettings:
         given: Mapping[str, object] | None = None,
         *,
         table: str | None = None,
+        tables: Mapping[str, Mapping[str, object]] | None = None,
+        plugin_tables: Mapping[str, Mapping[str, object]] | None = None,
     ) -> None:
         """Keep the plugin's name and the values the reader wrote, if any."""
         self.plugin = plugin
         self._table: str | None = _clean_table(table)
         self._given: dict[str, object] = dict(given or {})
+        self._has_table_maps: bool = tables is not None or plugin_tables is not None
+        self._tables_data: dict[str, dict[str, object]] = {k: dict(v) for k, v in (tables or {}).items()}
+        self._plugin_tables: dict[str, dict[str, object]] = {k: dict(v) for k, v in (plugin_tables or {}).items()}
+        self._overrides: dict[str, Value] = {}
         self._defaults: dict[str, Value] = {}
         self._tables: dict[str, str | None] = {}
         self._specs: dict[str, PluginSettingSpec] = {}
@@ -402,6 +425,7 @@ class PluginSettings:
         if refusal is not None:
             raise ValueError(refusal)
         if not self._on_change:
+            self._overrides.update(validated)
             self._given.update(validated)
             return False
         live = True
@@ -410,8 +434,23 @@ class PluginSettings:
             if callback(snapshot) is False:
                 live = False
         # Commit in-memory overrides only after every live hook succeeds so failed hooks leave state consistent.
+        self._overrides.update(validated)
         self._given.update(validated)
         return live
+
+    def _raw_source_for(self, key: str) -> Mapping[str, object]:
+        """Return the raw TOML mapping that supplies ``key`` based on its declared table."""
+        resolved = self._tables.get(key, self._table)
+        if resolved is None or (self.plugin and resolved == f"plugins.{self.plugin}"):
+            return self._given
+        if resolved.startswith("plugins."):
+            sub = resolved.removeprefix("plugins.")
+            if sub in self._plugin_tables:
+                return self._plugin_tables[sub]
+            return {} if self._has_table_maps else self._given
+        if resolved in self._tables_data:
+            return self._tables_data[resolved]
+        return {} if self._has_table_maps else self._given
 
     def get(self, key: str) -> Value:
         """Return the value in effect for one declared key.
@@ -423,9 +462,12 @@ class PluginSettings:
         if key not in self._defaults:
             raise ValueError(f"{self._where(key)} is not a setting this plugin declared")
         default = self._defaults[key]
-        if key not in self._given:
+        if key in self._overrides:
+            return self._overrides[key]
+        source = self._raw_source_for(key)
+        if key not in source:
             return default
-        value = self._given[key]
+        value = source[key]
         try:
             return _as_written(value, default)
         except ValueError as error:

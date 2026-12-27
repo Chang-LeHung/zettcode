@@ -274,62 +274,55 @@ def test_side_is_reused_within_a_render_pass_but_not_outside(tmp_path, monkeypat
     assert calls == ["render_status_left"] * 4
 
 
-def test_bar_state_key_covers_every_displayed_field_and_ignores_the_animation_frame(tmp_path):
-    from zettcode.plugin_api.state import Activity
-    from zettcode.sdk.types import Usage
+def test_header_segment_cache_keys_cover_every_displayed_field_and_ignore_the_animation_frame(tmp_path):
+    from zettcode.app.ui.bars import _segment_cache_keys
 
     app = _shell_app(tmp_path)
     base = app._shell_context()
-    base_key = app._bar_state_key(base)
-    other_theme = LIGHT if base.display.theme == DARK else DARK
+    header_row = next(row for row in app._plugin_rows if row.region == "header")
+    assert header_row.left and header_row.right
+    assert all(seg.cache_key is not None for seg in header_row.left)
+    assert all(seg.cache_key is not None for seg in header_row.right)
 
-    changes = [
-        replace(base, config=replace(base.config, statusline_hidden=("app",))),
-        replace(base, session=replace(base.session, id="other-id")),
-        replace(base, session=replace(base.session, title="A title")),
-        replace(base, session=replace(base.session, name="Other name")),
+    left_base = _segment_cache_keys(header_row.left, base)
+    right_base = _segment_cache_keys(header_row.right, base)
+    assert left_base is not None and right_base is not None
+
+    left_changes = [
         replace(base, session=replace(base.session, workspace=Path("/elsewhere"))),
+        replace(base, session=replace(base.session, name="Other name")),
         replace(base, session=replace(base.session, handle="@other")),
         replace(base, session=replace(base.session, harness="codex")),
-        replace(base, model=replace(base.model, config=None)),
+    ]
+    for changed in left_changes:
+        assert _segment_cache_keys(header_row.left, changed) != left_base
+
+    right_changes = [
         replace(base, model=replace(base.model, name="other-model")),
         replace(base, model=replace(base.model, effort="high")),
         replace(base, model=replace(base.model, efforts=("__other__",))),
-        replace(base, activity=replace(base.activity, busy=not base.activity.busy)),
-        replace(base, activity=replace(base.activity, status=Activity.RUNNING)),
-        replace(base, activity=replace(base.activity, note="working")),
-        replace(base, activity=replace(base.activity, auto_shell=not base.activity.auto_shell)),
-        replace(base, activity=replace(base.activity, permission="full")),
-        replace(base, activity=replace(base.activity, self_compact=not base.activity.self_compact)),
-        replace(base, activity=replace(base.activity, usage=Usage(input_tokens=7))),
-        replace(base, activity=replace(base.activity, tasks=(("pending", "step"),))),
-        replace(base, activity=replace(base.activity, external_usage=(1, 2, 0.5))),
-        replace(base, activity=replace(base.activity, external_mode="read-only")),
-        replace(base, activity=replace(base.activity, external_tokens=(3, 4))),
-        replace(base, activity=replace(base.activity, external_speed=12.0)),
-        replace(base, display=replace(base.display, theme=other_theme)),
-        replace(base, display=replace(base.display, width=base.display.width + 1)),
-        replace(base, display=replace(base.display, height=base.display.height + 1)),
-        replace(base, display=replace(base.display, screen="page")),
-        replace(base, display=replace(base.display, scrolled_up=not base.display.scrolled_up)),
     ]
-    for changed in changes:
-        assert app._bar_state_key(changed) != base_key
+    for changed in right_changes:
+        assert _segment_cache_keys(header_row.right, changed) != right_base
 
-    # The animation counter changes every tick and is deliberately not part of the header state.
+    # The animation counter changes every tick and is deliberately not part of the header cache key.
     same_frame = replace(base, activity=replace(base.activity, frame=base.activity.frame + 1))
-    assert app._bar_state_key(same_frame) == base_key
+    assert _segment_cache_keys(header_row.left, same_frame) == left_base
+    assert _segment_cache_keys(header_row.right, same_frame) == right_base
 
 
-def test_bar_state_key_compares_the_workspace_as_displayed_text_not_by_path_equality(tmp_path):
+def test_header_left_cache_key_compares_the_workspace_as_displayed_text_not_by_path_equality(tmp_path):
     from pathlib import PureWindowsPath
+
+    from zettcode.app.ui.bars import _segment_cache_keys
 
     app = _shell_app(tmp_path)
     base = app._shell_context()
+    header_row = next(row for row in app._plugin_rows if row.region == "header")
     upper = replace(base, session=replace(base.session, workspace=PureWindowsPath("Q:/ZettCase/Alpha")))
     lower = replace(base, session=replace(base.session, workspace=PureWindowsPath("q:/zettcase/alpha")))
     assert upper.session.workspace == lower.session.workspace, "Windows path equality ignores case"
-    assert app._bar_state_key(upper) != app._bar_state_key(lower)
+    assert _segment_cache_keys(header_row.left, upper) != _segment_cache_keys(header_row.left, lower)
 
 
 # -- effort gauge short-circuit --------------------------------------------------------------------

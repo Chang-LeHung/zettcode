@@ -977,7 +977,18 @@ class WorkspaceSidebar(Widget):
                 if collapsed or not sec_items or avail_for_body <= 0:
                     body_h = 0
                 else:
-                    body_h = min(len(sec_items), avail_for_body)
+                    later_expanded = [
+                        len(later_items)
+                        for later_id, _lh, later_items in custom_sections[idx + 1 :]
+                        if not self._custom_section_collapsed.get(later_id, False) and later_items
+                    ]
+                    if later_expanded:
+                        share = max(1, avail_for_body // (len(later_expanded) + 1))
+                        reserve_for_later = sum(min(count, share) for count in later_expanded)
+                        cap_for_this = max(1, avail_for_body - reserve_for_later)
+                        body_h = min(len(sec_items), cap_for_this)
+                    else:
+                        body_h = min(len(sec_items), avail_for_body)
                 cursor_y += body_h
                 remaining -= body_h
                 custom_panes.append(
@@ -1230,6 +1241,8 @@ class WorkspaceSidebar(Widget):
             if pane.header_y is not None and y == pane.header_y:
                 return pane.header_row
             if pane.body_h > 0 and pane.body_y <= y < pane.body_y + pane.body_h:
+                if len(pane.items) > pane.body_h and x >= self.rect.right - _SCROLLBAR_COLS:
+                    return None
                 scroll_top = self._custom_scroll_tops.get(pane.provider_id, 0)
                 idx = scroll_top + (y - pane.body_y)
                 return pane.items[idx] if 0 <= idx < len(pane.items) else None
@@ -2625,8 +2638,9 @@ class WorkspaceSidebar(Widget):
     ) -> tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]:
         """Build ``(pinned_row, rotating_flow_hints)`` for the focused sidebar based on the selected row."""
         focus_hint: tuple[_HintPair, ...] = ((self._hint_focus, ""),) if self._hint_focus else ()
-        has_bots = self._has_bots_section()
-        split_tail: tuple[_HintPair, ...] = (self._split_hint(),) if has_bots else ()
+        has_custom = any(provider.id != "bots" for provider in self._active_section_providers())
+        has_split = self._has_bots_section() and not has_custom
+        split_tail: tuple[_HintPair, ...] = (self._split_hint(),) if has_split else ()
         tail_flow: tuple[_HintPair, ...] = (*split_tail, ("[ ]", "size"), ("Drag", "bar"), ("Esc", "back"))
         if selected_row is not None and selected_row.kind == "section":
             if selected_row.session_key == "bots":
@@ -4022,6 +4036,8 @@ class WorkspaceSidebar(Widget):
                         clicked_row = pane.header_row
                         break
                     if pane.body_h > 0 and pane.body_y <= event.y < pane.body_y + pane.body_h:
+                        if len(pane.items) > pane.body_h and event.x >= self.rect.right - _SCROLLBAR_COLS:
+                            break
                         idx = self._custom_scroll_tops.get(pane.provider_id, 0) + (event.y - pane.body_y)
                         if 0 <= idx < len(pane.items):
                             clicked_row = pane.items[idx]
