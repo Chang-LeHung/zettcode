@@ -748,3 +748,35 @@ def test_tool_viewport_edge_highlight_marks_boundary_row_scrollbar_and_footer():
     # Narrow widths truncate cleanly without overflowing.
     narrow = presenter.lines(entry, 20, DARK, 0)
     assert all(line.width <= 20 for line in narrow)
+
+
+def test_task_presenter_renders_sanitized_external_live_activity_and_omits_empty_external():
+    from zettcode.plugin_api.entries import TaskEntry
+    from zettcode.presenters.presenters import TaskPresenter
+
+    presenter = TaskPresenter()
+    empty_ext = TaskEntry(
+        id=901,
+        call_id="c1",
+        tool="Task",
+        title="Explore",
+        external_arguments='{"subagent_type": "Explore"}',
+        external_family="task",
+        activity="",
+    )
+    assert presenter.live_lines(empty_ext, 80, DARK.muted) == []
+
+    active_ext = TaskEntry(
+        id=902,
+        call_id="c2",
+        tool="Task",
+        title="Explore",
+        external_arguments='{"subagent_type": "Explore"}',
+        external_family="task",
+        activity="\x1b[31mReading app.py\nline2",
+    )
+    lines = presenter.live_lines(active_ext, 80, DARK.muted)
+    assert len(lines) == 1
+    assert "\x1b" not in lines[0].text
+    assert "\n" not in lines[0].text
+    assert "Reading app.py line2" in lines[0].text

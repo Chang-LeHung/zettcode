@@ -327,7 +327,8 @@ class BotOrchestratorExtension(AgentExtension):
                 "and wait for its reply, just like /code-review does), keep it read-only where appropriate, and "
                 "handle any fixes within the recorded task they belong to.",
                 "Pass branch or base_ref to choose the worktree's branch and base, permission to override the "
-                "worker's shell permission, and model or effort to override the Bot's configured defaults.",
+                "worker's shell permission, harness to select a worker harness (such as claude-code, codex, or agy), "
+                "and model or effort to override the Bot's configured defaults.",
                 "Track the task with bot_list_tasks / bot_get_task and record its outcome yourself with "
                 "bot_update_task.",
             ),

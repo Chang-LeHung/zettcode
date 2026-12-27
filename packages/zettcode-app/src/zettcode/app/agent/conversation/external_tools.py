@@ -171,6 +171,10 @@ def _codex(name: str, args: Mapping[str, object]) -> tuple[str, Mapping[str, obj
         return "bash", {"command": args["command"], "work_dir": args["cwd"]}
     if name == "webSearch" and argument(args, "query"):
         return "web_search", {"query": args["query"]}
+    if name == "subagent":
+        profile = argument(args, "subagent_type") or "subagent"
+        summary = argument(args, "description")
+        return "task", {"subagent_type": profile, "description": summary}
     return None
 
 

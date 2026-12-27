@@ -1170,3 +1170,77 @@ async def test_foreground_renders_and_replays_contract_v2_events(tmp_path, monke
         assert any(isinstance(e, ThinkingEntry) and "60,000 → 10,000 tokens" in e.text for e in replayed.entries)
     finally:
         await app.stop_background()
+
+
+def test_contract_v2_edge_cases_preview_thinking_agy_reclassify_codex_subagent_and_compact():
+    """Verify P1/P2 TUI fixes: preview_thinking interleaving, AGY ToolUpdate reclassification,
+    Codex standalone SubagentActivity(call_id=None) + rendered rows, and Codex /compact without duplicate answer."""
+    from zettcode.app.agent.conversation.external_replay import replay_external
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.app.agent.session_driver import draw_external_event
+    from zettcode.app.ui.widgets.transcript import TranscriptSource
+    from zettcode.harness import ReasoningText, SubagentActivity, ToolCall, ToolUpdate
+    from zettcode.plugin_api.entries import EntryKind, EntryStatus, ShellEntry, TaskEntry, ThinkingEntry
+    from zettcode.sdk.external_history import HistoryEvent
+    from zettcode.tui import DARK
+
+    # 1. preview_thinking interleaving with committed ReasoningText must not leave committed row running/skipped.
+    t = Transcript()
+    draw_external_event(t, ReasoningText("committed thought"), harness="codex")
+    committed = [e for e in t.entries if isinstance(e, ThinkingEntry)][0]
+    assert committed.running
+    preview_row = t.preview_thinking(None, "provisional thought")
+    assert not committed.running and committed.status is EntryStatus.COMPLETED
+    preview_row = t.preview_thinking(preview_row, None)
+    assert preview_row is None
+    t.finish_running_rows("Ended")
+    assert committed.status is EntryStatus.COMPLETED
+
+    # 2. AGY ToolCall with empty rawInput reclassifies from generic ToolEntry -> ShellEntry on ToolUpdate.
+    t_agy = Transcript()
+    draw_external_event(t_agy, ToolCall("agy-1", "run_command", {}), harness="agy")
+    assert not isinstance(t_agy.entries[-1], ShellEntry)
+    draw_external_event(
+        t_agy, ToolUpdate("agy-1", arguments={"CommandLine": "pytest -q", "toolSummary": "Run tests"}), harness="agy"
+    )
+    upgraded = t_agy.entries[-1]
+    assert isinstance(upgraded, ShellEntry)
+    assert upgraded.command == "pytest -q"
+    assert "Run tests" in upgraded.title or "pytest" in upgraded.title
+
+    # 3. Codex standalone SubagentActivity(call_id=None) opens a TaskEntry, renders live activity via TranscriptSource,
+    #    and settles cleanly live & on replay.
+    t_codex = Transcript()
+    draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "started", "started"), harness="codex")
+    draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "progress", "interacted"), harness="codex")
+    source = TranscriptSource(t_codex, theme=DARK)
+    rendered = [source.line(i, 80).text for i in range(source.count(80))]
+    assert any("interacted" in line for line in rendered)
+    draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "completed", "completed"), harness="codex")
+    tasks = [e for e in t_codex.entries if isinstance(e, TaskEntry)]
+    assert len(tasks) == 1 and tasks[0].status is EntryStatus.COMPLETED
+
+    # Replay Codex standalone SubagentActivity and /compact (TurnEnd text=None -> no duplicate answer row).
+    replayed = Transcript()
+    replay_external(
+        replayed,
+        [
+            HistoryEvent(
+                1,
+                "subagent_activity",
+                {"agent_id": "sub-1", "name": "explorer", "status": "started", "detail": "started"},
+            ),
+            HistoryEvent(
+                1,
+                "subagent_activity",
+                {"agent_id": "sub-1", "name": "explorer", "status": "completed", "detail": "completed"},
+            ),
+            HistoryEvent(2, "compaction", {"text": "Compacted Codex thread context."}),
+            HistoryEvent(2, "end", {"text": None, "error": None, "interrupted": False}),
+        ],
+        harness="codex",
+        has_older=False,
+    )
+    assert len([e for e in replayed.entries if isinstance(e, TaskEntry)]) == 1
+    assert [e for e in replayed.entries if e.kind is EntryKind.ANSWER] == []
+    assert any(isinstance(e, ThinkingEntry) and "Compacted Codex thread context." in e.text for e in replayed.entries)

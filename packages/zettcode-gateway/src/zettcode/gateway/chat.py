@@ -113,19 +113,27 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
         gateway_id: The id this gateway is registered under, which marks a message as its own.
         handle: The name the others call this gateway by, which a daemon's journal records in place of the id.
     """
-    results: dict[str, tuple[bool, str | None]] = {}
-    updates: dict[str, dict[str, object]] = {}
+    results: dict[tuple[int, str], tuple[bool, str | None]] = {}
+    updates: dict[tuple[int, str], dict[str, object]] = {}
     for event in events:
         payload = _event_payload(event)
         call_id = payload.get("call_id")
         if not isinstance(call_id, str) or not call_id:
             continue
+        key = (event.turn, call_id)
         if event.kind == TOOL_RESULT:
-            results[call_id] = _event_result(payload)
+            results[key] = _event_result(payload)
         elif event.kind == TOOL_UPDATE:
-            merged = updates.setdefault(call_id, {})
+            record = updates.setdefault(key, {})
             if isinstance(args := payload.get("arguments"), Mapping):
-                merged.update(args)
+                existing_args = record.get("arguments")
+                merged_args: dict[str, object] = dict(existing_args) if isinstance(existing_args, dict) else {}
+                merged_args.update(args)
+                record["arguments"] = merged_args
+            if isinstance(title := payload.get("title"), str) and title.strip():
+                record["title"] = title.strip()
+            if isinstance(status := payload.get("status"), str) and status.strip():
+                record["status"] = status.strip()
     ours = {value for value in (gateway_id, handle) if value}
     items: list[dict[str, object]] = []
     said: list[str] = []
@@ -152,16 +160,31 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
         elif event.kind == COMPACTION:
             summary = payload.get("text")
             if isinstance(summary, str) and summary.strip():
-                items.append({"kind": "note", "text": summary.strip()})
+                note_text = summary.strip()
+                before = payload.get("tokens_before")
+                after = payload.get("tokens_after")
+                if type(before) is int and type(after) is int:
+                    note_text = f"{note_text} ({before:,} → {after:,} tokens)"
+                elif type(before) is int:
+                    note_text = f"{note_text} (from {before:,} tokens)"
+                elif type(after) is int:
+                    note_text = f"{note_text} ({after:,} tokens)"
+                items.append({"kind": "note", "text": note_text})
         elif event.kind == TOOL_CALL:
             call_id = payload.get("call_id")
-            if isinstance(call_id, str) and call_id in updates:
+            update_rec = updates.get((event.turn, call_id)) if isinstance(call_id, str) else None
+            if update_rec is not None and isinstance(upd_args := update_rec.get("arguments"), Mapping):
                 base_args = payload.get("arguments")
-                merged_args: dict[str, object] = dict(base_args) if isinstance(base_args, Mapping) else {}
-                merged_args.update(updates[call_id])
-                payload = {**payload, "arguments": merged_args}
-            tool_item = _event_tool_item(payload, results, ours)
+                combined_args: dict[str, object] = dict(base_args) if isinstance(base_args, Mapping) else {}
+                combined_args.update(upd_args)
+                payload = {**payload, "arguments": combined_args}
+            tool_item = _event_tool_item(payload, results, ours, turn=event.turn)
             if tool_item is not None:
+                if update_rec is not None and tool_item.get("kind") == "tool":
+                    if not tool_item.get("brief") and isinstance(upd_title := update_rec.get("title"), str):
+                        tool_item["brief"] = upd_title
+                    if "ok" not in tool_item and isinstance(upd_status := update_rec.get("status"), str):
+                        tool_item["status"] = upd_status
                 items.append(tool_item)
     if said:
         _add_said(items, said)
@@ -210,7 +233,11 @@ def _event_result(payload: Mapping[str, object]) -> tuple[bool, str | None]:
 
 
 def _event_tool_item(
-    payload: Mapping[str, object], results: dict[str, tuple[bool, str | None]], ours: set[str]
+    payload: Mapping[str, object],
+    results: dict[tuple[int, str], tuple[bool, str | None]],
+    ours: set[str],
+    *,
+    turn: int,
 ) -> dict[str, object] | None:
     """Return a journal tool call as the row it draws: a reply when it spoke to this gateway, otherwise a tool."""
     name = payload.get("name")
@@ -229,7 +256,7 @@ def _event_tool_item(
         "brief": brief_of(arguments) if isinstance(arguments, Mapping) else "",
     }
     call_id = payload.get("call_id")
-    result = results.get(call_id) if isinstance(call_id, str) else None
+    result = results.get((turn, call_id)) if isinstance(call_id, str) else None
     if result is not None:
         ok, output = result
         item["ok"] = ok

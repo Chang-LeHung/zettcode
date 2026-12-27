@@ -1050,3 +1050,35 @@ async def test_external_daemon_auto_title_respects_explicit_name_and_runs_once(o
     plain._auto_title("Claude Code")
     plain._auto_title("Second prompt must not overwrite")
     assert State.load(plain.record.folder).title == "Claude Code"
+
+
+async def test_external_daemon_persists_cost_only_telemetry_and_avoids_double_counting(daemon, monkeypatch):
+    from zettcode.daemon.external_usage import ExternalUsage
+    from zettcode.harness import TurnEnd, TurnTelemetry
+
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "set_status", AsyncMock())
+
+    turns = iter([0.01, 0.03])
+
+    class _CostConversation:
+        resume_handle = SESSION_ID
+
+        async def turn(self, _prompt):
+            cost = next(turns)
+            yield TurnEnd("ok", telemetry=TurnTelemetry(model="claude-opus", cost_total_usd=cost))
+
+        async def interrupt(self):
+            return None
+
+    conv = _CostConversation()
+    daemon.usage = ExternalUsage(complete=True)
+    await daemon.turn(conv, _message("turn 1"))
+    assert daemon.usage.cost_usd == pytest.approx(0.01)
+    await daemon.turn(conv, _message("turn 2"))
+    assert daemon.usage.cost_usd == pytest.approx(0.03)
+    saved, unfinished = daemon.history.latest_daemon_usage()
+    assert not unfinished
+    restored = ExternalUsage.from_wire(saved)
+    assert restored.cost_usd == pytest.approx(0.03)
+    assert restored.cost_total == pytest.approx(0.03)

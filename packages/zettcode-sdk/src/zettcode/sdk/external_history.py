@@ -33,9 +33,14 @@ class HistoryEvent:
 
     * ``user``: ``text``, ``images``, ``sender``, ``via``, ``group``.
     * ``assistant``: ``text``.
+    * ``reasoning``: ``text``.
+    * ``plan``: ``items`` (``[[status, content], ...]``).
+    * ``compaction``: ``text``, optional ``tokens_before``, ``tokens_after``.
     * ``tool_call``: ``call_id``, ``name``, ``arguments``.
-    * ``tool_result``: ``call_id``, ``text`` (possibly ``None``), ``error``; pair with a call in the same turn.
-    * ``end``: turn outcome (``text``, ``error``, ``interrupted`` when recorded). No end means unconfirmed.
+    * ``tool_update``: ``call_id``, optional ``title``, ``status``, ``arguments`` (merged over the call's arguments).
+    * ``tool_result``: ``call_id``, ``text`` (possibly ``None``), ``error``, optional ``cancelled``; pair with a call in the same turn.
+    * ``subagent_activity``: ``agent_id``, ``name``, ``status``, ``detail``, optional ``call_id``.
+    * ``end``: turn outcome (``text``, ``error``, ``interrupted``, optional ``stop_reason``, ``usage``). No end means unconfirmed.
     * ``tool``: legacy entry; only the ``name`` is available.
 
     Older records can omit fields. Readers should tolerate additional kinds and payload keys.

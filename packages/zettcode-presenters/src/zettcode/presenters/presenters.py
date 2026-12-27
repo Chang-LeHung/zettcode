@@ -1308,10 +1308,16 @@ class TaskPresenter(NamedToolPresenter[ToolEntry]):
     names = frozenset({"task"})
 
     def live_lines(self, entry: ToolEntry, width: int, muted: Style) -> list[TextLine]:
-        if not isinstance(entry, TaskEntry) or entry.external_arguments is not None:
+        if not isinstance(entry, TaskEntry):
             return []
+        if entry.external_arguments is not None:
+            if not entry.activity:
+                return []
+            shown = terminal_safe(entry.activity).replace("\n", " ")
+        else:
+            shown = terminal_safe(entry.activity).replace("\n", " ") if entry.activity else "Starting subagent…"
         lead = f"{' ' * CONTENT_INDENT}\u2514 "
-        text = truncate(entry.activity or "Starting subagent…", max(1, width - display_width(lead)))
+        text = truncate(shown, max(1, width - display_width(lead)))
         return [TextLine((Span(lead, muted), Span(text, muted)))]
 
 

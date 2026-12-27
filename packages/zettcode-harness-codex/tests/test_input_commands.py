@@ -46,7 +46,7 @@ async def test_codex_conversation_routes_compact_to_thread_compact_and_resets_ba
     assert conv._closed is False
     assert events == [
         Compaction("Compacted Codex thread context."),
-        TurnEnd(text="Compacted Codex thread context.", stop_reason="completed"),
+        TurnEnd(text=None, stop_reason="completed"),
     ]
 
 
@@ -250,6 +250,10 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
     from threading import Event
 
     from openai_codex.generated.v2_all import (
+        ContextCompactionThreadItem,
+        SubAgentActivityKind,
+        SubAgentActivityThreadItem,
+        ThreadItem,
         ThreadTokenUsage,
         ThreadTokenUsageUpdatedNotification,
         TokenUsageBreakdown,
@@ -258,13 +262,15 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
     from openai_codex.models import (
         CommandExecutionOutputDeltaNotification,
         ContextCompactedNotification,
+        ItemCompletedNotification,
+        ItemStartedNotification,
         Notification,
         ReasoningTextDeltaNotification,
         TurnCompletedNotification,
     )
     from openai_codex.types import TurnStatus
 
-    from zettcode.harness import ReasoningPreview, ToolProgress, UsageUpdated
+    from zettcode.harness import ReasoningPreview, SubagentActivity, ToolProgress, UsageUpdated
 
     usage_payload = ThreadTokenUsage(
         last=TokenUsageBreakdown(
@@ -293,9 +299,54 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
                 method="thread/tokenUsage/updated",
                 payload=ThreadTokenUsageUpdatedNotification(threadId="t1", turnId="turn-1", tokenUsage=usage_payload),
             ),
+            # Both ContextCompactedNotification and ContextCompactionThreadItem arrive for one compaction:
+            # must emit exactly one Compaction and keep _usage_baseline cleared at turn/completed.
             Notification(
                 method="thread/compacted",
                 payload=ContextCompactedNotification(threadId="t1", turnId="turn-1"),
+            ),
+            Notification(
+                method="item/completed",
+                payload=ItemCompletedNotification(
+                    threadId="t1",
+                    turnId="turn-1",
+                    completedAtMs=1,
+                    item=ThreadItem(ContextCompactionThreadItem(id="cmp-1", type="contextCompaction")),
+                ),
+            ),
+            Notification(
+                method="item/started",
+                payload=ItemStartedNotification(
+                    threadId="t1",
+                    turnId="turn-1",
+                    startedAtMs=1,
+                    item=ThreadItem(
+                        SubAgentActivityThreadItem(
+                            id="sa-1",
+                            type="subAgentActivity",
+                            agentPath="explorer",
+                            agentThreadId="sub-1",
+                            kind=SubAgentActivityKind.interacted,
+                        )
+                    ),
+                ),
+            ),
+            Notification(
+                method="item/completed",
+                payload=ItemCompletedNotification(
+                    threadId="t1",
+                    turnId="turn-1",
+                    completedAtMs=2,
+                    item=ThreadItem(
+                        SubAgentActivityThreadItem(
+                            id="sa-2",
+                            type="subAgentActivity",
+                            agentPath="explorer",
+                            agentThreadId="sub-1",
+                            kind=SubAgentActivityKind.interrupted,
+                        )
+                    ),
+                ),
             ),
             Notification(
                 method="turn/completed",
@@ -352,9 +403,16 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
         )
         in events
     )
-    assert Compaction("Context compacted") in events
+    # Deduplicated: only one Compaction emitted despite both notification and thread item.
+    assert [e for e in events if isinstance(e, Compaction)] == [Compaction("Context compacted")]
+    # Pre-compaction usage was cleared so the baseline reset survives turn/completed.
+    assert conv._usage_baseline is None
+    # SubagentActivity uses enum .value and maps interacted->progress, interrupted->failed.
+    assert SubagentActivity("sub-1", "explorer", "progress", "interacted") in events
+    assert SubagentActivity("sub-1", "explorer", "failed", "interrupted") in events
     end = events[-1]
     assert isinstance(end, TurnEnd)
     assert end.stop_reason == "completed"
     assert end.telemetry is not None
-    assert end.telemetry.reasoning_output_tokens == 20
+    # Since usage was cleared on compaction with no post-compaction usage update, reasoning_output_tokens is None.
+    assert end.telemetry.reasoning_output_tokens is None

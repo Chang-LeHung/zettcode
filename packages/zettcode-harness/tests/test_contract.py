@@ -56,6 +56,7 @@ def test_turn_telemetry_speed_and_call_defaults_are_unreported_and_keep_position
     assert telemetry.cost_usd is None
     assert telemetry.cache_creation_input_tokens is None
     assert telemetry.reasoning_output_tokens is None
+    assert telemetry.cost_total_usd is None
 
 
 def test_contract_v2_events_have_conservative_defaults():

@@ -125,6 +125,7 @@ def replay_external(
             raw_args = data.get("arguments")
             transcript.update_external_tool(
                 call,
+                harness=harness,
                 title=raw_title if isinstance(raw_title, str) and raw_title else None,
                 arguments=raw_args if isinstance(raw_args, dict) else None,
             )
@@ -145,18 +146,42 @@ def replay_external(
             transcript.complete_tool(call, output if isinstance(output, str) else "", status=status, wait=False)
         elif event.kind == SUBAGENT_ACTIVITY:
             raw_call_id = data.get("call_id")
+            name = str(data.get("name") or "subagent")
+            status_str = str(data.get("status") or "progress")
+            detail = str(data.get("detail") or "").strip()
+            label = (
+                detail
+                if status_str == "progress" and detail
+                else f"{name} ({status_str}): {detail}"
+                if detail
+                else f"{name} ({status_str})"
+            )
             if isinstance(raw_call_id, str) and raw_call_id:
-                name = str(data.get("name") or "subagent")
-                status_str = str(data.get("status") or "progress")
-                detail = str(data.get("detail") or "").strip()
-                label = (
-                    detail
-                    if status_str == "progress" and detail
-                    else f"{name} ({status_str}): {detail}"
-                    if detail
-                    else f"{name} ({status_str})"
-                )
                 transcript.update_external_task_activity(f"{event.turn}:{raw_call_id}", label)
+            else:
+                agent_id = str(data.get("agent_id") or "")
+                if agent_id:
+                    synth_call = f"{event.turn}:subagent:{agent_id}"
+                    if transcript._find_tool(synth_call) is None:
+                        pending[synth_call] = None
+                        tool_name = "subagent" if harness == "codex" else "Task"
+                        transcript.start_external_tool(
+                            harness,
+                            synth_call,
+                            tool_name,
+                            {"subagent_type": name, "description": detail or name},
+                        )
+                        anchor = synth_call
+                    if status_str in ("completed", "failed"):
+                        pending.pop(synth_call, None)
+                        transcript.complete_tool(
+                            synth_call,
+                            detail or status_str,
+                            status=EntryStatus.FAILED if status_str == "failed" else EntryStatus.COMPLETED,
+                            wait=False,
+                        )
+                    else:
+                        transcript.update_external_task_activity(synth_call, label)
         elif event.kind == COMPACTION:
             text = str(data.get("text", "") or "Context compacted")
             before = data.get("tokens_before")

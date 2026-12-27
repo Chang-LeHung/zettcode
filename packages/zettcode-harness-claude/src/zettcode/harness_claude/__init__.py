@@ -455,7 +455,11 @@ class ClaudeConversation(Conversation):
                     if update is not None:
                         yield update
                 elif isinstance(event, TaskStartedMessage):
-                    if event.session_id in (None, self._resume_handle) and not unrelated:
+                    if (
+                        event.session_id == self._resume_handle
+                        and not unrelated
+                        and (bound or preview_bound or (event.tool_use_id is not None and event.tool_use_id in calls))
+                    ):
                         yield SubagentActivity(
                             agent_id=event.task_id,
                             name=_clean_text(event.task_type) or "subagent",
@@ -464,7 +468,11 @@ class ClaudeConversation(Conversation):
                             call_id=event.tool_use_id,
                         )
                 elif isinstance(event, TaskProgressMessage):
-                    if event.session_id in (None, self._resume_handle) and not unrelated:
+                    if (
+                        event.session_id == self._resume_handle
+                        and not unrelated
+                        and (bound or preview_bound or (event.tool_use_id is not None and event.tool_use_id in calls))
+                    ):
                         parts = [p for p in (_clean_text(event.last_tool_name), _clean_text(event.description)) if p]
                         yield SubagentActivity(
                             agent_id=event.task_id,
@@ -474,7 +482,11 @@ class ClaudeConversation(Conversation):
                             call_id=event.tool_use_id,
                         )
                 elif isinstance(event, TaskNotificationMessage):
-                    if event.session_id in (None, self._resume_handle) and not unrelated:
+                    if (
+                        event.session_id == self._resume_handle
+                        and not unrelated
+                        and (bound or preview_bound or (event.tool_use_id is not None and event.tool_use_id in calls))
+                    ):
                         yield SubagentActivity(
                             agent_id=event.task_id,
                             name="subagent",
@@ -488,7 +500,11 @@ class ClaudeConversation(Conversation):
                             model = _catalog_text(event.data.get("model"))
                         self._merge_commands(_parse_init_commands(event.data))
                 elif isinstance(event, SystemMessage) and event.subtype == "compact_boundary":
-                    if event.data.get("session_id") in (None, self._resume_handle) and not unrelated:
+                    if (
+                        event.data.get("session_id") == self._resume_handle
+                        and (bound or preview_bound)
+                        and not unrelated
+                    ):
                         meta = event.data.get("compact_metadata")
                         before = _tokens(meta, "pre_tokens") if isinstance(meta, Mapping) else None
                         after = _tokens(meta, "post_tokens") if isinstance(meta, Mapping) else None
@@ -577,6 +593,7 @@ class ClaudeConversation(Conversation):
                             error=detail,
                             error_kind=kind,
                             conversation_closed=event.api_error_status is not None or kind == "connection",
+                            stop_reason=_catalog_text(event.stop_reason) or _catalog_text(event.terminal_reason),
                         )
                     else:
                         telemetry = None
@@ -599,7 +616,9 @@ class ClaudeConversation(Conversation):
                             api_ms = _positive_int(event.duration_api_ms)
                             turn_calls = _positive_int(event.num_turns) if usage is not None else None
                             cache_created = _tokens(usage, "cache_creation_input_tokens")
-                            cost = _cost_usd(event.total_cost_usd) if usage is not None else None
+                            # total_cost_usd is the CLI's running session cost ledger (like duration_api_ms),
+                            # not a per-turn delta; report it in cost_total_usd so ExternalUsage tracks deltas.
+                            cost_total = _cost_usd(event.total_cost_usd)
                             telemetry = TurnTelemetry(
                                 model=model,
                                 context_tokens=context,
@@ -609,8 +628,8 @@ class ClaudeConversation(Conversation):
                                 output_tokens=_tokens(usage, "output_tokens"),
                                 requests=turn_calls,
                                 generation_total_seconds=api_ms / 1000 if api_ms is not None else None,
-                                cost_usd=cost,
                                 cache_creation_input_tokens=cache_created,
+                                cost_total_usd=cost_total,
                             )
                         stop_reason = _catalog_text(event.stop_reason) or _catalog_text(event.terminal_reason)
                         yield TurnEnd(
