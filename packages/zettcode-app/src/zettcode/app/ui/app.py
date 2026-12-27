@@ -127,6 +127,7 @@ from .followups import FollowUp, FollowUpsMixin
 from .foreground import (
     ForegroundChoice,
     codex_workspace_write_supported,
+    discover_foreground_catalogs,
     discover_foreground_choices,
     draw_event,
     foreground_choices,
@@ -184,6 +185,7 @@ from .widgets.side_answer import SideAnswer, SideAnswerPanel
 from .workbench_mixin import WorkbenchMixin
 
 logger = logging.getLogger("zettcode.terminal")
+_DEFAULT_DISCOVER_FOREGROUND_CHOICES = discover_foreground_choices
 
 # Do not run native prompt commands through an external conversation.
 FOREGROUND_COMMANDS = HOST_RESERVED_COMMANDS
@@ -1368,7 +1370,14 @@ class ZettCodeApp(
     async def _discover_model_catalog(self) -> None:
         draft = self._active_workbench_draft()
         workspace = draft.workspace if draft is not None else self.client.workspace
-        catalog, self._foreground_catalog_fallback = await discover_foreground_choices(workspace)
+        if discover_foreground_choices is _DEFAULT_DISCOVER_FOREGROUND_CHOICES:
+            catalog, self._foreground_catalog_fallback, discovered_inputs = await discover_foreground_catalogs(
+                workspace
+            )
+            for harness_id, input_catalog in discovered_inputs.items():
+                self._record_discovered_input(harness_id, workspace, input_catalog)
+        else:
+            catalog, self._foreground_catalog_fallback = await discover_foreground_choices(workspace)
         prefix = COMMAND_PREFIX.fullmatch(self.composer.text[: self.composer.token_start()])
         # Refresh an open inline model menu, or one whose prefix matched no rows yet. Do not undo Escape.
         refresh_inline = bool(
@@ -1698,14 +1707,8 @@ class ZettCodeApp(
             self._discover_harness_input(harness_id, workspace=target_ws)
         )
 
-    async def _discover_harness_input(self, harness_id: str, *, workspace: Path | None = None) -> None:
-        target_ws = workspace if workspace is not None else self.client.workspace
-        cache_key = self._foreground_input_key(harness_id, target_ws)
-        backend = external_backends().get(harness_id)
-        discover = getattr(backend, "discover_input", None) if backend is not None else None
-        if not callable(discover):
-            return
-        discovered = await discover(target_ws)
+    def _record_discovered_input(self, harness_id: str, workspace: Path, discovered: HarnessInputCatalog) -> None:
+        cache_key = self._foreground_input_key(harness_id, workspace)
         self._foreground_input_discovered.add(cache_key)
         existing = self._foreground_inputs.get(cache_key)
         if existing is not None:
@@ -1715,6 +1718,16 @@ class ZettCodeApp(
         else:
             catalog = discovered
         self._foreground_inputs[cache_key] = catalog
+
+    async def _discover_harness_input(self, harness_id: str, *, workspace: Path | None = None) -> None:
+        target_ws = workspace if workspace is not None else self.client.workspace
+        cache_key = self._foreground_input_key(harness_id, target_ws)
+        backend = external_backends().get(harness_id)
+        discover = getattr(backend, "discover_input", None) if backend is not None else None
+        if not callable(discover):
+            return
+        discovered = await discover(target_ws)
+        self._record_discovered_input(harness_id, target_ws, discovered)
         active_ext = self._active_external_harness()
         if active_ext is not None and self._foreground_input_key(active_ext[0], active_ext[1]) == cache_key:
             self.composer._hits = None
@@ -1951,7 +1964,10 @@ class ZettCodeApp(
         if self._primary_running or not self._visible_is_primary():
             return
         if self._foreground_choice is not None:
-            self._start_next_relayed()
+            if self._follow_ups and not self._follow_ups_held:
+                self._start_follow_up()
+            else:
+                self._start_next_relayed()
             return
         if self._pending:
             self._task = asyncio.create_task(self._run_command(self._pending.pop(0)))
@@ -2032,7 +2048,7 @@ class ZettCodeApp(
                     chosen, argument = self._lookup(value)
                     if (
                         chosen is not None
-                        and chosen.name in ("/inbox", "/tree")
+                        and chosen.name in ("/inbox", "/tree", "/bash", "/usage")
                         and chosen.busy_policy(argument) == "now"
                     ):
                         from .widgets.harness_approval_page import HarnessApprovalPage
@@ -2046,6 +2062,16 @@ class ZettCodeApp(
                         ):
                             self._run_command_now(chosen, argument, draft=value)
                             return True
+                if not command and self._turn_running and self._foreground_session is not None:
+                    parts = tuple(self.composer.parts())
+                    if value.strip() or carries_image(parts):
+                        backend = external_backends().get(choice.harness)
+                        if carries_image(parts) and (backend is None or backend.descriptor.capabilities.text_only):
+                            self.flash(
+                                f"{choice.title} foreground sessions take plain text only (no images).", level="error"
+                            )
+                            return False
+                        return self._queue_follow_up(FollowUp(value, parts or (value,)))
                 self._refuse_busy()
                 return False
             if explicit_command is False:
@@ -2199,6 +2225,9 @@ class ZettCodeApp(
         if task.cancelled() and self._task is task:
             if (choice := self._foreground_choice) is not None:
                 self._settle_wait(f"{choice.title} stopped")
+            if self._follow_ups:
+                self._follow_ups_held = True
+                self._sync_follow_ups()
             self._finish_foreground()
 
     def _finish_foreground(self) -> None:
@@ -2209,7 +2238,9 @@ class ZettCodeApp(
             self._activity = Activity.READY
         self._clear_primary_pending()
         self.app.invalidate()
-        if self._foreground_relay is not None and self._visible_is_primary():
+        if self._visible_is_primary() and self._follow_ups and not self._follow_ups_held:
+            self._start_follow_up()
+        elif self._foreground_relay is not None and self._visible_is_primary():
             self._start_next_relayed()
 
     async def _run_foreground(
@@ -2234,6 +2265,7 @@ class ZettCodeApp(
         assert choice is not None
         started = monotonic()
         outcome = f"{choice.title} failed"
+        completed = False
         streamed = False
         preview: MarkdownEntry | None = None
         tool_calls = 0
@@ -2403,6 +2435,7 @@ class ZettCodeApp(
                 elapsed = monotonic() - started
                 clock = clock_text()
                 outcome = f"Processed for {elapsed_text(elapsed)} {SEPARATOR} {clock}"
+                completed = True
                 self._primary_transcript.complete_thinking()
                 if end.text and not streamed:
                     self._primary_transcript.append_answer(end.text)
@@ -2446,6 +2479,15 @@ class ZettCodeApp(
             self._close_run()
             self._settle_wait(outcome, turn=turn_summary)
             self._clear_primary_pending()
+            if completed:
+                self._follow_ups_held = False
+            elif self._follow_ups:
+                self._follow_ups_held = True
+                held = len(self._follow_ups)
+                noun = "follow-up is" if held == 1 else "follow-ups are"
+                self._primary_transcript.notice(f"{held} {noun} held and will be sent after your next reply completes")
+            if self._visible_is_primary() and self._follow_ups:
+                self._sync_follow_ups()
             self._finish_foreground()
 
     @staticmethod

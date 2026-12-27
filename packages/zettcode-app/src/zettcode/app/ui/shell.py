@@ -517,6 +517,11 @@ class ShellState:
     def _ask_requested(self, event: QuestionAsked) -> None:
         """Open the question panel for one SDK question request."""
 
+    def _start_foreground(
+        self, value: str, *, relayed: Relayed | None = None, parts: Sequence[PromptPart] = ()
+    ) -> None:
+        """Start one foreground external harness turn."""
+
     def _update_foreground_commands(
         self, harness: str, commands: tuple[HarnessCommand, ...], *, workspace: Path | None = None
     ) -> None:

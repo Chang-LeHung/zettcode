@@ -454,7 +454,7 @@ class BashCommand(TuiPlugin):
         history = CommandHistory(self.history_file or DEFAULT_COMMAND_HISTORY)
         # A shell history can be megabytes; reading it is not the event loop's to wait for.
         entries = await asyncio.to_thread(history.load)
-        runner = CommandRunner(host.agent.runtime.config.workspace)
+        runner = CommandRunner(host.client.workspace)
         page = BashPage(runner, history, entries, on_close=host.close_page, initial=context.argument)
         return CommandResult(widget=page)
 

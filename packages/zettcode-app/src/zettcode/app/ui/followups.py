@@ -430,6 +430,9 @@ class FollowUpsMixin(ShellState):
         if self._editing_slot:
             self._editing_slot -= 1
         self._sync_follow_ups()
+        if self._foreground_choice is not None and not item.command:
+            self._start_foreground(item.text, parts=item.parts)
+            return
         # Busy before the task has run: between here and its first step a keystroke must not
         # be able to start a second turn beside it.
         self._set_busy(True)

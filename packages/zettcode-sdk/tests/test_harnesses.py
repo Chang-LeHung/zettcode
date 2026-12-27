@@ -622,3 +622,39 @@ def test_foreground_session_create_persists_initial_title(tmp_path, monkeypatch)
     assert len(listed) == 1
     assert listed[0].id == session.id
     assert listed[0].title == "Initial Draft Title"
+
+
+async def test_discover_catalog_uses_single_probe_and_falls_back_cleanly(tmp_path):
+    from zettcode.harness import HarnessCatalog, HarnessCommand, HarnessInputCatalog
+
+    calls = 0
+
+    async def probe(_ws):
+        nonlocal calls
+        calls += 1
+        return HarnessCatalog(
+            models=(HarnessModel("live-m", "Live M"),),
+            input=HarnessInputCatalog(commands=(HarnessCommand("/review", "Review"),)),
+        )
+
+    backend = harnesses.ExternalBackend(
+        DESCRIPTOR,
+        lambda: pytest.fail("adapter should not load"),
+        model_discovery=lambda _ws: pytest.fail("discover_models should not run when discover_catalog exists"),
+        input_discovery=lambda _ws: pytest.fail("discover_input should not run when discover_catalog exists"),
+        catalog_discovery=probe,
+    )
+    models, fallback, input_catalog = await backend.discover_catalog(tmp_path)
+    assert calls == 1
+    assert fallback is False
+    assert models == (HarnessModel("live-m", "Live M"),)
+    assert input_catalog.commands == (HarnessCommand("/review", "Review"),)
+
+    async def broken(_ws):
+        raise OSError("boom")
+
+    failing = harnesses.ExternalBackend(DESCRIPTOR, lambda: pytest.fail("no load"), catalog_discovery=broken)
+    models2, fallback2, input2 = await failing.discover_catalog(tmp_path)
+    assert fallback2 is True
+    assert models2 == DESCRIPTOR.models
+    assert input2 == HarnessInputCatalog(commands=DESCRIPTOR.commands)

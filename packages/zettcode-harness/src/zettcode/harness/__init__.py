@@ -405,6 +405,14 @@ class HarnessInputCatalog:
 
 
 @dataclass(frozen=True, slots=True)
+class HarnessCatalog:
+    """Combined workspace model and input catalog returned by a single discovery probe."""
+
+    models: tuple[HarnessModel, ...] = ()
+    input: HarnessInputCatalog = HarnessInputCatalog()
+
+
+@dataclass(frozen=True, slots=True)
 class HarnessDescriptor:
     """Catalog for a harness, usable without importing or constructing its adapter.
 
@@ -436,6 +444,7 @@ class HarnessRegistration:
     factory: Callable[[], Harness]
     discover_models: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
     discover_input: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
+    discover_catalog: Callable[[Path], Awaitable[HarnessCatalog]] | None = None
 
 
 class Harness(ABC):

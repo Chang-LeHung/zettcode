@@ -861,3 +861,48 @@ async def test_auto_approval_round_trip_waits_withdraws_and_reopens(options, mon
         finally:
             await viewer.close()
             await host.stop()
+
+
+async def test_external_daemon_auto_titles_and_streams_preview_without_duplicates(daemon, monkeypatch):
+    from zettcode.harness import AssistantPreview, AssistantText, TurnEnd
+
+    streamed: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "set_status", AsyncMock())
+    monkeypatch.setattr(type(daemon.broker), "watched", PropertyMock(return_value=True))
+    monkeypatch.setattr(daemon.broker, "stream", lambda kind, **fields: streamed.append((kind, fields)))
+
+    class _PreviewConversation:
+        resume_handle = SESSION_ID
+
+        async def turn(self, _prompt):
+            yield AssistantPreview("Hello ")
+            yield AssistantPreview("world")
+            yield AssistantText("Hello world!")
+            yield TurnEnd("Hello world!")
+
+        async def interrupt(self):
+            return None
+
+    worker = asyncio.create_task(daemon.work(_PreviewConversation()))
+    try:
+        assert daemon.take(_message("Inspect the daemon streaming pipeline")).accepted
+        for _ in range(100):
+            if (
+                daemon.record.state is not None
+                and daemon.record.state.title is not None
+                and streamed
+                and streamed[-1][0] == "end"
+            ):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        daemon.stopping.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    assert State.load(daemon.record.folder).title == "Inspect the daemon streaming pipeline"
+    assert daemon.broker.title == "Inspect the daemon streaming pipeline"
+    text_chunks = [fields["text"] for kind, fields in streamed if kind == "text"]
+    assert "".join(text_chunks) == "Hello world!"
+    assert text_chunks == ["Hello ", "world", "!"]

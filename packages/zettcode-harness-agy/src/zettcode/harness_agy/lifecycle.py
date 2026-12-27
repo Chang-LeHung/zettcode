@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import os
 import shutil
@@ -22,6 +23,7 @@ from zettcode.harness import (
     EffortOption,
     EffortOptions,
     Harness,
+    HarnessCatalog,
     HarnessCommand,
     HarnessInputCatalog,
     HarnessModel,
@@ -508,7 +510,21 @@ class _Turn:
                         ):
                             parts.append(text)
                     elif item.get("type") == "diff" and isinstance(path := item.get("path"), str):
-                        parts.append(f"Updated {path}")
+                        old_text = item.get("oldText")
+                        new_text = item.get("newText")
+                        if isinstance(new_text, str) and (old_text is None or isinstance(old_text, str)):
+                            diff_lines = list(
+                                difflib.unified_diff(
+                                    (old_text or "").splitlines(keepends=True),
+                                    new_text.splitlines(keepends=True),
+                                    fromfile=f"a/{path}",
+                                    tofile=f"b/{path}",
+                                    n=3,
+                                )
+                            )
+                            parts.append("".join(diff_lines).rstrip("\n") if diff_lines else f"Updated {path}")
+                        else:
+                            parts.append(f"Updated {path}")
             self.events.put_nowait(
                 ToolOutcome(
                     ident,
@@ -965,6 +981,49 @@ def _parse_acp_commands(raw: object) -> tuple[HarnessCommand, ...]:
         hint = _clean_text(_object(row.get("input")).get("hint"))
         found.setdefault(name, HarnessCommand(name, description, hint))
     return tuple(found.values())
+
+
+async def discover_catalog(workspace: Path) -> HarnessCatalog:
+    """Read AGY's models and ACP commands in a single probe session."""
+    binary, env = _launch()
+    by_session: dict[str, tuple[HarnessCommand, ...]] = {}
+    target_sid: str | None = None
+    ready = asyncio.Event()
+
+    def handle(method: str, params: Json, rid: str | int | None) -> Json | None:
+        if rid is None and method == "session/update" and isinstance(update := params.get("update"), dict):
+            if update.get("sessionUpdate") == "available_commands_update":
+                event_sid = params.get("sessionId")
+                if _text(event_sid):
+                    by_session[event_sid] = _parse_acp_commands(update.get("availableCommands"))
+                    if target_sid is not None and event_sid == target_sid:
+                        ready.set()
+            return None
+        if method == "session/request_permission":
+            return _CANCELLED
+        return _DECLINE if method == "elicitation/create" else None
+
+    async with connect(binary, workspace, env, handle) as rpc:
+        await _initialize(rpc, questions=False)
+        result = await _setup_request(rpc, "session/new", {"cwd": str(workspace), "mcpServers": []})
+        sid = result.get("sessionId")
+        if not _text(sid):
+            return HarnessCatalog()
+        target_sid = sid
+        if sid in by_session:
+            ready.set()
+        try:
+            models = (
+                _controls(result, "model")[1] if "auto" in {item.id for item in _controls(result, "mode")[1]} else ()
+            )
+            if not ready.is_set():
+                try:
+                    await asyncio.wait_for(ready.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+            return HarnessCatalog(models=models, input=HarnessInputCatalog(commands=by_session.get(sid, ())))
+        finally:
+            await _setup_request(rpc, "session/close", {"sessionId": sid})
 
 
 async def discover_input(workspace: Path) -> HarnessInputCatalog:

@@ -172,6 +172,32 @@ class SessionMixin(ShellState):
         Returns:
             The stored title, so the command can confirm it.
         """
+        if self._foreground_choice is not None:
+            from zettcode.presenters.text import terminal_safe
+            from zettcode.sdk.external_session import rename_foreground_session
+
+            cleaned = terminal_safe(title.strip())[:64]
+            if not cleaned:
+                raise ValueError("Session title must not be empty")
+            if self._foreground_session is not None:
+                await asyncio.to_thread(
+                    rename_foreground_session,
+                    self._foreground_session.workspace,
+                    self._foreground_session.id,
+                    cleaned,
+                )
+            else:
+                self._foreground_draft_title = cleaned
+            if self._visible_is_primary():
+                self._session_title = cleaned
+            if self._workbench is not None and self._primary_session_key is not None:
+                primary = self._workbench.sessions.get(self._primary_session_key)
+                if primary is not None:
+                    primary.title = cleaned
+            self._sync_messaging()
+            self._invalidate_workbench()
+            self.app.invalidate()
+            return cleaned
         # No wait for the run slot: a title of the current conversation is a store write, which the SDK allows beside
         # a run (`Session.rename` checks only when the name would switch conversations).
         renamed = await self.client.session.rename(title)
