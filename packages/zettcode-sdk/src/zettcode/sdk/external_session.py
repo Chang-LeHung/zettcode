@@ -395,12 +395,26 @@ def rename_foreground_session(workspace: Path, session_id: str, title: str) -> N
     cleaned = title.strip()
     if not cleaned:
         raise ValueError("Session title must not be empty")
-    lock = _acquire_external_writer(journal, busy_message=f"External session {session_id} already has a writer")
+    folder = journal.path.parent
+    if folder.is_symlink() or not folder.is_dir():
+        raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
+    lifecycle = journal.lifecycle_lock()
+    if not lifecycle.acquire(wait=2.0):
+        raise SessionLockedError(f"External session {session_id} already has a writer")
     try:
+        if folder.is_symlink() or not folder.is_dir() or not journal.path.is_file():
+            raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
         ForegroundSession._read_journal(workspace, session_id, journal)
-        journal.set_title(cleaned)
+        lock = journal.writer_lock()
+        if not lock.acquire():
+            raise SessionLockedError(f"External session {session_id} already has a writer")
+        try:
+            ForegroundSession._read_journal(workspace, session_id, journal)
+            journal.set_title(cleaned)
+        finally:
+            lock.release()
     finally:
-        lock.release()
+        lifecycle.release()
 
 
 def _foreground_status(

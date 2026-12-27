@@ -290,9 +290,11 @@ def draw_key_footer(
 
 
 def _safe_text(text: str) -> str:
-    """Strip terminal escapes and control characters while keeping tabs and newlines readable."""
-    cleaned = _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
-    return "".join(ch if ch == "\n" or (ord(ch) >= 32 and ord(ch) != 127) else "\ufffd" for ch in cleaned)
+    """Strip terminal escapes and replace non-printable control/bidi characters while preserving newlines."""
+    cleaned = _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+    if cleaned.replace("\n", "").isprintable():
+        return cleaned
+    return "".join(ch if ch == "\n" or ch.isprintable() else "\ufffd" for ch in cleaned)
 
 
 def state_glyph(state: str) -> str:

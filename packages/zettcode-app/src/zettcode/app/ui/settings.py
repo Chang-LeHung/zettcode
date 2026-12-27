@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from zettcode.tui import Theme
+from zettcode.tui import Theme, Widget
 
 from .shell import TOAST_SCREEN, ShellState
 
@@ -27,6 +27,15 @@ class SettingsMixin(ShellState):
             self.app.pop_screen()
         self.app.pop_screen()
         self.app.request_layout()
+
+    def push_modal(self, widget: Widget) -> None:
+        """Open a modal overlay widget above the conversation."""
+        from zettcode.tui import Screen
+
+        from .shell import PAGE_SCREEN
+
+        self.app.push_screen(Screen(widget, name=PAGE_SCREEN, modal=True))
+        self.app.invalidate()
 
     def request_layout(self) -> None:
         """Lay the screen out again; the one call a command makes when what it changed alters the rows."""

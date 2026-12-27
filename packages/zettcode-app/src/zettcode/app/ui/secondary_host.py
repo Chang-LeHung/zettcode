@@ -949,6 +949,9 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def close_page(self) -> None:
         self._shell.close_page()
 
+    def push_modal(self, widget: Any) -> None:
+        self._shell.push_modal(widget)
+
     def request_layout(self) -> None:
         self._shell.app.request_layout()
 

@@ -101,7 +101,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from zettcode.sdk.events import ApprovalRequested, QuestionAsked
     from zettcode.sdk.external_session import ForegroundSession
     from zettcode.sdk.types import ModelInfo, Usage
-    from zettcode.tui import CompletionPopup, StatusBar, TaskPanel, TextLine, Theme, TuiApp
+    from zettcode.tui import CompletionPopup, StatusBar, TaskPanel, TextLine, Theme, TuiApp, Widget
     from zettcode.update import UpdateState
 
     from ..agent.agent import SessionLink, TerminalAgent
@@ -298,6 +298,9 @@ class ShellState:
 
     def close_page(self) -> None:
         """Close the page a command presented."""
+
+    def push_modal(self, widget: Widget) -> None:
+        """Open a modal overlay widget above the conversation."""
 
     @property
     def model(self) -> ModelInfo | None:

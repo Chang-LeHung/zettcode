@@ -106,8 +106,11 @@ async def test_optional_workspace_model_discovery(tmp_path, monkeypatch, result)
                 cancelled.set()
         return ()
 
+    from dataclasses import replace
+
     module = ModuleType("test_harness_probe")
-    module.registration = HarnessRegistration(DESCRIPTOR, lambda: pytest.fail("loaded adapter"), discover)
+    probe_descriptor = replace(DESCRIPTOR, startup_timeout=0.05) if result == "timeout" else DESCRIPTOR
+    module.registration = HarnessRegistration(probe_descriptor, lambda: pytest.fail("loaded adapter"), discover)
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(harnesses, "_MODEL_DISCOVERY_TIMEOUT", 0.05)
     backend = harnesses.discover_harnesses([point(DESCRIPTOR.id, "test_harness_probe:registration")])[DESCRIPTOR.id]
@@ -482,36 +485,51 @@ async def test_uninstalled_harness_stays_listed_and_readable_but_cannot_resume(t
 async def test_discovery_timeout_respects_descriptor_startup_timeout(tmp_path, monkeypatch):
     from dataclasses import replace
 
-    seen_timeouts: list[float] = []
-    real_wait_for = asyncio.wait_for
+    from zettcode.harness import HarnessCommand, HarnessInputCatalog
 
-    async def recording_wait_for(awaitable, timeout):
-        seen_timeouts.append(timeout)
-        return await real_wait_for(awaitable, timeout)
-
-    monkeypatch.setattr(harnesses.asyncio, "wait_for", recording_wait_for)
-    slow_descriptor = replace(DESCRIPTOR, startup_timeout=45.0)
+    monkeypatch.setattr(harnesses, "_MODEL_DISCOVERY_TIMEOUT", 0.005)
+    monkeypatch.setattr(harnesses, "_INPUT_DISCOVERY_TIMEOUT", 0.005)
+    slow_descriptor = replace(DESCRIPTOR, startup_timeout=0.5)
 
     async def fake_models(_workspace):
+        await asyncio.sleep(0.03)
         return (HarnessModel("m1", "Model One"),)
+
+    async def fake_input(_workspace):
+        await asyncio.sleep(0.03)
+        return HarnessInputCatalog(commands=(HarnessCommand("/review", "Review diff"),))
 
     backend = harnesses.ExternalBackend(
         slow_descriptor,
         lambda: (_ for _ in ()).throw(AssertionError("factory must not be called during discovery")),
         model_discovery=fake_models,
+        input_discovery=fake_input,
     )
     models, fell_back = await backend.discover_models(tmp_path)
     assert not fell_back
     assert models == (HarnessModel("m1", "Model One"),)
-    assert seen_timeouts == [45.0]
+    catalog = await backend.discover_input(tmp_path)
+    assert any(cmd.name == "/review" for cmd in catalog.commands)
 
 
 def test_rename_foreground_session_persists_title_in_listing(tmp_path, monkeypatch):
-    from zettcode.sdk.external_session import ForegroundSession, list_foreground_sessions, rename_foreground_session
+    from zettcode.sdk.errors import SessionNotFoundError
+    from zettcode.sdk.external_session import (
+        ForegroundSession,
+        _journal,
+        list_foreground_sessions,
+        rename_foreground_session,
+    )
 
     monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
     workspace = tmp_path / "work"
     workspace.mkdir()
+
+    missing_id = str(uuid4())
+    with pytest.raises(SessionNotFoundError):
+        rename_foreground_session(workspace, missing_id, "Ghost")
+    assert not _journal(workspace, missing_id).path.parent.exists()
+
     session = ForegroundSession.create(workspace, "claude-code", "sonnet")
     assert list_foreground_sessions(workspace)[0].title is None
 
@@ -521,3 +539,48 @@ def test_rename_foreground_session_persists_title_in_listing(tmp_path, monkeypat
     assert listed[0].id == session.id
     assert listed[0].title == "Investigate parser bug"
     assert ForegroundSession.read(workspace, session.id) == session
+
+
+def test_daemons_delete_removes_stopped_external_daemon_history_and_writes_result_file(tmp_path, monkeypatch):
+    import json
+
+    from zettcode.broker.models import Incoming
+    from zettcode.broker.protocol import VIA_USER, PeerInfo
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    root = Registry()
+    sid = str(uuid4())
+    record = root.record(workspace, sid, create=True)
+    record.save(State(sid, str(workspace), 0, "idle", "tok", 1.0, harness="claude-code", permission="deny"))
+    journal = external.history_for(root, str(workspace), sid)
+    journal.initialize(sid, "claude-code", "sonnet", foreground=False)
+    assert journal.path.parent.is_dir()
+
+    result = Daemons(root).delete(record)
+    assert result == "its record and its conversation were removed"
+    assert not journal.path.parent.exists()
+    assert root.find(sid) is None
+
+    # ExternalDaemon._write_result honors parent_session_id filter and writes JSON payload.
+    result_file = tmp_path / "out.json"
+    opts = run.Options(workspace, "tok2", harness="claude-code", parent_session_id="parent-1", result_file=result_file)
+    daemon = external.ExternalDaemon(opts, str(uuid4()), harnesses.external_backends()["claude-code"].load())
+    other_msg = Incoming(PeerInfo("other-peer", "other", "Other", "", "idle"), "hi", 1, VIA_USER, direct=True)
+    daemon._write_result("completed", "ignored", other_msg)
+    assert not result_file.exists()
+    parent_msg = Incoming(PeerInfo("parent-1", "parent", "Parent", "", "idle"), "hi", 1, VIA_USER, direct=True)
+    daemon._write_result("completed", "done!", parent_msg)
+    assert json.loads(result_file.read_text(encoding="utf-8"))["status"] == "completed"
+    assert json.loads(result_file.read_text(encoding="utf-8"))["text"] == "done!"
+
+    empty_result_file = tmp_path / "empty.json"
+    empty_opts = run.Options(
+        workspace, "tok3", harness="claude-code", parent_session_id="parent-1", result_file=empty_result_file
+    )
+    empty_daemon = external.ExternalDaemon(
+        empty_opts, str(uuid4()), harnesses.external_backends()["claude-code"].load()
+    )
+    empty_daemon._write_result("completed", "   ", parent_msg)
+    assert json.loads(empty_result_file.read_text(encoding="utf-8"))["text"] == external.DIRECT_EMPTY

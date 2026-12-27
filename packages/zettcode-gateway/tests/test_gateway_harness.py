@@ -115,19 +115,27 @@ def test_gateway_chat_renders_agy_mcp_send_message_as_reply_and_compaction_as_no
 
     events = [
         user("inspect", images=[{"media_type": "image/png", "data": "abc"}]),
-        journal(1, "compaction", summary="Compacted older context."),
+        journal(1, "compaction", text="Compacted older context."),
         journal(
             1,
             "tool_call",
             call_id="c1",
-            name="mcp_zettcode-a1b2c3d4_send_message",
+            name="mcp_zettcode-0123456789abcdef_send_message",
             arguments={"to": GATEWAY_ID, "message": "All checks passed."},
+        ),
+        journal(
+            1,
+            "tool_call",
+            call_id="c2",
+            name="mcp_zettcode-other_send_message",
+            arguments={"to": GATEWAY_ID, "message": "Not AGY."},
         ),
     ]
     items = items_of_events(events, GATEWAY_ID, handle="web-gateway")
     assert items[0] == {"kind": "out", "text": "inspect"}
     assert items[1] == {"kind": "note", "text": "Compacted older context."}
     assert items[2] == {"kind": "reply", "text": "All checks passed."}
+    assert items[3]["kind"] == "tool"
 
 
 async def test_a_harness_bot_started_here_counts_what_it_says_as_unread(tmp_path):

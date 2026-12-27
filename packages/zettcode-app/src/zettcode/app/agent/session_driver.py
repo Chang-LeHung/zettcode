@@ -1017,8 +1017,6 @@ class ExternalSessionDriver(SessionDriver):
                 on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds, workspace=self.workspace),
                 on_approval=on_approval,
                 on_question=on_question,
-                approval_timeout=None,
-                question_timeout=None,
                 stop=stop,
                 is_current=lambda: not self._closed,
             )
@@ -1102,8 +1100,9 @@ class ExternalSessionDriver(SessionDriver):
             outcome = (
                 f"Processed for {elapsed_text(elapsed)} {DEFAULT_SEPARATOR} {clock_text()}" if completed else "stopped"
             )
-            if not self.transcript.settle_wait(outcome):
-                self.transcript.notice(outcome)
+            turn_parts = self.sink.format_turn(self.session_key, turn_summary) if turn_summary is not None else ()
+            if not self.transcript.settle_wait(outcome, turn_parts):
+                self.transcript.notice(f" {DEFAULT_SEPARATOR} ".join(turn_parts) or outcome)
             self.sink.on_status(self.session_key, "idle")
             self.sink.on_finished(self.session_key, completed, outcome, turn_summary)
 

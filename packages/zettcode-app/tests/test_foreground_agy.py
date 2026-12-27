@@ -686,5 +686,36 @@ async def test_secondary_header_codex_and_multimodal_foreground_images(tmp_path,
         )
         assert "Default" in (res2.message or "")
         assert secondary.collaboration_mode == "default"
+
+        # Text-only Codex rejects images in secondary prompt submission, while AGY allows multimodal secondary follow-up.
+        assert (
+            app._workbench_submit_secondary_prompt(secondary, "look", parts=(("look"), (b"\x89PNG", "image/png")))
+            is False
+        )
+        agy_sec = TuiSessionState(
+            key="draft:sec-agy",
+            session_id=None,
+            workspace=app.client.workspace,
+            runtime_kind="external",
+            title="New session",
+            harness_id="agy",
+            model="vendor-model",
+            is_primary_local=False,
+        )
+        wb.add_session(agy_sec)
+        wb.active_session_key = agy_sec.key
+        assert (
+            app._workbench_submit_secondary_prompt(agy_sec, "look", parts=("look", (b"\x89PNG", "image/png"))) is True
+        )
+        await eventually(lambda: len(received) == 2)
+        assert len(received[1].images) == 1
+
+        # /harness zettcode resets external fields on a draft cleanly.
+        assert app._workbench_run_command(secondary, "/harness zettcode") is True
+        assert secondary.runtime_kind == "native"
+        assert secondary.harness_id is None
+        assert secondary.workspace_write is False
+        assert secondary.collaboration_mode == "default"
+        assert secondary.effort is None
     finally:
         await app.stop_background()

@@ -71,8 +71,7 @@ def load_terminal_plugins(
 #: ``[plugins] disable`` does not reach them, and the terminal does not start when one is missing.
 REQUIRED_PLUGINS: tuple[str, ...] = REQUIRED_TUI_PLUGINS
 
-#: Everything a terminal start cannot run without: the agent's own plugins, and the ones that draw.
-REQUIRED_NAMES = REQUIRED_NAMES
+__all__ = ["REQUIRED_NAMES", "REQUIRED_PLUGINS", "TerminalLoader", "load_terminal_plugins", "terminal_plugins"]
 
 
 def terminal_plugins(config: ZettCodeConfig, shared: Mapping[str, object]) -> TuiPlugins:

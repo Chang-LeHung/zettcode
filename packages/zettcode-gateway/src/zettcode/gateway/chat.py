@@ -43,6 +43,9 @@ OUTPUT_LIMIT = 1_200
 #: The tool an agent speaks to another session with.
 SEND_TOOL = "send_message"
 
+#: AGY MCP-prefixed broker send tool name (``mcp_zettcode-<16 hex>_send_message``).
+_AGY_SEND_TOOL = re.compile(rf"^mcp_zettcode-[0-9a-f]{{16}}_{re.escape(SEND_TOOL)}$")
+
 #: The kinds that are words said to the reader of the chat, as opposed to what the agent did.
 SPOKEN = frozenset({"in", "reply"})
 
@@ -134,7 +137,7 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
             if isinstance(text, str) and text.strip():
                 items.append(_event_user_item(payload, text, gateway_id, handle))
         elif event.kind == COMPACTION:
-            summary = payload.get("summary") or payload.get("text")
+            summary = payload.get("text")
             if isinstance(summary, str) and summary.strip():
                 items.append({"kind": "note", "text": summary.strip()})
         elif event.kind == TOOL_CALL:
@@ -195,7 +198,7 @@ def _event_tool_item(
     if not isinstance(name, str) or not name.strip():
         return None
     arguments = payload.get("arguments")
-    is_send = name == SEND_TOOL or (name.startswith("mcp_zettcode-") and name.endswith(f"_{SEND_TOOL}"))
+    is_send = name == SEND_TOOL or _AGY_SEND_TOOL.match(name) is not None
     if is_send and isinstance(arguments, Mapping):
         spoken_to = arguments.get("to")
         said = arguments.get("message")

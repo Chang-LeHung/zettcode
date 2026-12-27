@@ -315,11 +315,7 @@ class BotsTuiPlugin(TuiPlugin):
             try:
                 await self._activate_bot(host, bot_id)
             except Exception as error:  # noqa: BLE001 - surface open failures to the user cleanly
-                flash = getattr(host, "flash", None)
-                if flash is not None:
-                    flash(f"Could not open Bot '{bot_id}': {error}", level="error")
-                else:
-                    logger.warning("bots_ui.open_bot_failed", extra={"bot_id": bot_id, "reason": str(error)})
+                host.flash(f"Could not open Bot '{bot_id}': {error}", level="error")
 
         self._spawn_bg(_run(), bucket=tasks_bucket if tasks_bucket is not None else self._bucket_for(host))
 

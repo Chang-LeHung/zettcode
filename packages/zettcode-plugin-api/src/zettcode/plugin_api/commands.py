@@ -267,13 +267,8 @@ class CommandHost(ABC):
         del message, level
 
     def push_modal(self, widget: Widget) -> None:
-        """Open a modal overlay widget above the conversation without poking into private screen internals."""
-        from zettcode.tui import Screen
-
-        app = getattr(self, "app", None)
-        if app is not None:
-            app.push_screen(Screen(widget, name="page", modal=True))
-            app.invalidate()
+        """Open a modal overlay widget above the conversation."""
+        del widget
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,3 +1,5 @@
+import pytest
+
 from zettcode.daemon.external_usage import ExternalUsage
 from zettcode.harness import TurnTelemetry
 from zettcode.wire import SessionCache
@@ -400,3 +402,17 @@ async def test_read_external_turn_reuses_single_writer_handle_while_recording_be
     assert seen[0][1] == "reasoning"
     assert seen[2][1] == "assistant"
     assert seen[5][1] == "tool_call"
+
+    # Torn tail is truncated on open_writer entry, nested open_writer is re-entrant, and errors clean up _active_writer.
+    with history.path.open("ab") as f:
+        f.write(b'{"turn": 1, "kind": "assistant", "payload": {"text": "torn')
+    with history.open_writer():
+        with history.open_writer():
+            history.append(2, "assistant", text="after-torn")
+    assert history._active_writer is None
+    assert list(history.events())[-1].payload == {"text": "after-torn"}
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with history.open_writer():
+            raise RuntimeError("boom")
+    assert history._active_writer is None
