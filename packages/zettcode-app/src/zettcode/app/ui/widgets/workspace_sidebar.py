@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -20,6 +21,8 @@ from zettcode.app.agent.workbench import (
     WorkbenchState,
     clamp_section_split_ratio,
 )
+from zettcode.plugin_api.commands import CommandHost
+from zettcode.plugin_api.sidebar import SidebarSectionContext, SidebarSectionItem, SidebarSectionProvider
 from zettcode.session_mode import MODE_BOT
 from zettcode.tui import (
     ELLIPSIS,
@@ -208,14 +211,53 @@ class _FlowHint:
 class SidebarRow:
     """One rendered row in the workspace sidebar."""
 
-    kind: Literal["section", "bot", "add_bot", "workspace", "session", "more", "less", "add"]
+    kind: Literal[
+        "section",
+        "bot",
+        "add_bot",
+        "plugin_item",
+        "plugin_add",
+        "workspace",
+        "session",
+        "more",
+        "less",
+        "add",
+    ]
     workspace: Path | None = None
     session_key: str | None = None
     hidden_count: int = 0
+    section_id: str | None = None
 
     @property
     def identity(self) -> tuple[str, Path | None, str | None]:
         return (self.kind, self.workspace, self.session_key)
+
+
+class _CompatBotsSectionProvider(SidebarSectionProvider):
+    """Fallback sentinel enabling the ``BOTS`` pane for standalone unit-test sidebars with bot data/callbacks."""
+
+    id = "bots"
+    title = "BOTS"
+    priority = 10
+    empty_action_label = "New bot"
+
+    def items(self) -> Sequence[SidebarSectionItem]:
+        return ()
+
+
+_COMPAT_BOTS_SECTION = _CompatBotsSectionProvider()
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomPaneLayout:
+    """Geometry for one plugin-supplied custom left-sidebar section."""
+
+    provider_id: str
+    header_y: int | None
+    body_y: int
+    body_h: int
+    header_row: SidebarRow
+    items: tuple[SidebarRow, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +272,7 @@ class _PaneLayout:
     ws_body_y: int
     ws_body_h: int
     split_body_total: int
+    custom_panes: tuple[_CustomPaneLayout, ...] = ()
 
 
 def _compact_age(timestamp: float, *, now: float) -> tuple[str, float | None]:
@@ -334,6 +377,7 @@ class WorkspaceSidebar(Widget):
         on_toggle_section: Callable[[Literal["bots", "workspaces"]], None] | None = None,
         on_toggle_pin_bot: Callable[[str], None] | None = None,
         on_section_split_end: Callable[[], None] | None = None,
+        section_providers: Sequence[SidebarSectionProvider] | None = None,
         shortcut_hints: Callable[[], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None = None,
         shortcut_index: Callable[[], int] | None = None,
         clock: Callable[[], float] | None = None,
@@ -361,6 +405,17 @@ class WorkspaceSidebar(Widget):
         self._on_toggle_section = on_toggle_section
         self._on_toggle_pin_bot = on_toggle_pin_bot
         self._on_section_split_end = on_section_split_end
+        self._explicit_section_providers: tuple[SidebarSectionProvider, ...] | None = (
+            tuple(sorted(section_providers, key=lambda provider: provider.priority))
+            if section_providers is not None
+            else None
+        )
+        self._custom_section_collapsed: dict[str, bool] = {}
+        self._custom_scroll_tops: dict[str, int] = {}
+        self._custom_items_cache: dict[str, tuple[SidebarSectionItem, ...]] = {}
+        self._custom_item_map: dict[str, tuple[SidebarSectionProvider, SidebarSectionItem]] = {}
+        self._refreshed_provider_ids: set[int] = set()
+        self._last_provider_signature: tuple[int, ...] | None = None
         self._clock: Callable[[], float] = clock if clock is not None else getattr(workbench, "_clock", time)
         self._selected: tuple[str, Path | None, str | None] | None = None
         self._bots_scroll_top = 0
@@ -375,7 +430,7 @@ class WorkspaceSidebar(Widget):
         self._spinner_index = 0
         self._last_spinner_at = 0.0
         self._new_hitboxes: dict[int, tuple[int, int, Path]] = {}
-        self._section_action_hitboxes: dict[int, tuple[int, int, Literal["bots", "workspaces"]]] = {}
+        self._section_action_hitboxes: dict[int, tuple[int, int, str]] = {}
         self._fold_all_hitbox: tuple[int, int, int] | None = None
         self._bots_scrollbar_visible = False
         self._scrollbar_visible = False
@@ -532,30 +587,235 @@ class WorkspaceSidebar(Widget):
         self._rows_model_cache = model
         return model
 
-    def _build_rows_from(self, model: WorkbenchRows) -> list[SidebarRow]:
+    def set_section_providers(self, providers: Sequence[SidebarSectionProvider]) -> None:
+        """Install explicit plugin-supplied left-sidebar section providers and repaint."""
+        self._explicit_section_providers = tuple(sorted(providers, key=lambda provider: provider.priority))
+        self._built_rows_cache = None
+        self._request_repaint()
+
+    def _shell_controller(self) -> object | None:
+        """Return the owning ``ZettCodeApp`` controller when mounted inside a shell root, else ``None``."""
+        node: Widget | None = self.parent
+        while node is not None:
+            controller = getattr(node, "controller", None)
+            if controller is not None:
+                return controller
+            node = node.parent
+        app = self.app
+        if app is not None:
+            root = getattr(app, "root", None)
+            controller = getattr(root, "controller", None)
+            if controller is not None:
+                return controller
+        return None
+
+    def _refresh_from_provider(self) -> None:
+        self._built_rows_cache = None
+        self._request_repaint()
+
+    def _section_context(self) -> SidebarSectionContext:
+        controller = self._shell_controller()
+        host = controller if isinstance(controller, CommandHost) else None
+        return SidebarSectionContext(request_refresh=self._refresh_from_provider, host=host)
+
+    def _active_section_providers(self) -> tuple[SidebarSectionProvider, ...]:
+        """Resolve registered left-sidebar section providers in ascending priority order."""
+        if self._explicit_section_providers is not None:
+            resolved = self._explicit_section_providers
+        else:
+            controller = self._shell_controller()
+            agent = getattr(controller, "agent", None) if controller is not None else None
+            runtime = getattr(agent, "runtime", None) if agent is not None else None
+            plugins = getattr(runtime, "plugins", None) if runtime is not None else None
+            registered = getattr(plugins, "sidebar_sections", None) if plugins is not None else None
+            if registered is not None:
+                resolved = tuple(registered)
+            elif (
+                self.workbench.bots
+                or self._on_new_bot is not None
+                or self._on_activate_bot is not None
+                or self._on_edit_bot is not None
+                or self._on_delete_bot is not None
+            ):
+                resolved = (_COMPAT_BOTS_SECTION,)
+            else:
+                resolved = ()
+
+        signature = tuple(id(provider) for provider in resolved)
+        if signature != self._last_provider_signature:
+            self._last_provider_signature = signature
+            self._built_rows_cache = None
+
+        context: SidebarSectionContext | None = None
+        for provider in resolved:
+            pid = id(provider)
+            if pid not in self._refreshed_provider_ids:
+                self._refreshed_provider_ids.add(pid)
+                if context is None:
+                    context = self._section_context()
+                with contextlib.suppress(Exception):
+                    provider.on_refresh(context)
+        return resolved
+
+    def _bots_provider(
+        self, providers: Sequence[SidebarSectionProvider] | None = None
+    ) -> SidebarSectionProvider | None:
+        active = providers if providers is not None else self._active_section_providers()
+        return next((provider for provider in active if provider.id == "bots"), None)
+
+    def _custom_providers(
+        self, providers: Sequence[SidebarSectionProvider] | None = None
+    ) -> tuple[SidebarSectionProvider, ...]:
+        active = providers if providers is not None else self._active_section_providers()
+        return tuple(provider for provider in active if provider.id != "bots")
+
+    def _provider_by_id(self, section_id: str) -> SidebarSectionProvider | None:
+        return next((provider for provider in self._active_section_providers() if provider.id == section_id), None)
+
+    def _has_bots_section(self) -> bool:
+        return self._bots_provider() is not None
+
+    def _has_new_bot_action(self, bots_provider: SidebarSectionProvider | None = None) -> bool:
+        provider = bots_provider if bots_provider is not None else self._bots_provider()
+        return self._on_new_bot is not None or (provider is not None and provider.can_create)
+
+    def _has_edit_bot_action(self, bots_provider: SidebarSectionProvider | None = None) -> bool:
+        provider = bots_provider if bots_provider is not None else self._bots_provider()
+        return self._on_edit_bot is not None or (provider is not None and provider.can_edit)
+
+    def _has_delete_bot_action(self, bots_provider: SidebarSectionProvider | None = None) -> bool:
+        provider = bots_provider if bots_provider is not None else self._bots_provider()
+        return self._on_delete_bot is not None or (provider is not None and provider.can_delete)
+
+    def _invoke_new_bot(self) -> bool:
+        if self._on_new_bot is not None:
+            self._on_new_bot()
+            return True
+        provider = self._bots_provider()
+        if provider is not None and provider.can_create:
+            provider.on_new(self._section_context())
+            return True
+        return False
+
+    def _invoke_edit_bot(self, bot_id: str) -> bool:
+        if self._on_edit_bot is not None:
+            self._on_edit_bot(bot_id)
+            return True
+        provider = self._bots_provider()
+        if provider is not None and provider.can_edit:
+            provider.on_edit(bot_id, self._section_context())
+            return True
+        return False
+
+    def _invoke_delete_bot(self, bot_id: str) -> bool:
+        if self._on_delete_bot is not None:
+            self._on_delete_bot(bot_id)
+            return True
+        provider = self._bots_provider()
+        if provider is not None and provider.can_delete:
+            provider.on_delete(bot_id, self._section_context())
+            return True
+        return False
+
+    def _invoke_activate_bot(self, bot_id: str) -> None:
+        if self._on_activate_bot is not None:
+            self._on_activate_bot(bot_id)
+            return
+        provider = self._bots_provider()
+        if provider is not None and provider is not _COMPAT_BOTS_SECTION:
+            provider.on_activate(bot_id, self._section_context())
+            return
+        if (linked := self.workbench.session_for_bot(bot_id)) is not None:
+            self._on_activate(linked.key)
+
+    def _invoke_toggle_pin_bot(self, bot_id: str) -> None:
+        if self._on_toggle_pin_bot is not None:
+            self._on_toggle_pin_bot(bot_id)
+            return
+        provider = self._bots_provider()
+        if provider is not None and provider.can_pin:
+            provider.on_toggle_pin(bot_id, self._section_context())
+            return
+        if (bot := self.workbench.bots.get(bot_id)) is not None:
+            bot.pinned = not bot.pinned
+
+    def _build_rows_from(
+        self,
+        model: WorkbenchRows,
+        *,
+        providers: Sequence[SidebarSectionProvider] | None = None,
+    ) -> list[SidebarRow]:
         """Materialize the tree rows from one already-computed :class:`WorkbenchRows` model."""
-        rows: list[SidebarRow] = [SidebarRow("section", session_key="bots")]
-        if not self.workbench.bots_section_collapsed:
-            for bot in model.bots:
-                rows.append(SidebarRow("bot", workspace=bot.workspace, session_key=bot.bot_id))
-            if not model.bots and self._on_new_bot is not None:
-                rows.append(SidebarRow("add_bot"))
-        rows.append(SidebarRow("section", session_key="workspaces"))
+        active_providers = tuple(providers) if providers is not None else self._active_section_providers()
+        bots_provider = self._bots_provider(active_providers)
+        custom_providers = self._custom_providers(active_providers)
+        rows: list[SidebarRow] = []
+
+        if bots_provider is not None:
+            rows.append(SidebarRow("section", session_key="bots", section_id="bots"))
+            if not self.workbench.bots_section_collapsed:
+                for bot in model.bots:
+                    rows.append(SidebarRow("bot", workspace=bot.workspace, session_key=bot.bot_id, section_id="bots"))
+                if not model.bots and self._has_new_bot_action(bots_provider):
+                    rows.append(SidebarRow("add_bot", section_id="bots"))
+
+        self._custom_items_cache.clear()
+        self._custom_item_map.clear()
+        for provider in custom_providers:
+            rows.append(SidebarRow("section", session_key=provider.id, section_id=provider.id))
+            try:
+                section_items = tuple(provider.items())
+            except Exception:  # noqa: BLE001 - a failing plugin section must never crash the sidebar
+                section_items = ()
+            self._custom_items_cache[provider.id] = section_items
+            if not self._custom_section_collapsed.get(provider.id, False):
+                for item in section_items:
+                    row_key = f"{provider.id}:{item.id}"
+                    self._custom_item_map[row_key] = (provider, item)
+                    rows.append(
+                        SidebarRow(
+                            "plugin_item",
+                            workspace=item.workspace,
+                            session_key=row_key,
+                            section_id=provider.id,
+                        )
+                    )
+                if not section_items and provider.can_create and provider.empty_action_label:
+                    rows.append(SidebarRow("plugin_add", session_key=provider.id, section_id=provider.id))
+
+        rows.append(SidebarRow("section", session_key="workspaces", section_id="workspaces"))
         if not self.workbench.workspaces_section_collapsed:
             for ws_rows in model.workspaces:
-                rows.append(SidebarRow("workspace", workspace=ws_rows.path))
+                rows.append(SidebarRow("workspace", workspace=ws_rows.path, section_id="workspaces"))
                 if not ws_rows.entry.collapsed:
                     for session in ws_rows.visible:
-                        rows.append(SidebarRow("session", workspace=ws_rows.path, session_key=session.key))
+                        rows.append(
+                            SidebarRow(
+                                "session",
+                                workspace=ws_rows.path,
+                                session_key=session.key,
+                                section_id="workspaces",
+                            )
+                        )
                     if ws_rows.hidden > 0 or ws_rows.entry.has_more_on_disk:
-                        rows.append(SidebarRow("more", workspace=ws_rows.path, hidden_count=ws_rows.hidden))
+                        rows.append(
+                            SidebarRow(
+                                "more",
+                                workspace=ws_rows.path,
+                                hidden_count=ws_rows.hidden,
+                                section_id="workspaces",
+                            )
+                        )
                     if ws_rows.can_collapse:
-                        rows.append(SidebarRow("less", workspace=ws_rows.path))
-            rows.append(SidebarRow("add"))
+                        rows.append(SidebarRow("less", workspace=ws_rows.path, section_id="workspaces"))
+            rows.append(SidebarRow("add", section_id="workspaces"))
         return rows
 
     def _rows_for_model(self, model: WorkbenchRows) -> list[SidebarRow]:
         """Return the tree rows for ``model``, reusing them while it is still the cached model instance."""
+        providers = self._active_section_providers()
+        if any(provider.id != "bots" for provider in providers):
+            return self._build_rows_from(model)
         cached = self._built_rows_cache
         if cached is not None and cached[0] is model:
             return list(cached[1])
@@ -619,42 +879,150 @@ class WorkspaceSidebar(Widget):
     @staticmethod
     def _split_rows(
         rows: Sequence[SidebarRow],
-    ) -> tuple[SidebarRow | None, list[SidebarRow], SidebarRow | None, list[SidebarRow]]:
-        """Partition unified sidebar rows into the BOTS and WORKSPACES accordion panes."""
+    ) -> tuple[
+        SidebarRow | None,
+        list[SidebarRow],
+        list[tuple[str, SidebarRow, list[SidebarRow]]],
+        SidebarRow | None,
+        list[SidebarRow],
+    ]:
+        """Partition unified sidebar rows into BOTS, custom plugin sections, and WORKSPACES panes."""
         bots_header: SidebarRow | None = None
         bots_items: list[SidebarRow] = []
+        custom_sections: list[tuple[str, SidebarRow, list[SidebarRow]]] = []
         ws_header: SidebarRow | None = None
         ws_items: list[SidebarRow] = []
-        section: Literal["bots", "workspaces"] = "bots"
+        section: str = "workspaces"
+        current_custom: list[SidebarRow] | None = None
         for row in rows:
             if row.kind == "section" and row.session_key == "bots":
                 bots_header = row
                 section = "bots"
+                current_custom = None
             elif row.kind == "section" and row.session_key == "workspaces":
                 ws_header = row
                 section = "workspaces"
+                current_custom = None
+            elif row.kind == "section" and row.session_key is not None:
+                section = row.session_key
+                current_custom = []
+                custom_sections.append((row.session_key, row, current_custom))
             elif section == "bots":
                 bots_items.append(row)
-            else:
+            elif section == "workspaces":
                 ws_items.append(row)
-        return bots_header, bots_items, ws_header, ws_items
+            elif current_custom is not None:
+                current_custom.append(row)
+        return bots_header, bots_items, custom_sections, ws_header, ws_items
 
     def _pane_layout(
         self,
         list_y: int,
         list_height: int,
+        bots_header: SidebarRow | None,
         bots_items: Sequence[SidebarRow],
+        custom_sections: Sequence[tuple[str, SidebarRow, Sequence[SidebarRow]]],
         ws_items: Sequence[SidebarRow],
     ) -> _PaneLayout:
-        """Compute VS Code-style stacked pane geometry for BOTS and WORKSPACES."""
+        """Compute VS Code-style stacked pane geometry for plugin sections and WORKSPACES."""
         del ws_items
         if list_height <= 0:
             return _PaneLayout(None, list_y, 0, None, None, list_y, 0, 0)
+
+        ws_collapsed = self.workbench.workspaces_section_collapsed
+
+        # Pure WORKSPACES layout when no plugin sidebar sections (neither BOTS nor custom) are registered.
+        if bots_header is None and not custom_sections:
+            ws_body_h = 0 if ws_collapsed else max(0, list_height - 1)
+            return _PaneLayout(None, list_y, 0, None, list_y, list_y + 1, ws_body_h, 0)
+
+        # Custom plugin sections (with or without BOTS): allocate headers + bounded bodies cleanly above WORKSPACES.
+        if custom_sections:
+            bots_collapsed = self.workbench.bots_section_collapsed
+            cursor_y = list_y
+            remaining = list_height
+
+            bots_header_y: int | None = None
+            bots_body_y = list_y
+            bots_body_h = 0
+            splitter_y: int | None = None
+
+            # Reserve at least 1 row per remaining section header (custom + workspaces).
+            reserved_after_bots = len(custom_sections) + 1
+            if bots_header is not None and remaining > 0:
+                bots_header_y = cursor_y
+                cursor_y += 1
+                remaining -= 1
+                bots_body_y = cursor_y
+                if not bots_collapsed and bots_items:
+                    avail_for_bots = max(0, remaining - reserved_after_bots)
+                    bots_cap = max(1, round(list_height * DEFAULT_BOTS_SPLIT_RATIO))
+                    bots_body_h = min(len(bots_items), bots_cap, avail_for_bots)
+                    cursor_y += bots_body_h
+                    remaining -= bots_body_h
+
+            custom_panes: list[_CustomPaneLayout] = []
+            for idx, (sec_id, sec_header, sec_items) in enumerate(custom_sections):
+                if remaining <= 0:
+                    break
+                header_y = cursor_y
+                cursor_y += 1
+                remaining -= 1
+                body_y = cursor_y
+                collapsed = self._custom_section_collapsed.get(sec_id, False)
+                # Leave room for subsequent custom headers + WORKSPACES header (and body when expanded).
+                later_headers = (len(custom_sections) - idx - 1) + 1
+                min_ws_body = 0 if ws_collapsed else min(2, max(0, remaining - later_headers))
+                avail_for_body = max(0, remaining - later_headers - min_ws_body)
+                if collapsed or not sec_items or avail_for_body <= 0:
+                    body_h = 0
+                else:
+                    body_h = min(len(sec_items), avail_for_body)
+                cursor_y += body_h
+                remaining -= body_h
+                custom_panes.append(
+                    _CustomPaneLayout(
+                        provider_id=sec_id,
+                        header_y=header_y,
+                        body_y=body_y,
+                        body_h=body_h,
+                        header_row=sec_header,
+                        items=tuple(sec_items),
+                    )
+                )
+
+            if remaining <= 0:
+                return _PaneLayout(
+                    bots_header_y,
+                    bots_body_y,
+                    bots_body_h,
+                    splitter_y,
+                    None,
+                    cursor_y,
+                    0,
+                    0,
+                    tuple(custom_panes),
+                )
+            ws_header_y = cursor_y
+            ws_body_y = ws_header_y + 1
+            ws_body_h = 0 if ws_collapsed else max(0, remaining - 1)
+            return _PaneLayout(
+                bots_header_y,
+                bots_body_y,
+                bots_body_h,
+                splitter_y,
+                ws_header_y,
+                ws_body_y,
+                ws_body_h,
+                0,
+                tuple(custom_panes),
+            )
+
+        # Standard BOTS + WORKSPACES dual-pane split.
         if list_height == 1:
             return _PaneLayout(list_y, list_y + 1, 0, None, None, list_y + 1, 0, 0)
 
         bots_collapsed = self.workbench.bots_section_collapsed
-        ws_collapsed = self.workbench.workspaces_section_collapsed
 
         if bots_collapsed and ws_collapsed:
             return _PaneLayout(list_y, list_y + 1, 0, None, list_y + 1, list_y + 2, 0, 0)
@@ -708,8 +1076,8 @@ class WorkspaceSidebar(Widget):
         """Adjust the horizontal pane splitter by ``delta`` rows using keyboard navigation."""
         list_y, list_height = self._list_bounds()
         rows = self.build_rows()
-        _, bots_items, _, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        bots_header, bots_items, custom_sections, _, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
         if layout.splitter_y is None or layout.split_body_total < 2:
             return False
         return self._set_split_from_bots_height(layout.bots_body_h + delta, layout.split_body_total)
@@ -718,12 +1086,21 @@ class WorkspaceSidebar(Widget):
         """Return the screen y-coordinate of ``identity`` if currently visible, else ``None``."""
         list_y, list_height = self._list_bounds()
         rows = self.build_rows()
-        bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
         if bots_header is not None and bots_header.identity == identity:
             return layout.bots_header_y
         if ws_header is not None and ws_header.identity == identity:
             return layout.ws_header_y
+        for pane in layout.custom_panes:
+            if pane.header_row.identity == identity:
+                return pane.header_y
+            if pane.body_h > 0:
+                scroll_top = self._custom_scroll_tops.get(pane.provider_id, 0)
+                for idx, item in enumerate(pane.items):
+                    if item.identity == identity:
+                        rel = idx - scroll_top
+                        return pane.body_y + rel if 0 <= rel < pane.body_h else None
         if layout.bots_body_h > 0:
             for idx, item in enumerate(bots_items):
                 if item.identity == identity:
@@ -757,6 +1134,19 @@ class WorkspaceSidebar(Widget):
                         self._bots_scroll_top = idx - layout.bots_body_h + 1
                     return
             return
+        if row.kind in ("plugin_item", "plugin_add"):
+            for pane in layout.custom_panes:
+                if pane.provider_id != row.section_id or pane.body_h <= 0:
+                    continue
+                scroll_top = self._custom_scroll_tops.get(pane.provider_id, 0)
+                for idx, item in enumerate(pane.items):
+                    if item.identity == row.identity:
+                        if idx < scroll_top:
+                            self._custom_scroll_tops[pane.provider_id] = idx
+                        elif idx >= scroll_top + pane.body_h:
+                            self._custom_scroll_tops[pane.provider_id] = idx - pane.body_h + 1
+                        return
+            return
         if layout.ws_body_h <= 0:
             return
         for idx, item in enumerate(ws_items):
@@ -775,13 +1165,28 @@ class WorkspaceSidebar(Widget):
         layout: _PaneLayout,
     ) -> bool:
         if row.kind == "section":
-            return (layout.bots_header_y is not None) if row.session_key == "bots" else (layout.ws_header_y is not None)
+            if row.session_key == "bots":
+                return layout.bots_header_y is not None
+            if row.session_key == "workspaces":
+                return layout.ws_header_y is not None
+            return any(
+                pane.provider_id == row.session_key and pane.header_y is not None for pane in layout.custom_panes
+            )
         if row.kind in ("bot", "add_bot"):
             if layout.bots_body_h <= 0:
                 return False
             for idx, item in enumerate(bots_items):
                 if item.identity == row.identity:
                     return self._bots_scroll_top <= idx < self._bots_scroll_top + layout.bots_body_h
+            return False
+        if row.kind in ("plugin_item", "plugin_add"):
+            for pane in layout.custom_panes:
+                if pane.provider_id != row.section_id or pane.body_h <= 0:
+                    continue
+                scroll_top = self._custom_scroll_tops.get(pane.provider_id, 0)
+                for idx, item in enumerate(pane.items):
+                    if item.identity == row.identity:
+                        return scroll_top <= idx < scroll_top + pane.body_h
             return False
         if layout.ws_body_h <= 0:
             return False
@@ -795,8 +1200,10 @@ class WorkspaceSidebar(Widget):
         if not rows or not (0 <= index < len(rows)):
             return
         list_y, list_height = self._list_bounds()
-        _, bots_items, _, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height if list_height > 0 else height, bots_items, ws_items)
+        bots_header, bots_items, custom_sections, _, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(
+            list_y, list_height if list_height > 0 else height, bots_header, bots_items, custom_sections, ws_items
+        )
         self._ensure_row_visible(rows[index], bots_items, ws_items, layout)
 
     def _row_under_pointer(self) -> SidebarRow | None:
@@ -811,14 +1218,21 @@ class WorkspaceSidebar(Widget):
         if list_height <= 0 or y < list_y or y >= list_y + list_height:
             return None
         rows = self.build_rows()
-        bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
         if layout.splitter_y is not None and y == layout.splitter_y:
             return None
         if layout.bots_header_y is not None and y == layout.bots_header_y:
             return bots_header
         if layout.ws_header_y is not None and y == layout.ws_header_y:
             return ws_header
+        for pane in layout.custom_panes:
+            if pane.header_y is not None and y == pane.header_y:
+                return pane.header_row
+            if pane.body_h > 0 and pane.body_y <= y < pane.body_y + pane.body_h:
+                scroll_top = self._custom_scroll_tops.get(pane.provider_id, 0)
+                idx = scroll_top + (y - pane.body_y)
+                return pane.items[idx] if 0 <= idx < len(pane.items) else None
         if layout.bots_body_h > 0 and layout.bots_body_y <= y < layout.bots_body_y + layout.bots_body_h:
             if self._bots_scrollbar_visible and x >= self.rect.right - _SCROLLBAR_COLS:
                 return None
@@ -950,8 +1364,8 @@ class WorkspaceSidebar(Widget):
             selected_row = rows[selected_idx]
 
         if list_height > 0:
-            bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
-            layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+            bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
+            layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
             self._splitter_y = layout.splitter_y
             if self._focused and self._follow_selection and selected_row is not None:
                 self._ensure_row_visible(selected_row, bots_items, ws_items, layout)
@@ -960,6 +1374,10 @@ class WorkspaceSidebar(Widget):
             self._bots_scroll_top = max(0, min(self._bots_scroll_top, max_bots_scroll))
             max_ws_scroll = max(0, len(ws_items) - layout.ws_body_h)
             self._scroll_top = max(0, min(self._scroll_top, max_ws_scroll))
+            for pane in layout.custom_panes:
+                max_custom_scroll = max(0, len(pane.items) - pane.body_h)
+                cur = self._custom_scroll_tops.get(pane.provider_id, 0)
+                self._custom_scroll_tops[pane.provider_id] = max(0, min(cur, max_custom_scroll))
 
             show_bots_bar = layout.bots_body_h > 0 and len(bots_items) > layout.bots_body_h and self.rect.width >= 18
             show_ws_bar = layout.ws_body_h > 0 and len(ws_items) > layout.ws_body_h and self.rect.width >= 18
@@ -975,10 +1393,19 @@ class WorkspaceSidebar(Widget):
 
             def paint_item(y: int, row: SidebarRow, row_width: int) -> None:
                 is_selected = self._focused and selected_row is not None and row.identity == selected_row.identity
-                is_active = (row.kind == "session" and row.session_key == self.workbench.active_session_key) or (
-                    row.kind == "bot"
-                    and row.session_key is not None
-                    and self._is_bot_row_active(row.session_key, bot_sessions=bot_sessions)
+                plugin_entry = (
+                    self._custom_item_map.get(row.session_key)
+                    if row.kind == "plugin_item" and row.session_key is not None
+                    else None
+                )
+                is_active = (
+                    (row.kind == "session" and row.session_key == self.workbench.active_session_key)
+                    or (
+                        row.kind == "bot"
+                        and row.session_key is not None
+                        and self._is_bot_row_active(row.session_key, bot_sessions=bot_sessions)
+                    )
+                    or (plugin_entry is not None and plugin_entry[1].active)
                 )
                 is_hovered = self._pointer_in(y, self.rect.x, self.rect.x + row_width)
                 if is_selected:
@@ -1052,6 +1479,27 @@ class WorkspaceSidebar(Widget):
                         len(bots_items),
                         scroll_top=self._bots_scroll_top,
                     )
+
+            for pane in layout.custom_panes:
+                if pane.header_y is not None:
+                    paint_item(pane.header_y, pane.header_row, self.rect.width)
+                if pane.body_h > 0:
+                    show_custom_bar = len(pane.items) > pane.body_h and self.rect.width >= 18
+                    custom_w = max(1, self.rect.width - (_SCROLLBAR_COLS if show_custom_bar else 0))
+                    scroll_top = self._custom_scroll_tops.get(pane.provider_id, 0)
+                    for offset in range(pane.body_h):
+                        row_idx = scroll_top + offset
+                        if row_idx >= len(pane.items):
+                            break
+                        paint_item(pane.body_y + offset, pane.items[row_idx], custom_w)
+                    if show_custom_bar:
+                        self._paint_scrollbar(
+                            canvas,
+                            pane.body_y,
+                            pane.body_h,
+                            len(pane.items),
+                            scroll_top=scroll_top,
+                        )
 
             if layout.splitter_y is not None:
                 splitter_hot = self._splitter_grab or self._pointer_in(layout.splitter_y, self.rect.x, self.rect.right)
@@ -2177,22 +2625,46 @@ class WorkspaceSidebar(Widget):
     ) -> tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]:
         """Build ``(pinned_row, rotating_flow_hints)`` for the focused sidebar based on the selected row."""
         focus_hint: tuple[_HintPair, ...] = ((self._hint_focus, ""),) if self._hint_focus else ()
-        split_hint = self._split_hint()
-        tail_flow: tuple[_HintPair, ...] = (split_hint, ("[ ]", "size"), ("Drag", "bar"), ("Esc", "back"))
+        has_bots = self._has_bots_section()
+        split_tail: tuple[_HintPair, ...] = (self._split_hint(),) if has_bots else ()
+        tail_flow: tuple[_HintPair, ...] = (*split_tail, ("[ ]", "size"), ("Drag", "bar"), ("Esc", "back"))
         if selected_row is not None and selected_row.kind == "section":
-            is_bots = selected_row.session_key == "bots"
-            pinned: tuple[_HintPair, ...] = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
-            new_hint: tuple[_HintPair, ...] = (("n", "new"),) if (not is_bots or self._on_new_bot is not None) else ()
-            all_hint: tuple[_HintPair, ...] = () if is_bots else (("a", "all"),)
-            flow: tuple[_HintPair, ...] = (*new_hint, *all_hint, *tail_flow)
+            if selected_row.session_key == "bots":
+                pinned: tuple[_HintPair, ...] = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
+                new_hint: tuple[_HintPair, ...] = (("n", "new"),) if self._has_new_bot_action() else ()
+                flow: tuple[_HintPair, ...] = (*new_hint, *tail_flow)
+            elif selected_row.session_key == "workspaces":
+                pinned = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
+                flow = (("n", "new"), ("a", "all"), *tail_flow)
+            else:
+                provider = self._provider_by_id(selected_row.session_key or "")
+                pinned = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
+                new_hint = (("n", "new"),) if (provider is not None and provider.can_create) else ()
+                flow = (*new_hint, *tail_flow)
         elif selected_row is not None and selected_row.kind == "bot":
-            new_bot_hint: tuple[_HintPair, ...] = (("n", "new"),) if self._on_new_bot is not None else ()
+            new_bot_hint: tuple[_HintPair, ...] = (("n", "new"),) if self._has_new_bot_action() else ()
             pinned = (("Enter", "open"), *new_bot_hint, *focus_hint)
             flow_items: list[_HintPair] = []
-            if self._on_edit_bot is not None:
+            if self._has_edit_bot_action():
                 flow_items.append(("e", "edit"))
             flow_items.append(("p", "pin"))
-            if self._on_delete_bot is not None:
+            if self._has_delete_bot_action():
+                flow_items.append(("d", "del"))
+            flow_items.append(("c", "fold"))
+            flow_items.extend(tail_flow)
+            flow = tuple(flow_items)
+        elif selected_row is not None and selected_row.kind == "plugin_item":
+            provider = self._provider_by_id(selected_row.section_id or "")
+            new_item_hint: tuple[_HintPair, ...] = (
+                (("n", "new"),) if (provider is not None and provider.can_create) else ()
+            )
+            pinned = (("Enter", "open"), *new_item_hint, *focus_hint)
+            flow_items = []
+            if provider is not None and provider.can_edit:
+                flow_items.append(("e", "edit"))
+            if provider is not None and provider.can_pin:
+                flow_items.append(("p", "pin"))
+            if provider is not None and provider.can_delete:
                 flow_items.append(("d", "del"))
             flow_items.append(("c", "fold"))
             flow_items.extend(tail_flow)
@@ -2200,7 +2672,7 @@ class WorkspaceSidebar(Widget):
         elif selected_row is not None and selected_row.kind == "workspace":
             pinned = (("Enter", "fold"), ("n", "new"), *focus_hint)
             flow = (("c", "fold"), ("p", "pin"), ("a", "all"), *tail_flow)
-        elif selected_row is not None and selected_row.kind in ("more", "less", "add", "add_bot"):
+        elif selected_row is not None and selected_row.kind in ("more", "less", "add", "add_bot", "plugin_add"):
             pinned = (("Enter", "open"), ("↑↓", "move"), *focus_hint)
             flow = (("c", "fold"), ("p", "pin"), *tail_flow)
         else:
@@ -2539,7 +3011,7 @@ class WorkspaceSidebar(Widget):
             title = "BOTS" if section_id == "bots" else "WORKSPACES"
             right_end = x + width
 
-            has_plus = section_id == "workspaces" or self._on_new_bot is not None
+            has_plus = section_id == "workspaces" or self._has_new_bot_action()
             if has_plus and width >= 14:
                 plus = " + "
                 plus_w = display_width(plus)
@@ -2621,6 +3093,116 @@ class WorkspaceSidebar(Widget):
                     ),
                 ),
                 max_width=left_budget,
+            )
+            return
+
+        if row.kind == "section" and row.session_key is not None:
+            provider = self._provider_by_id(row.session_key)
+            if provider is None:
+                return
+            sec_id = provider.id
+            collapsed = self._custom_section_collapsed.get(sec_id, False)
+            arrow = icons.chevron_right if collapsed else icons.chevron_down
+            title = provider.title
+            right_end = x + width
+
+            if provider.can_create and width >= 14:
+                plus = " + "
+                plus_w = display_width(plus)
+                plus_x = max(x, right_end - plus_w)
+                canvas.draw_spans(
+                    plus_x,
+                    y,
+                    (
+                        Span(
+                            plus,
+                            Style(
+                                foreground=(
+                                    theme.accent_bright
+                                    if self._pointer_in(y, plus_x, plus_x + plus_w)
+                                    else theme.subtle
+                                ),
+                                background=bg,
+                                bold=True,
+                            ),
+                        ),
+                    ),
+                    max_width=plus_w,
+                )
+                self._section_action_hitboxes[y] = (plus_x, plus_x + plus_w, sec_id)
+                right_end = plus_x
+
+            sec_items = self._custom_items_cache.get(sec_id, ())
+            sec_icon = provider.icon or icons.hint_default
+            prefix_w = display_width(f" {arrow} {sec_icon} ")
+            if collapsed:
+                attn = sum(1 for item in sec_items if item.status == "attention")
+                work = sum(1 for item in sec_items if item.status == "working")
+                unread = sum(1 for item in sec_items if item.status == "unread")
+                rollup = _rollup_spans(attn, work, unread, theme, bg=bg, icons=icons)
+                rollup_w = sum(display_width(span.text) for span in rollup)
+                if rollup_w > 0 and right_end - x >= prefix_w + len(title) + rollup_w + 1:
+                    rx = right_end - rollup_w
+                    canvas.draw_spans(rx, y, rollup, max_width=rollup_w)
+                    right_end = rx - 1
+            elif sec_items:
+                count_text = str(len(sec_items))
+                count_w = display_width(count_text)
+                if right_end - x >= prefix_w + len(title) + count_w + 1:
+                    cx = right_end - count_w
+                    canvas.draw_spans(
+                        cx,
+                        y,
+                        (Span(count_text, Style(foreground=sel_sub if selected else theme.muted, background=bg)),),
+                        max_width=count_w,
+                    )
+                    right_end = cx - 1
+
+            left_budget = max(1, right_end - x)
+            icon_fg = theme.accent_bright if selected else theme.accent
+            label_fg = theme.text if selected else theme.subtle
+            arrow_fg = theme.accent_bright if selected else theme.muted
+            canvas.draw_spans(
+                x,
+                y,
+                (
+                    Span(" ", Style(background=bg)),
+                    Span(f"{arrow} ", Style(foreground=arrow_fg, background=bg, bold=True)),
+                    Span(f"{sec_icon} ", Style(foreground=icon_fg, background=bg, bold=True)),
+                    Span(
+                        truncate(title, max(1, left_budget - prefix_w), ellipsis=ELLIPSIS),
+                        Style(foreground=label_fg, background=bg, bold=True),
+                    ),
+                ),
+                max_width=left_budget,
+            )
+            return
+
+        if row.kind == "plugin_item" and row.session_key is not None:
+            entry_pair = self._custom_item_map.get(row.session_key)
+            if entry_pair is None:
+                return
+            self._paint_plugin_item_row(
+                canvas,
+                x,
+                y,
+                width,
+                entry_pair[1],
+                bg=bg,
+                active=active,
+                selected=selected,
+            )
+            return
+
+        if row.kind == "plugin_add" and row.session_key is not None:
+            provider = self._provider_by_id(row.session_key)
+            label = provider.empty_action_label if provider is not None and provider.empty_action_label else "New"
+            text = truncate(f"  + {label}", width, ellipsis=ELLIPSIS)
+            canvas.draw_spans(
+                x,
+                y,
+                (Span(text, Style(foreground=theme.text if selected else theme.accent, background=bg)),),
+                max_width=width,
             )
             return
 
@@ -2859,6 +3441,84 @@ class WorkspaceSidebar(Widget):
                 (Span(text, Style(foreground=theme.text if selected else theme.accent, background=bg)),),
                 max_width=width,
             )
+
+    def _paint_plugin_item_row(
+        self,
+        canvas: Canvas,
+        x: int,
+        y: int,
+        width: int,
+        item: SidebarSectionItem,
+        *,
+        bg: str | None,
+        active: bool,
+        selected: bool,
+    ) -> None:
+        theme = self.theme
+        icons = self.icons
+        if item.status == "attention":
+            glyph, glyph_fg = icons.attention, theme.warning
+        elif item.status == "working":
+            reduced = self.app is not None and self.app.reduced_motion
+            glyph = icons.working if reduced else SPINNER[self._spinner_index % len(SPINNER)]
+            glyph_fg = theme.accent
+        elif item.status == "unread":
+            glyph, glyph_fg = icons.session_unread, theme.addition
+        else:
+            glyph = item.icon or (icons.session_active if active else icons.session)
+            glyph_fg = theme.accent_bright if (active or selected) else theme.subtle
+
+        right_parts: list[tuple[str, Style]] = []
+        if item.pinned:
+            right_parts.append((icons.pinned, Style(foreground=theme.accent_bright, background=bg, bold=True)))
+        if item.badge:
+            right_parts.append((item.badge, Style(foreground=theme.accent_bright, background=bg, bold=True)))
+        if item.secondary and self.rect.width >= _TIME_MIN_WIDTH:
+            right_parts.append((item.secondary, Style(foreground=theme.muted, background=bg)))
+
+        lead = "▌ " if active else "  "
+        lead_w = display_width(lead) + display_width(glyph) + 1
+        min_name = 6
+        cursor_x = x + width - 1
+        drawn_right: list[tuple[int, str, Style]] = []
+        for text, style in right_parts:
+            piece_w = display_width(text)
+            if cursor_x - piece_w < x + lead_w + min_name + 1:
+                continue
+            cursor_x -= piece_w
+            drawn_right.append((cursor_x, text, style))
+            cursor_x -= 1
+
+        right_limit = drawn_right[-1][0] - 1 if drawn_right else max(x + lead_w, x + width - 1)
+        name_budget = max(1, right_limit - (x + lead_w))
+        fg = (
+            theme.text
+            if (active or selected or item.status in ("attention", "working", "unread"))
+            else blend(theme.subtle, theme.text, 0.35)
+        )
+        lead_span = (
+            Span(lead, Style(foreground=theme.accent_bright, background=bg, bold=True))
+            if active
+            else Span(lead, Style(background=bg))
+        )
+        left_spans = (
+            lead_span,
+            Span(
+                f"{glyph} ",
+                Style(
+                    foreground=glyph_fg,
+                    background=bg,
+                    bold=active or item.status in ("attention", "working", "unread"),
+                ),
+            ),
+            Span(
+                truncate(item.label, name_budget, ellipsis=ELLIPSIS),
+                Style(foreground=fg, background=bg, bold=active or item.status == "unread"),
+            ),
+        )
+        canvas.draw_spans(x, y, left_spans, max_width=max(1, right_limit - x))
+        for rx, text, style in drawn_right:
+            canvas.draw_spans(rx, y, (Span(text, style),), max_width=display_width(text))
 
     def _bot_glyph(
         self,
@@ -3156,8 +3816,8 @@ class WorkspaceSidebar(Widget):
         inside = self.rect.contains(event.x, event.y)
         list_y, list_height = self._list_bounds()
         rows = self.build_rows()
-        bots_header, bots_items, ws_header, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
 
         if self._splitter_grab:
             if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
@@ -3262,6 +3922,16 @@ class WorkspaceSidebar(Widget):
                 self._sync_freeze(prefer_hover=True)
                 host.invalidate()
                 return True
+            for pane in layout.custom_panes:
+                if pane.body_h > 0 and pane.body_y <= event.y < pane.body_y + pane.body_h:
+                    self._follow_selection = False
+                    cur = self._custom_scroll_tops.get(pane.provider_id, 0)
+                    self._custom_scroll_tops[pane.provider_id] = max(
+                        0, min(max(0, len(pane.items) - pane.body_h), cur + delta)
+                    )
+                    self._sync_freeze(prefer_hover=True)
+                    host.invalidate()
+                    return True
             if layout.ws_body_h > 0 and layout.ws_body_y <= event.y < layout.ws_body_y + layout.ws_body_h:
                 self._follow_selection = False
                 self._scroll_top = max(0, min(max(0, len(ws_items) - layout.ws_body_h), self._scroll_top + delta))
@@ -3320,10 +3990,13 @@ class WorkspaceSidebar(Widget):
                 sx0, sx1, sec_id = sec_box
                 if sx0 <= event.x < sx1:
                     if sec_id == "bots":
-                        if self._on_new_bot is not None:
-                            self._on_new_bot()
-                    else:
+                        self._invoke_new_bot()
+                    elif sec_id == "workspaces":
                         self._on_add_workspace()
+                    else:
+                        provider = self._provider_by_id(sec_id)
+                        if provider is not None and provider.can_create:
+                            provider.on_new(self._section_context())
                     return True
             if (box := self._new_hitboxes.get(event.y)) is not None:
                 x0, x1, ws = box
@@ -3343,10 +4016,20 @@ class WorkspaceSidebar(Widget):
                 idx = self._scroll_top + (event.y - layout.ws_body_y)
                 if 0 <= idx < len(ws_items):
                     clicked_row = ws_items[idx]
+            else:
+                for pane in layout.custom_panes:
+                    if pane.header_y is not None and event.y == pane.header_y:
+                        clicked_row = pane.header_row
+                        break
+                    if pane.body_h > 0 and pane.body_y <= event.y < pane.body_y + pane.body_h:
+                        idx = self._custom_scroll_tops.get(pane.provider_id, 0) + (event.y - pane.body_y)
+                        if 0 <= idx < len(pane.items):
+                            clicked_row = pane.items[idx]
+                        break
             if clicked_row is not None:
                 self._selected = clicked_row.identity
                 self._follow_selection = True
-                if clicked_row.kind not in ("session", "bot"):
+                if clicked_row.kind not in ("session", "bot", "plugin_item"):
                     host.focus(self)
                 self._sync_freeze()
                 self._trigger_row(clicked_row)
@@ -3375,8 +4058,8 @@ class WorkspaceSidebar(Widget):
         idx = self._selected_index(rows)
         row = rows[idx]
         list_y, list_height = self._list_bounds()
-        _, bots_items, _, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_items, ws_items)
+        bots_header, bots_items, custom_sections, _, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
         if (
             key in ("enter", "i", "p", "x", "d", "delete", "backspace", "e", "n", "c", "left", "h", "right", "l")
             and list_height > 0
@@ -3403,18 +4086,25 @@ class WorkspaceSidebar(Widget):
             return True
         if key in ("left", "h"):
             self._follow_selection = True
-            if row.kind == "section" and row.session_key in ("bots", "workspaces"):
-                sec_id: Literal["bots", "workspaces"] = "bots" if row.session_key == "bots" else "workspaces"
-                is_collapsed = (
-                    self.workbench.bots_section_collapsed
-                    if sec_id == "bots"
-                    else self.workbench.workspaces_section_collapsed
-                )
+            if row.kind == "section" and row.session_key is not None:
+                sec_id = row.session_key
+                if sec_id == "bots":
+                    is_collapsed = self.workbench.bots_section_collapsed
+                elif sec_id == "workspaces":
+                    is_collapsed = self.workbench.workspaces_section_collapsed
+                else:
+                    is_collapsed = self._custom_section_collapsed.get(sec_id, False)
                 if not is_collapsed:
                     self._toggle_section(sec_id)
             elif row.kind in ("bot", "add_bot"):
                 for p_idx, item in enumerate(rows):
                     if item.kind == "section" and item.session_key == "bots":
+                        self._selected = item.identity
+                        self._ensure_visible(p_idx, list_height)
+                        break
+            elif row.kind in ("plugin_item", "plugin_add") and row.section_id is not None:
+                for p_idx, item in enumerate(rows):
+                    if item.kind == "section" and item.session_key == row.section_id:
                         self._selected = item.identity
                         self._ensure_visible(p_idx, list_height)
                         break
@@ -3436,13 +4126,14 @@ class WorkspaceSidebar(Widget):
             host.invalidate()
             return True
         if key in ("right", "l"):
-            if row.kind == "section" and row.session_key in ("bots", "workspaces"):
-                sec_id = "bots" if row.session_key == "bots" else "workspaces"
-                is_collapsed = (
-                    self.workbench.bots_section_collapsed
-                    if sec_id == "bots"
-                    else self.workbench.workspaces_section_collapsed
-                )
+            if row.kind == "section" and row.session_key is not None:
+                sec_id = row.session_key
+                if sec_id == "bots":
+                    is_collapsed = self.workbench.bots_section_collapsed
+                elif sec_id == "workspaces":
+                    is_collapsed = self.workbench.workspaces_section_collapsed
+                else:
+                    is_collapsed = self._custom_section_collapsed.get(sec_id, False)
                 if is_collapsed:
                     self._toggle_section(sec_id)
             elif row.kind == "workspace" and row.workspace is not None:
@@ -3453,13 +4144,18 @@ class WorkspaceSidebar(Widget):
             host.invalidate()
             return True
         if key == "c":
-            if row.kind == "section" and row.session_key in ("bots", "workspaces"):
-                self._toggle_section("bots" if row.session_key == "bots" else "workspaces")
+            if row.kind == "section" and row.session_key is not None:
+                self._toggle_section(row.session_key)
                 host.invalidate()
                 return True
             if row.kind in ("bot", "add_bot"):
                 self._selected = ("section", None, "bots")
                 self._toggle_section("bots")
+                host.invalidate()
+                return True
+            if row.kind in ("plugin_item", "plugin_add") and row.section_id is not None:
+                self._selected = ("section", None, row.section_id)
+                self._toggle_section(row.section_id)
                 host.invalidate()
                 return True
             if row.workspace is not None:
@@ -3474,7 +4170,9 @@ class WorkspaceSidebar(Widget):
                 host.invalidate()
                 return True
         if key in ("a", "shift_c") and self._on_collapse_all is not None:
-            if row.kind in ("bot", "add_bot") or (row.kind == "section" and row.session_key == "bots"):
+            if row.kind in ("bot", "add_bot", "plugin_item", "plugin_add") or (
+                row.kind == "section" and row.session_key != "workspaces"
+            ):
                 return False
             if row.kind in ("workspace", "session", "more", "less") and row.workspace is not None:
                 self._selected = ("workspace", row.workspace, None)
@@ -3489,16 +4187,22 @@ class WorkspaceSidebar(Widget):
             return True
         if key == "n":
             if (row.kind == "section" and row.session_key == "bots") or row.kind == "add_bot":
-                if self._on_new_bot is not None:
-                    self._on_new_bot()
-                    return True
-                return False
+                return self._invoke_new_bot()
             if row.kind == "bot":
-                if self._on_new_bot is not None:
-                    self._on_new_bot()
+                if self._invoke_new_bot():
                     return True
                 if row.workspace is not None:
                     self._on_new_session(row.workspace)
+                    return True
+                return False
+            if row.kind in ("plugin_item", "plugin_add") or (
+                row.kind == "section" and row.session_key not in (None, "bots", "workspaces")
+            ):
+                sec_id = row.section_id or row.session_key or ""
+                provider = self._provider_by_id(sec_id)
+                if provider is not None and provider.can_create:
+                    provider.on_new(self._section_context())
+                    host.invalidate()
                     return True
                 return False
             if row.kind == "section" and row.session_key == "workspaces":
@@ -3509,25 +4213,43 @@ class WorkspaceSidebar(Widget):
                 return True
         if key == "p":
             if row.kind == "bot" and row.session_key is not None:
-                if self._on_toggle_pin_bot is not None:
-                    self._on_toggle_pin_bot(row.session_key)
-                elif (bot := self.workbench.bots.get(row.session_key)) is not None:
-                    bot.pinned = not bot.pinned
+                self._invoke_toggle_pin_bot(row.session_key)
                 host.invalidate()
                 return True
+            if row.kind == "plugin_item" and row.session_key is not None:
+                if (entry_pair := self._custom_item_map.get(row.session_key)) is not None:
+                    sec_provider, sec_item = entry_pair
+                    if sec_provider.can_pin:
+                        sec_provider.on_toggle_pin(sec_item.id, self._section_context())
+                        host.invalidate()
+                        return True
+                return False
             if row.kind == "session" and row.session_key is not None:
                 self._on_toggle_pin_session(row.session_key)
                 return True
             if row.kind in ("workspace", "more", "less") and row.workspace is not None:
                 self._on_toggle_pin_workspace(row.workspace)
                 return True
-        if key == "e" and row.kind == "bot" and row.session_key is not None and self._on_edit_bot is not None:
-            self._on_edit_bot(row.session_key)
-            return True
-        if key in ("d", "delete", "backspace"):
-            if row.kind == "bot" and row.session_key is not None and self._on_delete_bot is not None:
-                self._on_delete_bot(row.session_key)
+        if key == "e":
+            if row.kind == "bot" and row.session_key is not None and self._invoke_edit_bot(row.session_key):
                 return True
+            if row.kind == "plugin_item" and row.session_key is not None:
+                if (entry_pair := self._custom_item_map.get(row.session_key)) is not None:
+                    sec_provider, sec_item = entry_pair
+                    if sec_provider.can_edit:
+                        sec_provider.on_edit(sec_item.id, self._section_context())
+                        host.invalidate()
+                        return True
+        if key in ("d", "delete", "backspace"):
+            if row.kind == "bot" and row.session_key is not None and self._invoke_delete_bot(row.session_key):
+                return True
+            if row.kind == "plugin_item" and row.session_key is not None:
+                if (entry_pair := self._custom_item_map.get(row.session_key)) is not None:
+                    sec_provider, sec_item = entry_pair
+                    if sec_provider.can_delete:
+                        sec_provider.on_delete(sec_item.id, self._section_context())
+                        host.invalidate()
+                        return True
             if row.kind == "session" and row.session_key is not None and self._on_delete_session is not None:
                 self._on_delete_session(row.session_key)
                 return True
@@ -3545,26 +4267,35 @@ class WorkspaceSidebar(Widget):
             return True
         return False
 
-    def _toggle_section(self, section: Literal["bots", "workspaces"]) -> None:
-        if self._on_toggle_section is not None:
-            self._on_toggle_section(section)
+    def _toggle_section(self, section: str) -> None:
+        if section in ("bots", "workspaces"):
+            typed_section: Literal["bots", "workspaces"] = "bots" if section == "bots" else "workspaces"
+            if self._on_toggle_section is not None:
+                self._on_toggle_section(typed_section)
+                return
+            if typed_section == "bots":
+                self.workbench.bots_section_collapsed = not self.workbench.bots_section_collapsed
+            else:
+                self.workbench.workspaces_section_collapsed = not self.workbench.workspaces_section_collapsed
             return
-        if section == "bots":
-            self.workbench.bots_section_collapsed = not self.workbench.bots_section_collapsed
-        else:
-            self.workbench.workspaces_section_collapsed = not self.workbench.workspaces_section_collapsed
+        self._custom_section_collapsed[section] = not self._custom_section_collapsed.get(section, False)
+        self._built_rows_cache = None
 
     def _trigger_row(self, row: SidebarRow) -> None:
-        if row.kind == "section" and row.session_key in ("bots", "workspaces"):
-            self._toggle_section("bots" if row.session_key == "bots" else "workspaces")
+        if row.kind == "section" and row.session_key is not None:
+            self._toggle_section(row.session_key)
         elif row.kind == "bot" and row.session_key is not None:
-            if self._on_activate_bot is not None:
-                self._on_activate_bot(row.session_key)
-            elif (linked := self.workbench.session_for_bot(row.session_key)) is not None:
-                self._on_activate(linked.key)
+            self._invoke_activate_bot(row.session_key)
         elif row.kind == "add_bot":
-            if self._on_new_bot is not None:
-                self._on_new_bot()
+            self._invoke_new_bot()
+        elif row.kind == "plugin_item" and row.session_key is not None:
+            if (entry_pair := self._custom_item_map.get(row.session_key)) is not None:
+                sec_provider, sec_item = entry_pair
+                sec_provider.on_activate(sec_item.id, self._section_context())
+        elif row.kind == "plugin_add" and row.session_key is not None:
+            add_provider = self._provider_by_id(row.session_key)
+            if add_provider is not None and add_provider.can_create:
+                add_provider.on_new(self._section_context())
         elif row.kind == "workspace" and row.workspace is not None:
             self._on_toggle_collapse(row.workspace)
         elif row.kind == "session" and row.session_key is not None:

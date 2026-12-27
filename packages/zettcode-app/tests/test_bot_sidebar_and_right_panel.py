@@ -24,6 +24,7 @@ from zettcode.app.agent.workbench import (
 from zettcode.app.ui.widgets.right_sidebar import RightSidebarContainer
 from zettcode.app.ui.widgets.workspace_sidebar import WorkspaceSidebar
 from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvider
+from zettcode.plugin_api.sidebar import SidebarSectionItem, SidebarSectionProvider
 from zettcode.session_mode import MODE_BOT, MODE_GENERAL
 from zettcode.tui import (
     AnyEvent,
@@ -852,6 +853,15 @@ async def test_right_panel_ctrl_x_shift_r_ctrl_d_hover_body_click_and_modal_esca
     assert loaded.right_panel_width == app._right_panel_width
 
     # set_on_new_bot updates an already-created sidebar dynamically, enabling '+' click and 'n' on BOTS section.
+    class _BotsSection(SidebarSectionProvider):
+        id = "bots"
+        title = "BOTS"
+        priority = 10
+
+        def items(self) -> tuple[SidebarSectionItem, ...]:
+            return ()
+
+    app.agent.runtime.plugins = replace(app.agent.runtime.plugins, sidebar_sections=(_BotsSection(),))
     new_bot_clicks: list[bool] = []
     app._toggle_sidebar()
     app.set_on_new_bot(lambda: new_bot_clicks.append(True))

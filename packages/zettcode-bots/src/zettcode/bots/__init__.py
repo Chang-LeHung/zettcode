@@ -17,7 +17,7 @@ from .roles import (
     find_builtin_role,
 )
 from .runtime import get_bot_coordinator, reset_bot_coordinator, set_bot_coordinator
-from .tui_plugin import BotsTuiPlugin
+from .tui_plugin import BotsSidebarSectionProvider, BotsTuiPlugin
 
 __all__ = [
     "BUILTIN_BOT_ROLES",
@@ -33,6 +33,7 @@ __all__ = [
     "BotTasksWidget",
     "BotToolsPresenter",
     "BotsAgentPlugin",
+    "BotsSidebarSectionProvider",
     "BotsTuiPlugin",
     "find_builtin_role",
     "get_bot_coordinator",

@@ -34,6 +34,7 @@ from zettcode.bots.extension import (
     BOT_LIST_TASKS_TOOL,
     BOT_UPDATE_TASK_TOOL,
 )
+from zettcode.plugin_api.commands import CommandHost
 from zettcode.plugin_api.right_panel import RightPanelContext
 from zettcode.sdk.bot_runner import BotCoordinator, WorkerMessage, WorkerTranscript
 from zettcode.sdk.bot_tasks import BotTask, BotTaskStore
@@ -167,6 +168,115 @@ def _clean_shared_coordinator():
     reset_bot_coordinator()
 
 
+class _StubCommandHost(CommandHost):
+    """Minimal :class:`CommandHost` test double implementing abstract methods with optional hook overrides."""
+
+    def __init__(
+        self,
+        *,
+        on_cleanup: Callable[[Callable[[], None]], None] | None = None,
+        on_async_cleanup: Callable[[Callable[[], Any]], None] | None = None,
+        on_sync_bots: Callable[[Any], None] | None = None,
+        bot_client: Callable[[str], Any] | None = None,
+    ) -> None:
+        self._on_cleanup = on_cleanup
+        self._on_async_cleanup = on_async_cleanup
+        self._on_sync_bots = on_sync_bots
+        self._bot_client = bot_client
+
+    @property
+    def client(self) -> Any:
+        return SimpleNamespace(workspace=Path.cwd(), session=SimpleNamespace(id="stub", mode=MODE_GENERAL, bot_id=None))
+
+    @property
+    def commands(self) -> tuple[Any, ...]:
+        return ()
+
+    @property
+    def agent(self) -> Any:
+        return SimpleNamespace()
+
+    @property
+    def transcript(self) -> Any:
+        return SimpleNamespace()
+
+    def close_page(self) -> None:
+        pass
+
+    def request_layout(self) -> None:
+        pass
+
+    async def wait_for_frame(self) -> None:
+        pass
+
+    def offer(self, command: str) -> None:
+        del command
+
+    def quit(self) -> None:
+        pass
+
+    def select_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
+        del session_id, allow_foreground
+
+    async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
+        del session_id, allow_foreground
+
+    async def fork_session(self) -> str:
+        return "fork"
+
+    def run_operation(self, label: str, operation: Callable[[], Any]) -> None:
+        del label, operation
+
+    @property
+    def draft(self) -> str:
+        return ""
+
+    def set_draft(self, text: str) -> None:
+        del text
+
+    async def rename_session(self, title: str) -> str:
+        return title
+
+    async def run_continue(self) -> None:
+        pass
+
+    async def run_side_question(self, question: str, *, draft: str | None = None) -> None:
+        del question, draft
+
+    async def prompt(self, text: str, *, shown: str | None = None, cache: str | None = None) -> bool:
+        del text, shown, cache
+        return False
+
+    def change_model(self, name: Any) -> Any:
+        return name
+
+    def select_model(self, name: Any) -> None:
+        del name
+
+    def change_effort(self, name: str) -> str:
+        return name
+
+    def change_permission(self, name: str) -> str:
+        return name
+
+    def add_workbench_cleanup(self, callback: Callable[[], None]) -> None:
+        if self._on_cleanup is not None:
+            self._on_cleanup(callback)
+
+    def add_workbench_async_cleanup(self, callback: Callable[[], Any]) -> None:
+        if self._on_async_cleanup is not None:
+            self._on_async_cleanup(callback)
+
+    def sync_bot_entries(self, bots: Any) -> None:
+        if self._on_sync_bots is not None:
+            self._on_sync_bots(bots)
+
+    def bot_session_client(self, bot_id: str) -> Any:
+        if self._bot_client is not None:
+            return self._bot_client(bot_id)
+        return None
+
+
 async def test_tui_teardown_drains_host_tasks_without_closing_shared_coordinator(tmp_path: Path, monkeypatch):
     from zettcode.bots.tui_plugin import BotsTuiPlugin
 
@@ -179,9 +289,9 @@ async def test_tui_teardown_drains_host_tasks_without_closing_shared_coordinator
         pytest.fail("The shell does not own the coordinator")
 
     monkeypatch.setattr(coordinator, "aclose", reject_close)
-    host = SimpleNamespace(
-        add_workbench_cleanup=cleanups.append,
-        add_workbench_async_cleanup=async_cleanups.append,
+    host = _StubCommandHost(
+        on_cleanup=cleanups.append,
+        on_async_cleanup=async_cleanups.append,
     )
     plugin._attach_shell(host)
     for cleanup in cleanups:
