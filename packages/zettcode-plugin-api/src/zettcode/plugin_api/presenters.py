@@ -27,7 +27,7 @@ from typing import Any, ClassVar, Generic, TypeVar
 
 from zettcode._compat import StrEnum
 from zettcode.tui import LineSource, Span, StaticLines, Style, TextLine, Theme, current_icons
-from zettcode.tui.render import inset_line, layout_rich_lines, wrap_words
+from zettcode.tui.render import image_capability_epoch, inset_line, layout_rich_lines, wrap_words
 
 from .entries import Entry, ToolEntry
 
@@ -191,7 +191,14 @@ class Presenter(Generic[E], ABC):
             owner: The registry this call came through, part of the key so a
                 transcript given other presenters never reuses these rows.
         """
-        key: tuple[object, ...] = (width, theme, owner, current_icons(), self.look(entry, frame))
+        key: tuple[object, ...] = (
+            width,
+            theme,
+            owner,
+            current_icons(),
+            image_capability_epoch(),
+            self.look(entry, frame),
+        )
         if entry.block is None or entry.block_key != key:
             left = 0 if self.gutter else min(CONTENT_INDENT, max(0, width - 1))
             room = content_width(width, left=left)

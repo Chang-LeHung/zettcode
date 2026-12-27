@@ -111,6 +111,8 @@ class TuiApp(Host):
         self.reduced_motion = reduced_motion
         #: Effective terminal colour depth attached by :class:`~zettcode.tui.TerminalRunner`, or ``None`` when headless.
         self.color_depth: ColorDepth | None = color_depth
+        #: Optional hook notified when active terminal probing upgrades ``color_depth``.
+        self.on_color_depth_upgrade: Callable[[ColorDepth], None] | None = None
         #: Whether the terminal window holds focus (DECSET 1004 reports it). The
         #: cursor is hidden while it is false, so leaving the window darkens it.
         self.window_focused = True

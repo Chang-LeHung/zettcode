@@ -170,3 +170,69 @@ async def test_resumed_session_and_direct_runner_post_degraded_color_notice(
         assert any("16 colors" in entry.text and entry.level is NoticeLevel.WARNING for entry in notices)
     finally:
         await resumed.stop_background()
+
+
+def test_presenter_and_transcript_source_invalidate_when_probed_image_capabilities_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.app.ui.widgets.transcript import TranscriptSource
+    from zettcode.plugin_api.presenters import Presenters
+    from zettcode.presenters.presenters import NoticePresenter
+    from zettcode.tui.render import set_probed_image_capabilities
+
+    class _FakeTty(StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    _clear_terminal_env(monkeypatch)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    tty = _FakeTty()
+
+    presenters = Presenters((NoticePresenter(),))
+    entry = TextEntry(id=1, kind=EntryKind.NOTICE, text="cached")
+    set_probed_image_capabilities(protocol=None, sextants=None, output=tty)
+    try:
+        first = presenters.block(entry, 80, DARK, 0)
+        assert presenters.block(entry, 80, DARK, 0) is first
+
+        # TranscriptSource and its width-layout cache must also rebuild when image_capability_epoch bumps.
+        transcript = Transcript(presenters=presenters)
+        transcript.notice("cached in transcript")
+        source = TranscriptSource(transcript, theme=DARK)
+        source.count(80)
+        initial_block = source._blocks[0]
+        # Stash width 80 by switching to width 60, then bump image epoch before switching back.
+        source.count(60)
+        assert 80 in source._width_layouts
+
+        assert set_probed_image_capabilities(protocol="iterm2", sextants=True, output=tty) is True
+        second = presenters.block(entry, 80, DARK, 0)
+        assert second is not first
+
+        source.count(80)
+        assert source._blocks[0] is not initial_block
+        assert 60 not in source._width_layouts
+    finally:
+        set_probed_image_capabilities(protocol=None, sextants=None, output=tty)
+
+
+async def test_late_xtversion_color_upgrade_posts_recovery_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_terminal_env(monkeypatch)
+    monkeypatch.setenv("TERM", "vt100")
+
+    shell = _shell(tmp_path)
+    boot = TuiApp(shell.root, color_depth=ColorDepth.ANSI16)
+    shell.adopt(boot)
+    try:
+        shell.start_background()
+        assert any(entry.level is NoticeLevel.WARNING for entry in _notice_entries(shell))
+        assert boot.on_color_depth_upgrade is not None
+        boot.on_color_depth_upgrade(ColorDepth.TRUECOLOR)
+        notices = _notice_entries(shell)
+        assert any("upgraded to full color" in entry.text for entry in notices)
+    finally:
+        await shell.stop_background()

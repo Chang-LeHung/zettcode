@@ -105,6 +105,7 @@ _EXPORTS = {
     "TaskPanel": ".widgets",
     "Terminal": ".terminal",
     "TerminalCapabilities": ".capabilities",
+    "TerminalIdentity": ".capabilities",
     "TerminalRunner": ".runner",
     "Text": ".widgets",
     "TextArea": ".widgets",
@@ -126,6 +127,7 @@ _EXPORTS = {
     "degraded_color_notice": ".capabilities",
     "detect_capabilities": ".capabilities",
     "detect_reduced_motion": ".capabilities",
+    "identify_terminal_version": ".capabilities",
     "bundled_themes": ".theme_file",
     "file_theme": ".theme_file",
     "ThemeCatalog": ".theme_file",
@@ -138,6 +140,7 @@ _EXPORTS = {
     "load_theme": ".theme_file",
     "normalize_key": ".core",
     "parse_background": ".terminal",
+    "parse_version": ".terminal",
     "paired_rows": ".widgets",
     "parse_unified": ".widgets",
     "resolve_tracks": ".layout",
@@ -157,9 +160,11 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .capabilities import (
         OPTION,
         TerminalCapabilities,
+        TerminalIdentity,
         degraded_color_notice,
         detect_capabilities,
         detect_reduced_motion,
+        identify_terminal_version,
     )
     from .core import (
         DARK,
@@ -250,7 +255,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     )
     from .render import AnsiBuffer, Canvas, ColorDepth, DifferentialRenderer, Span, Style, TextLine
     from .runner import TerminalRunner, run_app
-    from .terminal import Terminal, parse_background, title_sequence
+    from .terminal import Terminal, parse_background, parse_version, title_sequence
     from .theme_file import (
         EXAMPLE,
         RESERVED_THEMES,
@@ -421,6 +426,7 @@ __all__ = [
     "Terminal",
     "TerminalRunner",
     "TerminalCapabilities",
+    "TerminalIdentity",
     "Text",
     "TextArea",
     "TextEvent",
@@ -437,6 +443,7 @@ __all__ = [
     "EXAMPLE",
     "degraded_color_notice",
     "detect_capabilities",
+    "identify_terminal_version",
     "bundled_themes",
     "file_theme",
     "RESERVED_THEMES",
@@ -460,6 +467,7 @@ __all__ = [
     "use_icons",
     "scheme_named",
     "parse_background",
+    "parse_version",
     "ToolTheme",
     "theme_names",
     "theme_from_toml",

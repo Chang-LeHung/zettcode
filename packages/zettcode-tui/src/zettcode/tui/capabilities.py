@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -51,7 +52,24 @@ _TRUECOLOR_ENV_FLAGS = (
     "DOMTERM",
 )
 _VTE_TRUECOLOR_MIN = 3600
+_VERSION_TOKEN_SPLIT = re.compile(r"[\s(/]")
+_VTE_VERSION_REPLY = re.compile(r"^vte\s*\(\s*(\d+)\s*\)")
 _MOTION_VARIABLES = ("ZETTCODE_REDUCED_MOTION", "NO_MOTION", "REDUCED_MOTION")
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalIdentity:
+    """Capabilities inferred from an active XTVERSION terminal reply.
+
+    Attributes:
+        color_depth: Colour depth the identified terminal supports, or ``None`` when suppressed.
+        graphics_protocol: Native inline image protocol (``"kitty"``, ``"iterm2"``, or ``"none"``).
+        sextants: Whether the terminal renders Unicode 13.0 sextants cleanly without contrast distortion.
+    """
+
+    color_depth: ColorDepth | None = None
+    graphics_protocol: str = "none"
+    sextants: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +177,50 @@ def detect_color_depth(environ: Mapping[str, str] | None = None) -> ColorDepth:
     if "256" in term_lower or colorterm:
         return ColorDepth.ANSI256
     return ColorDepth.ANSI16
+
+
+def identify_terminal_version(
+    version: str,
+    environ: Mapping[str, str] | None = None,
+) -> TerminalIdentity | None:
+    """Derive terminal capabilities from an ``XTVERSION`` reply string, or ``None`` if unrecognized/unsafe.
+
+    Honours explicit opt-outs (``NO_COLOR``, ``TERM=dumb``) and refuses to upgrade capabilities
+    inside ``tmux`` / GNU ``screen`` multiplexers (whose own ``XTVERSION`` replies start with
+    ``tmux`` or ``screen``, or whose environment indicates a multiplexer sits between ZettCode
+    and the outer terminal).
+    """
+    env = os.environ if environ is None else environ
+    term_lower = env.get("TERM", "").strip().lower()
+    cleaned = version.strip().lower()
+    if not cleaned:
+        return None
+    token = _VERSION_TOKEN_SPLIT.split(cleaned, maxsplit=1)[0]
+    if _in_multiplexer(env, term_lower) or token in ("tmux", "screen"):
+        return None
+    if term_lower == "dumb":
+        return None
+
+    depth: ColorDepth | None = None if env.get("NO_COLOR") else ColorDepth.TRUECOLOR
+
+    if token == "iterm2":
+        return TerminalIdentity(color_depth=depth, graphics_protocol="iterm2", sextants=True)
+    if token in ("kitty", "ghostty", "wezterm", "konsole"):
+        return TerminalIdentity(color_depth=depth, graphics_protocol="kitty", sextants=True)
+    if token in ("warpterminal", "warp"):
+        return TerminalIdentity(color_depth=depth, graphics_protocol="kitty", sextants=False)
+    if token in ("mintty", "tabby", "hyper"):
+        return TerminalIdentity(color_depth=depth, graphics_protocol="iterm2", sextants=False)
+    if token in ("foot", "rio"):
+        return TerminalIdentity(color_depth=depth, graphics_protocol="none", sextants=True)
+    if token in ("alacritty", "contour", "xterm.js"):
+        return TerminalIdentity(color_depth=depth, graphics_protocol="none", sextants=False)
+    if cleaned.startswith("windows terminal"):
+        return TerminalIdentity(color_depth=depth, graphics_protocol="none", sextants=False)
+    vte_match = _VTE_VERSION_REPLY.match(cleaned)
+    if vte_match is not None and int(vte_match.group(1)) >= _VTE_TRUECOLOR_MIN:
+        return TerminalIdentity(color_depth=depth, graphics_protocol="none", sextants=False)
+    return None
 
 
 def degraded_color_notice(

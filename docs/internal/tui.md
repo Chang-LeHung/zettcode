@@ -170,7 +170,11 @@ variables (`TERM_PROGRAM`, `LC_TERMINAL`, `WT_SESSION`, `KITTY_WINDOW_ID`,
 `GHOSTTY_RESOURCES_DIR`, `WEZTERM_*`, `VTE_VERSION`, etc., skipped inside
 `tmux`/`screen` multiplexers so inherited parent variables do not over-claim
 24-bit support), and the locale, while still erring toward the weaker terminal
-when nothing identifies it. The mouse and
+when nothing identifies it. On startup, `TerminalRunner` also sends a non-blocking
+`XTVERSION` query (`CSI > 0 q`) beside `OSC 11`; when a modern terminal answers
+with `DCS > | <version> ST` across an SSH session that stripped environment
+variables, `identify_terminal_version()` hot-upgrades colour depth, native inline
+image protocol, and sextant support and triggers a fresh repaint. The mouse and
 bracketed-paste flags decide which modes `terminal.py` enables and restores, so
 a caller can describe a plainer terminal and have the layer speak only what it
 understands; `unicode` is advisory until widgets grow ASCII glyph fallbacks.
