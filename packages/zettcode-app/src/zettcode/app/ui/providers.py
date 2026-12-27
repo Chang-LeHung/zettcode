@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, TypeAlias, cast
 
+from zettcode._compat import tomllib
 from zettcode.config import (
     DEFAULT_COMPACT_PERCENT,
     DEFAULT_CONTEXT_WINDOW,
@@ -29,7 +30,7 @@ from zettcode.config_edit import (
     toml_key_segment,
     write_text_atomically,
 )
-from zettcode.plugin_api import PluginSettings, PluginSettingSpec
+from zettcode.plugin_api import PluginSettings, PluginSettingSpec, SettingDescriptor
 from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.text import compact_path
 from zettcode.providers import API_FLAG_KEYS, Api, check_url
@@ -41,13 +42,17 @@ from zettcode.tui.render import set_inline_images_enabled
 from ..agent.conversation.tips import TipDeck
 from .config_form import (
     Draft,
+    coerce_setting_value,
     describe,
     entry_for,
+    format_setting_preview,
+    format_table_header,
     limits_text,
     parse_add,
     parse_percent,
     parse_temperature,
     parse_tokens,
+    read_toml_setting,
     whole_if_whole,
 )
 from .shell import PAGE_SCREEN, ShellState
@@ -74,6 +79,35 @@ SUBTITLE_COLUMNS = 70
 
 #: Scalar value accepted by a plugin setting (matches ``zettcode.engine.plugins.settings.Value``).
 _PluginValue: TypeAlias = bool | int | float | str
+
+#: ``(table, key)`` pairs already surfaced on the Display, Agent, or Features tabs so built-in
+#: ``Plugin.setting`` switches are not duplicated in the Plugins tab.
+_CORE_CONFIG_KEYS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("ui", "inline_images"),
+        ("ui", "icons"),
+        ("transcript", "tool_display"),
+        ("transcript", "max_entries"),
+        ("transcript", "mouse_scroll_speed"),
+        ("transcript", "tips"),
+        ("harness", "subagent"),
+        ("harness", "subagent_max_iterations"),
+        ("harness", "subagent_messaging"),
+        ("harness", "jit"),
+        ("harness", "todowrite"),
+        ("compaction", "self"),
+        ("shell", "network"),
+        ("agents_md", "enabled"),
+        ("ask_user", "enabled"),
+        ("skills", "enabled"),
+        ("skills", "scope"),
+        ("mcp", "enabled"),
+        ("mcp", "scope"),
+        ("sessions", "enabled"),
+        ("plugins", "enabled"),
+        ("update", "enabled"),
+    }
+)
 
 
 class _Refused(Exception):
@@ -605,57 +639,102 @@ class ConfigMixin(ShellState):
         return None
 
     @staticmethod
-    def _coerce_plugin_value(raw: object, spec: PluginSettingSpec) -> _PluginValue:
+    def _coerce_plugin_value(raw: object, spec: PluginSettingSpec | SettingDescriptor) -> _PluginValue:
         """Return ``raw`` coerced to ``spec.default``'s scalar type, else ``spec.default``."""
-        default = spec.default
-        if isinstance(default, bool):
-            return raw if isinstance(raw, bool) else default
-        if isinstance(default, int):
-            return raw if isinstance(raw, int) and not isinstance(raw, bool) else default
-        if isinstance(default, float):
-            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-                return float(raw)
-            return default
-        return raw if isinstance(raw, str) else default
+        return coerce_setting_value(raw, spec.default)
 
     @staticmethod
-    def _format_plugin_preview(spec: PluginSettingSpec, value: _PluginValue) -> str:
+    def _format_plugin_preview(spec: PluginSettingSpec | SettingDescriptor, value: _PluginValue) -> str:
         """Format one plugin setting as a concise ``key=value`` preview for the Plugins list."""
-        if spec.secret:
-            shown = "\u2022\u2022\u2022" if value else "unset"
-        elif isinstance(value, bool):
-            shown = "on" if value else "off"
-        elif isinstance(value, float):
-            shown = str(whole_if_whole(value))
-        elif isinstance(value, str):
-            shown = value if value else "empty"
-        else:
-            shown = str(value)
-        return f"{spec.key}={shown}"
+        return format_setting_preview(spec.key, value, secret=spec.secret)
+
+    def _current_file_toml(self) -> Mapping[str, object]:
+        """Read the raw TOML mapping from ``config.toml`` so custom ``[table]`` sections round-trip cleanly."""
+        path = self.client.config_file
+        try:
+            if path.is_file():
+                parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    return parsed
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _plugin_setting_groups(self) -> dict[str, tuple[SettingDescriptor, ...]]:
+        """Group declared settings from ``plugins.settings_schema`` by plugin name.
+
+        Every key declared via ``ctx.settings.declare(...)`` (including explicit ``table=``) and every
+        non-core ``Plugin.setting`` switch is surfaced here dynamically without hardcoding plugins.
+        """
+        declared = self.agent.plugin_settings
+        raw_schema = getattr(self.agent, "plugin_settings_schema", None)
+        if raw_schema is None:
+            raw_schema = getattr(self.agent.runtime.plugins, "settings_schema", ())
+        schema_items: tuple[SettingDescriptor, ...] = tuple(raw_schema) if raw_schema else ()
+        grouped: dict[str, list[SettingDescriptor]] = {}
+        for desc in schema_items:
+            if not desc.plugin:
+                continue
+            ps = declared.get(desc.plugin)
+            from_declare = ps is not None and desc.key in ps.defaults()
+            if not from_declare and (desc.table, desc.key) in _CORE_CONFIG_KEYS:
+                continue
+            grouped.setdefault(desc.plugin, []).append(desc)
+        return {name: tuple(items) for name, items in grouped.items() if items}
+
+    def _plugin_setting_field(self, plugin_name: str, table: str, key: str) -> str | None:
+        """Return the ``ZettCodeConfig`` field name when ``(table, key)`` comes from ``Plugin.setting``."""
+        for plugin in getattr(self.agent.runtime.plugins, "plugins", ()):
+            setting = getattr(plugin, "setting", None)
+            if plugin.name != plugin_name or setting is None:
+                continue
+            setting_table = setting.table or f"plugins.{plugin.name}"
+            if setting_table == table and setting.key == key:
+                return str(setting.field)
+        return None
+
+    def _descriptor_current_value(
+        self,
+        desc: SettingDescriptor,
+        *,
+        cfg: ZettCodeConfig,
+        file_toml: Mapping[str, object],
+        schema: PluginSettings | None,
+    ) -> _PluginValue:
+        """Resolve the current effective value for one :class:`SettingDescriptor`."""
+        found, raw = read_toml_setting(file_toml, table=desc.table, key=desc.key, plugin=desc.plugin)
+        if found:
+            return coerce_setting_value(raw, desc.default)
+        if desc.table == f"plugins.{desc.plugin}":
+            cfg_table = cfg.plugin_settings.get(desc.plugin, {})
+            if desc.key in cfg_table:
+                return coerce_setting_value(cfg_table[desc.key], desc.default)
+        if schema is not None and desc.key in schema.defaults():
+            return coerce_setting_value(schema.get(desc.key), desc.default)
+        field_name = self._plugin_setting_field(desc.plugin, desc.table, desc.key)
+        if field_name is not None and hasattr(cfg, field_name):
+            return coerce_setting_value(getattr(cfg, field_name), desc.default)
+        return desc.default
 
     def _build_plugins_list_page(self, cfg: ZettCodeConfig, *, subtitle: str) -> ListPage:
-        """Build Tab 5 (Plugins): every loaded plugin that declares settings via ``ctx.settings.declare()``."""
+        """Build Tab 5 (Plugins): every loaded plugin's settings discovered from ``plugins.settings_schema``."""
+        groups = self._plugin_setting_groups()
         declared = self.agent.plugin_settings
+        file_toml = self._current_file_toml()
         rows: list[ListItem] = []
-        for plugin_name, schema in declared.items():
-            specs = schema.specs()
-            if not specs:
-                continue
-            file_table = cfg.plugin_settings.get(plugin_name, {})
+        for plugin_name, descriptors in groups.items():
+            schema = declared.get(plugin_name)
             previews = [
                 self._format_plugin_preview(
-                    spec,
-                    self._coerce_plugin_value(
-                        file_table[spec.key] if spec.key in file_table else schema.get(spec.key),
-                        spec,
-                    ),
+                    desc,
+                    self._descriptor_current_value(desc, cfg=cfg, file_toml=file_toml, schema=schema),
                 )
-                for spec in specs[:3]
+                for desc in descriptors[:3]
             ]
             summary = f" {SEPARATOR} ".join(previews)
-            if len(specs) > 3:
-                summary = f"{summary} {SEPARATOR} +{len(specs) - 3} more"
-            count_word = f"{len(specs)} setting" if len(specs) == 1 else f"{len(specs)} settings"
+            if len(descriptors) > 3:
+                summary = f"{summary} {SEPARATOR} +{len(descriptors) - 3} more"
+            count_word = f"{len(descriptors)} setting" if len(descriptors) == 1 else f"{len(descriptors)} settings"
             rows.append(ListItem(plugin_name, plugin_name, f"{count_word} {SEPARATOR} {summary}"))
         if not rows:
             rows.append(
@@ -680,40 +759,59 @@ class ConfigMixin(ShellState):
             self._config_plugin_settings(item.value, replace=True)
 
     def _config_plugin_settings(self, plugin_name: str, *, replace: bool) -> None:
-        """Show a dynamically generated settings page for every key ``plugin_name`` declared."""
-        schema = self.agent.plugin_settings.get(plugin_name)
-        if schema is None or not schema.specs():
+        """Show a dynamically generated settings page for every setting ``plugin_name`` declared."""
+        descriptors = self._plugin_setting_groups().get(plugin_name)
+        if not descriptors:
             self._config_back(active_tab="plugins")
             return
+        schema = self.agent.plugin_settings.get(plugin_name)
+        specs_by_key: dict[str, PluginSettingSpec] = (
+            {spec.key: spec for spec in schema.specs()} if schema is not None else {}
+        )
         cfg = self._current_file_config()
-        file_table = cfg.plugin_settings.get(plugin_name, {})
-        specs = schema.specs()
+        file_toml = self._current_file_toml()
+        key_counts: dict[str, int] = {}
+        for desc in descriptors:
+            key_counts[desc.key] = key_counts.get(desc.key, 0) + 1
         current_values: dict[str, _PluginValue] = {}
+        field_descriptors: dict[str, SettingDescriptor] = {}
         settings: list[Setting] = []
-        table_display = f"[plugins.{toml_key_segment(plugin_name)}]"
-        for spec in specs:
-            raw_current = file_table[spec.key] if spec.key in file_table else schema.get(spec.key)
-            current = self._coerce_plugin_value(raw_current, spec)
-            if spec.choices and isinstance(current, str):
-                canonical = spec.canonical_choice(current)
-                if canonical is not None:
-                    current = canonical
-            current_values[spec.key] = current
-            label = spec.label or spec.key.replace("_", " ").capitalize()
-            if spec.secret:
-                default_word = "set" if spec.default else "empty"
-            elif isinstance(spec.default, bool):
-                default_word = "on" if spec.default else "off"
-            elif isinstance(spec.default, float):
-                default_word = str(whole_if_whole(spec.default))
+        table_headers: list[str] = []
+        for desc in descriptors:
+            field_key = f"{desc.table}.{desc.key}" if key_counts[desc.key] > 1 else desc.key
+            field_descriptors[field_key] = desc
+            current = self._descriptor_current_value(desc, cfg=cfg, file_toml=file_toml, schema=schema)
+            spec = specs_by_key.get(desc.key)
+            if desc.choices and isinstance(current, str):
+                if spec is not None:
+                    canonical = spec.canonical_choice(current)
+                    if canonical is not None:
+                        current = canonical
+                elif current not in desc.choices:
+                    lowered = current.strip().lower()
+                    matched = next((choice for choice in desc.choices if choice.lower() == lowered), None)
+                    if matched is not None:
+                        current = matched
+            current_values[field_key] = current
+            label = desc.label or desc.key.replace("_", " ").capitalize()
+            if desc.secret:
+                default_word = "set" if desc.default else "empty"
+            elif isinstance(desc.default, bool):
+                default_word = "on" if desc.default else "off"
+            elif isinstance(desc.default, float):
+                default_word = str(whole_if_whole(desc.default))
             else:
-                default_word = str(spec.default) if spec.default != "" else "empty"
-            key_path = f"{table_display} {toml_key_segment(spec.key)}"
-            hint = f"{spec.hint} ({key_path})" if spec.hint else f"{key_path} (default: {default_word})."
-            if isinstance(spec.default, bool):
+                default_word = str(desc.default) if desc.default != "" else "empty"
+            table_display = format_table_header(desc.table, plugin=plugin_name)
+            if table_display not in table_headers:
+                table_headers.append(table_display)
+            key_path = f"{table_display} {toml_key_segment(desc.key)}"
+            hint_text = spec.hint if spec is not None and spec.hint else desc.summary
+            hint = f"{hint_text} ({key_path})" if hint_text else f"{key_path} (default: {default_word})."
+            if isinstance(desc.default, bool):
                 settings.append(
                     Setting(
-                        spec.key,
+                        field_key,
                         label,
                         kind="switch",
                         words=("off", "on"),
@@ -721,23 +819,23 @@ class ConfigMixin(ShellState):
                         hint=hint,
                     )
                 )
-            elif spec.choices:
+            elif desc.choices:
                 current_text = str(current)
-                choice_index = spec.choices.index(current_text) if current_text in spec.choices else 0
+                choice_index = desc.choices.index(current_text) if current_text in desc.choices else 0
                 settings.append(
                     Setting(
-                        spec.key,
+                        field_key,
                         label,
                         kind="choice",
-                        words=spec.choices,
+                        words=desc.choices,
                         value=choice_index,
                         hint=hint,
                     )
                 )
-            elif spec.secret:
+            elif desc.secret:
                 settings.append(
                     Setting(
-                        spec.key,
+                        field_key,
                         label,
                         kind="secret",
                         initial="",
@@ -745,11 +843,11 @@ class ConfigMixin(ShellState):
                         hint=hint,
                     )
                 )
-            elif isinstance(spec.default, (int, float)):
+            elif isinstance(desc.default, (int, float)):
                 initial = str(whole_if_whole(current) if isinstance(current, float) else current)
                 settings.append(
                     Setting(
-                        spec.key,
+                        field_key,
                         label,
                         initial=initial,
                         placeholder=str(default_word),
@@ -760,18 +858,19 @@ class ConfigMixin(ShellState):
             else:
                 settings.append(
                     Setting(
-                        spec.key,
+                        field_key,
                         label,
                         initial=str(current),
-                        placeholder=str(spec.default) or "empty",
+                        placeholder=str(desc.default) or "empty",
                         hint=hint,
                     )
                 )
+        tables_text = ", ".join(table_headers)
         actions = (
             Action(
                 "save",
                 f"Save {plugin_name} settings",
-                f"write {table_display} to config.toml",
+                f"write {tables_text} to config.toml",
                 saves=True,
             ),
         )
@@ -779,8 +878,12 @@ class ConfigMixin(ShellState):
             f"Plugin: {plugin_name}",
             settings,
             actions,
-            on_save=lambda answers: self._save_plugin_settings(plugin_name, schema, current_values, answers),
-            on_action=lambda _action, answers: self._save_plugin_settings(plugin_name, schema, current_values, answers),
+            on_save=lambda answers: self._save_plugin_settings(
+                plugin_name, schema, field_descriptors, current_values, answers
+            ),
+            on_action=lambda _action, answers: self._save_plugin_settings(
+                plugin_name, schema, field_descriptors, current_values, answers
+            ),
             on_cancel=lambda: self._config_back(active_tab="plugins"),
         )
         self._config_show(
@@ -790,68 +893,75 @@ class ConfigMixin(ShellState):
     def _save_plugin_settings(
         self,
         plugin_name: str,
-        schema: PluginSettings,
+        schema: PluginSettings | None,
+        descriptors: Mapping[str, SettingDescriptor],
         previous: Mapping[str, _PluginValue],
         answers: dict[str, Answer],
     ) -> tuple[str, str] | None:
-        """Validate, persist ``[plugins.<plugin_name>]`` keys atomically, and notify live plugin hooks."""
+        """Validate, persist ``[table]`` / ``[plugins.<name>]`` keys atomically, and notify live plugin hooks."""
         import math
 
         parsed: dict[str, _PluginValue] = {}
-        for spec in schema.specs():
-            default = spec.default
-            raw_answer = answers.get(spec.key)
+        for field_key, desc in descriptors.items():
+            default = desc.default
+            raw_answer = answers.get(field_key)
             if isinstance(default, bool):
-                parsed[spec.key] = bool(raw_answer)
+                parsed[field_key] = bool(raw_answer)
             elif isinstance(default, int):
                 raw_text = str(raw_answer or "").replace(",", "").strip()
                 try:
                     value_int = int(raw_text)
                 except ValueError:
-                    return spec.key, f"{spec.key} must be a whole number"
+                    return field_key, f"{desc.key} must be a whole number"
                 if not -(1 << 63) <= value_int <= (1 << 63) - 1:
-                    return spec.key, f"{spec.key} is outside the 64-bit TOML integer range"
-                if spec.minimum is not None:
-                    too_low = value_int <= spec.minimum if spec.exclusive_minimum else value_int < spec.minimum
+                    return field_key, f"{desc.key} is outside the 64-bit TOML integer range"
+                if desc.minimum is not None:
+                    too_low = value_int <= desc.minimum if desc.exclusive_minimum else value_int < desc.minimum
                     if too_low:
-                        word = "greater than" if spec.exclusive_minimum else "at least"
-                        return spec.key, f"{spec.key} must be {word} {whole_if_whole(float(spec.minimum))}"
-                if spec.maximum is not None and value_int > spec.maximum:
-                    return spec.key, f"{spec.key} must be at most {whole_if_whole(float(spec.maximum))}"
-                parsed[spec.key] = value_int
+                        word = "greater than" if desc.exclusive_minimum else "at least"
+                        return field_key, f"{desc.key} must be {word} {whole_if_whole(float(desc.minimum))}"
+                if desc.maximum is not None and value_int > desc.maximum:
+                    return field_key, f"{desc.key} must be at most {whole_if_whole(float(desc.maximum))}"
+                parsed[field_key] = value_int
             elif isinstance(default, float):
                 raw_text = str(raw_answer or "").strip()
                 try:
                     value_float = float(raw_text)
                 except ValueError:
-                    return spec.key, f"{spec.key} must be a number"
+                    return field_key, f"{desc.key} must be a number"
                 if not math.isfinite(value_float):
-                    return spec.key, f"{spec.key} must be a finite number"
-                if spec.minimum is not None:
-                    too_low = value_float <= spec.minimum if spec.exclusive_minimum else value_float < spec.minimum
+                    return field_key, f"{desc.key} must be a finite number"
+                if desc.minimum is not None:
+                    too_low = value_float <= desc.minimum if desc.exclusive_minimum else value_float < desc.minimum
                     if too_low:
-                        word = "greater than" if spec.exclusive_minimum else "at least"
-                        return spec.key, f"{spec.key} must be {word} {whole_if_whole(float(spec.minimum))}"
-                if spec.maximum is not None and value_float > spec.maximum:
-                    return spec.key, f"{spec.key} must be at most {whole_if_whole(float(spec.maximum))}"
-                parsed[spec.key] = value_float
+                        word = "greater than" if desc.exclusive_minimum else "at least"
+                        return field_key, f"{desc.key} must be {word} {whole_if_whole(float(desc.minimum))}"
+                if desc.maximum is not None and value_float > desc.maximum:
+                    return field_key, f"{desc.key} must be at most {whole_if_whole(float(desc.maximum))}"
+                parsed[field_key] = value_float
             else:
                 raw_text = str(raw_answer if raw_answer is not None else "")
-                if spec.secret and not raw_text:
-                    parsed[spec.key] = previous[spec.key]
+                if desc.secret and not raw_text:
+                    parsed[field_key] = previous[field_key]
                 else:
-                    if spec.choices and raw_text not in spec.choices:
-                        return spec.key, f"{spec.key} must be one of {', '.join(spec.choices)}"
-                    parsed[spec.key] = raw_text
+                    if desc.choices and raw_text not in desc.choices:
+                        return field_key, f"{desc.key} must be one of {', '.join(desc.choices)}"
+                    parsed[field_key] = raw_text
 
-        refusal = schema.check(parsed)
-        if refusal is not None:
-            return "", refusal
+        schema_updates: dict[str, _PluginValue] = {}
+        if schema is not None:
+            declared_keys = schema.defaults()
+            for field_key, desc in descriptors.items():
+                if desc.key in declared_keys:
+                    schema_updates[desc.key] = parsed[field_key]
+            refusal = schema.check(schema_updates)
+            if refusal is not None:
+                return "", refusal
 
         changed = [
-            (key, value)
-            for key, value in parsed.items()
-            if value != previous.get(key) or type(value) is not type(previous.get(key))
+            (descriptors[field_key], value)
+            for field_key, value in parsed.items()
+            if value != previous.get(field_key) or type(value) is not type(previous.get(field_key))
         ]
         if not changed:
             self._config_end(f"{plugin_name} settings unchanged")
@@ -861,28 +971,48 @@ class ConfigMixin(ShellState):
         try:
             text = path.read_text(encoding="utf-8") if path.is_file() else ""
             updated = text
-            for key, value in changed:
-                updated = set_plugin_setting(updated, plugin_name, key, value, where=path, command="/config")
+            for desc, value in changed:
+                if desc.table == f"plugins.{plugin_name}":
+                    updated = set_plugin_setting(updated, plugin_name, desc.key, value, where=path, command="/config")
+                elif desc.table.startswith("plugins."):
+                    sub = desc.table.removeprefix("plugins.")
+                    updated = set_plugin_setting(updated, sub, desc.key, value, where=path, command="/config")
+                elif isinstance(value, bool):
+                    updated = set_boolean(updated, desc.table, desc.key, value, where=path, command="/config")
+                elif isinstance(value, (int, float)):
+                    updated = set_number(updated, desc.table, desc.key, value, where=path, command="/config")
+                else:
+                    updated = set_string(updated, desc.table, desc.key, str(value), where=path, command="/config")
             write_text_atomically(path, updated)
         except (OSError, ConfigEditError) as error:
             return "", f"Could not save {plugin_name} settings: {error}"
 
         applied_live = False
-        try:
-            applied_live = schema.apply(parsed)
-        except Exception as error:  # noqa: BLE001 - keep running config aligned with live plugin state on hook failure
-            self._config_end(
-                f"saved {plugin_name} settings to disk, but live reload failed ({error}); restart ZettCode to apply"
-            )
-            return None
+        if schema is not None and schema_updates:
+            try:
+                applied_live = schema.apply(schema_updates)
+            except Exception as error:  # noqa: BLE001 - keep running config aligned with live plugin state on hook failure
+                self._config_end(
+                    f"saved {plugin_name} settings to disk, but live reload failed ({error}); restart ZettCode to apply"
+                )
+                return None
 
-        merged_plugins: dict[str, dict[str, object]] = {
-            name: dict(values) for name, values in self.agent.runtime.config.plugin_settings.items()
-        }
-        plugin_table = merged_plugins.setdefault(plugin_name, {})
-        for key, value in changed:
-            plugin_table[key] = value
-        self.agent.runtime.config = dataclass_replace(self.agent.runtime.config, plugin_settings=merged_plugins)
+        config_updates: dict[str, object] = {}
+        plugin_table_changes = [(desc.key, value) for desc, value in changed if desc.table == f"plugins.{plugin_name}"]
+        if plugin_table_changes:
+            merged_plugins: dict[str, dict[str, object]] = {
+                name: dict(values) for name, values in self.agent.runtime.config.plugin_settings.items()
+            }
+            plugin_table = merged_plugins.setdefault(plugin_name, {})
+            for key, value in plugin_table_changes:
+                plugin_table[key] = value
+            config_updates["plugin_settings"] = merged_plugins
+        for desc, value in changed:
+            field_name = self._plugin_setting_field(plugin_name, desc.table, desc.key)
+            if field_name is not None and hasattr(self.agent.runtime.config, field_name):
+                config_updates[field_name] = value
+        if config_updates:
+            self.agent.runtime.config = dataclass_replace(self.agent.runtime.config, **config_updates)  # type: ignore[arg-type]
 
         suffix = "applied immediately" if applied_live else "restart ZettCode to apply"
         self._config_end(f"saved {plugin_name} settings ({suffix})")

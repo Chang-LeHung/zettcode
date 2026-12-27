@@ -17,6 +17,7 @@ from zettcode.app.plugins.builtins import BuiltinThemes
 from zettcode.app.plugins.inbox import InboxPlugin
 from zettcode.app.plugins.loader import REQUIRED_NAMES, REQUIRED_PLUGINS
 from zettcode.app.plugins.pet_overlay import PetOverlayPlugin
+from zettcode.app.plugins.task_panel import TaskPanelPlugin
 from zettcode.app.plugins.tree import TreePlugin
 from zettcode.app.plugins.updater import UpdaterPlugin
 from zettcode.commands.context import ContextPagePlugin
@@ -59,6 +60,7 @@ POINTS = [
     Point("inbox", InboxPlugin),
     Point("pet-overlay", PetOverlayPlugin),
     Point("pets", PetsPlugin),
+    Point("task-panel", TaskPanelPlugin),
     Point("themes", BuiltinThemes),
     Point("tree", TreePlugin),
     Point("updater", UpdaterPlugin),
@@ -165,7 +167,18 @@ def test_the_plugins_page_lists_a_required_part_without_a_switch(tmp_path: Path)
     assert all(not rows[name].switchable and rows[name].required for name in REQUIRED), "but none to press"
     assert all(
         rows[name].switchable
-        for name in ("hub", "inbox", "pet-overlay", "pets", "themes", "tree", "updater", "usage", "context")
+        for name in (
+            "hub",
+            "inbox",
+            "pet-overlay",
+            "pets",
+            "task-panel",
+            "themes",
+            "tree",
+            "updater",
+            "usage",
+            "context",
+        )
     ), "the others have one"
 
 
@@ -181,12 +194,13 @@ def test_disabling_hub_removes_slash_hub_while_keeping_required_commands_active(
 
 
 def test_disabling_extracted_tui_feature_plugins_leaves_core_shell_intact(tmp_path: Path):
-    """`pet-overlay`, `tree`, `inbox`, and `updater` are all optional TUI plugins."""
-    plugins = _load(tmp_path, disabled_plugins=("pet-overlay", "tree", "inbox", "updater"))
+    """`pet-overlay`, `task-panel`, `tree`, `inbox`, and `updater` are all optional TUI plugins."""
+    plugins = _load(tmp_path, disabled_plugins=("pet-overlay", "task-panel", "tree", "inbox", "updater"))
     command_names = {command.name for command in plugins.commands}
 
     assert {"/pet", "/tree", "/inbox"}.isdisjoint(command_names)
     assert plugins.overlays == ()
+    assert plugins.composer_slots == ()
     assert {"/plugins", "/model", "/help"} <= command_names
     assert plugins.presenters
 

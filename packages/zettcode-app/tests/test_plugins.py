@@ -22,6 +22,7 @@ from zettcode.app.plugins.builtins import BuiltinThemes
 from zettcode.app.plugins.inbox import InboxPlugin
 from zettcode.app.plugins.loader import terminal_context, terminal_plugins
 from zettcode.app.plugins.pet_overlay import PetOverlayPlugin
+from zettcode.app.plugins.task_panel import TaskPanelPlugin
 from zettcode.app.plugins.tree import TreePlugin
 from zettcode.app.plugins.updater import UpdaterPlugin
 from zettcode.commands.context import ContextPagePlugin
@@ -148,6 +149,7 @@ def with_parts(*points: FakeEntryPoint) -> list[FakeEntryPoint]:
         FakeEntryPoint("pets", PetsPlugin, "zettcode.terminal"),
         FakeEntryPoint("presenters", PresentersPlugin, "zettcode.terminal"),
         FakeEntryPoint("shell", ShellRows, "zettcode.terminal"),
+        FakeEntryPoint("task-panel", TaskPanelPlugin, "zettcode.terminal"),
         FakeEntryPoint("turn-line", TurnLine, "zettcode.terminal"),
         FakeEntryPoint("themes", BuiltinThemes, "zettcode.terminal"),
         FakeEntryPoint("tree", TreePlugin, "zettcode.terminal"),
@@ -1024,6 +1026,7 @@ async def test_the_runtime_preview_installs_plugin_extensions_and_commands(tmp_p
         "inbox",
         "pet-overlay",
         "pets",
+        "task-panel",
         "themes",
         "tree",
         "updater",
@@ -1663,3 +1666,53 @@ async def test_overlay_build_can_read_busy_and_startup_hooks_deduplicate_unsubsc
     shell._register_startup_hook("late-plugin", lambda: late_calls.append("ran"))
     shell._register_startup_hook("late-plugin", lambda: late_calls.append("dup"))
     assert late_calls == ["ran"]
+
+
+def test_terminal_loader_forwards_contributions_and_validates_composer_slots(tmp_path: Path):
+    from zettcode.plugin_api import ComposerSlotContext, ComposerSlotProvider
+    from zettcode.tui import Widget
+
+    class HighSlot(ComposerSlotProvider):
+        name = "alpha-slot"
+        priority = 200
+
+        def build(self, context: ComposerSlotContext) -> Widget:
+            return Widget()
+
+    class FirstPlugin(TuiPlugin):
+        name = "slot-one"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.contribute("custom.point", "one", {"from": "slot-one"})
+            assert ctx.tui is not None
+            ctx.tui.register_composer_slot(HighSlot())
+            ctx.tui.register_composer_slot("beta-slot", lambda: Widget(), priority=10)
+
+    class ClashingPlugin(TuiPlugin):
+        name = "slot-clash"
+
+        def activate(self, ctx: PluginContext) -> None:
+            assert ctx.tui is not None
+            ctx.tui.register_composer_slot("alpha-slot", lambda: Widget(), priority=5)
+
+    config = make_config(tmp_path)
+    bundle = load_terminal_plugins(
+        config,
+        entry_points=(
+            FakeEntryPoint("slot-one", FirstPlugin),
+            FakeEntryPoint("slot-clash", ClashingPlugin),
+        ),
+    )
+
+    assert dict(bundle.contributions("custom.point")) == {"one": {"from": "slot-one"}}
+    assert [provider.name for provider in bundle.composer_slots] == ["beta-slot", "alpha-slot"]
+    assert any("composer slot alpha-slot is already registered" in reason for _, reason in bundle.failed)
+
+    ctx = terminal_context(config)
+    assert ctx.tui is not None
+    with pytest.raises(ValueError, match="lowercase slug"):
+        ctx.tui.register_composer_slot("Bad Name", lambda: Widget())
+    with pytest.raises(ValueError, match="callable"):
+        ctx.tui.register_composer_slot("valid-slot", None)
+    with pytest.raises(ValueError, match="integer"):
+        ctx.tui.register_composer_slot("valid-slot", lambda: Widget(), priority=True)  # type: ignore[arg-type]

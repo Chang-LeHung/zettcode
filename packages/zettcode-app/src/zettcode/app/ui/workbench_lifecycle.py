@@ -153,7 +153,8 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
         self.composer.locked = self.client.session.locked if target.is_primary_local else target.locked
         self._session_title = target.title
         self._usage = target.usage
-        self.panel.set_tasks(target.tasks)
+        if self.panel is not None:
+            self.panel.set_tasks(target.tasks)
         self._busy = self._primary_running if target.is_primary_local else target.is_working
         self._follow_ups = target.follow_ups
         self._follow_up_selected = target.follow_up_selected

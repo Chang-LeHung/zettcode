@@ -49,6 +49,7 @@ from zettcode.app.plugins.builtins import BuiltinThemes
 from zettcode.app.plugins.inbox import InboxPlugin
 from zettcode.app.plugins.loader import plain_commands, terminal_context
 from zettcode.app.plugins.pet_overlay import PetOverlayPlugin
+from zettcode.app.plugins.task_panel import TaskPanelPlugin
 from zettcode.app.plugins.tree import TreePlugin
 from zettcode.app.plugins.updater import UpdaterPlugin
 from zettcode.app.ui import app as app_module
@@ -664,6 +665,7 @@ def rows_and_commands(
         BuiltinThemes(),
         PetsPlugin(),
         PetOverlayPlugin(),
+        TaskPanelPlugin(),
         InboxPlugin(),
         TreePlugin(),
         UpdaterPlugin(),
@@ -672,7 +674,7 @@ def rows_and_commands(
         plugin.activate(ctx)
         tips.extend(plugin.tips)
         for region, side, name, builder in plugin.ui_slots():
-            ctx.tui.slots.add(region, side, name, builder)
+            ctx.tui.slots.add(region, side, name, builder, cache_key=plugin.slot_cache_key(region, side))
     # `/code-review` is the SDK's plain command now: it has no rows, so it is activated outside the TUI loop.
     commandline = CommandLine()
     commandline.activate(ctx)
@@ -698,6 +700,7 @@ def rows_and_commands(
         presenters=ctx.tui.presenters,
         turn_segments=ctx.tui.turn_segments,
         overlays=ctx.tui.overlays,
+        composer_slots=ctx.tui.composer_slots,
         services={
             HOST_LINK: link,
             INBOX: Inbox(IdleDelivery(), cap=inbox_cap),
@@ -13198,3 +13201,66 @@ async def test_disabling_optional_tui_feature_plugins_runs_shell_cleanly(tmp_pat
         assert update_calls == []
     finally:
         await app.stop_background()
+
+
+async def test_composer_slot_plugin_mounts_above_composer_and_disabling_task_panel_is_safe(tmp_path: Path):
+    """Registered composer slots mount above the composer in priority order, and disabling `task-panel` omits `app.panel`."""
+    from zettcode.app.agent import TerminalAgent
+    from zettcode.app.ui.app import ZettCodeApp
+    from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.plugin_api import ComposerSlotContext, ComposerSlotProvider
+    from zettcode.tui import Widget
+
+    class BannerWidget(Widget):
+        def __init__(self, label: str) -> None:
+            super().__init__()
+            self.label = label
+
+        def preferred_height(self) -> int:
+            return 1
+
+        def render(self, canvas: Canvas) -> None:
+            if not self.rect.empty:
+                canvas.draw_text(self.rect.x, self.rect.y, self.label, Style())
+
+    class FirstSlot(ComposerSlotProvider):
+        name = "banner-top"
+        priority = 10
+
+        def build(self, context: ComposerSlotContext) -> Widget:
+            return BannerWidget("TOP-SLOT")
+
+    class SecondSlot(ComposerSlotProvider):
+        name = "banner-bottom"
+        priority = 80
+
+        def build(self, context: ComposerSlotContext) -> Widget:
+            return BannerWidget("BOTTOM-SLOT")
+
+    base = rows_and_commands()
+    plugins = replace(base, composer_slots=(FirstSlot(), *base.composer_slots, SecondSlot()))
+    app = build_app(plugins=plugins)
+    harness = _harness(app)
+    harness.resize(80, 24)
+    rendered = harness.render().text
+
+    assert [name for name in app._composer_slots] == ["banner-top", "task-panel", "banner-bottom"]
+    assert app.panel is not None
+    assert "TOP-SLOT" in rendered and "BOTTOM-SLOT" in rendered
+    assert rendered.index("TOP-SLOT") < rendered.index("BOTTOM-SLOT")
+
+    # Disabling `task-panel` leaves `app.panel is None` and `_refresh_tasks()` remains a clean no-op.
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="test-model", token="t"),),
+        plugins_dir=tmp_path / "plugins",
+        plugins_file=tmp_path / "plugins.json",
+        themes_dir=tmp_path / "themes",
+        update_file=tmp_path / "update.json",
+        disabled_plugins=("task-panel",),
+    )
+    shell_no_tasks = ZettCodeApp(TerminalAgent.preview(config), auto_theme=False)
+    assert shell_no_tasks.panel is None
+    assert "task-panel" not in shell_no_tasks._composer_slots
+    shell_no_tasks._refresh_tasks()

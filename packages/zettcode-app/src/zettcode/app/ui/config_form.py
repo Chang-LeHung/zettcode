@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
+from zettcode.config_edit import toml_key_segment
 from zettcode.providers import Api, check_url
 from zettcode.tui.widgets.chrome import whole_if_whole
 
@@ -316,3 +317,74 @@ def describe(entry: Mapping[str, object]) -> str:
     api = Api.ANTHROPIC if entry.get("anthropic") else Api.RESPONSES if entry.get("responses_api") else Api.CHAT
     url = entry.get("base_url") or "default address"
     return f"{entry.get('display_model') or entry['model']} \u00b7 {entry['model']} \u00b7 {api} \u00b7 {url}"
+
+
+def format_table_header(table: str, *, plugin: str = "") -> str:
+    """Format a TOML table path such as ``plugins.my.plugin`` or ``custom`` as ``[...]``."""
+    if plugin and table == f"plugins.{plugin}":
+        return f"[plugins.{toml_key_segment(plugin)}]"
+    if table.startswith("plugins."):
+        sub = table.removeprefix("plugins.")
+        return f"[plugins.{toml_key_segment(sub)}]"
+    return f"[{toml_key_segment(table)}]"
+
+
+def read_toml_setting(
+    data: Mapping[str, object],
+    *,
+    table: str,
+    key: str,
+    plugin: str = "",
+) -> tuple[bool, object]:
+    """Look up ``(table, key)`` inside parsed TOML ``data``, returning ``(found, value)``."""
+    section: object = None
+    if plugin and table == f"plugins.{plugin}":
+        plugins_tbl = data.get("plugins")
+        if isinstance(plugins_tbl, Mapping):
+            section = plugins_tbl.get(plugin)
+    elif table.startswith("plugins."):
+        plugins_tbl = data.get("plugins")
+        if isinstance(plugins_tbl, Mapping):
+            section = plugins_tbl.get(table.removeprefix("plugins."))
+    else:
+        section = data.get(table)
+        if section is None and "." in table:
+            cursor: object = data
+            for segment in table.split("."):
+                if isinstance(cursor, Mapping) and segment in cursor:
+                    cursor = cursor[segment]
+                else:
+                    cursor = None
+                    break
+            section = cursor
+    if isinstance(section, Mapping) and key in section:
+        return True, section[key]
+    return False, None
+
+
+def coerce_setting_value(raw: object, default: bool | int | float | str) -> bool | int | float | str:
+    """Coerce ``raw`` to the scalar type of ``default``, falling back to ``default`` on mismatch."""
+    if isinstance(default, bool):
+        return raw if isinstance(raw, bool) else default
+    if isinstance(default, int):
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) else default
+    if isinstance(default, float):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        return default
+    return raw if isinstance(raw, str) else default
+
+
+def format_setting_preview(key: str, value: bool | int | float | str, *, secret: bool = False) -> str:
+    """Format one declared setting as a concise ``key=value`` preview for the Plugins list."""
+    if secret:
+        shown = "\u2022\u2022\u2022" if value else "unset"
+    elif isinstance(value, bool):
+        shown = "on" if value else "off"
+    elif isinstance(value, float):
+        shown = str(whole_if_whole(value))
+    elif isinstance(value, str):
+        shown = value if value else "empty"
+    else:
+        shown = str(value)
+    return f"{key}={shown}"

@@ -38,6 +38,7 @@ dependencies = [
 [project.entry-points."zettcode.tui"]
 inbox = "zettcode.app.plugins.inbox:InboxPlugin"
 pet-overlay = "zettcode.app.plugins.pet_overlay:PetOverlayPlugin"
+task-panel = "zettcode.app.plugins.task_panel:TaskPanelPlugin"
 themes = "zettcode.app.plugins.builtins:BuiltinThemes"
 tree = "zettcode.app.plugins.tree:TreePlugin"
 updater = "zettcode.app.plugins.updater:UpdaterPlugin"

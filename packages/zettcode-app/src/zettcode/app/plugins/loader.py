@@ -36,6 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.engine.plugins.loader import OfferedPlugin
     from zettcode.engine.plugins.plugin import Plugin
     from zettcode.plugin_api.commands import Command, CommandContext
+    from zettcode.plugin_api.composer_slot import ComposerSlotProvider
     from zettcode.plugin_api.overlay import OverlayProvider
     from zettcode.plugin_api.pets import PetSource
     from zettcode.plugin_api.presenters import Presenter
@@ -203,12 +204,14 @@ class TerminalLoader(Loader):
         self.right_panels: list[RightPanelProvider] = []
         self.overlays: list[OverlayProvider] = []
         self.sidebar_sections: list[SidebarSectionProvider] = []
+        self.composer_slots: list[ComposerSlotProvider] = []
         self._claimed: set[str] = set()
         self._theme_names: set[str] = set(RESERVED_THEMES)
         self._pet_names: set[str] = set()
         self._right_panel_names: set[str] = set()
         self._overlay_names: set[str] = set()
         self._sidebar_section_ids: set[str] = set(RESERVED_SIDEBAR_SECTIONS)
+        self._composer_slot_names: set[str] = set()
 
     def new_context(self, name: str = "") -> PluginContext:
         # Seed the registry with what is already loaded, so a segment that
@@ -225,7 +228,13 @@ class TerminalLoader(Loader):
         if isinstance(plugin, TuiPlugin):
             terminal = _tui(context)
             for region, side, slot_name, builder in plugin.ui_slots():
-                terminal.slots.add(region, side, slot_name, builder)
+                terminal.slots.add(
+                    region,
+                    side,
+                    slot_name,
+                    builder,
+                    cache_key=plugin.slot_cache_key(region, side),
+                )
 
     def clash(self, context: PluginContext) -> str | None:
         terminal = _tui(context)
@@ -268,6 +277,12 @@ class TerminalLoader(Loader):
         )
         if section_clash is not None:
             return f"sidebar section {section_clash} is already registered"
+        composer_slot_clash = next(
+            (provider.name for provider in terminal.composer_slots if provider.name in self._composer_slot_names),
+            None,
+        )
+        if composer_slot_clash is not None:
+            return f"composer slot {composer_slot_clash} is already registered"
         return None
 
     def merge(self, context: PluginContext) -> None:
@@ -292,6 +307,8 @@ class TerminalLoader(Loader):
         self.overlays.extend(terminal.overlays)
         self._sidebar_section_ids.update(provider.id for provider in terminal.sidebar_sections)
         self.sidebar_sections.extend(terminal.sidebar_sections)
+        self._composer_slot_names.update(provider.name for provider in terminal.composer_slots)
+        self.composer_slots.extend(terminal.composer_slots)
         self._claimed.update(command.name for command in terminal.registered_commands)
         self.commands.extend(terminal.registered_commands)
         help_service = self.services.get(HELP)
@@ -317,6 +334,7 @@ class TerminalLoader(Loader):
             taken=plain.taken,
             default_off=plain.default_off,
             plugin_settings=plain.plugin_settings,
+            _contributions=plain._contributions,
             commands=tuple(self.commands),
             themes=tuple(self.themes),
             pets=tuple(self.pets),
@@ -329,4 +347,5 @@ class TerminalLoader(Loader):
             right_panels=tuple(sorted(self.right_panels, key=lambda provider: provider.priority)),
             overlays=tuple(sorted(self.overlays, key=lambda provider: provider.priority)),
             sidebar_sections=tuple(sorted(self.sidebar_sections, key=lambda provider: provider.priority)),
+            composer_slots=tuple(sorted(self.composer_slots, key=lambda provider: provider.priority)),
         )

@@ -11,8 +11,9 @@ import asyncio
 from collections.abc import Callable, Mapping
 
 from zettcode.engine.agent.exports import ExportsMixin
-from zettcode.engine.plugins.settings import PluginSettings
+from zettcode.engine.plugins.settings import PluginSettings, SettingDescriptor
 from zettcode.plugin_api.commands import Command, CommandContext, CommandHost, CommandResult
+from zettcode.plugin_api.composer_slot import ComposerSlotProvider
 from zettcode.plugin_api.host import HOST_LINK, HostLink
 from zettcode.plugin_api.overlay import OverlayProvider
 from zettcode.plugin_api.pets import PetCatalog
@@ -85,6 +86,11 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
         return self.terminal_plugins.overlays
 
     @property
+    def plugin_composer_slots(self) -> tuple[ComposerSlotProvider, ...]:
+        """Return the composer-slot providers plugins registered, sorted by ascending priority."""
+        return self.terminal_plugins.composer_slots
+
+    @property
     def themes(self) -> ThemeCatalog:
         """Return every palette that can be asked for by name: the plugins', then the reader's own files.
 
@@ -138,6 +144,11 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
     def plugin_settings(self) -> Mapping[str, PluginSettings]:
         """Return declared settings schemas for loaded plugins that called ``ctx.settings.declare()``."""
         return self.terminal_plugins.plugin_settings
+
+    @property
+    def plugin_settings_schema(self) -> tuple[SettingDescriptor, ...]:
+        """Return structured setting descriptors across all loaded plugins."""
+        return self.terminal_plugins.settings_schema
 
     @property
     def plugin_rows(self) -> tuple[UiRow, ...]:

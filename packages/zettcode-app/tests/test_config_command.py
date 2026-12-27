@@ -2357,3 +2357,70 @@ async def test_config_panel_plugins_tab_preserves_aliases_masks_secret_defaults_
     parsed = tomllib.loads(fx.text)
     assert parsed["plugins"]["my.plugin"]["icon"] == "new"
     assert parsed["plugins"]["my.plugin"]["position"] == "statusline"
+
+
+async def test_config_panel_plugins_tab_surfaces_custom_table_settings_from_settings_schema_and_roundtrips(
+    shell, monkeypatch
+):
+    """A third-party plugin calling ctx.settings.declare(..., table=...) appears in /config and round-trips [table]."""
+    from dataclasses import replace as dataclass_replace
+
+    from zettcode.app.ui.widgets import ConfigTabsPage
+    from zettcode.engine.plugins.settings import PluginSettings
+
+    fx = shell()
+    live_updates: list[dict[str, object]] = []
+
+    custom = PluginSettings("third-party-table")
+    custom.declare(table="custom_ext", retries=3, mode="fast", enabled=True)
+    custom.describe("retries", label="Retries", minimum=1, maximum=20, hint="Retry attempts.")
+    custom.describe("mode", label="Mode", choices=("fast", "thorough"))
+    custom.declare(quiet=False)
+    custom.on_change(lambda vals: live_updates.append(dict(vals)) or True)
+
+    bundle = dataclass_replace(
+        fx.app.agent.runtime.plugins,
+        plugin_settings={"third-party-table": custom},
+    )
+    monkeypatch.setattr(fx.app.agent.runtime, "plugins", bundle)
+
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.write("5")
+    assert tabs.active_key == "plugins"
+    assert "third-party-table" in fx.screen()
+
+    fx.choose("third-party-table")
+    screen = fx.screen()
+    assert "Plugin: third-party-table" in screen
+    assert "[custom_ext]" in screen
+
+    fx.edit("retries", "7")
+    fx.pick("mode", "thorough")
+    fx.go("enabled")
+    fx.harness.press("left")  # False
+    fx.go("quiet")
+    fx.harness.press("right")  # True
+    fx.act("save")
+
+    assert fx.errors() == []
+    parsed = tomllib.loads(fx.text)
+    assert parsed["custom_ext"] == {"retries": 7, "mode": "thorough", "enabled": False}
+    assert parsed["plugins"]["third-party-table"] == {"quiet": True}
+    assert live_updates[-1] == {"retries": 7, "mode": "thorough", "enabled": False, "quiet": True}
+
+    # Reopen /config and verify the persisted [custom_ext] and [plugins.third-party-table] values round-trip cleanly.
+    await fx.command("/config")
+    fx.harness.write("5")
+    list_screen = fx.screen()
+    assert "retries=7" in list_screen
+    assert "mode=thorough" in list_screen
+    assert "enabled=off" in list_screen
+
+    fx.choose("third-party-table")
+    assert fx.panel is not None
+    assert fx.panel.editor("retries").text == "7"
+    assert fx.panel.values["mode"] == "thorough"
+    assert fx.panel.values["enabled"] is False
+    assert fx.panel.values["quiet"] is True
