@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from zett_agent.dispatcher import AgentEventDispatcher
 from zett_agent.events import AgentEvent
@@ -59,6 +60,148 @@ class _NobodyAnswers(Bridge):
 
 
 logger = logging.getLogger("zettcode.terminal")
+
+
+def usage_from_payload(raw: dict[str, Any]) -> Usage:
+    """Build a :class:`Usage` snapshot from a server JSON payload dictionary."""
+    return Usage(
+        input_tokens=int(raw.get("input_tokens", 0)),
+        output_tokens=int(raw.get("output_tokens", 0)),
+        cache_read_tokens=int(raw.get("cache_read_tokens", 0)),
+        cache_write_tokens=int(raw.get("cache_write_tokens", 0)),
+        reasoning_tokens=int(raw.get("reasoning_tokens", 0)),
+        seconds=float(raw.get("seconds", 0.0)),
+        requests=int(raw.get("requests", 0)),
+        context_tokens=int(raw.get("context_tokens", 0)),
+        cache_reported=bool(raw.get("cache_reported", True)),
+    )
+
+
+def event_from_server_payload(
+    event_name: str,
+    payload: dict[str, Any],
+    *,
+    default_session_id: str = "",
+) -> AnyEvent | None:
+    """Translate one ``zettcode-server`` SSE JSON payload into a typed SDK event.
+
+    Returns ``None`` for non-SDK transport frames (such as ``error`` or ``raw``), already-settled
+    approval/question frames, or unknown event types.
+    """
+    kind = str(payload.get("type", event_name))
+    raw_sid = payload.get("session_id")
+    session_id = str(raw_sid) if raw_sid is not None else default_session_id
+
+    if kind == "text_delta":
+        return TextDelta(session_id=session_id, text=str(payload.get("text", "")))
+    if kind == "reasoning_started":
+        return ReasoningStarted(session_id=session_id)
+    if kind == "reasoning_delta":
+        return ReasoningDelta(session_id=session_id, text=str(payload.get("text", "")))
+    if kind == "reasoning_finished":
+        return ReasoningFinished(session_id=session_id)
+    if kind == "tool_started":
+        args = payload.get("arguments")
+        return ToolStarted(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            name=str(payload.get("name", "")),
+            arguments=dict(args) if isinstance(args, dict) else {},
+        )
+    if kind == "subagent_activity":
+        return SubagentActivity(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            activity=str(payload.get("activity", "")),
+        )
+    if kind == "tool_progress":
+        return ToolProgress(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            output=str(payload.get("output", "")),
+        )
+    if kind == "tool_finished":
+        return ToolFinished(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            name=str(payload.get("name", "")),
+            output=str(payload.get("output", "")),
+            ok=bool(payload.get("ok", True)),
+            skipped=bool(payload.get("skipped", False)),
+        )
+    if kind == "server_tool_started":
+        args = payload.get("arguments")
+        return ServerToolStarted(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            name=str(payload.get("name", "")),
+            arguments=dict(args) if isinstance(args, dict) else {},
+        )
+    if kind == "server_tool_finished":
+        args = payload.get("arguments")
+        return ServerToolFinished(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            name=str(payload.get("name", "")),
+            arguments=dict(args) if isinstance(args, dict) else {},
+            output=str(payload.get("output", "")),
+            ok=bool(payload.get("ok", True)),
+        )
+    if kind == "compaction_started":
+        return CompactionStarted(session_id=session_id)
+    if kind == "compaction_delta":
+        return CompactionDelta(session_id=session_id, text=str(payload.get("text", "")))
+    if kind == "compaction_finished":
+        return CompactionFinished(session_id=session_id, applied=bool(payload.get("applied", False)))
+    if kind == "model_stopped":
+        raw_message = payload.get("message")
+        return ModelStopped(
+            session_id=session_id,
+            reason=str(payload.get("reason", "other")),
+            message=str(raw_message) if raw_message else None,
+        )
+    if kind == "steered":
+        return Steered(session_id=session_id, text=str(payload.get("text", "")))
+    if kind == "steering_finished":
+        return SteeringFinished(session_id=session_id)
+    if kind == "steering_interrupted":
+        return SteeringInterrupted(session_id=session_id, text=str(payload.get("text", "")))
+    if kind == "finished":
+        return Finished(session_id=session_id, text=str(payload.get("text", "")))
+    if kind == "usage_updated":
+        raw_usage = payload.get("usage")
+        if isinstance(raw_usage, dict):
+            return UsageUpdated(session_id=session_id, usage=usage_from_payload(raw_usage))
+        return None
+    if kind == "notice":
+        return Notice(
+            session_id=session_id,
+            text=str(payload.get("text", "")),
+            level=str(payload.get("level", "info")),
+        )
+    if kind == "approval_requested" and not payload.get("approved"):
+        raw_timeout = payload.get("timeout_seconds")
+        timeout = int(raw_timeout) if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) else None
+        raw_work_dir = payload.get("work_dir")
+        return ApprovalRequested(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            command=str(payload.get("command", "")),
+            timeout_seconds=timeout,
+            remember_supported=bool(payload.get("remember_supported", False)),
+            work_dir=str(raw_work_dir) if raw_work_dir else None,
+        )
+    if kind == "question_asked" and not payload.get("answered"):
+        raw_options = payload.get("options")
+        options = tuple(str(item) for item in raw_options) if isinstance(raw_options, list) else ()
+        return QuestionAsked(
+            session_id=session_id,
+            call_id=str(payload.get("call_id", "")),
+            question=str(payload.get("question", "")),
+            options=options,
+            allow_multiple=bool(payload.get("allow_multiple", False)),
+        )
+    return None
 
 
 class TranscriptProjector(AgentEventDispatcher):
@@ -187,6 +330,18 @@ class TranscriptProjector(AgentEventDispatcher):
         for translated in translate(event, self.bridge, self._hosted):
             self.project(translated, event)
 
+    def project_server_payload(self, event_name: str, payload: dict[str, Any]) -> None:
+        """Project one SSE JSON payload from ``zettcode-server`` through :meth:`project`."""
+        self.transcript.heard()
+        kind = str(payload.get("type", event_name))
+        if kind == "error":
+            self.transcript.complete_thinking()
+            self.transcript.error(str(payload.get("message", "Run failed")))
+            return
+        event = event_from_server_payload(event_name, payload)
+        if event is not None:
+            self.project(event)
+
     def project(self, event: AnyEvent, source: AgentEvent | None = None) -> None:
         """Draw one SDK event.
 
@@ -233,7 +388,7 @@ class TranscriptProjector(AgentEventDispatcher):
             case CompactionFinished(applied=applied):
                 transcript.complete_compaction()
                 transcript.notice(f"Context compaction {'applied' if applied else 'skipped'}")
-            case ModelStopped():
+            case ModelStopped(message=message):
                 # The event follows the step's completion and is sent only for an abnormal ending, so the reply
                 # above it is whatever the model managed to write, and this line is what stands between it and
                 # being taken for an answer.
@@ -241,6 +396,8 @@ class TranscriptProjector(AgentEventDispatcher):
                 stop = source.stop if source is not None else None
                 if stop is not None and not stop.ok:
                     transcript.error(stop_text(stop))
+                elif source is None and message:
+                    transcript.error(message)
             case Steered(text=text):
                 adopted = self.on_steering_started(text) if self.on_steering_started is not None else None
                 if isinstance(adopted, Relayed):

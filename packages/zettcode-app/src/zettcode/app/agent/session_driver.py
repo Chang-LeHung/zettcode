@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from zettcode.engine.dialogue.ask import declined_answer
 from zettcode.harness import (
     ApprovalCapability,
     ApprovalDecision,
@@ -29,14 +28,14 @@ from zettcode.plugin_api.entries import EntryStatus, MarkdownEntry, ThinkingEntr
 from zettcode.plugin_api.state import TurnContext
 from zettcode.presenters.text import clock_text, elapsed_text
 from zettcode.prompt import PromptPart, carries_image
-from zettcode.sdk.events import QuestionAsked
+from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.sdk.types import Usage
 
 from .conversation.external_tools import extract_external_plan
+from .conversation.projection import TranscriptProjector, usage_from_payload
 from .conversation.transcript import Transcript
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
-    from zettcode.sdk.events import ApprovalRequested
     from zettcode.sdk.external_session import ForegroundSession, ForegroundStop
 
     from .worker_pool import StdioServerClient, WorkspaceWorkerPool
@@ -213,18 +212,7 @@ class SessionDriver(ABC):
         """Cancel any active work and release driver-owned handles."""
 
 
-def _usage_from_dict(raw: dict[str, Any]) -> Usage:
-    return Usage(
-        input_tokens=int(raw.get("input_tokens", 0)),
-        output_tokens=int(raw.get("output_tokens", 0)),
-        cache_read_tokens=int(raw.get("cache_read_tokens", 0)),
-        cache_write_tokens=int(raw.get("cache_write_tokens", 0)),
-        reasoning_tokens=int(raw.get("reasoning_tokens", 0)),
-        seconds=float(raw.get("seconds", 0.0)),
-        requests=int(raw.get("requests", 0)),
-        context_tokens=int(raw.get("context_tokens", 0)),
-        cache_reported=bool(raw.get("cache_reported", True)),
-    )
+_usage_from_dict = usage_from_payload
 
 
 def _encode_images(parts: Sequence[PromptPart]) -> list[dict[str, str]]:
@@ -285,6 +273,64 @@ def _relay_from_steered(payload: dict[str, Any], text: str) -> Any:
     return None
 
 
+def _build_server_projector(
+    session_key: str,
+    transcript: Transcript,
+    *,
+    sink: SessionSink,
+    current_payload: list[dict[str, Any]],
+    expected_session_id: str | None = None,
+    on_steered: Callable[[str], None] | None = None,
+    on_steering_interrupted: Callable[[str], None] | None = None,
+) -> TranscriptProjector:
+    """Build a :class:`TranscriptProjector` wired to ``sink`` for server-streamed events."""
+
+    def _on_approval(event: ApprovalRequested) -> None:
+        sink.on_approval(
+            session_key,
+            PendingApproval(
+                session_key=session_key,
+                call_id=event.call_id,
+                command=event.command,
+                work_dir=event.work_dir,
+                remember_supported=event.remember_supported,
+                kind="native",
+            ),
+        )
+
+    def _on_ask(event: QuestionAsked) -> None:
+        sink.on_question(
+            session_key,
+            PendingQuestion(
+                session_key=session_key,
+                call_id=event.call_id,
+                question=event.question,
+                options=event.options,
+                allow_multiple=event.allow_multiple,
+                kind="native",
+            ),
+        )
+
+    def _on_usage(usage: Usage, event_sid: str) -> None:
+        raw_sid = current_payload[0].get("session_id")
+        if raw_sid is None or expected_session_id is None or event_sid == expected_session_id:
+            sink.on_usage(session_key, usage)
+
+    def _on_steering_started(text: str) -> Any:
+        if on_steered is not None:
+            on_steered(text)
+        return _relay_from_steered(current_payload[0], text)
+
+    return TranscriptProjector(
+        transcript,
+        on_approval=_on_approval,
+        on_ask=_on_ask,
+        on_usage=_on_usage,
+        on_steering_started=_on_steering_started,
+        on_steering_interrupted=on_steering_interrupted,
+    )
+
+
 def project_server_event(
     session_key: str,
     transcript: Transcript,
@@ -295,128 +341,24 @@ def project_server_event(
     expected_session_id: str | None = None,
     on_steered: Callable[[str], None] | None = None,
     on_steering_interrupted: Callable[[str], None] | None = None,
+    projector: TranscriptProjector | None = None,
+    payload_slot: list[dict[str, Any]] | None = None,
 ) -> None:
     """Project one SSE-over-stdio event from ``zettcode-server`` onto ``transcript``."""
-    transcript.heard()
-    kind = str(payload.get("type", event_name))
-    if kind == "text_delta":
-        transcript.complete_thinking()
-        transcript.append_answer(str(payload.get("text", "")))
-    elif kind == "reasoning_started":
-        transcript.start_thinking()
-    elif kind == "reasoning_delta":
-        transcript.append_thinking(str(payload.get("text", "")))
-    elif kind == "reasoning_finished":
-        transcript.complete_thinking()
-    elif kind == "tool_started":
-        call_id = str(payload.get("call_id", ""))
-        name = str(payload.get("name", ""))
-        args = payload.get("arguments")
-        transcript.start_tool(call_id, name, dict(args) if isinstance(args, dict) else {})
-    elif kind == "subagent_activity":
-        transcript.update_task_activity(str(payload.get("call_id", "")), str(payload.get("activity", "")))
-    elif kind == "tool_progress":
-        transcript.update_tool_progress(str(payload.get("call_id", "")), str(payload.get("output", "")))
-    elif kind == "tool_finished":
-        call_id = str(payload.get("call_id", ""))
-        name = str(payload.get("name", ""))
-        output = str(payload.get("output", ""))
-        ok = bool(payload.get("ok", True))
-        skipped = bool(payload.get("skipped", False))
-        if skipped:
-            transcript.complete_tool(call_id, output or "Skipped", status=EntryStatus.SKIPPED)
-        elif not ok:
-            transcript.complete_tool(call_id, output or "Tool failed", status=EntryStatus.FAILED)
-        else:
-            declined = name == "ask_user" and declined_answer(output)
-            transcript.complete_tool(
-                call_id,
-                output or "Completed",
-                status=EntryStatus.SKIPPED if declined else EntryStatus.COMPLETED,
-            )
-    elif kind == "server_tool_started":
-        call_id = str(payload.get("call_id", ""))
-        name = str(payload.get("name", ""))
-        args = payload.get("arguments")
-        transcript.start_tool(call_id, name, dict(args) if isinstance(args, dict) else {})
-    elif kind == "server_tool_finished":
-        call_id = str(payload.get("call_id", ""))
-        args = payload.get("arguments")
-        if isinstance(args, dict) and args:
-            transcript.restate_tool(call_id, dict(args))
-        ok = bool(payload.get("ok", True))
-        output = str(payload.get("output", ""))
-        transcript.complete_tool(
-            call_id,
-            output or "Completed",
-            status=EntryStatus.COMPLETED if ok else EntryStatus.FAILED,
-        )
-    elif kind == "compaction_started":
-        transcript.start_compaction()
-    elif kind == "compaction_delta":
-        transcript.append_compaction(str(payload.get("text", "")))
-    elif kind == "compaction_finished":
-        transcript.complete_compaction()
-        applied = bool(payload.get("applied", False))
-        transcript.notice(f"Context compaction {'applied' if applied else 'skipped'}")
-    elif kind == "model_stopped":
-        transcript.complete_thinking()
-        if message := payload.get("message"):
-            transcript.error(str(message))
-    elif kind == "steered":
-        text = str(payload.get("text", ""))
-        if on_steered is not None:
-            on_steered(text)
-        relayed = _relay_from_steered(payload, text)
-        if relayed is not None:
-            transcript.begin_turn(relayed.text, relayed=relayed)
-        else:
-            transcript.begin_turn(text)
-    elif kind == "steering_finished":
-        transcript.complete_thinking()
-    elif kind == "steering_interrupted":
-        if on_steering_interrupted is not None:
-            on_steering_interrupted(str(payload.get("text", "")))
-        transcript.complete_thinking()
-    elif kind == "finished":
-        transcript.complete_thinking()
-    elif kind == "usage_updated":
-        event_sid = payload.get("session_id")
-        if event_sid is None or expected_session_id is None or event_sid == expected_session_id:
-            raw = payload.get("usage")
-            if isinstance(raw, dict):
-                sink.on_usage(session_key, _usage_from_dict(raw))
-    elif kind == "notice":
-        transcript.notice(str(payload.get("text", "")))
-    elif kind == "approval_requested" and not payload.get("approved"):
-        sink.on_approval(
+    if projector is None:
+        slot = [payload]
+        projector = _build_server_projector(
             session_key,
-            PendingApproval(
-                session_key=session_key,
-                call_id=str(payload.get("call_id", "")),
-                command=str(payload.get("command", "")),
-                work_dir=str(payload["work_dir"]) if payload.get("work_dir") else None,
-                remember_supported=bool(payload.get("remember_supported", False)),
-                kind="native",
-            ),
+            transcript,
+            sink=sink,
+            current_payload=slot,
+            expected_session_id=expected_session_id,
+            on_steered=on_steered,
+            on_steering_interrupted=on_steering_interrupted,
         )
-    elif kind == "question_asked" and not payload.get("answered"):
-        raw_options = payload.get("options")
-        options = tuple(str(item) for item in raw_options) if isinstance(raw_options, list) else ()
-        sink.on_question(
-            session_key,
-            PendingQuestion(
-                session_key=session_key,
-                call_id=str(payload.get("call_id", "")),
-                question=str(payload.get("question", "")),
-                options=options,
-                allow_multiple=bool(payload.get("allow_multiple", False)),
-                kind="native",
-            ),
-        )
-    elif kind == "error":
-        transcript.complete_thinking()
-        transcript.error(str(payload.get("message", "Run failed")))
+    elif payload_slot is not None:
+        payload_slot[0] = payload
+    projector.project_server_payload(event_name, payload)
     sink.on_changed(session_key)
 
 
@@ -634,6 +576,18 @@ class NativeServerDriver(SessionDriver):
         self._running = True
         try:
             worker, sid = await self._ensure_worker_and_session()
+            payload_slot: list[dict[str, Any]] = [{}]
+            projector = _build_server_projector(
+                self.session_key,
+                self.transcript,
+                sink=self.sink,
+                current_payload=payload_slot,
+                expected_session_id=sid,
+                on_steered=lambda steered_text: self.sink.on_steered(self.session_key, steered_text),
+                on_steering_interrupted=lambda steered_text: self.sink.on_steering_interrupted(
+                    self.session_key, steered_text
+                ),
+            )
             async for event_name, payload in make_stream(worker, sid):
                 if event_name == "result":
                     self._persisted = True
@@ -672,10 +626,8 @@ class NativeServerDriver(SessionDriver):
                         payload,
                         sink=self.sink,
                         expected_session_id=sid,
-                        on_steered=lambda steered_text: self.sink.on_steered(self.session_key, steered_text),
-                        on_steering_interrupted=lambda steered_text: self.sink.on_steering_interrupted(
-                            self.session_key, steered_text
-                        ),
+                        projector=projector,
+                        payload_slot=payload_slot,
                     )
         except asyncio.CancelledError:
             self._cancelled = True
