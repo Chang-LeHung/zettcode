@@ -17,10 +17,10 @@ import os
 import platform
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 from urllib.parse import urlparse
 
 from zett_agent.agent import AgentRunConfig
@@ -90,6 +90,7 @@ from .permission import Permission, ShellPolicy, parse_permission
 from .permission.sandbox import ShellSandbox
 from .pipeline import ImportPipeline
 from .provided import entries, merged
+from .session_metadata import SessionMetadataBag
 from .storage import NoLocks, SessionGuard, SessionLocked, SessionLocks, SessionStore
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only; the imports are the cost
@@ -118,14 +119,13 @@ WARM_MODULES = ("zett_agent.client", "zettcode.engine.extensions.files")
 OPENAI_WARM_MODULES = ("openai", "openai.resources")
 ANTHROPIC_WARM_MODULES = ("anthropic",)
 
-
-#: Modules a request needs only under the configuration that asks for them: each
-#: of these pulls its own machinery, and a run that has no use for one should not
-#: pay for it. The names are the ones :meth:`ZettCodeEngine._build` imports.
-WARM_MODULES_WHEN = (
-    ("subagent_enabled", "zett_agent.extensions.subagent"),
-    ("mcp_enabled", "zett_agent.extensions.mcp"),
-)
+#: Namespace and keys inside :class:`SessionMetadataBag` for the engine's own lazily cached session settings.
+_CORE_META_NS = "core"
+_META_SELF_COMPACT = "self_compaction"
+_META_PERMISSION = "permission"
+_META_EFFORT = "effort"
+_META_MODE = "mode"
+_META_BOT_ID = "bot_id"
 
 
 def _load_engine_plugins(config: ZettCodeConfig, shared: Mapping[str, object]) -> Plugins:
@@ -426,19 +426,12 @@ class ZettCodeEngine:
     file_models: tuple[ModelConfig, ...] = ()
     #: The models plugins offered, which can be chosen but are not in the file.
     provided_models: tuple[ModelConfig, ...] = field(default_factory=tuple, repr=False)
-    #: Each session's own self-compaction choice as last read or written; see :meth:`self_compaction_choice`.
-    _self_choices: dict[str, bool | None] = field(default_factory=dict, repr=False)
-    #: Each session's own permission level as last read or written; see :meth:`permission_choice`.
-    _permissions: dict[str, str | None] = field(default_factory=dict, repr=False)
-    #: Each session's own reasoning level as last read or written; see :meth:`effort_choice`.
-    _efforts: dict[str, str | None] = field(default_factory=dict, repr=False)
+    #: Unified namespaced per-session runtime metadata bag (replaces scattered per-feature session caches).
+    _session_metadata: SessionMetadataBag = field(default_factory=SessionMetadataBag, repr=False)
     #: Active session operating mode (``"general"`` by default, ``"bot"`` for Bot sessions).
     session_mode: str = MODE_GENERAL
     #: Optional owning Bot identity for the active session.
     bot_id: str | None = None
-    #: Each session's persisted mode / bot_id as last read or written.
-    _modes: dict[str, str] = field(default_factory=dict, repr=False)
-    _bot_ids: dict[str, str | None] = field(default_factory=dict, repr=False)
     #: Whether a level was chosen for this process rather than for a session (``--full``, a client's
     #: ``permission=``): while it is set, opening a session does not put that session's level back.
     _permission_override: bool = field(default=False, repr=False)
@@ -667,8 +660,7 @@ class ZettCodeEngine:
             sdks.extend(OPENAI_WARM_MODULES)
         if any(model.anthropic for model in self.models):
             sdks.extend(ANTHROPIC_WARM_MODULES)
-        optional = tuple(module for setting, module in WARM_MODULES_WHEN if getattr(config, setting, False))
-        return (*sdks, *WARM_MODULES, *optional)
+        return tuple(dict.fromkeys((*sdks, *WARM_MODULES, *self.plugins.warm_modules(config))))
 
     def _begin_imports(self) -> None:
         """Start the import pipeline, and the loop-side signal that releases its waiters.
@@ -898,6 +890,48 @@ class ZettCodeEngine:
         self.harness.on = bool(on)
         return self.harness.on
 
+    # -- extensible per-session metadata bag --
+
+    def get_session_attr(self, session_id: str, namespace: str, key: str, default: Any = None) -> Any:
+        """Return the runtime metadata value stored for ``(session_id, namespace, key)``, or ``default``."""
+        return self._session_metadata.get(session_id, namespace, key, default)
+
+    def set_session_attr(self, session_id: str, namespace: str, key: str, value: Any) -> None:
+        """Store a runtime metadata ``value`` under ``(session_id, namespace, key)``."""
+        self._session_metadata.set(session_id, namespace, key, value)
+
+    def delete_session_attr(self, session_id: str, namespace: str, key: str) -> bool:
+        """Delete ``(session_id, namespace, key)`` if present, returning whether an entry was removed."""
+        return self._session_metadata.delete(session_id, namespace, key)
+
+    def clear_session_attrs(self, session_id: str, *, namespace: str | None = None) -> None:
+        """Clear all runtime metadata for ``session_id`` (or only ``namespace`` when given)."""
+        self._session_metadata.clear(session_id, namespace=namespace)
+
+    def session_attrs(self, session_id: str, namespace: str) -> dict[str, Any]:
+        """Return a shallow copy of all key-value pairs stored in ``namespace`` for ``session_id``."""
+        return self._session_metadata.attrs(session_id, namespace)
+
+    @property
+    def _self_choices(self) -> MutableMapping[str, Any]:
+        return self._session_metadata.key_view(_CORE_META_NS, _META_SELF_COMPACT)
+
+    @property
+    def _permissions(self) -> MutableMapping[str, Any]:
+        return self._session_metadata.key_view(_CORE_META_NS, _META_PERMISSION)
+
+    @property
+    def _efforts(self) -> MutableMapping[str, Any]:
+        return self._session_metadata.key_view(_CORE_META_NS, _META_EFFORT)
+
+    @property
+    def _modes(self) -> MutableMapping[str, Any]:
+        return self._session_metadata.key_view(_CORE_META_NS, _META_MODE)
+
+    @property
+    def _bot_ids(self) -> MutableMapping[str, Any]:
+        return self._session_metadata.key_view(_CORE_META_NS, _META_BOT_ID)
+
     @property
     def permission(self) -> Permission:
         """Return how much of the shell may run without asking, right now."""
@@ -929,7 +963,7 @@ class ZettCodeEngine:
             if self.session_locked:
                 raise SessionLocked()
             self.persistence.set_permission(self.session_id, selected.value, default=self.default_permission.value)
-            self._permissions[self.session_id] = selected.value
+            self._session_metadata.set(self.session_id, _CORE_META_NS, _META_PERMISSION, selected.value)
             # The level belongs to the session again, so opening another one puts that one's level back.
             self._permission_override = False
         else:
@@ -944,9 +978,12 @@ class ZettCodeEngine:
         Read from the session's file once and remembered: opening a session asks for it on every start, and the
         only writer is the process holding the session's lock.
         """
-        if session_id not in self._permissions:
-            self._permissions[session_id] = self.persistence.session_permission(session_id)
-        return self._permissions[session_id]
+        if not self._session_metadata.has(session_id, _CORE_META_NS, _META_PERMISSION):
+            self._session_metadata.set(
+                session_id, _CORE_META_NS, _META_PERMISSION, self.persistence.session_permission(session_id)
+            )
+        value = self._session_metadata.get(session_id, _CORE_META_NS, _META_PERMISSION)
+        return None if value is None else str(value)
 
     def _adopt_permission(self) -> None:
         """Put the active session's own level in force, or the one a run starts at when it has none."""
@@ -970,9 +1007,12 @@ class ZettCodeEngine:
         the process that holds the session's lock writes it, so what was read stays true until this
         runtime changes it.
         """
-        if session_id not in self._self_choices:
-            self._self_choices[session_id] = self.persistence.session_self_compact(session_id)
-        return self._self_choices[session_id]
+        if not self._session_metadata.has(session_id, _CORE_META_NS, _META_SELF_COMPACT):
+            self._session_metadata.set(
+                session_id, _CORE_META_NS, _META_SELF_COMPACT, self.persistence.session_self_compact(session_id)
+            )
+        value = self._session_metadata.get(session_id, _CORE_META_NS, _META_SELF_COMPACT)
+        return None if value is None else bool(value)
 
     def choose_self_compaction(self, session_id: str, choice: bool | None) -> None:
         """Save one session's choice about self-compaction, and remember it only once it is saved.
@@ -981,7 +1021,7 @@ class ZettCodeEngine:
             OSError: The choice could not be written; the remembered one is unchanged.
         """
         self.persistence.set_self_compact(session_id, choice, default=self.config.self_compaction)
-        self._self_choices[session_id] = choice
+        self._session_metadata.set(session_id, _CORE_META_NS, _META_SELF_COMPACT, choice)
 
     def self_compacting(self, session_id: str) -> bool:
         """Return whether the model may request compaction in one session.
@@ -1041,7 +1081,7 @@ class ZettCodeEngine:
             if self.session_locked:
                 raise SessionLocked()
             self.persistence.set_effort(self.session_id, level.value, default=self.default_effort.value)
-            self._efforts[self.session_id] = level.value
+            self._session_metadata.set(self.session_id, _CORE_META_NS, _META_EFFORT, level.value)
             # The level belongs to the session again, so opening another one puts that one's level back.
             self._effort_override = False
         else:
@@ -1056,9 +1096,12 @@ class ZettCodeEngine:
         Read from the session's file once and remembered: opening a session asks on every start, and the only
         writer is the process holding the session's lock.
         """
-        if session_id not in self._efforts:
-            self._efforts[session_id] = self.persistence.session_effort(session_id)
-        return self._efforts[session_id]
+        if not self._session_metadata.has(session_id, _CORE_META_NS, _META_EFFORT):
+            self._session_metadata.set(
+                session_id, _CORE_META_NS, _META_EFFORT, self.persistence.session_effort(session_id)
+            )
+        value = self._session_metadata.get(session_id, _CORE_META_NS, _META_EFFORT)
+        return None if value is None else str(value)
 
     def adopt_effort(self) -> None:
         """Put the active session's own level in force, or the one a run starts at when it has none.
@@ -1210,8 +1253,8 @@ class ZettCodeEngine:
         self.adopt_effort()
         # Reset in-memory mode state before attempting persistence so an OSError cannot leak
         # the previous session's mode/bot_id onto the brand-new session.
-        self._modes[self.session_id] = MODE_GENERAL
-        self._bot_ids[self.session_id] = None
+        self._session_metadata.set(self.session_id, _CORE_META_NS, _META_MODE, MODE_GENERAL)
+        self._session_metadata.set(self.session_id, _CORE_META_NS, _META_BOT_ID, None)
         self.session_mode = MODE_GENERAL
         self.bot_id = None
         if normalized_mode != MODE_GENERAL or normalized_bot is not None:
@@ -1231,8 +1274,8 @@ class ZettCodeEngine:
         self.session_id = target
         self.session_locks.claim(self.session_id)
         if switching:
-            self._modes.pop(self.session_id, None)
-            self._bot_ids.pop(self.session_id, None)
+            self._session_metadata.delete(self.session_id, _CORE_META_NS, _META_MODE)
+            self._session_metadata.delete(self.session_id, _CORE_META_NS, _META_BOT_ID)
         self._adopt_permission()
         self.adopt_effort()
         self._adopt_mode()
@@ -1245,8 +1288,8 @@ class ZettCodeEngine:
             raise SessionLocked()
         if remember:
             self.persistence.set_mode(self.session_id, normalized_mode, bot_id=normalized_bot)
-            self._modes[self.session_id] = normalized_mode
-            self._bot_ids[self.session_id] = normalized_bot
+            self._session_metadata.set(self.session_id, _CORE_META_NS, _META_MODE, normalized_mode)
+            self._session_metadata.set(self.session_id, _CORE_META_NS, _META_BOT_ID, normalized_bot)
         self.session_mode = normalized_mode
         self.bot_id = normalized_bot
         return normalized_mode
@@ -1268,29 +1311,34 @@ class ZettCodeEngine:
             raise ValueError("Cannot set an unremembered mode on a non-current session")
         session_dir = self.persistence.session_dir(session_id)
         if normalized_mode == MODE_GENERAL and normalized_bot is None and not session_dir.exists():
-            self._modes.pop(session_id, None)
-            self._bot_ids.pop(session_id, None)
+            self._session_metadata.delete(session_id, _CORE_META_NS, _META_MODE)
+            self._session_metadata.delete(session_id, _CORE_META_NS, _META_BOT_ID)
             return normalized_mode
         with self.session_locks.temporary(session_id):
             self.persistence.set_mode(session_id, normalized_mode, bot_id=normalized_bot)
-        self._modes.pop(session_id, None)
-        self._bot_ids.pop(session_id, None)
+        self._session_metadata.delete(session_id, _CORE_META_NS, _META_MODE)
+        self._session_metadata.delete(session_id, _CORE_META_NS, _META_BOT_ID)
         return normalized_mode
 
     def mode_of(self, session_id: str) -> str:
         """Return the persisted operating mode of ``session_id``, defaulting to ``"general"``."""
         if session_id == self.session_id and not self.session_locked:
-            if session_id not in self._modes:
-                self._modes[session_id] = self.persistence.session_mode(session_id)
-            return self._modes[session_id]
+            if not self._session_metadata.has(session_id, _CORE_META_NS, _META_MODE):
+                self._session_metadata.set(
+                    session_id, _CORE_META_NS, _META_MODE, self.persistence.session_mode(session_id)
+                )
+            return str(self._session_metadata.get(session_id, _CORE_META_NS, _META_MODE))
         return self.persistence.session_mode(session_id)
 
     def bot_id_of(self, session_id: str) -> str | None:
         """Return the persisted Bot identity of ``session_id``, or ``None`` when unset."""
         if session_id == self.session_id and not self.session_locked:
-            if session_id not in self._bot_ids:
-                self._bot_ids[session_id] = self.persistence.session_bot_id(session_id)
-            return self._bot_ids[session_id]
+            if not self._session_metadata.has(session_id, _CORE_META_NS, _META_BOT_ID):
+                self._session_metadata.set(
+                    session_id, _CORE_META_NS, _META_BOT_ID, self.persistence.session_bot_id(session_id)
+                )
+            value = self._session_metadata.get(session_id, _CORE_META_NS, _META_BOT_ID)
+            return None if value is None else str(value)
         return self.persistence.session_bot_id(session_id)
 
     def _adopt_mode(self) -> None:
@@ -1326,10 +1374,10 @@ class ZettCodeEngine:
         if was_unlocked and claimed:
             # Another process owned the session while we read it and may have changed its own settings;
             # reread the stored levels now that their writes are ours to see and report.
-            self._permissions.pop(self.session_id, None)
-            self._efforts.pop(self.session_id, None)
-            self._modes.pop(self.session_id, None)
-            self._bot_ids.pop(self.session_id, None)
+            self._session_metadata.delete(self.session_id, _CORE_META_NS, _META_PERMISSION)
+            self._session_metadata.delete(self.session_id, _CORE_META_NS, _META_EFFORT)
+            self._session_metadata.delete(self.session_id, _CORE_META_NS, _META_MODE)
+            self._session_metadata.delete(self.session_id, _CORE_META_NS, _META_BOT_ID)
             self._adopt_permission()
             self.adopt_effort()
             self._adopt_mode()

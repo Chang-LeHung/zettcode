@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, TypeAlias, overload
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Mapping, Sequence
@@ -27,7 +27,49 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 #: What a plugin's settings may hold: what TOML calls a scalar.
 Value: TypeAlias = bool | int | float | str
 
-__all__ = ["PluginSettingSpec", "PluginSettings", "Value"]
+__all__ = ["PluginSettingSpec", "PluginSettings", "SettingDescriptor", "Value"]
+
+
+def _value_type_name(default: Value) -> str:
+    """Return the canonical scalar type name for ``default``."""
+    if isinstance(default, bool):
+        return "bool"
+    if isinstance(default, int):
+        return "int"
+    if isinstance(default, float):
+        return "float"
+    return "str"
+
+
+def _clean_table(table: object) -> str | None:
+    """Validate and normalize an optional TOML table name."""
+    if table is None:
+        return None
+    if not isinstance(table, str) or not table.strip():
+        raise ValueError("Config table name must be a non-empty string")
+    return table.strip()
+
+
+@dataclass(frozen=True, slots=True)
+class SettingDescriptor:
+    """Structured metadata for one declared configuration setting across loaded plugins.
+
+    Consumed by dynamic configuration UIs such as ``/config`` so every plugin can self-describe its
+    ``[table]`` section, key, default, summary, and scalar value type without hardcoded forms.
+    """
+
+    plugin: str
+    table: str
+    key: str
+    default: Value
+    summary: str = ""
+    value_type: str = "str"
+    label: str = ""
+    choices: tuple[str, ...] = ()
+    minimum: int | float | None = None
+    maximum: int | float | None = None
+    exclusive_minimum: bool = False
+    secret: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +91,17 @@ class PluginSettingSpec:
     maximum: int | float | None = None
     exclusive_minimum: bool = False
     secret: bool = False
+    table: str | None = None
+
+    @property
+    def value_type(self) -> str:
+        """Return the canonical scalar type name for :attr:`default`."""
+        return _value_type_name(self.default)
+
+    @property
+    def summary(self) -> str:
+        """Return a concise human description for this setting."""
+        return self.hint or self.label
 
     def canonical_choice(self, value: str) -> str | None:
         """Resolve ``value`` (exact, case-insensitive, or declared alias) to one of :attr:`choices`, else ``None``."""
@@ -103,36 +156,63 @@ class PluginSettings:
         given: What the reader wrote in that table, checked as each key is declared.
     """
 
-    def __init__(self, plugin: str = "", given: Mapping[str, object] | None = None) -> None:
+    def __init__(
+        self,
+        plugin: str = "",
+        given: Mapping[str, object] | None = None,
+        *,
+        table: str | None = None,
+    ) -> None:
         """Keep the plugin's name and the values the reader wrote, if any."""
         self.plugin = plugin
+        self._table: str | None = _clean_table(table)
         self._given: dict[str, object] = dict(given or {})
         self._defaults: dict[str, Value] = {}
+        self._tables: dict[str, str | None] = {}
         self._specs: dict[str, PluginSettingSpec] = {}
         self._validators: list[Callable[[Mapping[str, Value]], str | None]] = []
         self._on_change: list[Callable[[Mapping[str, Value]], bool | None]] = []
 
-    def declare(self, **defaults: object) -> dict[str, object]:
+    @property
+    def table(self) -> str | None:
+        """Return the default TOML table for this plugin's settings, or ``None`` for ``[plugins.<name>]``."""
+        return self._table
+
+    @overload
+    def declare(self, *, table: str | None = None, **defaults: object) -> dict[str, object]: ...
+
+    @overload
+    def declare(self, **defaults: object) -> dict[str, object]: ...
+
+    def declare(self, *, table: object = None, **defaults: object) -> dict[str, object]:
         """Declare the keys the plugin reads and return the values in effect.
 
         Declaring the same key twice keeps the first default, so two call sites cannot disagree about what the
         value means; the reader's value is applied to whichever default was declared first.
 
         Args:
+            table: Optional TOML ``[table]`` name where these keys live in ``config.toml``. When omitted,
+                keys default to ``[plugins.<plugin>]``.
             **defaults: One default per key, whose type is the type the reader's value must have.
 
         Returns:
             Each declared key with the reader's value when there is one, else the default.
 
         Raises:
-            ValueError: A default is not a scalar, or the reader's value for a key is not the declared type.
+            ValueError: A default is not a scalar, ``table`` is blank, or the reader's value for a key is not
+                the declared type.
         """
+        cleaned_table = _clean_table(table) if table is not None else self._table
         for key, default in defaults.items():
             if not isinstance(default, (bool, int, float, str)):
-                raise ValueError(f"{self._where(key)} declares a default that is not a string, a number or a boolean")
+                raise ValueError(
+                    f"{self._where(key, table=cleaned_table)} declares a default that is not a string, a number or a boolean"
+                )
             if isinstance(default, float) and not math.isfinite(default):
-                raise ValueError(f"{self._where(key)} declares a non-finite float default")
-            self._defaults.setdefault(key, default)
+                raise ValueError(f"{self._where(key, table=cleaned_table)} declares a non-finite float default")
+            if key not in self._defaults:
+                self._defaults[key] = default
+                self._tables[key] = cleaned_table
         return {key: self.get(key) for key in defaults}
 
     def describe(
@@ -147,6 +227,7 @@ class PluginSettings:
         maximum: int | float | None = None,
         exclusive_minimum: bool = False,
         secret: bool = False,
+        table: str | None = None,
     ) -> None:
         """Attach optional UI metadata and bounds to one already-declared setting key.
 
@@ -204,6 +285,8 @@ class PluginSettings:
                 raise ValueError(f"{self._where(key)} default {default!r} must be at most {maximum:g}")
         if secret and not isinstance(default, str):
             raise ValueError(f"{self._where(key)} secret flag requires a string setting")
+        resolved_table = _clean_table(table) if table is not None else self._tables.get(key, self._table)
+        self._tables[key] = resolved_table
         self._specs[key] = PluginSettingSpec(
             key=key,
             default=default,
@@ -215,6 +298,7 @@ class PluginSettings:
             maximum=maximum,
             exclusive_minimum=exclusive_minimum,
             secret=secret,
+            table=resolved_table,
         )
 
     def validate(self, validator: Callable[[Mapping[str, Value]], str | None]) -> None:
@@ -253,7 +337,32 @@ class PluginSettings:
     def specs(self) -> tuple[PluginSettingSpec, ...]:
         """Return one :class:`PluginSettingSpec` per declared key, in declaration order."""
         return tuple(
-            self._specs.get(key, PluginSettingSpec(key=key, default=default)) for key, default in self._defaults.items()
+            self._specs.get(
+                key,
+                PluginSettingSpec(key=key, default=default, table=self._tables.get(key, self._table)),
+            )
+            for key, default in self._defaults.items()
+        )
+
+    def descriptors(self) -> tuple[SettingDescriptor, ...]:
+        """Return structured :class:`SettingDescriptor` entries for every declared key, in declaration order."""
+        default_table = f"plugins.{self.plugin}" if self.plugin else "plugins"
+        return tuple(
+            SettingDescriptor(
+                plugin=self.plugin,
+                table=spec.table or default_table,
+                key=spec.key,
+                default=spec.default,
+                summary=spec.summary,
+                value_type=spec.value_type,
+                label=spec.label,
+                choices=spec.choices,
+                minimum=spec.minimum,
+                maximum=spec.maximum,
+                exclusive_minimum=spec.exclusive_minimum,
+                secret=spec.secret,
+            )
+            for spec in self.specs()
         )
 
     def apply(self, updates: Mapping[str, Value]) -> bool:
@@ -327,7 +436,13 @@ class PluginSettings:
         """Return every declared key with the value in effect, for a plugin that wants them all at once."""
         return {key: self.get(key) for key in self._defaults}
 
-    def _where(self, key: str) -> str:
-        """Return the place a problem is reported against: the plugin's table when it has a name."""
-        table = f"[plugins.{self.plugin}]" if self.plugin else "the plugin settings"
-        return f"Config key {key!r} in {table}"
+    def _where(self, key: str, *, table: str | None = None) -> str:
+        """Return the place a problem is reported against: the explicit or plugin table when named."""
+        resolved = table if table is not None else self._tables.get(key, self._table)
+        if resolved:
+            section = f"[{resolved}]"
+        elif self.plugin:
+            section = f"[plugins.{self.plugin}]"
+        else:
+            section = "the plugin settings"
+        return f"Config key {key!r} in {section}"

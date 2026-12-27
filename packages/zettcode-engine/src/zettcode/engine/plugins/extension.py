@@ -50,6 +50,9 @@ class PluginExtension(AgentExtension):
     it, and the plugins' order among themselves stays their own.
     """
 
+    #: A subagent child never inherits the parent's plugin host; plugins opt into children via ``child_extensions``.
+    _zettcode_child_shared: bool = False
+
     def __init__(self, plugins: Sequence[Plugin[Any]]) -> None:
         """Keep the plugins in hook order and adopt their earliest priority.
 

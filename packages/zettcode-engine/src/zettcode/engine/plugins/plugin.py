@@ -15,12 +15,14 @@ from __future__ import annotations
 import logging
 from abc import ABC
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from .children import ChildSession, validate_child_state
 from .context import PluginContext
 from .mixins import PluginAgentMixin
 from .services import lookup, require
+from .settings import SettingDescriptor
 from .state import AgentBuild, Contribution
 
 logger = logging.getLogger("zettcode.plugins")
@@ -30,6 +32,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
 
     from zett_agent.extensions.base import AgentExtension
 
+    from zettcode.config import ZettCodeConfig
     from zettcode.mention import MentionProvider
     from zettcode.providers import Provider
     from zettcode.session_mode import BotRole
@@ -62,13 +65,14 @@ class PluginSetting:
     """
 
     field: str
-    table: str
+    table: str | None = None
     key: str = "enabled"
+    summary: str = ""
 
     @property
     def path(self) -> str:
         """Return it the way the configuration file spells it, ``skills.enabled``."""
-        return f"{self.table}.{self.key}"
+        return f"{self.table}.{self.key}" if self.table else self.key
 
 
 class Plugin(PluginAgentMixin, Generic[_C], ABC):
@@ -174,6 +178,14 @@ class Plugin(PluginAgentMixin, Generic[_C], ABC):
         """
         return ()
 
+    def warm_modules(self, config: ZettCodeConfig) -> tuple[str, ...]:
+        """Return module names to import on the background warm-up thread ahead of the first turn.
+
+        A plugin that defers a costly import into an extension factory overrides this to list the module(s)
+        needed under ``config`` so startup warms them off the event loop. The default warms nothing.
+        """
+        return ()
+
     async def aclose(self) -> None:
         """Release what the plugin holds beyond one turn, when the runtime closes.
 
@@ -235,6 +247,74 @@ class Plugins:
     taken: tuple[tuple[str, str], ...] = ()
     default_off: tuple[str, ...] = ()
     plugin_settings: Mapping[str, PluginSettings] = field(default_factory=dict)
+    _contributions: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    def contributions(self, point: str) -> Mapping[str, Any]:
+        """Return all generic contributions registered under ``point``, in load and registration order."""
+        bucket = self._contributions.get(point)
+        if not bucket:
+            return MappingProxyType({})
+        return bucket if isinstance(bucket, MappingProxyType) else MappingProxyType(dict(bucket))
+
+    def warm_modules(self, config: ZettCodeConfig) -> tuple[str, ...]:
+        """Return deduplicated warm-up module names declared by loaded plugins, required plugins first."""
+        required = set(self.required)
+        ordered = sorted(
+            self.plugins,
+            key=lambda plugin: 0 if (plugin.name in required or plugin.origin in required) else 1,
+        )
+        seen: dict[str, None] = {}
+        for plugin in ordered:
+            for module in plugin.warm_modules(config):
+                if isinstance(module, str) and module.strip():
+                    seen.setdefault(module.strip(), None)
+        return tuple(seen)
+
+    @property
+    def settings_schema(self) -> tuple[SettingDescriptor, ...]:
+        """Return structured :class:`SettingDescriptor` entries across all loaded plugins.
+
+        Combines keys declared via ``ctx.settings.declare(...)`` (preserving any explicit ``table=``)
+        and boolean feature switches declared on ``Plugin.setting``, deduplicated by ``(table, key)``
+        so configuration UIs can discover every setting dynamically.
+        """
+        descriptors: list[SettingDescriptor] = []
+        seen: set[tuple[str, str]] = set()
+        visited_plugins: set[str] = set()
+        for plugin in self.plugins:
+            visited_plugins.add(plugin.name)
+            ps = self.plugin_settings.get(plugin.name)
+            if ps is not None:
+                for desc in ps.descriptors():
+                    key_id = (desc.table, desc.key)
+                    if key_id not in seen:
+                        seen.add(key_id)
+                        descriptors.append(desc)
+            if plugin.setting is not None:
+                table = plugin.setting.table or (f"plugins.{plugin.name}" if plugin.name else "plugins")
+                key_id = (table, plugin.setting.key)
+                if key_id not in seen:
+                    seen.add(key_id)
+                    descriptors.append(
+                        SettingDescriptor(
+                            plugin=plugin.name,
+                            table=table,
+                            key=plugin.setting.key,
+                            default=plugin.default_enabled(),
+                            summary=plugin.setting.summary or plugin.description,
+                            value_type="bool",
+                            label=plugin.name,
+                        )
+                    )
+        for plugin_name, ps in self.plugin_settings.items():
+            if plugin_name in visited_plugins:
+                continue
+            for desc in ps.descriptors():
+                key_id = (desc.table, desc.key)
+                if key_id not in seen:
+                    seen.add(key_id)
+                    descriptors.append(desc)
+        return tuple(descriptors)
 
     @property
     def failures(self) -> tuple[str, ...]:

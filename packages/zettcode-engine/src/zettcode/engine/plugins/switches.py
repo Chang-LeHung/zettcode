@@ -638,6 +638,8 @@ def _write_settings(config: ZettCodeConfig, keys: list[tuple[PluginSetting, bool
         with _lock(target):
             text = target.read_text(encoding="utf-8") if target.is_file() else ""
             for setting, enabled in keys:
+                if not setting.table:
+                    raise ValueError(f"Setting {setting.path!r} declares no TOML table")
                 text = set_boolean(text, setting.table, setting.key, enabled, where=target, command="/plugins")
             write_text_atomically(target, text)
     except (ConfigEditError, OSError) as error:

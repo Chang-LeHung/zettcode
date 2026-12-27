@@ -149,3 +149,232 @@ def test_plugin_settings_rejects_non_finite_out_of_bounds_default_and_callback_r
     with pytest.raises(RuntimeError, match="hook failed"):
         s2.apply({"count": 5})
     assert s2.get("count") == 2
+
+
+def test_generic_contribution_registry_merging_and_clash_rejection(tmp_path: Path):
+    """ctx.contribute validates point/key, merges across plugins in order, and rejects clashes."""
+    from zettcode.engine.plugins import Plugin, load_plugins
+    from zettcode.session_mode import BotRole
+
+    role = BotRole(name="worker", title="Worker", description="Runs tasks", system_prompt="Work.")
+
+    class PluginA(Plugin[PluginContext]):
+        name = "alpha"
+
+        def activate(self, ctx: PluginContext) -> None:
+            assert ctx.contribute("widgets", "clock", {"refresh": 1}) == {"refresh": 1}
+            ctx.agent.contribute("widgets", "meter", {"refresh": 5})
+            ctx.agent.register_bot_role(role)
+
+    class PluginB(Plugin[PluginContext]):
+        name = "beta"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.contribute("widgets", "status", {"refresh": 2})
+
+    class PluginClash(Plugin[PluginContext]):
+        name = "gamma"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.contribute("widgets", "clock", {"refresh": 99})
+
+    class PluginSelfDup(Plugin[PluginContext]):
+        name = "delta"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.contribute("panels", "one", 1)
+            ctx.contribute("panels", "one", 2)
+
+    class PluginBlank(Plugin[PluginContext]):
+        name = "epsilon"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.contribute("   ", "k", 1)
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="file", token="t"),),
+        harness_dir=tmp_path / "harness",
+    )
+    bundle = load_plugins(
+        config,
+        entry_points=(),
+        builtins=(PluginA, PluginB, PluginClash, PluginSelfDup, PluginBlank),
+    )
+
+    assert dict(bundle.contributions("widgets")) == {
+        "clock": {"refresh": 1},
+        "meter": {"refresh": 5},
+        "status": {"refresh": 2},
+    }
+    assert list(bundle.contributions("widgets")) == ["clock", "meter", "status"]
+    assert dict(bundle.contributions("bot_roles")) == {"worker": role}
+    assert bundle.bot_roles == (role,)
+    assert dict(bundle.contributions("unknown-point")) == {}
+
+    failures = dict(bundle.failed)
+    assert "contribution widgets:clock is already registered" in failures["gamma"]
+    assert "Contribution already registered: panels:one" in failures["delta"]
+    assert "Contribution point cannot be empty" in failures["epsilon"]
+
+
+def test_declarative_plugin_warm_modules_and_engine_aggregation(tmp_path: Path):
+    """Plugins declare warm_modules(config) and ZettCodeEngine aggregates them without WARM_MODULES_WHEN."""
+    from zettcode.engine import core as core_module
+    from zettcode.engine.dialogue.side import SideQuestions
+    from zettcode.engine.extensions.compaction import OnDemandCompaction
+    from zettcode.engine.extensions.context import ContextExtension
+    from zettcode.engine.extensions.usage import UsageExtension
+    from zettcode.engine.plugins import Plugin, load_plugins
+    from zettcode.engine.plugins.services import COMPACTION, CONTEXT, SIDES, USAGE
+
+    assert not hasattr(core_module, "WARM_MODULES_WHEN")
+
+    class CorePlugin(Plugin[PluginContext]):
+        name = "core-part"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.agent.provide(COMPACTION, OnDemandCompaction(None))
+            ctx.agent.provide(CONTEXT, ContextExtension())
+            ctx.agent.provide(USAGE, UsageExtension())
+            ctx.agent.provide(SIDES, SideQuestions())
+
+        def warm_modules(self, config: ZettCodeConfig) -> tuple[str, ...]:
+            return ("mod.required", "mod.shared")
+
+    class OptionalPlugin(Plugin[PluginContext]):
+        name = "opt-part"
+
+        def warm_modules(self, config: ZettCodeConfig) -> tuple[str, ...]:
+            return ("mod.shared", "mod.optional") if config.mcp_enabled else ()
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    config = ZettCodeConfig(
+        workspace=ws,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="gpt-5", token="t"),),
+        mcp_enabled=True,
+    )
+    runtime = core_module.ZettCodeEngine.preview(
+        config,
+        load=lambda cfg, shared: load_plugins(
+            cfg,
+            entry_points=(),
+            builtins=(OptionalPlugin, CorePlugin),
+            shared=shared,
+            required=("core-part",),
+        ),
+    )
+    warm = runtime.warm_modules()
+    # Required plugin modules precede optional ones, and duplicates are removed preserving order.
+    assert warm[-3:] == ("mod.required", "mod.shared", "mod.optional")
+
+    config_off = ZettCodeConfig(
+        workspace=ws,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="gpt-5", token="t"),),
+        mcp_enabled=False,
+    )
+    runtime_off = core_module.ZettCodeEngine.preview(
+        config_off,
+        load=lambda cfg, shared: load_plugins(
+            cfg,
+            entry_points=(),
+            builtins=(OptionalPlugin, CorePlugin),
+            shared=shared,
+            required=("core-part",),
+        ),
+    )
+    assert runtime_off.warm_modules()[-2:] == ("mod.required", "mod.shared")
+
+
+def test_plugin_settings_table_declaration_and_settings_schema(tmp_path: Path):
+    """Plugins can declare an explicit [table] and expose structured SettingDescriptor schema on Plugins."""
+    from zettcode.engine.plugins import Plugin, PluginSetting, SettingDescriptor, load_plugins
+
+    class CustomTablePlugin(Plugin[PluginContext]):
+        name = "custom-tbl"
+        description = "Plugin with custom table settings"
+        setting = PluginSetting("mcp_enabled", "mcp", "enabled", summary="Enable MCP")
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.settings.declare(table="custom", retries=3, ratio=0.5)
+            ctx.settings.describe("retries", label="Retries", hint="Retry attempts", minimum=0)
+            ctx.settings.declare(quiet=False)
+
+    class SwitchOnlyPlugin(Plugin[PluginContext]):
+        name = "switch-only"
+        description = "Toggleable feature"
+        setting = PluginSetting("skills_enabled", "skills")
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="file", token="t"),),
+        harness_dir=tmp_path / "harness",
+    )
+    bundle = load_plugins(config, entry_points=(), builtins=(CustomTablePlugin, SwitchOnlyPlugin))
+
+    schema = bundle.settings_schema
+    by_pair = {(item.table, item.key): item for item in schema}
+
+    assert by_pair[("custom", "retries")] == SettingDescriptor(
+        plugin="custom-tbl",
+        table="custom",
+        key="retries",
+        default=3,
+        summary="Retry attempts",
+        value_type="int",
+        label="Retries",
+        minimum=0,
+    )
+    assert by_pair[("custom", "ratio")].value_type == "float"
+    assert by_pair[("plugins.custom-tbl", "quiet")].value_type == "bool"
+    assert by_pair[("mcp", "enabled")].summary == "Enable MCP"
+    assert by_pair[("mcp", "enabled")].value_type == "bool"
+    assert by_pair[("skills", "enabled")].summary == "Toggleable feature"
+
+    # Blank table names are rejected.
+    with pytest.raises(ValueError, match="Config table name"):
+        _context(tmp_path).settings.declare(table="   ", flag=True)
+
+
+def test_register_extension_child_shared_metadata_and_tagging(tmp_path: Path):
+    """register_extension / register_extension_factory attach declarative child_shared policies."""
+    from zett_agent.extensions.base import AgentExtension
+
+    from zettcode.engine.plugins import AgentBuild, Plugin, child_shared_policy, load_plugins
+
+    class ExtA(AgentExtension):
+        name = "ExtA"
+
+    class ExtB(AgentExtension):
+        name = "ExtB"
+
+    class ExtC(AgentExtension):
+        name = "ExtC"
+
+    predicate = lambda cfg: cfg.subagent_messaging  # noqa: E731
+
+    class Sample(Plugin[PluginContext]):
+        name = "sample-ext"
+
+        def activate(self, ctx: PluginContext) -> None:
+            ctx.agent.register_extension(ExtA())  # defaults to True
+            ctx.agent.register_extension(ExtB(), child_shared=False)
+            ctx.agent.register_extension_factory("ExtC", lambda _build: ExtC(), child_shared=predicate)
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="file", token="t"),),
+        harness_dir=tmp_path / "harness",
+    )
+    bundle = load_plugins(config, entry_points=(), builtins=(Sample,))
+    built = {ext.name: ext for ext in bundle.agent_extensions(AgentBuild(model=object()))}  # type: ignore[arg-type]
+
+    assert child_shared_policy(built["ExtA"]) is True
+    assert child_shared_policy(built["ExtB"]) is False
+    assert child_shared_policy(built["ExtC"]) is predicate
