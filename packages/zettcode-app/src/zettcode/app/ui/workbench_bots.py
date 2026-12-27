@@ -24,6 +24,27 @@ logger = logging.getLogger("zettcode.terminal.workbench")
 class WorkbenchBotsMixin(WorkbenchStateBase):
     """Owns bot sidebar synchronization, bot session opening/deletion, and workbench plugin hooks."""
 
+    @property
+    def screen_height(self) -> int:
+        """Return the current terminal height in rows, or ``0`` when headless."""
+        app = getattr(self, "app", None)
+        height = getattr(app, "height", 0) if app is not None else 0
+        return height if isinstance(height, int) else 0
+
+    @property
+    def top_modal(self) -> object | None:
+        """Return an opaque token identifying the topmost screen on the stack, if mounted."""
+        app = getattr(self, "app", None)
+        screens = getattr(app, "screens", None)
+        return getattr(screens, "top", None)
+
+    @property
+    def session_store_root(self) -> Path | None:
+        """Return the session store root directory for the host's primary workspace, if configured."""
+        config = getattr(self.client, "config", None)
+        store = getattr(config, "store", None)
+        return store if isinstance(store, Path) else None
+
     def set_on_new_bot(self, callback: Callable[[], None] | None) -> None:
         """Register or clear the handler invoked by the left sidebar's ``BOTS`` ``+`` / ``+ New bot`` action."""
         self._on_new_bot_callback = callback
@@ -139,8 +160,7 @@ class WorkbenchBotsMixin(WorkbenchStateBase):
 
         workbench = self._workbench
         expected_ws = workspace.expanduser().resolve() if workspace is not None else None
-        store_root = getattr(getattr(getattr(self.client, "_agent", None), "runtime", None), "persistence", None)
-        root_path = getattr(store_root, "root", None)
+        root_path = self.session_store_root
 
         def _is_owned_loaded(sess: TuiSessionState) -> bool:
             if sess.runtime_kind != "native" or sess.mode != MODE_BOT or sess.bot_id != bot_id:

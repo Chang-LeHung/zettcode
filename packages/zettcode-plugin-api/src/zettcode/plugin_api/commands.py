@@ -24,6 +24,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only; the agent and the conf
     from zettcode.sdk.client import Client
     from zettcode.sdk.history import HistoryRead
     from zettcode.sdk.types import ModelInfo
+    from zettcode.session_mode import BotRole
 
 
 class CommandUi(ABC):
@@ -324,6 +325,116 @@ class CommandHost(ABC):
     def push_modal(self, widget: Widget) -> None:
         """Open a modal overlay widget above the conversation."""
         del widget
+
+    @property
+    def screen_height(self) -> int:
+        """Return the current terminal height in rows, or ``0`` when headless."""
+        return 0
+
+    @property
+    def top_modal(self) -> object | None:
+        """Return an opaque token identifying the topmost modal screen, or ``None``."""
+        return None
+
+    def close_modal(self, token: object | None = None) -> None:
+        """Close the active modal page if ``token`` is ``None`` or still matches :attr:`top_modal`."""
+        if token is None or self.top_modal is token:
+            self.close_page()
+
+    @property
+    def session_store_root(self) -> Path | None:
+        """Return the session store root directory for the host's workspace, if configured."""
+        config = getattr(self.client, "config", None)
+        store = getattr(config, "store", None)
+        return store if isinstance(store, Path) else None
+
+    @property
+    def bot_roles(self) -> tuple[BotRole, ...]:
+        """Return the Bot roles available on this host, or an empty tuple when none are registered."""
+        return tuple(getattr(self.client, "bot_roles", ()))
+
+    def add_workbench_startup(self, callback: Callable[[], None]) -> None:
+        """Register a callback to run once the event loop is active (or immediately if already running)."""
+        del callback
+
+    def add_workbench_cleanup(self, callback: Callable[[], None]) -> None:
+        """Register a synchronous teardown callback run when the shell stops its workbench."""
+        del callback
+
+    def add_workbench_async_cleanup(self, callback: Callable[[], Awaitable[None] | None]) -> None:
+        """Register an async teardown callback awaited when the shell stops its workbench."""
+        del callback
+
+    def set_on_session_deleted(self, callback: Callable[[str, Path], None] | None) -> None:
+        """Register or clear a callback notified after a session is deleted."""
+        del callback
+
+    def set_on_bot_session_bound(self, callback: Callable[[str, str], None] | None) -> None:
+        """Register or clear a callback notified when a Bot draft binds its persisted session id."""
+        del callback
+
+    def set_on_new_bot(self, callback: Callable[[], None] | None) -> None:
+        """Register or clear the handler invoked by the ``BOTS`` sidebar section's create affordance."""
+        del callback
+
+    def set_on_edit_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Register or clear the handler invoked when editing a Bot row in the left sidebar."""
+        del callback
+
+    def set_on_delete_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Register or clear the handler invoked when deleting a Bot row in the left sidebar."""
+        del callback
+
+    def set_on_activate_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Register or clear the handler invoked when activating a Bot row with no loaded session."""
+        del callback
+
+    def set_on_toggle_pin_bot(self, callback: Callable[[str, bool], None] | None) -> None:
+        """Register or clear a callback notified when a Bot row is pinned or unpinned in the sidebar."""
+        del callback
+
+    def sync_bot_entries(self, bots: Sequence[tuple[str, str, Path, str, str | None, int, int, bool]]) -> None:
+        """Synchronize registered Bot definitions and live task counts into the sidebar."""
+        del bots
+
+    async def open_bot_session(
+        self,
+        bot_id: str,
+        *,
+        workspace: Path | None = None,
+        name: str | None = None,
+        session_id: str | None = None,
+    ) -> str | None:
+        """Open or create the persistent ``mode="bot"`` conversation for ``bot_id``.
+
+        Returns the opened session id (or draft key), or ``None`` when this host cannot open Bot sessions.
+        """
+        del bot_id, workspace, name, session_id
+        return None
+
+    def is_bot_session_busy(self, bot_id: str) -> bool:
+        """Return whether ``bot_id``'s conversation currently has an active turn or side question."""
+        del bot_id
+        return False
+
+    async def leave_deleted_bot_session(
+        self,
+        bot_id: str,
+        *,
+        session_id: str | None = None,
+        workspace: Path | None = None,
+    ) -> str | None:
+        """Detach, switch away from, and delete a deleted Bot's session.
+
+        Returns an error message if cleanup failed, or ``None`` when clean.
+        """
+        del bot_id, session_id, workspace
+        return None
+
+    def bot_session_client(self, bot_id: str) -> Client | None:
+        """Return the SDK client hosting ``bot_id`` as this process's primary session, or ``None``."""
+        del bot_id
+        return None
 
     def create_history_viewer(
         self,

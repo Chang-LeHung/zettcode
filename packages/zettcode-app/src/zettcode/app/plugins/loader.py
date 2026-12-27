@@ -19,6 +19,7 @@ from zettcode.plugin_api.commands import Command, CommandResult
 from zettcode.plugin_api.help import HELP, HelpService
 from zettcode.plugin_api.host import HOST_LINK, HostLink
 from zettcode.plugin_api.plugin import TuiPlugin, TuiPlugins
+from zettcode.plugin_api.sidebar import RESERVED_SIDEBAR_SECTIONS
 from zettcode.plugin_api.state import TurnSegment
 from zettcode.sdk.builtins import REQUIRED_NAMES, REQUIRED_TUI_PLUGINS
 from zettcode.session_mode import MODE_GENERAL
@@ -39,6 +40,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api.pets import PetSource
     from zettcode.plugin_api.presenters import Presenter
     from zettcode.plugin_api.right_panel import RightPanelProvider
+    from zettcode.plugin_api.sidebar import SidebarSectionProvider
     from zettcode.tui import ThemeSource
 
 
@@ -200,11 +202,13 @@ class TerminalLoader(Loader):
         self.turn_end_handlers: list[Callable[[bool], None]] = []
         self.right_panels: list[RightPanelProvider] = []
         self.overlays: list[OverlayProvider] = []
+        self.sidebar_sections: list[SidebarSectionProvider] = []
         self._claimed: set[str] = set()
         self._theme_names: set[str] = set(RESERVED_THEMES)
         self._pet_names: set[str] = set()
         self._right_panel_names: set[str] = set()
         self._overlay_names: set[str] = set()
+        self._sidebar_section_ids: set[str] = set(RESERVED_SIDEBAR_SECTIONS)
 
     def new_context(self, name: str = "") -> PluginContext:
         # Seed the registry with what is already loaded, so a segment that
@@ -259,6 +263,11 @@ class TerminalLoader(Loader):
         )
         if overlay_clash is not None:
             return f"overlay {overlay_clash} is already registered"
+        section_clash = next(
+            (provider.id for provider in terminal.sidebar_sections if provider.id in self._sidebar_section_ids), None
+        )
+        if section_clash is not None:
+            return f"sidebar section {section_clash} is already registered"
         return None
 
     def merge(self, context: PluginContext) -> None:
@@ -281,6 +290,8 @@ class TerminalLoader(Loader):
         self.right_panels.extend(terminal.right_panels)
         self._overlay_names.update(provider.name for provider in terminal.overlays)
         self.overlays.extend(terminal.overlays)
+        self._sidebar_section_ids.update(provider.id for provider in terminal.sidebar_sections)
+        self.sidebar_sections.extend(terminal.sidebar_sections)
         self._claimed.update(command.name for command in terminal.registered_commands)
         self.commands.extend(terminal.registered_commands)
         help_service = self.services.get(HELP)
@@ -317,4 +328,5 @@ class TerminalLoader(Loader):
             turn_end_handlers=tuple(self.turn_end_handlers),
             right_panels=tuple(sorted(self.right_panels, key=lambda provider: provider.priority)),
             overlays=tuple(sorted(self.overlays, key=lambda provider: provider.priority)),
+            sidebar_sections=tuple(sorted(self.sidebar_sections, key=lambda provider: provider.priority)),
         )

@@ -166,13 +166,18 @@ _EXPORTS = {
     "ProvidedModel": "zettcode.providers",
     "Api": "zettcode.providers",
     "Rail": ".switch",
+    "RESERVED_SIDEBAR_SECTIONS": ".sidebar",
     "ReadEntry": ".entries",
     "Registry": "zettcode.registry",
     "RelayEntry": ".entries",
     "Row": ".rows",
+    "SIDEBAR_SECTION_ID": ".sidebar",
     "SWITCH_WIDTH": ".switch",
     "SessionState": ".state",
     "ShellContext": ".state",
+    "SidebarSectionContext": ".sidebar",
+    "SidebarSectionItem": ".sidebar",
+    "SidebarSectionProvider": ".sidebar",
     "Span": "zettcode.tui",
     "Style": "zettcode.tui",
     "Subcommand": ".subcommand",
@@ -183,7 +188,7 @@ _EXPORTS = {
     "ThinkingEntry": ".entries",
     "ToolEntry": ".entries",
     "ToolRenderingAlias": ".presenters",
-    "TuiGroup": "zettcode.plugin_tui",
+    "TuiGroup": ".groups",
     "TuiPlugin": ".plugin",
     "TuiPlugins": ".plugin",
     "Trigger": "zettcode.engine.plugins",
@@ -308,7 +313,6 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from zettcode.engine.storage.metadata import SessionInfo
     from zettcode.engine.storage.store import SessionStore
     from zettcode.mention import Mention, MentionProvider
-    from zettcode.plugin_tui import TuiGroup
     from zettcode.providers import Api, ProvidedModel, Provider
     from zettcode.registry import Registry
     from zettcode.session_mode import (
@@ -368,6 +372,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         WaitEntry,
         WriteEntry,
     )
+    from .groups import TuiGroup
     from .help import HELP, HelpService, add_help
     from .host import HOST_LINK, HostLink
     from .mixins import PluginUiMixin
@@ -387,6 +392,13 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     )
     from .right_panel import RightPanelContext, RightPanelProvider
     from .rows import Row
+    from .sidebar import (
+        RESERVED_SIDEBAR_SECTIONS,
+        SIDEBAR_SECTION_ID,
+        SidebarSectionContext,
+        SidebarSectionItem,
+        SidebarSectionProvider,
+    )
     from .state import (
         Activity,
         ActivityState,
@@ -563,12 +575,14 @@ __all__ = [
     "Provider",
     "ProvidedModel",
     "Rail",
+    "RESERVED_SIDEBAR_SECTIONS",
     "ReadEntry",
     "Registry",
     "RelayEntry",
     "RightPanelContext",
     "RightPanelProvider",
     "Row",
+    "SIDEBAR_SECTION_ID",
     "SESSION_MODE_KEY",
     "BOT_ID_KEY",
     "BOT_ROLE_KEY",
@@ -584,6 +598,9 @@ __all__ = [
     "SWITCH_WIDTH",
     "SessionState",
     "ShellContext",
+    "SidebarSectionContext",
+    "SidebarSectionItem",
+    "SidebarSectionProvider",
     "Span",
     "Style",
     "Subcommand",

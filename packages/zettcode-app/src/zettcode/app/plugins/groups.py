@@ -18,13 +18,14 @@ from typing import TYPE_CHECKING, Any
 
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.plugin_api.commands import Command, CommandList, CommandProvider
+from zettcode.plugin_api.groups import TuiGroup
 from zettcode.plugin_api.overlay import OVERLAY_NAME, CallableOverlayProvider, OverlayProvider
 from zettcode.plugin_api.pets import PET_NAME, Pet, PetSource
 from zettcode.plugin_api.plugin import require_tui as require_tui
 from zettcode.plugin_api.presenters import Presenter
 from zettcode.plugin_api.right_panel import PANEL_NAME, RightPanelProvider
+from zettcode.plugin_api.sidebar import RESERVED_SIDEBAR_SECTIONS, SIDEBAR_SECTION_ID, SidebarSectionProvider
 from zettcode.plugin_api.state import TurnBuilder, TurnSegment, UiBuilder, UiRegion, UiRow, UiSegment, UiSide
-from zettcode.plugin_tui import TuiGroup
 from zettcode.presenters.statusline import TURN_PREFIX
 from zettcode.session_mode import normalize_session_mode
 from zettcode.tui import RESERVED_THEMES, THEME_NAME, Theme, ThemeSource, file_theme
@@ -146,6 +147,7 @@ class TuiGroups(TuiGroup):
         self._turn_end_handlers: list[Callable[[bool], None]] = []
         self._right_panels: list[RightPanelProvider] = []
         self._overlays: list[OverlayProvider] = []
+        self._sidebar_sections: list[SidebarSectionProvider] = []
 
     @property
     def focus_handlers(self) -> tuple[Callable[[bool], None], ...]:
@@ -591,4 +593,27 @@ class TuiGroups(TuiGroup):
         if any(existing.name == name for existing in self._overlays):
             raise ValueError(f"Overlay already registered: {name}")
         self._overlays.append(provider)
+        return provider
+
+    @property
+    def sidebar_sections(self) -> tuple[SidebarSectionProvider, ...]:
+        """Return the left-sidebar section providers registered so far, in registration order."""
+        return tuple(self._sidebar_sections)
+
+    def register_sidebar_section(self, provider: SidebarSectionProvider) -> SidebarSectionProvider:
+        """Register a left-sidebar section provider by unique lowercase slug id."""
+        if not isinstance(provider, SidebarSectionProvider):
+            raise ValueError("A sidebar section provider must be a zettcode.plugin_api.SidebarSectionProvider")
+        section_id = provider.id
+        if not isinstance(section_id, str) or not SIDEBAR_SECTION_ID.fullmatch(section_id):
+            raise ValueError(f"Sidebar section id must be a lowercase slug starting with a letter: {section_id!r}")
+        if section_id in RESERVED_SIDEBAR_SECTIONS:
+            raise ValueError(f"Sidebar section id is reserved: {section_id}")
+        if not isinstance(provider.title, str) or not provider.title.strip():
+            raise ValueError("Sidebar section title must be a non-empty string")
+        if isinstance(provider.priority, bool) or not isinstance(provider.priority, int):
+            raise ValueError(f"Sidebar section priority must be an integer, not {type(provider.priority).__name__}")
+        if any(existing.id == section_id for existing in self._sidebar_sections):
+            raise ValueError(f"Sidebar section already registered: {section_id}")
+        self._sidebar_sections.append(provider)
         return provider
