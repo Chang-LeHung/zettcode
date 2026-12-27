@@ -346,9 +346,7 @@ def read_worker_transcript(
                             if len(text) > 600:
                                 text = text[:599].rstrip() + "…"
                             is_err = bool(getattr(msg, "is_error", False))
-                            messages.append(
-                                WorkerMessage(role="tool", text=text, tool_name=tool_name, is_error=is_err)
-                            )
+                            messages.append(WorkerMessage(role="tool", text=text, tool_name=tool_name, is_error=is_err))
                         elif isinstance(msg, SystemMessage):
                             continue
         if not messages and task.harness == HARNESS_ZETTCODE:

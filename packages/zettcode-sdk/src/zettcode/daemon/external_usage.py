@@ -201,7 +201,9 @@ class ExternalUsage:
                 output_baseline=made if valid and made is not None else None,
                 cost_usd=cost if valid and cost is not None else (self.cost_usd if valid else None),
                 cache_creation_tokens=(
-                    cache_created if valid and cache_created is not None else (self.cache_creation_tokens if valid else None)
+                    cache_created
+                    if valid and cache_created is not None
+                    else (self.cache_creation_tokens if valid else None)
                 ),
                 reasoning_tokens=reasoning if valid else None,
             )

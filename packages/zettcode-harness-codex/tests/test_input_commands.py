@@ -291,9 +291,7 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
             ),
             Notification(
                 method="thread/tokenUsage/updated",
-                payload=ThreadTokenUsageUpdatedNotification(
-                    threadId="t1", turnId="turn-1", tokenUsage=usage_payload
-                ),
+                payload=ThreadTokenUsageUpdatedNotification(threadId="t1", turnId="turn-1", tokenUsage=usage_payload),
             ),
             Notification(
                 method="thread/compacted",

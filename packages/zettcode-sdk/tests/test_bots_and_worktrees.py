@@ -1897,7 +1897,9 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
 
     async def fake_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
         spawned.append({"workspace": workspace, **kwargs})
-        return DaemonInfo(session_id=worker_sid, status="idle", workspace=str(workspace), harness=kwargs.get("harness", "zettcode"))
+        return DaemonInfo(
+            session_id=worker_sid, status="idle", workspace=str(workspace), harness=kwargs.get("harness", "zettcode")
+        )
 
     class _FakeClient:
         session = type("_S", (), {"id": "bot-sess-1"})()

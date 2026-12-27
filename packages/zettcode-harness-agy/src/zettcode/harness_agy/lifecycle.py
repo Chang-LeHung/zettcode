@@ -508,9 +508,7 @@ class _Turn:
                 )
                 raw_args = update.get("rawInput")
                 updated_args = (
-                    deepcopy(raw_args)
-                    if isinstance(raw_args, dict) and raw_args != previous.get("rawInput")
-                    else None
+                    deepcopy(raw_args) if isinstance(raw_args, dict) and raw_args != previous.get("rawInput") else None
                 )
                 if updated_title is not None or updated_status is not None or updated_args is not None:
                     self.events.put_nowait(
