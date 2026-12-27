@@ -7,7 +7,7 @@ place a later addition lands — so the context does not grow a method per featu
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from zettcode.engine.service_contracts import (
     CONTEXT_PAGE,
@@ -28,7 +28,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zett_agent.extensions.base import AgentExtension
 
     from .context import PluginContext
-    from .state import Contribution, ExtensionFactory
+    from .state import ChildSharedPolicy, Contribution, ExtensionFactory
     from .triggers import Trigger, TriggerHandler, TriggerRegistration
 
 _T = TypeVar("_T")
@@ -59,13 +59,28 @@ class AgentGroups:
         """Return the model providers registered so far, in registration order."""
         return tuple(self._context.providers)
 
-    def register_extension(self, extension: AgentExtension) -> AgentExtension:
+    def register_extension(
+        self,
+        extension: AgentExtension,
+        *,
+        child_shared: ChildSharedPolicy = True,
+    ) -> AgentExtension:
         """Hand the agent one extension of the plugin's own."""
-        return self._context.register_extension(extension)
+        return self._context.register_extension(extension, child_shared=child_shared)
 
-    def register_extension_factory(self, name: str, factory: ExtensionFactory) -> None:
+    def register_extension_factory(
+        self,
+        name: str,
+        factory: ExtensionFactory,
+        *,
+        child_shared: ChildSharedPolicy = True,
+    ) -> None:
         """Hand the agent an extension built when the agent is built, not when the plugin activates."""
-        return self._context.register_extension_factory(name, factory)
+        return self._context.register_extension_factory(name, factory, child_shared=child_shared)
+
+    def contribute(self, point: str, key: str, value: Any) -> Any:
+        """Register ``value`` under a generic contribution ``(point, key)``."""
+        return self._context.contribute(point, key, value)
 
     def register_provider(self, provider: Provider) -> Provider:
         """Describe a host and the models it serves, so ``/model`` offers them."""

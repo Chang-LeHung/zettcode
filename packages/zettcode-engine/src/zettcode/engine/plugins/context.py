@@ -14,7 +14,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from zettcode.plugin_tui import TuiGroup
 from zettcode.providers import ProvidedModel, Provider
@@ -34,7 +35,7 @@ from .services import (
     require,
 )
 from .settings import PluginSettings
-from .state import Contribution, ExtensionFactory
+from .state import ChildSharedPolicy, Contribution, ExtensionFactory
 from .triggers import Trigger, TriggerHandler, TriggerRegistration, check_name
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
@@ -95,6 +96,7 @@ class PluginContext:
         self._services: dict[str, object] = {}
         self._triggers: list[TriggerRegistration] = []
         self._bot_roles: list[BotRole] = []
+        self._contributions: dict[str, dict[str, Any]] = {}
 
     @property
     def config(self) -> ZettCodeConfig:
@@ -244,7 +246,12 @@ class PluginContext:
             claimed.add(name)
         self._model_names = claimed
 
-    def register_extension(self, extension: AgentExtension) -> AgentExtension:
+    def register_extension(
+        self,
+        extension: AgentExtension,
+        *,
+        child_shared: ChildSharedPolicy = True,
+    ) -> AgentExtension:
         """Hand the agent one ``zett-agent`` extension of the plugin's own.
 
         Use this when the plugin is, or wraps, a whole extension rather than a set of hooks: the
@@ -256,6 +263,9 @@ class PluginContext:
         Args:
             extension: The extension to add. Its ``name`` must be unique among the agent's
                 extensions; a clash fails the plugin when it loads.
+            child_shared: Whether a ``coding`` subagent inherits this extension from its parent
+                (a boolean or a predicate over :class:`~zettcode.config.ZettCodeConfig`). Defaults to
+                ``True`` so third-party capabilities reach children unless they opt out.
 
         Returns:
             The extension, in case the plugin wants to keep it.
@@ -267,10 +277,16 @@ class PluginContext:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("An extension must have a non-empty name")
         self._claim_extension(name)
-        self._extensions.append(Contribution(name, extension=extension))
+        self._extensions.append(Contribution(name, extension=extension, child_shared=child_shared))
         return extension
 
-    def register_extension_factory(self, name: str, factory: ExtensionFactory) -> None:
+    def register_extension_factory(
+        self,
+        name: str,
+        factory: ExtensionFactory,
+        *,
+        child_shared: ChildSharedPolicy = True,
+    ) -> None:
         """Hand the agent an extension that is built when the agent is, not when the plugin activates.
 
         Use it for an extension that needs something only a running agent has (the provider it starts
@@ -284,6 +300,8 @@ class PluginContext:
             name: The name of the extension the factory builds, given up front so that a clash is
                 caught when the plugin loads. A factory that builds it under another name fails the build.
             factory: Called once per agent build.
+            child_shared: Whether a ``coding`` subagent inherits the built extension from its parent
+                (a boolean or a predicate over :class:`~zettcode.config.ZettCodeConfig`). Defaults to ``True``.
 
         Raises:
             ValueError: When the name is blank or this plugin already registered it.
@@ -291,7 +309,7 @@ class PluginContext:
         if not name.strip():
             raise ValueError("An extension must have a non-empty name")
         self._claim_extension(name)
-        self._extensions.append(Contribution(name, factory=factory))
+        self._extensions.append(Contribution(name, factory=factory, child_shared=child_shared))
 
     def _claim_extension(self, name: str) -> None:
         """Refuse an extension name this plugin has already registered."""
@@ -408,6 +426,43 @@ class PluginContext:
         return trigger
 
     @property
+    def contributions(self) -> Mapping[str, Mapping[str, Any]]:
+        """Return all generic contributions registered so far, grouped by contribution point."""
+        return MappingProxyType(
+            {point: MappingProxyType(dict(entries)) for point, entries in self._contributions.items()}
+        )
+
+    def contribute(self, point: str, key: str, value: Any) -> Any:
+        """Register ``value`` under a named contribution ``(point, key)``.
+
+        Allows plugins to declare extensible registry entries (role templates, panels, providers, hooks)
+        without requiring a dedicated method on :class:`PluginContext` for every feature.
+
+        Args:
+            point: Non-empty contribution point identifier (e.g. ``"bot_roles"``).
+            key: Non-empty unique key within ``point``.
+            value: The contributed object.
+
+        Returns:
+            ``value``, in case the plugin wants to keep it.
+
+        Raises:
+            ValueError: When ``point`` or ``key`` is blank, or ``(point, key)`` is already registered
+                by this plugin.
+        """
+        if not isinstance(point, str) or not point.strip():
+            raise ValueError("Contribution point cannot be empty")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("Contribution key cannot be empty")
+        cleaned_point = point.strip()
+        cleaned_key = key.strip()
+        bucket = self._contributions.setdefault(cleaned_point, {})
+        if cleaned_key in bucket:
+            raise ValueError(f"Contribution already registered: {cleaned_point}:{cleaned_key}")
+        bucket[cleaned_key] = value
+        return value
+
+    @property
     def bot_roles(self) -> tuple[BotRole, ...]:
         """Return the Bot role templates registered so far, in registration order."""
         return tuple(self._bot_roles)
@@ -418,6 +473,7 @@ class PluginContext:
             raise ValueError("A Bot role must be a zettcode.session_mode.BotRole")
         if role.name in {existing.name for existing in self._bot_roles}:
             raise ValueError(f"Bot role already registered: {role.name}")
+        self.contribute("bot_roles", role.name, role)
         self._bot_roles.append(role)
         return role
 

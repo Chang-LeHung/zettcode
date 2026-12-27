@@ -34,6 +34,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from zettcode.config import read_disabled_plugins
@@ -503,6 +504,8 @@ class Loader:
         self.plain_commands: list[object] = []
         self.triggers: list[TriggerRegistration] = []
         self.bot_roles: list[BotRole] = []
+        #: Generic contributions registered via ``ctx.contribute(point, key, value)``, grouped by point.
+        self._contributions: dict[str, dict[str, Any]] = {}
         #: Declared settings objects keyed by plugin name, for configuration UIs such as ``/config``.
         self.plugin_settings: dict[str, PluginSettings] = {}
         #: One ``(origin, why)`` per plugin that could not be loaded; the messages a front end shows are built from
@@ -587,6 +590,13 @@ class Loader:
         role_clash = next((role.name for role in context.bot_roles if role.name in self._bot_role_names), None)
         if role_clash is not None:
             return f"bot role {role_clash} is already registered"
+        for point, entries in context.contributions.items():
+            existing = self._contributions.get(point)
+            if existing is None:
+                continue
+            key_clash = next((key for key in entries if key in existing), None)
+            if key_clash is not None:
+                return f"contribution {point}:{key_clash} is already registered"
         return None
 
     def merge(self, context: PluginContext) -> None:
@@ -604,6 +614,8 @@ class Loader:
         self.triggers.extend(context.triggers)
         self._bot_role_names.update(role.name for role in context.bot_roles)
         self.bot_roles.extend(context.bot_roles)
+        for point, entries in context.contributions.items():
+            self._contributions.setdefault(point, {}).update(entries)
         if context.settings.plugin and context.settings.defaults():
             self.plugin_settings[context.settings.plugin] = context.settings
 
@@ -615,6 +627,9 @@ class Loader:
                 "Cannot inherit child state without loaded plugins: " + ", ".join(sorted(missing))
             )
         host = PluginExtension(self.plugins) if self.plugins else None
+        frozen_contributions = MappingProxyType(
+            {point: MappingProxyType(dict(entries)) for point, entries in self._contributions.items()}
+        )
         return Plugins(
             host=host,
             mentions=tuple(self.mentions),
@@ -630,6 +645,7 @@ class Loader:
             taken=tuple(self.taken),
             default_off=tuple(dict.fromkeys(self.off_by_default)),
             plugin_settings=dict(self.plugin_settings),
+            _contributions=frozen_contributions,
         )
 
     # -- the same for every front end --

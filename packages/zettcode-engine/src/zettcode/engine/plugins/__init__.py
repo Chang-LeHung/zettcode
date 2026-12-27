@@ -51,7 +51,15 @@ from .services import (
     PLUGIN_TUI,
     PLUGIN_WORKSPACE,
 )
-from .state import AgentBuild, Contribution, ExtensionFactory
+from .settings import PluginSettings, PluginSettingSpec, SettingDescriptor
+from .state import (
+    AgentBuild,
+    ChildSharedPolicy,
+    Contribution,
+    ExtensionFactory,
+    child_shared_policy,
+    tag_child_shared,
+)
 from .switches import PluginEntry, applied, catalog, off_names, set_enabled, set_many
 from .triggers import Trigger, TriggerEvent, TriggerHost, TriggerScope, TriggerState, TriggerStatus
 
@@ -72,6 +80,7 @@ __all__ = [
     "PLUGIN_TUI",
     "PLUGIN_WORKSPACE",
     "AgentBuild",
+    "ChildSharedPolicy",
     "Plugin",
     "PluginContext",
     "Contribution",
@@ -90,6 +99,11 @@ __all__ = [
     "Plugins",
     "PluginEntry",
     "PluginSetting",
+    "PluginSettingSpec",
+    "PluginSettings",
+    "SettingDescriptor",
+    "child_shared_policy",
+    "tag_child_shared",
     "Trigger",
     "TriggerEvent",
     "TriggerHost",

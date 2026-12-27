@@ -260,6 +260,9 @@ def _extension_class() -> Callable[..., SubAgentExtension]:
     class ParentModelSubAgents(SubAgentExtension):
         """The framework's ``task`` tool, with the child on the parent's model and an optional effort."""
 
+        #: A subagent must never inherit the ``task`` tool (no recursive delegation).
+        _zettcode_child_shared: bool = False
+
         def __init__(
             self,
             subagents: Any,
