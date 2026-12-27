@@ -35,4 +35,4 @@ class ProjectInstructions(Plugin[PluginContext]):
 
             return AgentsMdExtension(config.workspace)
 
-        ctx.agent.register_extension_factory("AgentsMdExtension", build)
+        ctx.agent.register_extension_factory("AgentsMdExtension", build, child_shared=False)

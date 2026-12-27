@@ -29,4 +29,4 @@ class ToolGuidance(Plugin[PluginContext]):
 
             return tool_guidance()
 
-        ctx.agent.register_extension_factory("ToolGuidelinesExtension", build)
+        ctx.agent.register_extension_factory("ToolGuidelinesExtension", build, child_shared=False)

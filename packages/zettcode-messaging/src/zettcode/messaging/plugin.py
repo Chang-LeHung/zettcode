@@ -66,7 +66,11 @@ class Messaging(Plugin[PluginContext]):
 
         # The factory is registered before the name is taken: an injection that fails leaves a plugin the loader
         # drops, and nothing has started the line yet, so there is nothing to leak.
-        ctx.agent.register_extension_factory("SessionMessagingExtension", build)
+        ctx.agent.register_extension_factory(
+            "SessionMessagingExtension",
+            build,
+            child_shared=lambda config: config.subagent_messaging,
+        )
         if owned:
             ctx.inject(SESSION_LINK, link)
             self._owned = link

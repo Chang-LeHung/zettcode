@@ -71,3 +71,75 @@ async def test_a_mode_that_is_not_steer_or_followup_is_refused(tmp_path, monkeyp
     async with make(tmp_path) as client:
         with pytest.raises(ValueError):
             client.deliver("hello", mode="sideways")
+
+
+async def test_inbox_delivery_waits_on_idle_event_without_busy_polling(tmp_path, monkeypatch):
+    """When a turn ends while the client slot is still held, the inbox wakes immediately on release without sleep polling."""
+    from zettcode.engine.inbox import Waiting
+
+    wire(monkeypatch, ScriptedModel("delivered"))
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def spy_sleep(delay: float, *args: object, **kwargs: object) -> None:
+        sleeps.append(delay)
+        await real_sleep(delay, *args, **kwargs)  # type: ignore[arg-type]
+
+    async with make(tmp_path) as client:
+        sentinel_stream = object()
+        client._claim(sentinel_stream)  # type: ignore[arg-type]
+        monkeypatch.setattr(asyncio, "sleep", spy_sleep)
+
+        assert client._start_waiting(Waiting("wake up", None, "event", None)) is True
+        # Give the drive() task a chance to park on the idle event.
+        await real_sleep(0)
+        await real_sleep(0)
+        assert sleeps == [], "drive() must wait on the idle event instead of polling with asyncio.sleep"
+
+        # Release the slot — drive() wakes immediately and executes the turn.
+        client._release(sentinel_stream)  # type: ignore[arg-type]
+        await asyncio.gather(*list(client._delivering))
+        assert sleeps == [], "no sleep polling occurred while waiting for release"
+        assert await _history(client) == ["wake up"]
+
+
+async def test_inbox_delivery_requeues_after_timeout_and_cancels_cleanly_on_close(tmp_path, monkeypatch):
+    """If the busy slot never clears within timeout, the item is requeued; closing cancels cleanly without requeue."""
+    from zettcode.engine.inbox import Waiting
+    from zettcode.sdk import client as client_module
+
+    wire(monkeypatch, ScriptedModel("done"))
+    monkeypatch.setattr(client_module, "_INBOX_IDLE_TIMEOUT", 0.05)
+
+    async with make(tmp_path) as client:
+        sentinel_stream = object()
+        client._claim(sentinel_stream)  # type: ignore[arg-type]
+        requeued: list[tuple[object, dict[str, object]]] = []
+
+        class _FakeInbox:
+            def deliver(self, message: object, **kwargs: object) -> str:
+                requeued.append((message, kwargs))
+                return "queued"
+
+        monkeypatch.setattr(client, "_inbox", lambda: _FakeInbox())
+        assert client._start_waiting(Waiting("stuck", "hint", "event", None)) is True
+        await asyncio.gather(*list(client._delivering))
+        assert len(requeued) == 1
+        assert requeued[0][0] == "stuck"
+        assert requeued[0][1]["mode"] == "followup"
+        client._release(sentinel_stream)  # type: ignore[arg-type]
+
+    # Closing while a delivery task is waiting cancels it cleanly without requeuing.
+    monkeypatch.setattr(client_module, "_INBOX_IDLE_TIMEOUT", 5.0)
+    client2 = make(tmp_path)
+    sentinel2 = object()
+    client2._claim(sentinel2)  # type: ignore[arg-type]
+    requeued2: list[object] = []
+    monkeypatch.setattr(
+        client2, "_inbox", lambda: type("I", (), {"deliver": lambda self, *a, **kw: requeued2.append(a)})()
+    )
+    assert client2._start_waiting(Waiting("closing", None, "event", None)) is True
+    await asyncio.sleep(0)
+    client2._stream = None  # prevent aclose() trying to call sentinel2.aclose()
+    await client2.aclose()
+    assert requeued2 == []

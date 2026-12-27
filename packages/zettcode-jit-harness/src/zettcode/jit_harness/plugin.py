@@ -155,7 +155,7 @@ class Harness(Plugin[PluginContext]):
         def build(_: AgentBuild) -> AgentExtension:
             return make_extension(False)
 
-        ctx.agent.register_extension_factory("SwitchedHarness", build)
+        ctx.agent.register_extension_factory("SwitchedHarness", build, child_shared=False)
 
         if ctx.tui is None:
             from .plain import register_plain

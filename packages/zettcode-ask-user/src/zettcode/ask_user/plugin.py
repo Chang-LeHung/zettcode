@@ -30,4 +30,4 @@ class AskUser(Plugin[PluginContext]):
 
             return AskUserExtension()
 
-        ctx.agent.register_extension_factory("AskUserExtension", build)
+        ctx.agent.register_extension_factory("AskUserExtension", build, child_shared=False)

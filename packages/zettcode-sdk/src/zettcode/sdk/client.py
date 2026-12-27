@@ -164,6 +164,9 @@ SETTINGS: tuple[str, ...] = (
 #: not do either of those behind its back.
 EMBEDDED_DEFAULTS: dict[str, object] = {"sessions_enabled": False, "update_enabled": False}
 
+#: Maximum seconds an inbox-triggered turn waits for an in-flight stream to release its busy slot before requeuing.
+_INBOX_IDLE_TIMEOUT = 5.0
+
 
 @functools.cache
 def _settings() -> frozenset[str]:
@@ -499,6 +502,7 @@ class Client:
         self._closed = False
         self._work_started_at: float | None = None
         self._stream: RunStream | None = None
+        self._idle_event: asyncio.Event | None = None
         self._side_run: RunStream | None = None
         #: Compaction points chosen while a run was in progress, one per model: the file was written on the spot,
         #: and these keep each model's pending point so the live refresh at the run's end lands on that model even
@@ -627,6 +631,7 @@ class Client:
         client = cls.__new__(cls)
         client._closed = False
         client._stream = None
+        client._idle_event = None
         client._side_run = None
         client._pending_compact = {}
         client._active_model_cache = None
@@ -711,6 +716,8 @@ class Client:
         if self._closed:
             return
         self._closed = True
+        if self._idle_event is not None:
+            self._idle_event.set()
         # The turns the inbox started are this client's too: one still running would be closed inside its own generator
         # when the runtime lets go (`aclose(): asynchronous generator is already running`), so they are stopped first.
         delivering, self._delivering = self._delivering, set()
@@ -794,16 +801,38 @@ class Client:
         if self._pending_compact:
             self._apply_pending_compact()
         self._stream = stream
+        if self._idle_event is not None:
+            self._idle_event.clear()
         self._describe(busy=True)
         self._stream_mark("begin")
 
     def _release(self, stream: RunStream) -> None:
         if self._stream is stream:
             self._stream = None
+            if self._idle_event is not None:
+                self._idle_event.set()
             if self._side_run is None:
                 self._apply_pending_compact()
             self._describe(busy=False)
             self._stream_mark("end")
+
+    async def _wait_until_free(self, timeout: float) -> bool:
+        """Wait until the busy stream slot is released, returning ``False`` if ``timeout`` elapses first."""
+        if self._stream is None:
+            return True
+        if timeout <= 0:
+            return False
+        if self._idle_event is None:
+            self._idle_event = asyncio.Event()
+        if self._stream is None:
+            self._idle_event.set()
+            return True
+        self._idle_event.clear()
+        try:
+            await asyncio.wait_for(self._idle_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return self._stream is None
+        return self._stream is None
 
     @staticmethod
     def _same_compact_model(entry: ModelConfig, target: ModelConfig) -> bool:
@@ -1774,10 +1803,17 @@ class Client:
 
             A message another session sent runs through :meth:`Session.relay`, which frames it with who sent it; one
             from anywhere else is an ordinary prompt. The inbox says the runtime has no request left at the moment the
-            agent's stream ends, and this client clears the run it holds a moment later, so a turn started in that
-            window is refused as busy and is tried again.
+            agent's stream ends, and this client clears the run it holds a moment later; waiting on the idle event
+            wakes immediately on release without busy-polling.
             """
-            for _ in range(500):
+            deadline = loop.time() + _INBOX_IDLE_TIMEOUT
+            while not self._closed:
+                if self._stream is not None:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0 or not await self._wait_until_free(remaining):
+                        break
+                    if self._closed:
+                        return
                 try:
                     if relayed is not None:
                         await self.session.relay(_incoming(relayed))
@@ -1785,7 +1821,11 @@ class Client:
                         await self.prompt(text, instructions=item.hint)
                     return
                 except SessionBusyError:
-                    await asyncio.sleep(0.01)
+                    remaining = deadline - loop.time()
+                    if remaining <= 0 or not await self._wait_until_free(remaining):
+                        break
+            if self._closed:
+                return
             # It never became free: put the message back rather than lose it, so the next end of a request starts it.
             inbox = self.inbox
             deliver = getattr(inbox, "deliver", None)

@@ -31,7 +31,9 @@ extensions first; each of those still runs where its own priority puts it.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 from zettcode.config import ModelConfig
 from zettcode.engine.dialogue.side import SideQuestions
@@ -95,14 +97,14 @@ class CodingTools(Plugin[PluginContext]):
 
             return CodingBundle(policy)
 
-        ctx.agent.register_extension_factory("CodingBundle", build)
+        ctx.agent.register_extension_factory("CodingBundle", build, child_shared=True)
 
         def environment(agent: AgentBuild) -> AgentExtension | None:
             from .children import ChildEnvironment
 
             return ChildEnvironment(agent.plugins) if agent.plugins is not None else None
 
-        ctx.agent.register_extension_factory("PluginChildEnvironment", environment)
+        ctx.agent.register_extension_factory("PluginChildEnvironment", environment, child_shared=True)
 
 
 class Capabilities(Plugin[PluginContext]):
@@ -115,7 +117,7 @@ class Capabilities(Plugin[PluginContext]):
         """Provide the filter, over the runtime's own table of the models it has built."""
         capabilities = ModelCapabilities(ctx.service(MODELS, dict))
         ctx.agent.provide(CAPABILITIES, capabilities)
-        ctx.agent.register_extension(capabilities)
+        ctx.agent.register_extension(capabilities, child_shared=False)
 
 
 class Subagents(Plugin[PluginContext]):
@@ -126,6 +128,10 @@ class Subagents(Plugin[PluginContext]):
     # Reads the capabilities the plugin below provides, so it is activated after it whatever their ranks say.
     deps = ("capabilities",)
     setting = PluginSetting("subagent_enabled", "harness", "subagent")
+
+    def warm_modules(self, config: ZettCodeConfig) -> tuple[str, ...]:
+        """Warm the subagent extension module off the event loop when subagents are enabled."""
+        return ("zett_agent.extensions.subagent",) if config.subagent_enabled else ()
 
     def activate(self, ctx: PluginContext) -> None:
         """Register the tool when ``[harness] subagent`` is on, built once the provider exists."""
@@ -148,68 +154,51 @@ class Subagents(Plugin[PluginContext]):
                 # The parent's project instructions go to its children too.
                 workspace=config.workspace if config.agents_md_enabled else None,
                 max_iterations=config.subagent_max_iterations,
-                shares=_shared_with_children(messaging=messaging),
+                shares=_shared_with_children(messaging=messaging, config=config),
                 child_extensions=agent.plugins.child_extensions if agent.plugins is not None else None,
             )
 
-        ctx.agent.register_extension_factory("ParentModelSubAgents", build)
+        ctx.agent.register_extension_factory("ParentModelSubAgents", build, child_shared=False)
 
 
-def _shared_with_children(*, messaging: bool) -> Callable[[AgentExtension], bool]:
+def _shared_with_children(
+    *,
+    messaging: bool = False,
+    config: ZettCodeConfig | None = None,
+) -> Callable[[AgentExtension], bool]:
     """Return what decides, for each extension the parent runs, whether a ``coding`` child gets it too.
 
-    A child is the parent without the complicated parts, so this lists what is *not* shared:
+    Every ZettCode and plugin extension declares its own sharing policy through ``child_shared`` on
+    ``register_extension`` / ``register_extension_factory`` (defaulting to shared so third-party capabilities
+    reach children unless they opt out, and accepting a ``Callable[[ZettCodeConfig], bool]`` for config-driven
+    sharing such as ``[harness] subagent_messaging``).
 
-    * what is part of every agent and is not its to share: the framework's own internal-message and steering
-      extensions, which an agent adds for itself and refuses to be given;
-    * ``task``, so a child cannot start another child;
-    * the just-in-time harness, whose tools are code the model writes and runs in a child process;
-    * ``list_sessions`` and ``send_message``, unless ``[harness] subagent_messaging`` asks for them;
-    * ``ask_user``: a child works until it has finished and answers the parent, so a question put to the person
-      in the middle of it would be a conversation the person never started. What it needs to know has to be in
-      the task;
-    * what belongs to the conversation the person is having: the plan panel (``todo_write``, whose list the shell
-      draws for the parent's session and would never show for a child's), the ``/btw`` boundary, the token and
-      context counters of the session, the plugin host that drives third-party hooks;
-    * what a child is given of its own in another form: its session store, the capability filter, and the
-      project instructions and tool guidance (each child reads and renders its own).
-
-    Everything else is shared as it is, which is what puts the child's shell under the parent's permission
-    level and approval memory, and gives it the parent's skills, questions and MCP servers.
+    Only the framework-injected internal extensions that ``zett-agent`` adds automatically to every agent —
+    and refuses duplicates of — are guarded here as a fallback because no ZettCode plugin registers them.
     """
-    # Imported here: the framework's subagent and harness modules are what a launch that never delegates
-    # should not load.
-    from zett_agent.extensions.agents_md import AgentsMdExtension
-    from zett_agent.extensions.ask_user import AskUserExtension
     from zett_agent.extensions.internal_message import InternalMessageExtension
     from zett_agent.extensions.steering import SteeringExtension
-    from zett_agent.extensions.subagent import SubAgentExtension
-    from zett_agent.extensions.todo import TodoWriteExtension
-    from zett_agent.extensions.tool_guidelines import ToolGuidelinesExtension
-    from zett_agent.jit_harness import JITHarnessExtension
 
-    from zettcode.engine.plugins.extension import PluginExtension
-    from zettcode.messaging.extension import SessionMessagingExtension
+    from zettcode.engine.plugins.state import child_shared_policy
 
-    private: tuple[type, ...] = (
-        InternalMessageExtension,
-        SteeringExtension,
-        SubAgentExtension,
-        JITHarnessExtension,  # the switchable one of ``zettcode-jit-harness`` is a subclass
-        AskUserExtension,
-        TodoWriteExtension,
-        SideQuestions,
-        UsageExtension,
-        ContextExtension,
-        PluginExtension,
-        SessionStore,
-        ModelCapabilities,
-        AgentsMdExtension,
-        ToolGuidelinesExtension,
+    framework_private: tuple[type, ...] = (InternalMessageExtension, SteeringExtension)
+    effective: Any = (
+        SimpleNamespace(subagent_messaging=messaging)
+        if config is None
+        else replace(config, subagent_messaging=messaging)
     )
-    if not messaging:
-        private = (*private, SessionMessagingExtension)
-    return lambda extension: not isinstance(extension, private)
+
+    def is_shared(extension: AgentExtension) -> bool:
+        if isinstance(extension, framework_private):
+            return False
+        policy = child_shared_policy(extension)
+        if policy is None:
+            return True
+        if callable(policy):
+            return bool(policy(effective))
+        return bool(policy)
+
+    return is_shared
 
 
 class ShellPermission(Plugin[PluginContext]):
@@ -230,8 +219,8 @@ class ShellPermission(Plugin[PluginContext]):
         policy = ctx.service(POLICY, ShellPolicy)
         approval = ShellApprovalExtension(ShellApprovalMemory(policy))
         ctx.agent.provide(APPROVAL, approval)
-        ctx.agent.register_extension(ShellDenyExtension(policy))
-        ctx.agent.register_extension(approval)
+        ctx.agent.register_extension(ShellDenyExtension(policy), child_shared=True)
+        ctx.agent.register_extension(approval, child_shared=True)
 
 
 class SessionLog(Plugin[PluginContext]):
@@ -242,7 +231,7 @@ class SessionLog(Plugin[PluginContext]):
 
     def activate(self, ctx: PluginContext) -> None:
         """Register the store, which is both what the shell reads sessions from and an extension."""
-        ctx.agent.register_extension(ctx.service(PERSISTENCE, SessionStore))
+        ctx.agent.register_extension(ctx.service(PERSISTENCE, SessionStore), child_shared=False)
 
 
 class UsageTracking(Plugin[PluginContext]):
@@ -260,7 +249,7 @@ class UsageTracking(Plugin[PluginContext]):
         capabilities = ctx.service(CAPABILITIES, ModelCapabilities)
         usage = UsageExtension(count_context=counter.count, model_config=capabilities.config_of)
         ctx.agent.provide(USAGE, usage)
-        ctx.agent.register_extension(usage)
+        ctx.agent.register_extension(usage, child_shared=False)
 
 
 class ContextTracking(Plugin[PluginContext]):
@@ -273,7 +262,7 @@ class ContextTracking(Plugin[PluginContext]):
         """Provide the recorder and register the extension that fills it."""
         context = ContextExtension()
         ctx.agent.provide(CONTEXT, context)
-        ctx.agent.register_extension(context)
+        ctx.agent.register_extension(context, child_shared=False)
 
 
 class SideQuestionBoundary(Plugin[PluginContext]):
@@ -286,7 +275,7 @@ class SideQuestionBoundary(Plugin[PluginContext]):
         """Provide the boundary, which the shell marks before it starts a side run, and register it."""
         sides = SideQuestions()
         ctx.agent.provide(SIDES, sides)
-        ctx.agent.register_extension(sides)
+        ctx.agent.register_extension(sides, child_shared=False)
 
 
 class SelfCompaction(Plugin[PluginContext]):
@@ -330,7 +319,7 @@ class Compaction(Plugin[PluginContext]):
                 count_tokens=counter.count,
             )
         ctx.agent.provide(COMPACTION, compaction)
-        ctx.agent.register_extension(compaction)
+        ctx.agent.register_extension(compaction, child_shared=True)
 
 
 #: The agent-side plugin classes in the order the agent receives their extensions. The distribution publishes the same
