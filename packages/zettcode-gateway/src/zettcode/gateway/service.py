@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from zettcode.broker.protocol import spell_group
+from zettcode.sdk.daemons import PERMISSIONS as SDK_DAEMON_PERMISSIONS
 from zettcode.sdk.errors import (
     ConfigurationError,
     DaemonStartError,
@@ -109,8 +110,9 @@ JOURNAL_LEARN_EVENTS = 10_000
 #: The most journal events a thread read walks back when it only needs the newest ``ITEM_LIMIT`` items.
 JOURNAL_READ_EVENTS = 40_000
 
-#: Shell levels for native gateway bots. Vendor bots use their own launch policies.
-NATIVE_SHELL_LEVELS = ("deny", "ask", "safe", "full")
+#: Shell levels for native gateway bots, sourced from the SDK's daemon permission contract.
+#: External-harness daemons use their adapter's catalog permissions; vendor bots use :data:`~.roles.VENDOR_PERMISSIONS`.
+NATIVE_SHELL_LEVELS = SDK_DAEMON_PERMISSIONS
 
 #: The native harness id; every other non-empty harness names an installed external adapter.
 NATIVE_HARNESS = HARNESS_ZETTCODE
@@ -1020,9 +1022,13 @@ class Gateway:
             "models": [model_view(model, index) for index, model in enumerate(models)],
         }
 
+    def _harness_entry(self, harness: str) -> dict[str, object] | None:
+        """Return the catalog metadata entry for an installed external harness, or ``None`` if absent."""
+        return next((item for item in self.backend.harnesses() if item.get("id") == harness), None)
+
     async def harness_models(self, harness: str, workspace: Path) -> dict[str, object]:
         """Return the models an installed external harness offers for a workspace, and whether they fell back."""
-        if not any(entry.get("id") == harness for entry in self.backend.harnesses()):
+        if self._harness_entry(harness) is None:
             raise GatewayError(404, "not_found", f"No external harness is called {harness!r}")
         try:
             rows, fallback = await asyncio.wait_for(
@@ -1483,7 +1489,7 @@ class Gateway:
         on_started: Callable[[str], None] | None,
     ) -> dict[str, Any]:
         """Start a daemon backed by an installed external harness, with that harness's own permission vocabulary."""
-        entry = next((item for item in self.backend.harnesses() if item.get("id") == harness), None)
+        entry = self._harness_entry(harness)
         if entry is None:
             raise GatewayError(400, "invalid", f"No external harness is called {harness!r}")
         if not self.settings.allow_full:

@@ -1,7 +1,10 @@
 """Gateway-owned private chats, independent of the daemon registry and legacy agent roster.
 
-Native roles remain plain session IDs; their daemon records own their settings. External roles carry their own
-launch spec. An unreadable or invalid registry grants no private-chat ownership.
+Native roles — including external-harness daemons running through ``zettcode-harness`` and ``zettcode.sdk.daemons`` —
+remain plain session IDs; their daemon records own their settings. External roles (:class:`ExternalRole`) belong to
+gateway-owned in-process vendor bots (:class:`~.agents.BotProvider`, such as ``zettcode-code-agents``'s text-only
+Gemini provider) that run over ``ExternalSession`` without a local daemon, so they carry their own launch spec and
+:data:`VENDOR_PERMISSIONS`. An unreadable or invalid registry grants no private-chat ownership.
 """
 
 from __future__ import annotations
@@ -18,6 +21,23 @@ from .jsonfile import write_json
 ROLE_FILE = "roles.json"
 Provider = Literal["codex", "claude", "gemini"]
 PROVIDERS = get_args(Provider)
+
+#: Permission modes accepted by gateway-owned vendor bots (distinct from native daemon shell levels and
+#: ``zettcode-harness`` adapter daemon permissions).
+VENDOR_PERMISSIONS: tuple[str, ...] = ("read", "workspace", "full")
+
+#: Vendor bot providers that are text-only and operate without local workspace access.
+TEXT_ONLY_PROVIDERS: frozenset[str] = frozenset({"gemini"})
+
+
+def provider_uses_workspace(provider: str) -> bool:
+    """Return whether a gateway-owned vendor bot provider operates on a local workspace directory."""
+    return provider not in TEXT_ONLY_PROVIDERS
+
+
+def default_vendor_permission(provider: str) -> str:
+    """Return the default vendor permission level for a gateway-owned vendor bot provider."""
+    return "workspace" if provider_uses_workspace(provider) else "read"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +67,7 @@ class ExternalRole:
             or not isinstance(workspace, str)
             or "\x00" in workspace
             or not Path(workspace).is_absolute()
-            or permission not in ("full", "workspace", "read")
+            or permission not in VENDOR_PERMISSIONS
             or any(text is not None and (not isinstance(text, str) or not text.strip()) for text in (model, prompt))
         ):
             raise ValueError("invalid external bot record")

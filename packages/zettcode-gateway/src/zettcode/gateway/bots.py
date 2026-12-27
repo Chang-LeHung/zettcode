@@ -1,4 +1,10 @@
-"""Lifecycle for gateway-owned vendor bots, independent of the legacy roster."""
+"""Lifecycle for gateway-owned vendor bots, independent of the legacy roster and harness daemons.
+
+External-harness bots (Codex, Claude Code, AGY, etc.) run as ZettCode daemons via ``zettcode-harness`` and
+``zettcode.sdk.daemons`` (managed by :class:`~.service.Gateway`). This module owns only gateway-hosted in-process
+:class:`~.agents.BotProvider` bots (such as ``zettcode-code-agents``'s text-only Gemini provider) that register on
+the broker directly through ``ExternalSession``.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +17,15 @@ from pathlib import Path
 from typing import Any, cast
 
 from .agents import AgentError, BotSpec, new_bot_id
-from .roles import PROVIDERS, ExternalRole, Provider, Roles
+from .roles import (
+    PROVIDERS,
+    VENDOR_PERMISSIONS,
+    ExternalRole,
+    Provider,
+    Roles,
+    default_vendor_permission,
+    provider_uses_workspace,
+)
 from .service import Gateway, GatewayError
 
 logger = logging.getLogger("zettcode.gateway")
@@ -88,7 +102,7 @@ class VendorBots:
 
     def _check_launch(self, role: ExternalRole) -> None:
         self._policy()
-        if role.provider != "gemini" and self._workspace(str(role.spec.workspace)) != role.spec.workspace:
+        if provider_uses_workspace(role.provider) and self._workspace(str(role.spec.workspace)) != role.spec.workspace:
             raise GatewayError(
                 400,
                 "invalid",
@@ -168,19 +182,20 @@ class VendorBots:
         name = _text(form, "name")
         if not name or len(name) > 40 or not name.isprintable():
             raise GatewayError(400, "invalid", "A bot needs a single-line name of at most 40 characters")
-        permission = _text(form, "permission") or ("read" if provider == "gemini" else "workspace")
-        if permission not in ("read", "workspace", "full"):
+        uses_workspace = provider_uses_workspace(provider)
+        permission = _text(form, "permission") or default_vendor_permission(provider)
+        if permission not in VENDOR_PERMISSIONS:
             raise GatewayError(400, "invalid", "External bot permission must be read, workspace or full")
-        if provider == "gemini" and permission != "read":
+        if not uses_workspace and permission != "read":
             raise GatewayError(400, "invalid", "Gemini is text-only and does not support workspace or full permissions")
         workspace = _text(form, "workspace")
-        if workspace is None and provider != "gemini":
+        if workspace is None and uses_workspace:
             raise GatewayError(400, "invalid", "A bot needs a workspace")
         self._policy()
         if not self.gateway.agents.has_bot_provider(provider):
             raise GatewayError(503, "provider_unavailable", "This bot provider is not installed on the gateway.")
         spec = BotSpec(
-            self.gateway.settings.directory.absolute() if provider == "gemini" else self._workspace(workspace or ""),
+            self._workspace(workspace or "") if uses_workspace else self.gateway.settings.directory.absolute(),
             permission,
             _text(form, "model"),
             _text(form, "system_prompt"),
