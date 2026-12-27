@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
@@ -32,13 +33,16 @@ class InboxPlugin(TuiPlugin):
     name = "inbox"
     description = "Local operator inbox and live approval queue (/inbox)"
 
+    def __init__(self) -> None:
+        self._unsub_attach: Callable[[], None] | None = None
+
     def activate(self, ctx: PluginContext) -> None:
         """Register ``/inbox`` and its background watcher startup hook when running in a terminal."""
         if ctx.tui is None:
             return
         link = ctx.find(HOST_LINK, HostLink)
         if link is not None:
-            link.on_attach(self._attach)
+            self._unsub_attach = link.on_attach(self._attach)
 
         async def inbox(context: CommandContext) -> CommandResult:
             if context.argument:
@@ -53,9 +57,15 @@ class InboxPlugin(TuiPlugin):
             when_busy="now",
         )
 
+    async def aclose(self) -> None:
+        if self._unsub_attach is not None:
+            unsub = self._unsub_attach
+            self._unsub_attach = None
+            unsub()
+
     @staticmethod
     def _attach(host: CommandHost) -> None:
         from ..ui.app import ZettCodeApp
 
         if isinstance(host, ZettCodeApp):
-            host._register_startup_hook(host._start_operator_inbox_watch)
+            host._register_startup_hook("inbox", host._start_operator_inbox_watch)

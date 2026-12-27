@@ -95,10 +95,13 @@ class HarnessCommand(TuiPlugin):
         self.choices: HarnessChoices | None = None
 
     def activate(self, ctx: PluginContext) -> None:
-        """Register the browsable panel and subcommands when attached to a terminal shell."""
+        """Register the browsable panel and subcommands when attached to a terminal shell with harness active."""
         if ctx.tui is None or ctx.find(HOST_LINK, HostLink) is None:
             return
-        self.choices = ctx.find(HARNESS_CHOICES, HarnessChoices)
+        choices = ctx.find(HARNESS_CHOICES, HarnessChoices)
+        if choices is None:
+            return
+        self.choices = choices
         ctx.tui.register_command(
             "harness",
             "workspace JIT harnesses: /harness opens a panel, or /harness <subcommand>",

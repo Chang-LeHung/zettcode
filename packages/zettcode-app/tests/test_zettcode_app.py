@@ -642,8 +642,15 @@ def rows_and_commands(
     usage_store = SessionStore(config.store, config.workspace) if getattr(config, "store", None) else None
     if usage_store is not None:
         ctx.agent.provide(USAGE_LEDGER, usage_store)
-    # `/harness` belongs to the harness part now; the fixture registers its command directly because it does not build
-    # the agent the part's extension needs.
+    # `/harness` belongs to the harness part now; the fixture provides its choices store directly because it does not
+    # build the agent the part's extension needs.
+    from zettcode.jit_harness.selection import HARNESS_CHOICES, HarnessChoices
+
+    harness_dir = getattr(config, "harness_dir", None)
+    ctx.agent.provide(
+        HARNESS_CHOICES,
+        HarnessChoices(harness_dir / ".active") if harness_dir is not None else HarnessChoices(),
+    )
     tips: list[str] = []
     for plugin in (
         ShellRows(),

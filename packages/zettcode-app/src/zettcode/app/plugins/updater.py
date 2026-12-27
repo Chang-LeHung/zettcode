@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from zettcode.plugin_api.commands import CommandHost
@@ -24,13 +25,22 @@ class UpdaterPlugin(TuiPlugin):
     name = "updater"
     description = "Background release check and in-app upgrade prompt"
 
+    def __init__(self) -> None:
+        self._unsub_attach: Callable[[], None] | None = None
+
     def activate(self, ctx: PluginContext) -> None:
         """Attach the startup release-check and upgrade-offer hook when running in a terminal."""
         if ctx.tui is None:
             return
         link = ctx.find(HOST_LINK, HostLink)
         if link is not None:
-            link.on_attach(self._attach)
+            self._unsub_attach = link.on_attach(self._attach)
+
+    async def aclose(self) -> None:
+        if self._unsub_attach is not None:
+            unsub = self._unsub_attach
+            self._unsub_attach = None
+            unsub()
 
     @staticmethod
     def _attach(host: CommandHost) -> None:
@@ -42,4 +52,4 @@ class UpdaterPlugin(TuiPlugin):
                 host.start_update_check()
                 host.offer_update()
 
-            host._register_startup_hook(_start)
+            host._register_startup_hook("updater", _start)

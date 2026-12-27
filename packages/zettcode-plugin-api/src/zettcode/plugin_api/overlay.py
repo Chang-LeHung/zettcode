@@ -55,6 +55,11 @@ class OverlayProvider(ABC):
 
     Subclasses declare a unique lowercase :attr:`name` and an integer :attr:`priority` (lower paints earlier; higher
     paints on top). :meth:`build` returns the :class:`~zettcode.tui.Widget` to mount, or ``None`` to skip mounting.
+
+    Note:
+        The root container passes the full terminal ``Rect`` into each overlay's ``layout(rect)``; overlay widgets
+        must override ``layout(rect)`` to bound ``self.rect`` to their visible footprint (or ``Rect(0, 0, 0, 0)``
+        when hidden) so pointer clicks and scrolls outside the overlay fall through to the main body.
     """
 
     name: str = ""
