@@ -320,6 +320,7 @@ class BotsTuiPlugin(TuiPlugin):
                 self._spawn_bg(_refresh_bots(), bucket=host_tasks)
 
         unsub = coordinator.subscribe(_request_refresh)
+        unsub_title = coordinator.subscribe_title(lambda _bot_id, sid, title: host.notify_session_title(sid, title))
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -328,6 +329,7 @@ class BotsTuiPlugin(TuiPlugin):
             _request_refresh()
 
         host.add_workbench_cleanup(unsub)
+        host.add_workbench_cleanup(unsub_title)
 
         def _detach() -> None:
             self._host_buckets.pop(host_key, None)

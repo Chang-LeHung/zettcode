@@ -21,11 +21,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from zettcode.session_mode import normalize_bot_id
+from zettcode.engine.storage import MAX_TITLE
+from zettcode.session_mode import MODE_BOT, normalize_bot_id
 from zettcode.wire import HARNESS_ZETTCODE
 
 from .bot_tasks import BotTask, BotTaskStore
 from .bots import (
+    BotNotFoundError,
     BotRecord,
     BotRegistry,
     _normalize_harness,
@@ -388,6 +390,7 @@ class BotCoordinator:
         self._store_root = store_root
         self._main_loop = self._running_loop_or_none()
         self._listeners: list[tuple[Callable[[str], None], asyncio.AbstractEventLoop | None, int]] = []
+        self._title_listeners: list[tuple[Callable[[str, str, str], None], asyncio.AbstractEventLoop | None, int]] = []
         if on_change is not None:
             self._listeners.append((on_change, self._main_loop, threading.get_ident()))
         self._bot_locks: dict[str, asyncio.Lock] = {}
@@ -457,6 +460,42 @@ class BotCoordinator:
                 self._listeners.remove(entry)
 
         return _unsubscribe
+
+    def subscribe_title(self, listener: Callable[[str, str, str], None]) -> Callable[[], None]:
+        """Register a callback invoked with ``(bot_id, session_id, title)`` when a Bot renames its own session."""
+        loop = self._running_loop_or_none()
+        if loop is not None:
+            self._main_loop = loop
+        entry = (listener, loop, threading.get_ident())
+        self._title_listeners.append(entry)
+
+        def _unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._title_listeners.remove(entry)
+
+        return _unsubscribe
+
+    def _emit_title_change(self, bot_id: str, session_id: str, title: str) -> None:
+        current_tid = threading.get_ident()
+        for listener, loop, reg_tid in list(self._title_listeners):
+
+            def _invoke(cb: Callable[[str, str, str], None] = listener) -> None:
+                try:
+                    cb(bot_id, session_id, title)
+                except Exception as error:  # noqa: BLE001 - isolate UI listeners from orchestration
+                    logger.warning(
+                        "bot_coordinator.title_listener_failed",
+                        extra={"bot_id": bot_id, "session": session_id, "reason": str(error)},
+                    )
+
+            target_loop = loop if (loop is not None and not loop.is_closed()) else self._main_loop
+            if reg_tid != current_tid and target_loop is not None and not target_loop.is_closed():
+                try:
+                    target_loop.call_soon_threadsafe(_invoke)
+                    continue
+                except RuntimeError:
+                    pass
+            _invoke()
 
     def _emit_change(self, bot_id: str) -> None:
         current_tid = threading.get_ident()
@@ -851,3 +890,78 @@ class BotCoordinator:
             deleted = await asyncio.to_thread(self.tasks.delete_task, bot.bot_id, task.task_id)
         self._emit_change(bot.bot_id)
         return deleted
+
+    async def set_bot_session_title(
+        self,
+        bot_id: str,
+        title: str,
+        *,
+        expected_session_id: str | None = None,
+        fallback_store: Any | None = None,
+    ) -> tuple[str | None, str]:
+        """Persist a new conversation title for ``bot_id``'s own session and notify live listeners.
+
+        Only the Bot's own bound conversation may be renamed. When ``expected_session_id`` is supplied (for example,
+        from an active turn's ``AgentRunContext.session_id``), it must match the Bot's bound ``session_id``.
+        """
+        if not isinstance(title, str):
+            raise ValueError(f"Session title must contain between 1 and {MAX_TITLE} characters")
+        cleaned = " ".join(title.splitlines()).strip()
+        if not cleaned or len(cleaned) > MAX_TITLE:
+            raise ValueError(f"Session title must contain between 1 and {MAX_TITLE} characters")
+
+        self._remember_loop()
+        norm_id = self._bot_key(bot_id)
+        async with self._lock_for(norm_id):
+            bot = await asyncio.to_thread(self.registry.get, norm_id)
+            if bot.deleting:
+                raise BotNotFoundError(bot.bot_id)
+            if not bot.session_id:
+                raise SendError("offline", f"Bot {bot.bot_id!r} has no active conversation session to rename.")
+            if expected_session_id is not None and expected_session_id != bot.session_id:
+                raise ValueError(
+                    f"Cannot rename session {expected_session_id!r}: Bot {bot.bot_id!r} only owns session "
+                    f"{bot.session_id!r}."
+                )
+
+            client = self._hosting_client(bot)
+            if client is not None:
+                if (
+                    getattr(client.session, "mode", None) != MODE_BOT
+                    or getattr(client.session, "bot_id", None) != bot.bot_id
+                ):
+                    raise SendError("offline", f"Hosted session for Bot {bot.bot_id!r} is no longer in bot mode.")
+                previous = client.session.title
+                stored = await client.session.rename(cleaned)
+            elif (
+                fallback_store is not None
+                and expected_session_id == bot.session_id
+                and hasattr(fallback_store, "set_title")
+            ):
+                stored_mode = (
+                    fallback_store.session_mode(bot.session_id)
+                    if callable(getattr(fallback_store, "session_mode", None))
+                    else None
+                )
+                stored_bot = (
+                    fallback_store.session_bot_id(bot.session_id)
+                    if callable(getattr(fallback_store, "session_bot_id", None))
+                    else None
+                )
+                if stored_bot is not None and stored_bot != bot.bot_id:
+                    raise ValueError(f"Session {bot.session_id!r} belongs to Bot {stored_bot!r}, not {bot.bot_id!r}.")
+                if stored_mode is not None and stored_mode != MODE_BOT and stored_bot is not None:
+                    raise ValueError(f"Session {bot.session_id!r} is not in bot mode.")
+                previous = (
+                    fallback_store.session_title(bot.session_id)
+                    if callable(getattr(fallback_store, "session_title", None))
+                    else None
+                )
+                await fallback_store.set_title(bot.session_id, cleaned)
+                stored = cleaned
+            else:
+                raise SendError("offline", f"Bot {bot.bot_id!r} is not hosted in this process.")
+
+        self._emit_title_change(bot.bot_id, bot.session_id, stored)
+        self._emit_change(bot.bot_id)
+        return previous, stored

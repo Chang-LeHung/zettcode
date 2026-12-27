@@ -662,6 +662,13 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
         workbench = self._workbench
         if workbench is None or (session := workbench.sessions.get(session_key)) is None:
             return
+        if (
+            session.title_task is not None
+            and not session.title_task.done()
+            and session.title_task is not asyncio.current_task()
+        ):
+            session.title_task.cancel()
+            session.title_task = None
         session.title = title
         session.auto_title_pending = False
         session.auto_title_question = None

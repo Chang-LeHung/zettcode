@@ -423,3 +423,167 @@ async def test_dispatch_tool_supports_external_harness_override(tmp_path: Path):
     assert payload["harness"] == "claude-code"
     assert payload["permission"] == "auto"
     assert seen and seen[0]["harness"] == "claude-code"
+
+
+async def test_bot_set_title_tool_registration_gating_schema_and_guidelines():
+    from types import SimpleNamespace
+
+    from zettcode.bots.extension import BOT_SET_TITLE_TOOL
+    from zettcode.bots.roles import BUILTIN_BOT_ROLES
+
+    ext = BotOrchestratorExtension()
+
+    def _ctx(*, mode: str, bot_id: str | None, session_id: str = "sess-1", parent_session_id: str | None = None):
+        registered: list[Any] = []
+        ctx = SimpleNamespace(
+            metadata={"mode": mode, **({"bot_id": bot_id} if bot_id else {})},
+            config=SimpleNamespace(session_id=session_id, parent_session_id=parent_session_id),
+            session_id=session_id,
+            register_tool=registered.append,
+        )
+        return ctx, registered
+
+    # 1. Ordinary general session: no bot_set_title tool registered.
+    general_ctx, general_tools = _ctx(mode="general", bot_id=None)
+    await ext.on_tool(general_ctx)  # type: ignore[arg-type]
+    assert general_tools == []
+
+    # 2. Subagent inside bot mode: no bot_set_title tool registered.
+    sub_ctx, sub_tools = _ctx(mode="bot", bot_id="planner", parent_session_id="parent-1")
+    await ext.on_tool(sub_ctx)  # type: ignore[arg-type]
+    assert sub_tools == []
+
+    # 3. Primary bot session: bot_set_title registered alongside task tools, taking only `title`.
+    bot_ctx, bot_tools = _ctx(mode="bot", bot_id="planner")
+    await ext.on_tool(bot_ctx)  # type: ignore[arg-type]
+    by_name = {t.name: t for t in bot_tools}
+    assert BOT_SET_TITLE_TOOL in by_name
+    set_title = by_name[BOT_SET_TITLE_TOOL]
+    props = set_title.parameters.get("properties", {}) if isinstance(set_title.parameters, dict) else {}
+    assert set(props) == {"title"}, f"bot_set_title must only accept title, not arbitrary session_id: {props}"
+    guidelines = "\n".join(set_title.guidelines)
+    assert "conversation title" in guidelines.lower()
+    assert "worktree task titles" in guidelines.lower()
+    assert "automatic background title" in guidelines.lower()
+
+    # Built-in role prompts teach the conversation-title vs task-title distinction.
+    for role in BUILTIN_BOT_ROLES:
+        assert "bot_set_title" in role.system_prompt
+
+
+async def test_bot_set_title_persists_validates_scopes_and_blocks_auto_title_overwrite(tmp_path: Path):
+    from zettcode.bots.extension import BOT_SET_TITLE_TOOL
+    from zettcode.bots.presenters import BotToolsPresenter
+    from zettcode.engine.storage import MAX_TITLE
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.sdk.errors import SessionLockedError
+    from zettcode.session_mode import MODE_BOT
+    from zettcode.tui import DARK
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    store_root = tmp_path / "store"
+    persistence = SessionPersistenceMixin(workspace=repo, root=store_root, move=False)
+    sid = "sess-planner-title"
+    persistence.set_mode(sid, MODE_BOT, bot_id="planner")
+
+    title_events: list[tuple[str, str, str]] = []
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    coordinator.create_bot("Planner", repo, bot_id="planner", session_id=sid)
+    unsub = coordinator.subscribe_title(lambda b, s, t: title_events.append((b, s, t)))
+
+    class _HostedSession:
+        def __init__(self, session_id: str, bot_id: str) -> None:
+            self.id = session_id
+            self.mode = MODE_BOT
+            self.bot_id = bot_id
+            self.fail_locked = False
+
+        @property
+        def title(self) -> str | None:
+            return persistence.session_title(self.id)
+
+        async def rename(self, new_title: str) -> str:
+            if self.fail_locked:
+                raise SessionLockedError("session is locked by another process")
+            await persistence.set_title(self.id, new_title)
+            return new_title.strip()
+
+    hosted_session = _HostedSession(sid, "planner")
+    coordinator.bind_host(
+        bot_client=lambda bot: SimpleNamespace(session=hosted_session) if bot.bot_id == "planner" else None
+    )
+
+    ext = BotOrchestratorExtension(coordinator_provider=lambda: coordinator, session_store=persistence)
+    tool_obj = ext._set_title_tool("planner", sid)
+
+    # 1. Success: trims & collapses embedded line breaks, persists to metadata.json, emits title event.
+    first = json.loads(await tool_obj.handler(title="  Payment retry\ninvestigation  "))
+    assert first == {
+        "bot_id": "planner",
+        "session_id": sid,
+        "previous_title": None,
+        "title": "Payment retry investigation",
+    }
+    assert persistence.session_title(sid) == "Payment retry investigation"
+    assert title_events == [("planner", sid, "Payment retry investigation")]
+
+    # 2. Manual-title precedence: persistence already has a title, so automatic title_session is a no-op.
+    assert persistence.session_title(sid) is not None
+
+    # 3. Overwrite returns previous_title and updates persisted title cleanly without touching task records.
+    second = json.loads(await tool_obj.handler(title="Retry backoff follow-up"))
+    assert second["previous_title"] == "Payment retry investigation"
+    assert second["title"] == "Retry backoff follow-up"
+    assert persistence.session_title(sid) == "Retry backoff follow-up"
+    assert coordinator.list_tasks("planner") == []
+
+    # 4. Validation errors leave persisted metadata completely intact.
+    for bad in ("", "   \n\t  ", "x" * (MAX_TITLE + 1)):
+        err = json.loads(await tool_obj.handler(title=bad))
+        assert "between 1 and" in err["error"]
+    assert persistence.session_title(sid) == "Retry backoff follow-up"
+
+    # 5. Missing bot_id, wrong session_id (cannot rename another session), and locked store fail cleanly.
+    no_bot_err = json.loads(await ext._set_title_tool(None, sid).handler(title="Valid"))
+    assert "without an associated bot_id" in no_bot_err["error"]
+
+    wrong_sid_err = json.loads(await ext._set_title_tool("planner", "other-session").handler(title="Valid"))
+    assert "only owns session" in wrong_sid_err["error"]
+
+    hosted_session.fail_locked = True
+    locked_err = json.loads(await tool_obj.handler(title="Should fail"))
+    assert "locked" in locked_err["error"]
+    assert persistence.session_title(sid) == "Retry backoff follow-up"
+    hosted_session.fail_locked = False
+
+    # 6. Fallback store path works when no live host client is bound (e.g. daemon/non-hosted Bot session).
+    coordinator.bind_host()
+    fallback_res = json.loads(await tool_obj.handler(title="Daemon-hosted Bot title"))
+    assert fallback_res["title"] == "Daemon-hosted Bot title"
+    assert fallback_res["previous_title"] == "Retry backoff follow-up"
+    assert persistence.session_title(sid) == "Daemon-hosted Bot title"
+
+    # Offline without fallback store refuses cleanly.
+    ext_no_store = BotOrchestratorExtension(coordinator_provider=lambda: coordinator, session_store=None)
+    offline_err = json.loads(await ext_no_store._set_title_tool("planner", sid).handler(title="Offline"))
+    assert "not hosted" in offline_err["error"]
+    assert persistence.session_title(sid) == "Daemon-hosted Bot title"
+
+    # 7. Presenter renders bot_set_title cleanly.
+    presenter = BotToolsPresenter()
+    entry = ToolEntry(
+        id="e1",
+        call_id="c1",
+        tool=BOT_SET_TITLE_TOOL,
+        title="bot_set_title",
+        text=json.dumps(second),
+        status=EntryStatus.COMPLETED,
+    )
+    rendered = "\n".join("".join(span.text for span in line.spans) for line in presenter.lines(entry, 80, DARK, 0))
+    assert "Set Title" in rendered
+    assert "Retry backoff follow-up" in rendered
+    assert "Payment retry investigation" in rendered
+
+    unsub()

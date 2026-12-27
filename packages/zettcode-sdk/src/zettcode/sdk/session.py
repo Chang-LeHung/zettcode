@@ -1143,9 +1143,12 @@ class Session:
             self._client._check_free()
         await self._activate()
         try:
-            return await self._client._agent.rename_session(title)
+            stored = await self._client._agent.rename_session(title)
         except SessionLocked as error:
             raise SessionLockedError(str(error)) from error
+        if self._client._messenger is not None and self._client._messenger.started:
+            self._client._describe(busy=self._client.busy)
+        return stored
 
     async def _index_daemon(self, *, parent_session_id: str | None = None) -> None:
         """Mark the current native session as a daemon session (and optionally record its parent)."""

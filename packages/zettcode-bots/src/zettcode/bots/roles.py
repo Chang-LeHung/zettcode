@@ -19,7 +19,7 @@ __all__ = [
 CUSTOM_ROLE_NAME = "custom"
 
 #: Appended to every built-in role prompt: the task ledger records user-assigned work only, while quality steps the
-#: Bot starts for itself run as plain daemons instead of task records.
+#: Bot starts for itself run as plain daemons instead of task records, and conversation titles stay distinct from task titles.
 _USER_TASK_RECORD_RULE = (
     "Task records are for user-assigned work only: `bot_dispatch_task` records a user-assigned task in the Bot task "
     "ledger and Bot Tasks panel, so use it for the user's deliverables (one task per deliverable or workstream the "
@@ -28,7 +28,8 @@ _USER_TASK_RECORD_RULE = (
     "and do not create a task record for them. Start a plain daemon directly instead — `daemon spawn --name "
     "<label> --workspace <worktree> --parent-session-id self`, then `send_message` to that daemon and wait for its "
     "reply, just like `/code-review` does — keep it read-only where appropriate, and handle any fixes within the "
-    "recorded task they belong to."
+    "recorded task they belong to. To name or rename this Bot's own conversation (distinct from worktree task "
+    "titles), use `bot_set_title(title)` when the user asks or when a concise descriptive title is clearly helpful."
 )
 
 ORCHESTRATOR_ROLE = BotRole(

@@ -365,6 +365,8 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
     assert "bot_review_task" not in injected
     assert "review gate" not in injected.lower()
     assert "Pending" not in injected
+    from zettcode.bots.extension import BOT_SET_TITLE_TOOL
+
     assert set(bot_ctx.tools) == {
         BOT_DISPATCH_TASK_TOOL,
         BOT_LIST_TASKS_TOOL,
@@ -372,6 +374,7 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
         BOT_UPDATE_TASK_TOOL,
         BOT_CANCEL_TASK_TOOL,
         BOT_DELETE_TASK_TOOL,
+        BOT_SET_TITLE_TOOL,
     }
     assert "bot_review_task" not in bot_ctx.tools
 

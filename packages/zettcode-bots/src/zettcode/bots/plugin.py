@@ -13,6 +13,7 @@ from pathlib import Path
 from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandResult
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin
+from zettcode.engine.service_contracts import SESSION_STORE, SessionStoreService
 from zettcode.im.adapter import PLATFORM_META
 from zettcode.im.bindings import BindingsStore
 from zettcode.im.hub import hub_running
@@ -270,7 +271,11 @@ class BotsAgentPlugin(Plugin[PluginContext]):
             return roles_by_name.get(name)
 
         ctx.agent.register_extension(
-            BotOrchestratorExtension(coordinator_provider=lambda: self._coordinator, role_lookup=_lookup_role)
+            BotOrchestratorExtension(
+                coordinator_provider=lambda: self._coordinator,
+                role_lookup=_lookup_role,
+                session_store=ctx.find(SESSION_STORE, SessionStoreService),  # type: ignore[type-abstract]
+            )
         )
 
         # Only register the plain fallback `/bot` and Bot-scoped commands when no TUI plugin registry is present;
