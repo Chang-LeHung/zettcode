@@ -579,3 +579,16 @@ async def test_a_flick_of_wheel_events_queued_together_moves_the_view_half_a_win
         await asyncio.gather(task, return_exceptions=True)
         os.close(read_fd)
         os.close(write_fd)
+
+
+def test_runner_attaches_terminal_color_depth_to_app():
+    read_fd, write_fd = os.pipe()
+    try:
+        app = TuiApp(Editor(), width=40, height=6)
+        assert app.color_depth is None
+        terminal = StubTerminal(read_fd, width=40, height=6)
+        TerminalRunner(app, terminal=terminal)
+        assert app.color_depth is ColorDepth.ANSI256
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)

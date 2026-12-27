@@ -67,9 +67,10 @@ class EntryStatus(StrEnum):
 
 
 class NoticeLevel(StrEnum):
-    """How a notice is meant: a remark, or a failure."""
+    """How a notice is meant: a remark, a warning, or a failure."""
 
     INFO = "info"
+    WARNING = "warning"
     ERROR = "error"
 
 
