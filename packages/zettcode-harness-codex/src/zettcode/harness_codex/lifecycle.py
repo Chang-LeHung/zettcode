@@ -11,12 +11,16 @@ from dataclasses import replace
 from os import environ
 from os import name as os_name
 from pathlib import Path
+from re import compile as re_compile
 from re import fullmatch
 from typing import TypeVar
+from unicodedata import category
 
 from openai_codex import CodexConfig, CodexError, CodexRpcError, TransportClosedError
 from openai_codex.generated.v2_all import (
+    ActiveTurnNotSteerableCodexErrorInfo,
     AgentMessageThreadItem,
+    CodexErrorInfo,
     CodexErrorInfoValue,
     CommandExecutionStatus,
     CommandExecutionThreadItem,
@@ -26,12 +30,16 @@ from openai_codex.generated.v2_all import (
     FileChangeThreadItem,
     FunctionCallOutputResponseItem,
     FunctionCallResponseItem,
+    HttpConnectionFailedCodexErrorInfo,
     InputTextFunctionCallOutputContentItem,
     ModelReroutedNotification,
     PatchApplyStatus,
     ProjectConfigLayerSource,
     RawResponseItemCompletedNotification,
     ReasoningThreadItem,
+    ResponseStreamConnectionFailedCodexErrorInfo,
+    ResponseStreamDisconnectedCodexErrorInfo,
+    ResponseTooManyFailedAttemptsCodexErrorInfo,
     SubAgentActivityThreadItem,
     SystemConfigLayerSource,
     ThreadResumeResponse,
@@ -39,6 +47,7 @@ from openai_codex.generated.v2_all import (
     ThreadTokenUsage,
     ThreadTokenUsageUpdatedNotification,
     TokenUsageBreakdown,
+    TurnError,
     TurnPlanUpdatedNotification,
     TurnStartResponse,
     UserConfigLayerSource,
@@ -65,6 +74,7 @@ from zettcode.harness import (
     Conversation,
     EffortOption,
     EffortOptions,
+    FailureKind,
     Harness,
     HarnessUnavailable,
     OpenOptions,
@@ -437,6 +447,108 @@ class _CommandEvents:
         return self._outcome(canonical, output, error)
 
 
+_ANSI_ESCAPE = re_compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_MAX_ERROR_LENGTH = 2048
+_DEFAULT_TURN_ERROR = "Codex reported a failed turn"
+
+
+def _sanitize_error_message(error: TurnError | None) -> str | None:
+    if error is None or not isinstance(error.message, str):
+        return None
+    text = _ANSI_ESCAPE.sub("", error.message).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(char for char in text if char in ("\n", "\t") or not category(char).startswith("C")).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_ERROR_LENGTH:
+        return cleaned[: _MAX_ERROR_LENGTH - 3].rstrip() + "..."
+    return cleaned
+
+
+def _classify_http_status(status: int | None) -> tuple[FailureKind, bool]:
+    if status == 401:
+        return "authentication", True
+    if status == 402:
+        return "quota", False
+    if status == 403:
+        return "permission", False
+    if status == 429:
+        return "rate_limit", False
+    if status in (400, 404):
+        return "configuration", False
+    return "connection", True
+
+
+def _classify_turn_error(info: CodexErrorInfo | None) -> tuple[FailureKind, bool]:
+    """Map CodexErrorInfo to ``(error_kind, conversation_closed)``.
+
+    Only connection/transport, authentication, fatal, or unclassified failures close the live
+    Codex connection; turn-scoped errors (rate limits, quota/context limits, bad requests,
+    policy/sandbox refusals) leave the subprocess reusable.
+    """
+    if info is None:
+        return "unknown", True
+    root = info.root
+    if isinstance(root, CodexErrorInfoValue):
+        if root is CodexErrorInfoValue.unauthorized:
+            return "authentication", True
+        if root in (
+            CodexErrorInfoValue.rate_limit_exceeded,
+            CodexErrorInfoValue.server_overloaded,
+            CodexErrorInfoValue.flex_unavailable,
+            CodexErrorInfoValue.policy_capacity_unavailable,
+        ):
+            return "rate_limit", False
+        if root in (
+            CodexErrorInfoValue.context_window_exceeded,
+            CodexErrorInfoValue.usage_limit_exceeded,
+            CodexErrorInfoValue.session_budget_exceeded,
+            CodexErrorInfoValue.api_key_spend_limit_exceeded,
+            CodexErrorInfoValue.project_spend_limit_exceeded,
+            CodexErrorInfoValue.organization_spend_limit_exceeded,
+        ):
+            return "quota", False
+        if root in (CodexErrorInfoValue.model_not_found, CodexErrorInfoValue.bad_request):
+            return "configuration", False
+        if root in (
+            CodexErrorInfoValue.sandbox_error,
+            CodexErrorInfoValue.too_many_denials,
+            CodexErrorInfoValue.cyber_policy,
+            CodexErrorInfoValue.bio_policy,
+            CodexErrorInfoValue.misalignment_policy_violation,
+        ):
+            return "permission", False
+        if root is CodexErrorInfoValue.thread_rollback_failed:
+            return "configuration", True
+        if root is CodexErrorInfoValue.internal_server_error:
+            return "connection", True
+        return "unknown", True
+    if root == "inferenceHookDenied":
+        return "permission", False
+    if isinstance(root, ActiveTurnNotSteerableCodexErrorInfo):
+        return "configuration", False
+    if isinstance(root, HttpConnectionFailedCodexErrorInfo):
+        return _classify_http_status(root.http_connection_failed.http_status_code)
+    if isinstance(root, ResponseStreamConnectionFailedCodexErrorInfo):
+        return _classify_http_status(root.response_stream_connection_failed.http_status_code)
+    if isinstance(root, ResponseStreamDisconnectedCodexErrorInfo):
+        return _classify_http_status(root.response_stream_disconnected.http_status_code)
+    if isinstance(root, ResponseTooManyFailedAttemptsCodexErrorInfo):
+        return _classify_http_status(root.response_too_many_failed_attempts.http_status_code)
+    if isinstance(root, dict):
+        for key in (
+            "httpConnectionFailed",
+            "responseStreamConnectionFailed",
+            "responseStreamDisconnected",
+            "responseTooManyFailedAttempts",
+        ):
+            detail = root.get(key)
+            if isinstance(detail, dict):
+                status = detail.get("httpStatusCode")
+                return _classify_http_status(status if type(status) is int else None)
+        return "unknown", True
+    return "unknown", True
+
+
 def _accounted(usage: ThreadTokenUsage) -> bool:
     return usage.total.total_tokens == usage.total.input_tokens + usage.total.output_tokens
 
@@ -631,6 +743,7 @@ class _Conversation(Conversation):
         visible: list[str] = []
         failed = False
         overflow = False
+        turn_error: TurnError | None = None
         baseline = self._usage_baseline
         model, effort = self._model, self._effort
         usage = None
@@ -838,7 +951,9 @@ class _Conversation(Conversation):
                         turn_id,
                     ):
                         raise HarnessUnavailable("connection", "Codex returned an invalid error event")
-                    failed |= not payload.will_retry
+                    if not payload.will_retry:
+                        failed = True
+                        turn_error = payload.error
                     info = payload.error.codex_error_info
                     overflow |= info is not None and info.root == CodexErrorInfoValue.context_window_exceeded
                 elif event.method == "turn/completed":
@@ -893,11 +1008,24 @@ class _Conversation(Conversation):
                             visible.append(item.text)
                             yield AssistantText(item.text)
                     if failed:
-                        self._closed = True
+                        effective_info = (
+                            error.codex_error_info
+                            if error is not None and error.codex_error_info is not None
+                            else (turn_error.codex_error_info if turn_error is not None else None)
+                        )
+                        error_kind, close_conversation = _classify_turn_error(effective_info)
+                        if self._client.protocol_error.is_set():
+                            error_kind = "connection"
+                            close_conversation = True
+                        if close_conversation:
+                            self._closed = True
+                        error_message = (
+                            _sanitize_error_message(error) or _sanitize_error_message(turn_error) or _DEFAULT_TURN_ERROR
+                        )
                         yield TurnEnd(
-                            error="Codex reported a failed turn",
-                            error_kind="unknown",
-                            conversation_closed=True,
+                            error=error_message,
+                            error_kind=error_kind,
+                            conversation_closed=close_conversation,
                             telemetry=invalidation,
                             stop_reason=payload.turn.status.value,
                         )

@@ -35,11 +35,13 @@ def reply(result):
     emit({"id": request["id"], "result": result})
 
 
-def completed(status, *, wrong_thread=False, items=(), duration_ms=None):
+def completed(status, *, wrong_thread=False, items=(), duration_ms=None, error=None):
     turn = {"id": turn_id, "items": items, "status": status}
     if duration_ms is not None:
         turn["durationMs"] = duration_ms
-    if status == "interrupted":
+    if error is not None:
+        turn["error"] = error
+    elif status == "interrupted":
         turn["error"] = {"message": "synthetic interrupted-turn diagnostic"}
     emit({"method": "turn/completed", "params": {"threadId": "other" if wrong_thread else thread_id, "turn": turn}})
 
@@ -256,8 +258,18 @@ def check_interaction():
             emit({"method": "autoApprovalReview/strictReviewRequired", "params": {"threadId": thread_id,
                 "turnId": turn_id, "startedAtMs": 1}})
             emit({"method": "guardianWarning", "params": {"threadId": thread_id, "message": "fixture warning"}})
-        if mode == "review-network":
+        if mode == "review-network" or mode == "review-network-deny":
             params["networkApprovalContext"] = {"host": "localhost", "protocol": "https"}
+            params["proposedNetworkPolicyAmendments"] = [{"action": "allow", "host": "localhost"}]
+        elif mode == "review-network-invalid":
+            params["networkApprovalContext"] = {"host": "localhost", "protocol": "ftp"}
+        elif mode in ("review-additional-perms", "review-additional-perms-deny"):
+            params["additionalPermissions"] = {"fileSystem": {"write": ["/tmp/out"]}, "network": {"enabled": True}}
+        elif mode == "review-additional-perms-invalid":
+            params["additionalPermissions"] = {"unknownScope": True}
+        elif mode == "review-network-and-perms":
+            params["networkApprovalContext"] = {"host": "api.example.com", "protocol": "https"}
+            params["additionalPermissions"] = {"network": {"enabled": True}}
         elif mode == "review-session":
             params["availableDecisions"] = ["acceptForSession", "decline"]
         elif mode == "review-stale":
@@ -265,6 +277,33 @@ def check_interaction():
         elif mode == "review-file":
             method = "item/fileChange/requestApproval"
             params = {"threadId": thread_id, "turnId": turn_id, "itemId": "file", "startedAtMs": 1}
+        elif mode in (
+            "review-file-accept",
+            "review-file-decline",
+            "review-file-full",
+            "review-file-grant-root",
+            "review-file-extra-field",
+            "review-file-patch-updated",
+            "review-file-patch-withdraw",
+        ):
+            method = "item/fileChange/requestApproval"
+            change = {
+                "path": str(Path(cwd) / "hello.py"),
+                "kind": {"type": "update", "move_path": None},
+                "diff": "@@ -1 +1 @@\n-old\n+new\n",
+            }
+            emit({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "startedAtMs": 1,
+                "item": {"id": "file-item", "type": "fileChange", "status": "inProgress", "changes": [change]}}})
+            if mode == "review-file-patch-updated":
+                updated = {**change, "diff": "@@ -1 +1 @@\n-old\n+updated\n"}
+                emit({"method": "item/fileChange/patchUpdated", "params": {"threadId": thread_id, "turnId": turn_id,
+                    "itemId": "file-item", "changes": [updated]}})
+            params = {"threadId": thread_id, "turnId": turn_id, "itemId": "file-item", "startedAtMs": 1,
+                      "reason": "Update hello.py"}
+            if mode == "review-file-grant-root":
+                params["grantRoot"] = str(Path(cwd) / "subdir")
+            if mode == "review-file-extra-field":
+                params["futureField"] = True
         elif mode == "review-permissions":
             method = "item/permissions/requestApproval"
     else:
@@ -283,6 +322,17 @@ def check_interaction():
         assert not sys.stdin.readline(), "budget exhaustion must close without accepting a new request"
         return
     emit({"method": method, "id": interaction_id, "params": params})
+    if mode == "review-file-patch-withdraw" and turn_number == 1:
+        for _ in range(400):
+            if Path(cwd, "review-open").exists():
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("fixture did not see a host interaction")
+        emit({"method": "item/fileChange/patchUpdated", "params": {"threadId": thread_id, "turnId": turn_id,
+            "itemId": "file-item", "changes": [{"path": str(Path(cwd) / "hello.py"),
+            "kind": {"type": "update", "move_path": None}, "diff": "@@ -1 +1 @@\n-old\n+changed\n"}]}})
+        return
     if mode in ("plan-withdraw", "plan-terminal", "plan-disconnect") and turn_number == 1:
         # Wait until the callback is visible before withdrawing it (no response required to proceed).
         for _ in range(400):
@@ -304,12 +354,23 @@ def check_interaction():
     if review:
         if mode == "review-permissions":
             result = {"permissions": {}, "scope": "turn"}
-        elif mode == "review-full-turns":
+        elif mode in ("review-full-turns", "review-file-full"):
             result = {"decision": "acceptForSession" if turn_number == 1 else "accept"}
         elif mode == "auto-read-only":
             result = {"decision": "accept"}
         else:
-            result = {"decision": "accept" if mode in ("review-accept", "review-full", "review-auto-notifications") else "decline"}
+            accepted_modes = (
+                "review-accept",
+                "review-full",
+                "review-auto-notifications",
+                "review-network",
+                "review-additional-perms",
+                "review-network-and-perms",
+                "review-file-accept",
+                "review-file-grant-root",
+                "review-file-patch-updated",
+            )
+            result = {"decision": "accept" if mode in accepted_modes else "decline"}
     else:
         result = {"answers": {"fixture": {"answers": ["Alpha"]}}} if mode in (
             "plan-answer", "plan-withdraw", "plan-terminal", "plan-effort-resume"
@@ -452,7 +513,7 @@ for line in sys.stdin:
             assert not sys.stdin.readline(), "the client must disconnect without sending a result"
     elif method == "turn/start":
         assert mode not in ("effort-probe", "effort-coerced")
-        full = mode == "review-full-turns" and turn_number >= 1
+        full = mode in ("review-full-turns", "review-file-full") and turn_number >= 1
         expected = {"cwd": cwd,
                     "approvalPolicy": "never" if full else policy,
                     "approvalsReviewer": "user" if full else reviewer,
@@ -523,6 +584,31 @@ for line in sys.stdin:
             assert not sys.stdin.readline()
         elif mode == "failed":
             completed("failed")
+        elif mode == "failed-rate-limit":
+            if turn_number == 1:
+                completed("failed", error={"message": "Rate limit exceeded; retry in 5s",
+                                           "codexErrorInfo": "rateLimitExceeded"})
+            else:
+                completed("completed")
+        elif mode == "failed-bad-request":
+            if turn_number == 1:
+                completed("failed", error={"message": "Invalid request payload",
+                                           "codexErrorInfo": "badRequest"})
+            else:
+                completed("completed")
+        elif mode == "failed-auth":
+            completed("failed", error={"message": "Invalid API key", "codexErrorInfo": "unauthorized"})
+        elif mode == "failed-connection":
+            completed("failed", error={"message": "Upstream connection reset",
+                                       "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}}})
+        elif mode == "failed-stream-429":
+            if turn_number == 1:
+                completed("failed", error={"message": "\x1b[31mToo many\x00 requests\x1b[0m\r\nretry soon",
+                                           "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 429}}})
+            else:
+                completed("completed")
+        elif mode == "failed-empty-message":
+            completed("failed", error={"message": "   \x1b[0m\t  ", "codexErrorInfo": "sandboxError"})
         elif mode == "turn-error":
             emit({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id, "willRetry": False,
                  "error": {"message": "synthetic failure"}}})
