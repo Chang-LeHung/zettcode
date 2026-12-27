@@ -288,20 +288,6 @@ class StreamMixin(TurnMixin):
         self._add(entry)
         return entry
 
-    def _external_args_store(self) -> dict[str, dict[str, object]]:
-        store = getattr(self, "_external_tool_raw_args", None)
-        if store is None:
-            store = {}
-            self._external_tool_raw_args = store
-        return store
-
-    def _external_custom_titles(self) -> set[str]:
-        titles = getattr(self, "_external_tool_custom_titles", None)
-        if titles is None:
-            titles = set()
-            self._external_tool_custom_titles = titles
-        return titles
-
     def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
         """Open a display-only row from a vendor call or its locally journaled payload."""
         self.complete_thinking()
@@ -311,8 +297,8 @@ class StreamMixin(TurnMixin):
             raw_path = Path(entry.path).expanduser()
             if not raw_path.is_absolute():
                 entry.path = str(workspace / raw_path)
-        self._external_args_store()[call_id] = dict(arguments) if isinstance(arguments, Mapping) else {}
-        self._external_custom_titles().discard(call_id)
+        self._external_tool_raw_args[call_id] = dict(arguments) if isinstance(arguments, Mapping) else {}
+        self._external_tool_custom_titles.discard(call_id)
         self._add(entry)
 
     def update_external_tool(
@@ -338,11 +324,11 @@ class StreamMixin(TurnMixin):
         if entry is None or entry.external_arguments is None:
             return
         changed = False
-        custom_titles = self._external_custom_titles()
+        custom_titles = self._external_tool_custom_titles
         has_custom_title = call_id in custom_titles
         safe_title = terminal_safe(title).replace("\n", " ⏎ ") if title else ""
         if arguments:
-            args_store = self._external_args_store()
+            args_store = self._external_tool_raw_args
             existing_args = args_store.get(call_id)
             if existing_args is None:
                 existing_args = {}
@@ -434,6 +420,8 @@ class StreamMixin(TurnMixin):
         """
         entry = self._find_tool(call_id)
         if entry is None:
+            self._external_tool_raw_args.pop(call_id, None)
+            self._external_tool_custom_titles.discard(call_id)
             return
         # An unknown status is refused before the row is touched at all.
         outcome = EntryStatus(status)
@@ -446,8 +434,8 @@ class StreamMixin(TurnMixin):
             # The count is of the whole result, not the preview, and depends on whether the call worked.
             self.renderers.finished(entry, body, outcome)
         entry.finish(outcome, self.clock())
-        self._external_args_store().pop(call_id, None)
-        self._external_custom_titles().discard(call_id)
+        self._external_tool_raw_args.pop(call_id, None)
+        self._external_tool_custom_titles.discard(call_id)
         self._changed(entry)
         # The loop calls the model again once the batch has produced its
         # results, so the reader is told that work continues.

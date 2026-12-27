@@ -829,3 +829,144 @@ async def test_claude_rejects_foreign_task_after_bound_and_accepts_pure_compact_
     got = [event async for event in conversation.turn(Prompt("/compact"))]
     assert Compaction("Context compacted", tokens_before=50_000, tokens_after=8_000) in got
     assert not any(isinstance(e, SubagentActivity) for e in got)
+
+
+async def test_claude_attribution_unlinked_tasks_early_tool_task_and_unrelated_compaction():
+    from claude_agent_sdk import TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage
+
+    from zettcode.harness import Compaction, SubagentActivity, ToolCall
+
+    client = AsyncMock()
+    prompt_id = None
+
+    async def query(messages):
+        nonlocal prompt_id
+        prompt_id = [msg async for msg in messages][0]["uuid"]
+
+    async def events():
+        assert prompt_id is not None
+        # 1. Background/foreign turn compaction BEFORE an unrelated AssistantMessage -> must be dropped.
+        yield SystemMessage(
+            subtype="compact_boundary",
+            data={"session_id": VENDOR_ID, "compact_metadata": {"pre_tokens": 99_000, "post_tokens": 11_000}},
+        )
+        yield AssistantMessage(
+            [TextBlock("foreign")],
+            "claude-opus",
+            session_id=VENDOR_ID,
+            message_id="m0",
+            user_message_uuid="other-prompt",
+        )
+        # 2. Compaction AFTER unrelated AssistantMessage -> must also be dropped.
+        yield SystemMessage(
+            subtype="compact_boundary",
+            data={"session_id": VENDOR_ID, "compact_metadata": {"pre_tokens": 88_000, "post_tokens": 9_000}},
+        )
+        yield ResultMessage("success", 50, 20, False, 1, VENDOR_ID, result="foreign", user_message_uuid="other-prompt")
+        # 3. Legitimate TaskStarted arriving slightly before the typed AssistantMessage ToolUseBlock -> buffered & flushed.
+        yield TaskStartedMessage(
+            subtype="task_started",
+            data={},
+            task_id="early-task",
+            description="Started early",
+            uuid="u-early",
+            session_id=VENDOR_ID,
+            tool_use_id="call-early",
+            task_type="Explore",
+        )
+        yield AssistantMessage(
+            [ToolUseBlock("call-early", "Agent", {"prompt": "inspect"})],
+            "claude-opus",
+            session_id=VENDOR_ID,
+            message_id="m1",
+            user_message_uuid=prompt_id,
+        )
+        # 4. Foreign/background task progress/notification without tool_use_id arriving AFTER bound AssistantMessage
+        #    must be rejected because its task_id was never started in this turn.
+        yield TaskProgressMessage(
+            subtype="task_progress",
+            data={},
+            task_id="old-bg-task",
+            description="Stale background progress",
+            usage={"total_tokens": 1, "tool_uses": 1, "duration_ms": 1},
+            uuid="u-stale-p",
+            session_id=VENDOR_ID,
+            tool_use_id=None,
+            last_tool_name="Read",
+        )
+        yield TaskNotificationMessage(
+            subtype="task_notification",
+            data={},
+            task_id="old-bg-task",
+            status="completed",
+            output_file="",
+            summary="Stale done",
+            uuid="u-stale-n",
+            session_id=VENDOR_ID,
+            tool_use_id=None,
+        )
+        # 5. Unlinked task started during our bound turn -> its subsequent progress & completion ARE delivered.
+        yield TaskStartedMessage(
+            subtype="task_started",
+            data={},
+            task_id="our-unlinked",
+            description="Bound standalone task",
+            uuid="u-unlinked-s",
+            session_id=VENDOR_ID,
+            tool_use_id=None,
+            task_type="Worker",
+        )
+        yield TaskNotificationMessage(
+            subtype="task_notification",
+            data={},
+            task_id="our-unlinked",
+            status="completed",
+            output_file="",
+            summary="Finished standalone",
+            uuid="u-unlinked-n",
+            session_id=VENDOR_ID,
+            tool_use_id=None,
+        )
+        yield ResultMessage("success", 100, 50, False, 1, VENDOR_ID, result="ok", user_message_uuid=prompt_id)
+
+    client.query = query
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=False)
+    got = [event async for event in conversation.turn(Prompt("hi"))]
+    assert not any(isinstance(e, Compaction) for e in got)
+    tool_idx = next(i for i, e in enumerate(got) if isinstance(e, ToolCall) and e.call_id == "call-early")
+    sub_events = [(i, e) for i, e in enumerate(got) if isinstance(e, SubagentActivity)]
+    # Early task flushed right after its ToolCall; old-bg-task rejected; our-unlinked started & completed.
+    assert [e for _, e in sub_events] == [
+        SubagentActivity("early-task", "Explore", "started", "Started early", "call-early"),
+        SubagentActivity("our-unlinked", "Worker", "started", "Bound standalone task", None),
+        SubagentActivity("our-unlinked", "subagent", "completed", "Finished standalone", None),
+    ]
+    assert sub_events[0][0] > tool_idx
+
+
+async def test_claude_pure_compact_without_assistant_message_flushes_at_result():
+    from zettcode.harness import Compaction
+
+    client = AsyncMock()
+    prompt_id = None
+
+    async def query(messages):
+        nonlocal prompt_id
+        prompt_id = [msg async for msg in messages][0]["uuid"]
+
+    async def events():
+        assert prompt_id is not None
+        yield SystemMessage(
+            subtype="compact_boundary",
+            data={"session_id": VENDOR_ID, "compact_metadata": {"pre_tokens": 60_000, "post_tokens": 7_000}},
+        )
+        yield ResultMessage("success", 100, 50, False, 1, VENDOR_ID, result="", user_message_uuid=prompt_id)
+
+    client.query = query
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=False)
+    got = [event async for event in conversation.turn(Prompt("/compact"))]
+    assert [e for e in got if isinstance(e, Compaction)] == [
+        Compaction("Context compacted", tokens_before=60_000, tokens_after=7_000)
+    ]

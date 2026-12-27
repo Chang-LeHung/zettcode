@@ -319,7 +319,59 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
                 payload=ItemStartedNotification(
                     threadId="t1",
                     turnId="turn-1",
+                    startedAtMs=0,
+                    item=ThreadItem(
+                        SubAgentActivityThreadItem(
+                            id="sa-0",
+                            type="subAgentActivity",
+                            agentPath="explorer",
+                            agentThreadId="sub-1",
+                            kind=SubAgentActivityKind.started,
+                        )
+                    ),
+                ),
+            ),
+            # Paired ItemCompletedNotification for the same kind=started item must NOT flip it to completed.
+            Notification(
+                method="item/completed",
+                payload=ItemCompletedNotification(
+                    threadId="t1",
+                    turnId="turn-1",
+                    completedAtMs=0,
+                    item=ThreadItem(
+                        SubAgentActivityThreadItem(
+                            id="sa-0",
+                            type="subAgentActivity",
+                            agentPath="explorer",
+                            agentThreadId="sub-1",
+                            kind=SubAgentActivityKind.started,
+                        )
+                    ),
+                ),
+            ),
+            Notification(
+                method="item/started",
+                payload=ItemStartedNotification(
+                    threadId="t1",
+                    turnId="turn-1",
                     startedAtMs=1,
+                    item=ThreadItem(
+                        SubAgentActivityThreadItem(
+                            id="sa-1",
+                            type="subAgentActivity",
+                            agentPath="explorer",
+                            agentThreadId="sub-1",
+                            kind=SubAgentActivityKind.interacted,
+                        )
+                    ),
+                ),
+            ),
+            Notification(
+                method="item/completed",
+                payload=ItemCompletedNotification(
+                    threadId="t1",
+                    turnId="turn-1",
+                    completedAtMs=1,
                     item=ThreadItem(
                         SubAgentActivityThreadItem(
                             id="sa-1",
@@ -407,9 +459,14 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
     assert [e for e in events if isinstance(e, Compaction)] == [Compaction("Context compacted")]
     # Pre-compaction usage was NOT re-seeded as baseline, while accounted turn spend is still preserved.
     assert conv._usage_baseline is None
-    # SubagentActivity uses enum .value and maps interacted->progress, interrupted->failed.
-    assert SubagentActivity("sub-1", "explorer", "progress", "interacted") in events
-    assert SubagentActivity("sub-1", "explorer", "failed", "interrupted") in events
+    # SubagentActivity uses enum .value, deduplicates paired item/started+item/completed notifications,
+    # and never overrides kind=started/interacted with status=completed on ItemCompletedNotification.
+    sub_events = [e for e in events if isinstance(e, SubagentActivity)]
+    assert sub_events == [
+        SubagentActivity("sub-1", "explorer", "started", "started"),
+        SubagentActivity("sub-1", "explorer", "progress", "interacted"),
+        SubagentActivity("sub-1", "explorer", "failed", "interrupted"),
+    ]
     end = events[-1]
     assert isinstance(end, TurnEnd)
     assert end.stop_reason == "completed"

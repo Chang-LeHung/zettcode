@@ -63,6 +63,10 @@ class EntryLog:
         #: Latest tool entry per ``call_id`` so ``complete_tool`` and ``restate_tool``
         #: resolve in O(1) instead of reverse-scanning the whole log.
         self._tools_by_call_id: dict[str, ToolEntry] = {}
+        #: Full untruncated external tool arguments keyed by ``call_id`` while running.
+        self._external_tool_raw_args: dict[str, dict[str, object]] = {}
+        #: ``call_id``s whose external tool title was explicitly set by a ``ToolUpdate``.
+        self._external_tool_custom_titles: set[str] = set()
         self._next_id = 1
         # A resumed external session can explicitly load more of its saved prefix.
         self._history_entries = 0
@@ -209,6 +213,8 @@ class EntryLog:
                     and self._tools_by_call_id.get(entry.call_id) is entry
                 ):
                     del self._tools_by_call_id[entry.call_id]
+                    self._external_tool_raw_args.pop(entry.call_id, None)
+                    self._external_tool_custom_titles.discard(entry.call_id)
                 if index < self._turn_from:
                     self._turn_from -= 1
                 self._touch(index)
@@ -239,6 +245,8 @@ class EntryLog:
             for item in dropped_entries:
                 if isinstance(item, ToolEntry) and item.call_id and self._tools_by_call_id.get(item.call_id) is item:
                     del self._tools_by_call_id[item.call_id]
+                    self._external_tool_raw_args.pop(item.call_id, None)
+                    self._external_tool_custom_titles.discard(item.call_id)
         if self.expanded_groups:
             self.expanded_groups.intersection_update(alive)
         self._turn_from = max(start, self._turn_from - dropped)
@@ -268,6 +276,8 @@ class EntryLog:
                         and self._tools_by_call_id.get(item.call_id) is item
                     ):
                         del self._tools_by_call_id[item.call_id]
+                        self._external_tool_raw_args.pop(item.call_id, None)
+                        self._external_tool_custom_titles.discard(item.call_id)
             if self.expanded_groups:
                 self.expanded_groups.intersection_update(alive)
             self._turn_from = max(start, self._turn_from - dropped)
@@ -303,6 +313,23 @@ class EntryLog:
             self._tools_by_call_id[call_id] = found
         return found
 
+    def _clear_external_tool_state(self) -> None:
+        """Drop all cached external-tool raw arguments and custom-title markers."""
+        self._external_tool_raw_args.clear()
+        self._external_tool_custom_titles.clear()
+
+    def _prune_external_tool_state(self) -> None:
+        """Retain external-tool caches only for call IDs with a currently running tool row."""
+        if not self._external_tool_raw_args and not self._external_tool_custom_titles:
+            return
+        active = {
+            item.call_id for item in self.entries if isinstance(item, ToolEntry) and item.call_id and item.running
+        }
+        for call_id in list(self._external_tool_raw_args):
+            if call_id not in active:
+                del self._external_tool_raw_args[call_id]
+        self._external_tool_custom_titles.intersection_update(active)
+
     def _rebuild_tool_index(self) -> None:
         """Rebuild the ``call_id`` -> latest ``ToolEntry`` index after a bulk replacement."""
         self._tools_by_call_id = {
@@ -316,6 +343,7 @@ class EntryLog:
         self._foldable_ids.clear()
         self._open_thinking = None
         self._tools_by_call_id.clear()
+        self._clear_external_tool_state()
         self._history_entries = 0
         self._turn_from = 0
         self._dirty_from = 0
@@ -336,6 +364,7 @@ class EntryLog:
             None,
         )
         self._rebuild_tool_index()
+        self._prune_external_tool_state()
         if self.expanded_groups:
             alive = {item.id for item in self.entries}
             self.expanded_groups.intersection_update(alive)
@@ -356,6 +385,7 @@ class EntryLog:
             None,
         )
         self._rebuild_tool_index()
+        self._clear_external_tool_state()
         self._history_entries = 0
         self._next_id = max((entry.id for entry in entries), default=0) + 1
         # A rebuilt history is all in the past: no request is open in it, so the

@@ -626,6 +626,7 @@ class _Conversation(Conversation):
         self._interrupting = None
         turn_id = None
         seen_items: set[str] = set()
+        seen_subagent_events: set[tuple[str, str]] = set()
         commands = _CommandEvents(self._workspace)
         visible: list[str] = []
         failed = False
@@ -775,15 +776,19 @@ class _Conversation(Conversation):
                         if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
                             raise HarnessUnavailable("connection", "Codex returned a subagent item for another turn")
                         kind_val = item.kind.value if hasattr(item.kind, "value") else str(item.kind)
+                        event_key = (item.id, kind_val)
+                        if event_key in seen_subagent_events:
+                            continue
+                        seen_subagent_events.add(event_key)
                         sub_status: SubagentStatus
                         if kind_val == "interrupted":
                             sub_status = "failed"
-                        elif kind_val == "interacted":
-                            sub_status = "progress"
-                        elif kind_val == "completed" or isinstance(payload, ItemCompletedNotification):
+                        elif kind_val == "completed":
                             sub_status = "completed"
-                        else:
+                        elif kind_val == "started":
                             sub_status = "started"
+                        else:
+                            sub_status = "progress"
                         yield SubagentActivity(
                             agent_id=item.agent_thread_id or item.id,
                             name=item.agent_path or "subagent",
