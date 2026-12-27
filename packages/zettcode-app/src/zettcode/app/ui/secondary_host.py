@@ -1148,6 +1148,35 @@ class SecondaryCommandHost(CommandHost, CommandUi):
             return cleaned if cleaned and cleaned not in ("New session", UNTITLED_SESSION) else None
         return self._remote_client.session.title
 
+    def session_usage_snapshot(self) -> tuple[str | None, str, str, Usage | None]:
+        if self._session.runtime_kind == "external":
+            ext = self._session.external_usage
+            live_usage = (
+                Usage(
+                    input_tokens=getattr(ext, "sent", None) or 0,
+                    output_tokens=getattr(ext, "made", None) or 0,
+                    cache_read_tokens=(getattr(getattr(ext, "cache", None), "read_tokens", 0) or 0),
+                    seconds=getattr(ext, "seconds", None) or 0.0,
+                    requests=getattr(ext, "requests", None) or 0,
+                    cache_reported=getattr(ext, "cache", None) is not None,
+                )
+                if ext is not None
+                else None
+            )
+            return (
+                self._session.session_id,
+                self.session_title or self._session.harness_id or "",
+                self._session.model or "",
+                live_usage,
+            )
+        active_model = self._remote_client.model
+        return (
+            self._session.session_id,
+            self._remote_client.session.title or "",
+            active_model.name if active_model is not None else "",
+            self._session.usage,
+        )
+
     async def rename_session(self, title: str) -> str:
         if self._session.runtime_kind == "external" and self._session.session_id:
             from zettcode.presenters.text import terminal_safe

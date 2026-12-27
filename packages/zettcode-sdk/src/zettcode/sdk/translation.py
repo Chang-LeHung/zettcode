@@ -464,7 +464,12 @@ def session_usage_for(
                 days=row.days,
                 total=row.tokens,
             )
-    if fallback_usage is not None and fallback_usage.requests > 0:
+    if fallback_usage is not None and (
+        fallback_usage.requests > 0
+        or fallback_usage.input_tokens > 0
+        or fallback_usage.output_tokens > 0
+        or fallback_usage.cache_read_tokens > 0
+    ):
         from datetime import datetime, timezone
 
         now_dt = datetime.now(timezone.utc)

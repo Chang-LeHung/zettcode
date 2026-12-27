@@ -880,11 +880,13 @@ async def test_external_daemon_auto_titles_and_streams_preview_without_duplicate
 
             yield AssistantPreview("Hello ")
             yield AssistantPreview("world")
-            # Multi-block Claude replies emit AssistantPreview(None) before the typed AssistantText.
+            # Multi-block Claude replies emit AssistantPreview(None) before the next block / typed AssistantText.
             yield AssistantPreview(None)
+            yield AssistantPreview("Second")
             yield AssistantText("Hello world!")
             yield ToolCall("call-1", "Read", {"path": "a.py"})
-            yield TurnEnd("Hello world!")
+            yield AssistantText("Second")
+            yield TurnEnd("Hello world!\nSecond")
 
         async def interrupt(self):
             return None
@@ -909,8 +911,8 @@ async def test_external_daemon_auto_titles_and_streams_preview_without_duplicate
     assert State.load(daemon.record.folder).title == "Inspect the daemon streaming pipeline"
     assert daemon.broker.title == "Inspect the daemon streaming pipeline"
     text_chunks = [fields["text"] for kind, fields in streamed if kind == "text"]
-    assert "".join(text_chunks) == "Hello world!"
-    assert text_chunks == ["Hello ", "world", "!"]
+    assert "".join(text_chunks) == "Hello worldSecond!" or text_chunks == ["Hello ", "world", "Second", "!"]
+    assert text_chunks == ["Hello ", "world", "Second", "!"]
 
 
 async def test_external_daemon_auto_title_respects_explicit_name_and_runs_once(options, monkeypatch):
@@ -922,7 +924,16 @@ async def test_external_daemon_auto_title_respects_explicit_name_and_runs_once(o
     named._auto_title("First prompt should not overwrite")
     assert State.load(named.record.folder).title == "reviewer"
 
-    # First prompt matching harness.title still marks auto-title done so second prompt does not overwrite it.
+    # Blank first message (e.g. image-only) does NOT consume the one-shot auto-title attempt.
+    blank_first = external.ExternalDaemon(options, "20203040-5060-7080-90a0-b0c0d0e0f003", ClaudeHarness())
+    blank_first.mark("starting", starting=True)
+    blank_first.history.initialize("20203040-5060-7080-90a0-b0c0d0e0f003", HARNESS_CLAUDE_CODE, options.model)
+    blank_first._auto_title("   ")
+    assert State.load(blank_first.record.folder).title == "Claude Code"
+    blank_first._auto_title("Real second prompt")
+    assert State.load(blank_first.record.folder).title == "Real second prompt"
+
+    # First prompt matching harness.title still marks auto-title done after record write so second prompt does not overwrite it.
     plain = external.ExternalDaemon(options, "20203040-5060-7080-90a0-b0c0d0e0f002", ClaudeHarness())
     plain.mark("starting", starting=True)
     plain.history.initialize("20203040-5060-7080-90a0-b0c0d0e0f002", HARNESS_CLAUDE_CODE, options.model)
