@@ -919,11 +919,12 @@ class ExternalDaemon:
                     for item in items
                 )
                 merged_relayed = merge(relayed_items)
-                visible = Prompt(merged_relayed.text)
+                batch_images = tuple(Image(**image.to_wire()) for item in items for image in item.images)
+                visible = Prompt(merged_relayed.text, batch_images)
                 framed = merged_relayed.framed()
                 if not self.reply_tool_registered or not self.broker.connected:
                     framed += "\n\n[No broker messaging tool is available for this turn.]"
-                prompt = Prompt(framed)
+                prompt = Prompt(framed, batch_images)
                 batch_records: list[dict[str, object]] = [
                     {
                         "sender": item.sender.handle,
