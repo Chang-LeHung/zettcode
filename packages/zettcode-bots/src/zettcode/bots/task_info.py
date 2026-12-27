@@ -101,6 +101,7 @@ def task_brief(task: BotTask) -> dict[str, Any]:
         "model": task.model,
         "effort": task.effort,
         "permission": task.permission,
+        "harness": task.harness,
         "base_ref": task.base_ref,
         "created_at": task.created_at,
         "updated_at": task.updated_at,

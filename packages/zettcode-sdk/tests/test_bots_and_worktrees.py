@@ -1850,3 +1850,89 @@ async def test_client_sessions_delete_refuses_a_session_not_owned_by_the_bot(tmp
         assert client._agent.runtime.persistence.session_dir(gen_sid).is_dir()
     finally:
         await client.aclose()
+
+
+async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from uuid import uuid4
+
+    from zettcode.daemon.external import history_for
+    from zettcode.daemon.state import Registry
+    from zettcode.harness import Prompt, ToolCall, ToolOutcome
+    from zettcode.sdk.bot_runner import BotCoordinator, read_worker_transcript
+    from zettcode.sdk.bot_tasks import BotTask, BotTaskStore
+    from zettcode.sdk.bots import BotRegistry
+    from zettcode.sdk.errors import ConfigurationError
+    from zettcode.sdk.types import DaemonInfo, Delivered
+    from zettcode.sdk.worktrees import WorktreeManager
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemons"))
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "worktrees")
+
+    # Creating an external-harness Bot picks the harness's default daemon permission and persists harness.
+    ext_bot = registry.create("Claude Bot", repo, harness="claude-code")
+    assert ext_bot.harness == "claude-code"
+    assert ext_bot.worker_permission == "auto"
+    assert registry.get(ext_bot.bot_id).harness == "claude-code"
+
+    with pytest.raises(ConfigurationError, match="Unknown harness"):
+        registry.create("Bad Harness", repo, harness="not-a-harness")
+    with pytest.raises(ConfigurationError, match="Invalid worker permission"):
+        registry.create("Bad Perm", repo, harness="claude-code", worker_permission="full")
+
+    # Switching harness updates incompatible permission to the new harness default.
+    switched = registry.update(ext_bot.bot_id, harness="zettcode")
+    assert switched.harness == "zettcode"
+    assert switched.worker_permission == "full"
+
+    # Dispatching a task from a native Bot with a one-off external harness override adapts permission & model.
+    native_bot = registry.create("Native", repo, session_id="bot-sess-1", model="gpt-5", effort="high")
+    spawned: list[dict[str, Any]] = []
+    worker_sid = str(uuid4())
+
+    async def fake_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        spawned.append({"workspace": workspace, **kwargs})
+        return DaemonInfo(session_id=worker_sid, status="idle", workspace=str(workspace), harness=kwargs.get("harness", "zettcode"))
+
+    class _FakeClient:
+        session = type("_S", (), {"id": "bot-sess-1"})()
+
+        async def send(self, _to: str, _text: str, *, direct: bool = False, mode: str = "followup") -> Delivered:
+            del mode
+            return Delivered("worker", "delivered", direct=direct)
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        bot_client=lambda _b: _FakeClient(),  # type: ignore[arg-type,return-value]
+    )
+    task = await coordinator.dispatch_task(native_bot.bot_id, "External task", "Audit module", harness="claude-code")
+    assert task.harness == "claude-code"
+    assert task.permission == "auto"
+    assert task.model is None and task.effort is None
+    assert spawned and spawned[0]["harness"] == "claude-code" and spawned[0]["permission"] == "auto"
+    assert BotTask.from_dict(task.to_dict()) == task
+
+    # read_worker_transcript reads ExternalHistory for external-harness worker daemons.
+    assert task.worktree_path is not None
+    journal = history_for(Registry(), str(task.worktree_path), worker_sid)
+    journal.initialize(worker_sid, "claude-code", "sonnet")
+    t1 = journal.begin(Prompt("Audit module"), sender="bot", via="agent", group=None)
+    journal.append_tool(t1, ToolCall("c1", "Read", {"file_path": "a.py"}))
+    journal.append_tool(t1, ToolOutcome("c1", "contents"))
+    journal.append(t1, "assistant", text="All ")
+    journal.append(t1, "assistant", text="clean.")
+    journal.append(t1, "end", text="All clean.")
+
+    transcript = read_worker_transcript(task)
+    assert transcript.daemon_session_id == worker_sid
+    assert any(m.role == "user" and "Audit module" in m.text for m in transcript.messages)
+    assert any(m.role == "tool" and m.tool_name == "Read" and m.text == "contents" for m in transcript.messages)
+    assert any(m.role == "assistant" and m.text == "All clean." for m in transcript.messages)

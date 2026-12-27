@@ -24,10 +24,13 @@ from typing import Any
 from zettcode.filelock import SingletonLock
 from zettcode.paths import DEFAULT_BOTS_FILE
 from zettcode.session_mode import MODE_BOT, MODE_GENERAL, normalize_bot_id
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .errors import BotNotFoundError, ConfigurationError
+from .harnesses import daemon_default_permission, daemon_permissions, harness_ids
 
 __all__ = [
+    "DEFAULT_BOT_HARNESS",
     "DEFAULT_BOT_MAX_CONCURRENCY",
     "DEFAULT_BOT_ROLE",
     "DEFAULT_BOT_WORKER_PERMISSION",
@@ -43,6 +46,7 @@ __all__ = [
     "verify_bot_session_ownership",
 ]
 
+DEFAULT_BOT_HARNESS = HARNESS_ZETTCODE
 DEFAULT_BOT_ROLE = "orchestrator"
 DEFAULT_BOT_WORKER_PERMISSION = "full"
 DEFAULT_BOT_MAX_CONCURRENCY = 5
@@ -82,6 +86,35 @@ def _normalize_permission(permission: str | None) -> str:
     if cleaned not in VALID_BOT_WORKER_PERMISSIONS:
         raise ConfigurationError(
             f"Invalid worker permission {permission!r}: expected one of {sorted(VALID_BOT_WORKER_PERMISSIONS)}"
+        )
+    return cleaned
+
+
+def _normalize_harness(harness: str | None) -> str:
+    cleaned = (harness or DEFAULT_BOT_HARNESS).strip().lower()
+    if not cleaned:
+        return DEFAULT_BOT_HARNESS
+    allowed = harness_ids()
+    if cleaned not in allowed:
+        raise ConfigurationError(f"Unknown harness {harness!r}: expected one of {', '.join(allowed)}")
+    return cleaned
+
+
+def _normalize_permission_for_harness(permission: str | None, harness: str) -> str:
+    if harness == HARNESS_ZETTCODE:
+        return _normalize_permission(permission)
+    modes = daemon_permissions(harness)
+    if not modes:
+        raise ConfigurationError(f"Harness {harness!r} cannot run background worker daemons on this platform")
+    cleaned = permission.strip().lower() if isinstance(permission, str) else ""
+    if not cleaned:
+        default = daemon_default_permission(harness)
+        if default is None:
+            raise ConfigurationError(f"Harness {harness!r} has no default daemon permission on this platform")
+        return default
+    if cleaned not in modes:
+        raise ConfigurationError(
+            f"Invalid worker permission {permission!r} for harness {harness!r}: expected one of {list(modes)}"
         )
     return cleaned
 
@@ -264,9 +297,10 @@ class BotRecord:
     generation: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+    harness: str = DEFAULT_BOT_HARNESS
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "bot_id": self.bot_id,
             "name": self.name,
             "workspace": str(self.workspace),
@@ -284,6 +318,9 @@ class BotRecord:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if self.harness != DEFAULT_BOT_HARNESS:
+            payload["harness"] = self.harness
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BotRecord | None:
@@ -299,11 +336,19 @@ class BotRecord:
         name = raw_name.strip()
         if not bot_id or not name or not raw_workspace.strip():
             return None
+        raw_harness = _optional_str(data.get("harness"))
+        harness = raw_harness.lower() if raw_harness is not None else DEFAULT_BOT_HARNESS
         try:
             role = _normalize_role(data.get("role") if isinstance(data.get("role"), str) else None)
-            permission = _normalize_permission(
-                data.get("worker_permission") if isinstance(data.get("worker_permission"), str) else None
-            )
+            raw_perm = data.get("worker_permission") if isinstance(data.get("worker_permission"), str) else None
+            if harness == DEFAULT_BOT_HARNESS:
+                permission = _normalize_permission(raw_perm)
+            else:
+                try:
+                    permission = _normalize_permission_for_harness(raw_perm, harness)
+                except ConfigurationError:
+                    # Preserve a stored permission if the external harness plugin is currently uninstalled.
+                    permission = raw_perm.strip().lower() if raw_perm and raw_perm.strip() else "auto"
             concurrency = _normalize_concurrency(
                 data.get("max_concurrency") if isinstance(data.get("max_concurrency"), int) else None
             )
@@ -332,6 +377,7 @@ class BotRecord:
             generation=raw_gen.strip() if isinstance(raw_gen, str) else "",
             created_at=float(created) if isinstance(created, (int, float)) else 0.0,
             updated_at=float(updated) if isinstance(updated, (int, float)) else 0.0,
+            harness=harness,
         )
 
 
@@ -441,13 +487,14 @@ class BotRegistry:
         bot_id: str | None = None,
         role: str = DEFAULT_BOT_ROLE,
         session_id: str | None = None,
-        worker_permission: str = DEFAULT_BOT_WORKER_PERMISSION,
+        worker_permission: str | None = None,
         max_concurrency: int = DEFAULT_BOT_MAX_CONCURRENCY,
         model: str | None = None,
         effort: str | None = None,
         custom_prompt: str = "",
         base_branch: str | None = None,
         pinned: bool = False,
+        harness: str = DEFAULT_BOT_HARNESS,
     ) -> BotRecord:
         """Create and persist a new Bot record."""
         cleaned_name = name.strip() if isinstance(name, str) else ""
@@ -455,7 +502,8 @@ class BotRegistry:
             raise ConfigurationError("Bot name must not be empty")
         ws = _require_workspace_dir(workspace)
         norm_role = _normalize_role(role)
-        norm_perm = _normalize_permission(worker_permission)
+        norm_harness = _normalize_harness(harness)
+        norm_perm = _normalize_permission_for_harness(worker_permission, norm_harness)
         norm_conc = _normalize_concurrency(max_concurrency)
         norm_session = _optional_str(session_id)
         now = float(self._clock())
@@ -492,6 +540,7 @@ class BotRegistry:
                 generation=uuid.uuid4().hex[:12],
                 created_at=now,
                 updated_at=now,
+                harness=norm_harness,
             )
             records[resolved_id] = record
             self._save_map(records)
@@ -512,6 +561,7 @@ class BotRegistry:
         custom_prompt: str | _UnsetType = _UNSET,
         base_branch: str | None | _UnsetType = _UNSET,
         pinned: bool | _UnsetType = _UNSET,
+        harness: str | _UnsetType = _UNSET,
         before_commit: Callable[[BotRecord, BotRecord], None] | None = None,
     ) -> BotRecord:
         """Update one or more fields of an existing Bot and persist atomically."""
@@ -553,12 +603,25 @@ class BotRegistry:
 
             self._ensure_session_unique(records, bot_id=existing.bot_id, workspace=next_ws, session_id=next_session)
 
+            if isinstance(harness, _UnsetType):
+                next_harness = existing.harness
+            else:
+                if not isinstance(harness, str) or not harness.strip():
+                    raise ConfigurationError("Bot harness must be a non-empty string")
+                next_harness = _normalize_harness(harness)
+
             if isinstance(worker_permission, _UnsetType):
-                next_perm = existing.worker_permission
+                if next_harness != existing.harness:
+                    try:
+                        next_perm = _normalize_permission_for_harness(existing.worker_permission, next_harness)
+                    except ConfigurationError:
+                        next_perm = _normalize_permission_for_harness(None, next_harness)
+                else:
+                    next_perm = existing.worker_permission
             else:
                 if not isinstance(worker_permission, str) or not worker_permission.strip():
                     raise ConfigurationError("Bot worker_permission must be a non-empty string")
-                next_perm = _normalize_permission(worker_permission)
+                next_perm = _normalize_permission_for_harness(worker_permission, next_harness)
 
             if isinstance(max_concurrency, _UnsetType):
                 next_conc = existing.max_concurrency
@@ -603,6 +666,7 @@ class BotRegistry:
                 generation=existing.generation,
                 created_at=existing.created_at,
                 updated_at=float(self._clock()),
+                harness=next_harness,
             )
             if before_commit is not None:
                 before_commit(existing, updated)
@@ -640,6 +704,7 @@ class BotRegistry:
                 generation=existing.generation,
                 created_at=existing.created_at,
                 updated_at=float(self._clock()),
+                harness=existing.harness,
             )
             records[existing.bot_id] = updated
             self._save_map(records)
@@ -674,6 +739,7 @@ class BotRegistry:
                         generation=rec.generation,
                         created_at=rec.created_at,
                         updated_at=now,
+                        harness=rec.harness,
                     )
                     cleared.append(bid)
             if cleared:
@@ -728,13 +794,14 @@ def create_bot(
     bot_id: str | None = None,
     role: str = DEFAULT_BOT_ROLE,
     session_id: str | None = None,
-    worker_permission: str = DEFAULT_BOT_WORKER_PERMISSION,
+    worker_permission: str | None = None,
     max_concurrency: int = DEFAULT_BOT_MAX_CONCURRENCY,
     model: str | None = None,
     effort: str | None = None,
     custom_prompt: str = "",
     base_branch: str | None = None,
     pinned: bool = False,
+    harness: str = DEFAULT_BOT_HARNESS,
 ) -> BotRecord:
     """Create and persist a Bot in ``path`` (default ``~/.zettcode/bots.json``)."""
     return BotRegistry(path).create(
@@ -750,6 +817,7 @@ def create_bot(
         custom_prompt=custom_prompt,
         base_branch=base_branch,
         pinned=pinned,
+        harness=harness,
     )
 
 

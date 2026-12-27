@@ -28,6 +28,7 @@ from typing import Any, Literal, cast
 from zettcode.filelock import SingletonLock
 from zettcode.paths import DEFAULT_BOT_TASKS_DIR
 from zettcode.session_mode import normalize_bot_id
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .errors import BotNotFoundError, BotTaskNotFoundError, ConfigurationError, ZettCodeError
 
@@ -92,9 +93,10 @@ class BotTask:
     base_ref: str | None = None
     created_at: float = 0.0
     updated_at: float = 0.0
+    harness: str = HARNESS_ZETTCODE
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "bot_id": self.bot_id,
             "task_id": self.task_id,
             "title": self.title,
@@ -111,6 +113,9 @@ class BotTask:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if self.harness != HARNESS_ZETTCODE:
+            payload["harness"] = self.harness
+        return payload
 
     @classmethod
     def from_dict(cls, data: Any) -> BotTask | None:
@@ -164,6 +169,7 @@ class BotTask:
             base_ref=_optional_str(data.get("base_ref")),
             created_at=float(created) if isinstance(created, (int, float)) and not isinstance(created, bool) else 0.0,
             updated_at=float(updated) if isinstance(updated, (int, float)) and not isinstance(updated, bool) else 0.0,
+            harness=(_optional_str(data.get("harness")) or HARNESS_ZETTCODE).lower(),
         )
 
 
@@ -326,6 +332,7 @@ class BotTaskStore:
         effort: str | None = None,
         permission: str | None = None,
         base_ref: str | None = None,
+        harness: str = HARNESS_ZETTCODE,
     ) -> BotTask:
         """Create and persist a ``running`` task record for ``bot_id``.
 
@@ -368,6 +375,7 @@ class BotTaskStore:
                 base_ref=_optional_str(base_ref),
                 created_at=now,
                 updated_at=now,
+                harness=(_optional_str(harness) or HARNESS_ZETTCODE).lower(),
             )
             tasks[resolved_id] = task
             self._save(norm_bot, tasks)

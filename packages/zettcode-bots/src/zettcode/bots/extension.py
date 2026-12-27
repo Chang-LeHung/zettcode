@@ -218,12 +218,13 @@ class BotOrchestratorExtension(AgentExtension):
 
         lines: list[str] = [f"# Bot Mode ({display_title})", ""]
         if bot is not None:
+            harness_note = f" | Worker harness: `{bot.harness}`" if bot.harness != "zettcode" else ""
             lines.extend(
                 [
                     f"- Bot: **{bot.name}** (`{bot.bot_id}`)",
                     f"- Role: `{effective_role_slug}`",
                     f"- Target workspace: `{bot.workspace}`",
-                    f"- Worker permission: `{bot.worker_permission}` | Max concurrency (advisory): `{bot.max_concurrency}`",
+                    f"- Worker permission: `{bot.worker_permission}`{harness_note} | Max concurrency (advisory): `{bot.max_concurrency}`",
                     "",
                 ]
             )
@@ -339,6 +340,7 @@ class BotOrchestratorExtension(AgentExtension):
             permission: str | None = None,
             model: str | None = None,
             effort: str | None = None,
+            harness: str | None = None,
         ) -> str:
             """Dispatch a user-assigned task to an isolated git worktree daemon.
 
@@ -347,10 +349,14 @@ class BotOrchestratorExtension(AgentExtension):
                 prompt: Complete instructions for the worktree daemon (context, files, checks to run).
                 branch: Optional git branch name; defaults to ``bot/<bot_id>/<task_id>``.
                 base_ref: Optional git base ref/branch; defaults to the Bot's base_branch or repo HEAD.
-                permission: Optional worker shell permission override (``deny``, ``ask``, ``safe``, ``full``).
+                permission: Optional worker shell permission override (``deny``, ``ask``, ``safe``, ``full`` for
+                    native workers, or an adapter-supported daemon mode such as ``auto`` or ``workspace-write`` for
+                    external harnesses).
                 model: Optional model override for this task's worker daemon; defaults to the Bot's configured model.
                 effort: Optional reasoning effort override for this task's worker daemon (e.g. low/medium/high/ultra);
                     defaults to the Bot's configured effort.
+                harness: Optional worker harness override (e.g. ``zettcode``, ``claude-code``, ``codex``, ``agy``);
+                    defaults to the Bot's configured harness.
             """
             try:
                 resolved = self._require_bot_id(bot_id)
@@ -364,6 +370,7 @@ class BotOrchestratorExtension(AgentExtension):
                     permission=_optional_arg(permission),
                     model=_optional_arg(model),
                     effort=_optional_arg(effort),
+                    harness=_optional_arg(harness),
                 )
                 return json.dumps(_format_task_brief(task), indent=2)
             except _TOOL_ERRORS as error:
