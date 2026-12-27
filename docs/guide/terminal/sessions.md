@@ -31,6 +31,8 @@ Resuming restores the session's last model and reasoning effort. See [Models](/g
 
 After the first reply, ZettCode generates a short title automatically. Use `/title <name>` to set your own title (automatic naming never overwrites a manual title), or `/title` with no arguments to display the current title. Untitled sessions appear as `New session`.
 
+In a Bot conversation, you can also ask the Bot naturally to name or rename its own conversation (for example, *"call this conversation 'Payment retry investigation'"*). The Bot uses `bot_set_title`, which updates the Bot's own conversation title with the same manual-title precedence as `/title` — separate from worktree task titles shown in the Bot Tasks panel.
+
 ## Forking and rewinding
 
 - **`/fork`** creates a new session carrying the active context (the latest compaction summary and subsequent messages) and switches to it. The original session is untouched. The fork inherits the title with `(fork)` appended, and the transcript prints both session IDs and resume commands.

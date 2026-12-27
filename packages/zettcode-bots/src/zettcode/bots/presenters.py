@@ -35,6 +35,7 @@ from .extension import (
     BOT_DISPATCH_TASK_TOOL,
     BOT_GET_TASK_TOOL,
     BOT_LIST_TASKS_TOOL,
+    BOT_SET_TITLE_TOOL,
     BOT_UPDATE_TASK_TOOL,
 )
 from .panel import _clamp_wrapped_lines
@@ -49,6 +50,7 @@ _BOT_TOOL_NAMES = frozenset(
         BOT_UPDATE_TASK_TOOL,
         BOT_CANCEL_TASK_TOOL,
         BOT_DELETE_TASK_TOOL,
+        BOT_SET_TITLE_TOOL,
     }
 )
 
@@ -195,6 +197,8 @@ class BotToolsPresenter(Presenter[ToolEntry]):
                     rows.extend(self._cancel_card_rows(payload, width, theme, muted))
                 elif tool_name == BOT_DELETE_TASK_TOOL:
                     rows.extend(self._delete_card_rows(payload, width, theme, muted))
+                elif tool_name == BOT_SET_TITLE_TOOL:
+                    rows.extend(self._set_title_card_rows(payload, width, theme, muted))
             elif entry.text:
                 rows.extend(self._fallback_rows(entry.text, width, theme, muted))
 
@@ -289,6 +293,10 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             title = str(payload.get("title", "")) if isinstance(payload, dict) else ""
             subject = f"{tid} · {title}" if tid and title else (tid or title)
             return "Delete Task", subject, extras
+
+        if tool_name == BOT_SET_TITLE_TOOL:
+            title = str(payload.get("title", "")) if isinstance(payload, dict) else ""
+            return "Set Title", title, extras
 
         return entry.title, "", extras
 
@@ -596,6 +604,16 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         branch = str(payload.get("branch") or "")
         if branch:
             items.append(("Branch", branch, theme.tools.subagent))
+        return BotToolsPresenter._card_rows(items, room, theme, muted)
+
+    @staticmethod
+    def _set_title_card_rows(payload: dict[str, Any], width: int, theme: Theme, muted: Style) -> list[TextLine]:
+        room = max(20, width - CONTENT_INDENT * 2)
+        title = str(payload.get("title") or "").strip()
+        previous = payload.get("previous_title")
+        items: list[tuple[str, str, str]] = [("Title", title or "-", theme.addition)]
+        if isinstance(previous, str) and previous.strip() and previous.strip() != title:
+            items.append(("Previous", previous.strip(), theme.subtle))
         return BotToolsPresenter._card_rows(items, room, theme, muted)
 
     @staticmethod

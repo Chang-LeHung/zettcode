@@ -373,6 +373,10 @@ class CommandHost(ABC):
         """Register or clear a callback notified when a Bot draft binds its persisted session id."""
         del callback
 
+    def notify_session_title(self, session_id: str, title: str) -> None:
+        """Notify the shell that ``session_id``'s persisted title changed (e.g. via ``bot_set_title``)."""
+        del session_id, title
+
     def set_on_new_bot(self, callback: Callable[[], None] | None) -> None:
         """Register or clear the handler invoked by the ``BOTS`` sidebar section's create affordance."""
         del callback

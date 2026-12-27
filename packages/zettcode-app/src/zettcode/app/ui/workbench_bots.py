@@ -71,6 +71,42 @@ class WorkbenchBotsMixin(WorkbenchStateBase):
         """Register or clear a callback notified after a session is deleted so linked Bot records stay clean."""
         self._on_session_deleted_callback = callback
 
+    def notify_session_title(self, session_id: str, title: str) -> None:
+        """Apply a persisted session title update (e.g. from ``bot_set_title``) to live TUI & sidebar views."""
+        cleaned = title.strip()
+        if not session_id or not cleaned:
+            return
+        if self.client.session.id == session_id:
+            pending = self._title_tasks.pop(session_id, None)
+            if pending is not None and not pending.done():
+                pending.cancel()
+            if self._title_task is pending:
+                self._title_task = None
+            self._title_attempts.pop(session_id, None)
+            self._title_questions.pop(session_id, None)
+            if self._visible_is_primary():
+                self._session_title = cleaned
+                self.app.invalidate()
+            if self._workbench is not None and self._primary_session_key is not None:
+                if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
+                    primary.title = cleaned
+                    primary.auto_title_pending = False
+                    primary.auto_title_question = None
+                    primary.auto_title_attempts = 0
+                    if primary.title_task is not None and not primary.title_task.done():
+                        primary.title_task.cancel()
+                    primary.title_task = None
+                    self._invalidate_workbench()
+            self._sync_messaging()
+            return
+        if self._workbench is not None:
+            for sess in list(self._workbench.sessions.values()):
+                if sess.session_id == session_id:
+                    on_driver_title = getattr(self, "_on_driver_title", None)
+                    if callable(on_driver_title):
+                        on_driver_title(sess.key, cleaned)
+                    break
+
     def add_workbench_async_cleanup(self, callback: Callable[[], Any]) -> None:
         """Register an async teardown callback awaited when the shell stops the workbench."""
         self._workbench_async_cleanups.append(callback)

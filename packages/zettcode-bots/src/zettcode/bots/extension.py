@@ -8,7 +8,8 @@ When a session runs with ``AgentRunContext.metadata["mode"] == "bot"``, this ext
    when the snapshot changed since the last attached one. Dynamic task state therefore lives in the append-only
    conversation instead of the cached system prefix.
 3. Dynamically registers worktree task tools (``bot_dispatch_task``, ``bot_list_tasks``, ``bot_get_task``,
-   ``bot_update_task``, ``bot_cancel_task``, ``bot_delete_task``) on top of the normal coding tools (``on_tool``).
+   ``bot_update_task``, ``bot_cancel_task``, ``bot_delete_task``) and the conversation title tool
+   (``bot_set_title``) on top of the normal coding tools (``on_tool``).
 
 In ``mode="general"`` sessions or coding subagents, all hooks are zero-overhead no-ops.
 """
@@ -44,6 +45,7 @@ __all__ = [
     "BOT_DISPATCH_TASK_TOOL",
     "BOT_GET_TASK_TOOL",
     "BOT_LIST_TASKS_TOOL",
+    "BOT_SET_TITLE_TOOL",
     "BOT_TASKS_ATTRIBUTE",
     "BOT_UPDATE_TASK_TOOL",
     "BotOrchestratorExtension",
@@ -55,6 +57,7 @@ BOT_GET_TASK_TOOL = "bot_get_task"
 BOT_UPDATE_TASK_TOOL = "bot_update_task"
 BOT_CANCEL_TASK_TOOL = "bot_cancel_task"
 BOT_DELETE_TASK_TOOL = "bot_delete_task"
+BOT_SET_TITLE_TOOL = "bot_set_title"
 
 #: Attribute on a user message recording the digest of the task snapshot attached to it. A later request compares its
 #: own snapshot digest against the newest marker restored from the conversation and attaches nothing when they match.
@@ -188,9 +191,11 @@ class BotOrchestratorExtension(AgentExtension):
         *,
         coordinator_provider: Callable[[], BotCoordinator] = get_bot_coordinator,
         role_lookup: Callable[[str], BotRole | None] | None = None,
+        session_store: Any | None = None,
     ) -> None:
         self._coordinator_provider = coordinator_provider
         self._role_lookup = role_lookup
+        self._session_store = session_store
 
     @staticmethod
     def _is_subagent(context: AgentRunContext) -> bool:
@@ -292,7 +297,7 @@ class BotOrchestratorExtension(AgentExtension):
         context.input_message = _with_task_snapshot(message, snapshot, digest)
 
     async def on_tool(self, context: AgentRunContext) -> None:
-        """Register worktree task tools when running in ``mode="bot"``."""
+        """Register worktree task tools and conversation title tool when running in ``mode="bot"``."""
         if not is_bot_mode(context) or self._is_subagent(context):
             return
         bot_id = session_bot_id(context)
@@ -302,6 +307,8 @@ class BotOrchestratorExtension(AgentExtension):
         context.register_tool(self._update_tool(bot_id))
         context.register_tool(self._cancel_tool(bot_id))
         context.register_tool(self._delete_tool(bot_id))
+        session_id = getattr(context, "session_id", None) or getattr(context.config, "session_id", None)
+        context.register_tool(self._set_title_tool(bot_id, session_id if isinstance(session_id, str) else None))
 
     def _require_bot_id(self, bot_id: str | None) -> str:
         if not bot_id:
@@ -538,3 +545,52 @@ class BotOrchestratorExtension(AgentExtension):
                 return json.dumps({"error": str(error)})
 
         return bot_delete_task
+
+    def _set_title_tool(self, bot_id: str | None, session_id: str | None) -> AgentTool:
+        coordinator_provider = self._coordinator_provider
+        session_store = self._session_store
+
+        @tool(
+            name=BOT_SET_TITLE_TOOL,
+            guidelines=(
+                "Use to set or rename this Bot's own conversation title (shown in the header, sidebar, and session "
+                "lists) when the user asks to name or rename the conversation, or when a concise descriptive title "
+                "is clearly useful once the topic is established.",
+                "Conversation titles are distinct from worktree task titles (`bot_dispatch_task(title=...)` and the "
+                "Bot Tasks panel); this tool only edits this Bot's own current conversation title, never another "
+                "session or a task record.",
+                "A title set with this tool acts like a user-set manual title and prevents automatic background title "
+                "generation from overwriting it. If the user already chose a title, only overwrite it when the user "
+                "asks to rename the conversation.",
+            ),
+        )
+        async def bot_set_title(title: str) -> str:
+            """Set or rename this Bot's own current conversation title.
+
+            Args:
+                title: Short human-readable title for this Bot conversation (1–200 characters after trimming).
+            """
+            try:
+                resolved = self._require_bot_id(bot_id)
+                if not session_id:
+                    raise ValueError("This Bot session has no session id to rename.")
+                coordinator = coordinator_provider()
+                previous, stored = await coordinator.set_bot_session_title(
+                    resolved,
+                    title,
+                    expected_session_id=session_id,
+                    fallback_store=session_store,
+                )
+                return json.dumps(
+                    {
+                        "bot_id": resolved,
+                        "session_id": session_id,
+                        "previous_title": previous,
+                        "title": stored,
+                    },
+                    indent=2,
+                )
+            except _TOOL_ERRORS as error:
+                return json.dumps({"error": str(error)})
+
+        return bot_set_title

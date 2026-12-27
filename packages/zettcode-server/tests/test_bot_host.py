@@ -364,3 +364,58 @@ async def test_direct_broker_message_on_hosted_bot_slot_runs_prompt_and_sends_ba
         assert "only accepted by Bot sessions" in refused_general.reason
     finally:
         await runner.close()
+
+
+async def test_server_hosted_bot_session_renames_its_persisted_title_through_coordinator(tmp_path: Path):
+    """A server-hosted Bot session persists its own conversation title via BotCoordinator.set_bot_session_title."""
+    from zettcode.config import ModelConfig
+    from zettcode.sdk.client import Client
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    store_root = tmp_path / "store"
+    coordinator = BotCoordinator(
+        registry=BotRegistry(tmp_path / "bots.json"),
+        tasks=BotTaskStore(tmp_path / "tasks"),
+    )
+
+    def make_client() -> Client:
+        return Client(
+            workspace=repo,
+            models=(ModelConfig(model="m", token="t"),),
+            store=store_root,
+            plugins_file=tmp_path / "plugins.json",
+            plugins_dir=tmp_path / "plugins",
+            harness_dir=tmp_path / "harness",
+            update_file=tmp_path / "update.json",
+            themes_dir=tmp_path / "themes",
+            sessions_enabled=False,
+            update_enabled=False,
+        )
+
+    runner = Runner(Settings(workspace=repo, token=None), make_client)
+    set_default_coordinator(coordinator)
+    try:
+        await runner.start()
+        slot = runner._slot_for(None)
+        assert slot is not None
+        sid = slot.client.session.id
+        slot.client._agent.runtime.use_mode(MODE_BOT, bot_id="rel")
+        bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id=sid)
+
+        prev, stored = await coordinator.set_bot_session_title(
+            bot.bot_id,
+            "Release v0.7.1 checklist",
+            expected_session_id=sid,
+        )
+        assert prev is None
+        assert stored == "Release v0.7.1 checklist"
+        assert slot.client.session.title == "Release v0.7.1 checklist"
+        # Authoritative persisted session list reflects the new title immediately without manual refresh.
+        listed = await slot.client.sessions.list()
+        by_id = {item.id: item for item in listed}
+        assert by_id[sid].title == "Release v0.7.1 checklist"
+        await runner.close()
+    finally:
+        reset_default_coordinator()
+        await coordinator.aclose()

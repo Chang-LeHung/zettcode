@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -213,6 +214,25 @@ class SessionDriver(ABC):
 
 
 _usage_from_dict = usage_from_payload
+
+
+def _extract_bot_set_title(output: object) -> str | None:
+    """Return the persisted title from a successful ``bot_set_title`` JSON tool payload, else ``None``."""
+    if not isinstance(output, str):
+        return None
+    text = output.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("error"):
+        return None
+    title = parsed.get("title")
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    return None
 
 
 def _encode_images(parts: Sequence[PromptPart]) -> list[dict[str, str]]:
@@ -617,8 +637,17 @@ class NativeServerDriver(SessionDriver):
                         kind = payload.get("type")
                         if kind == "tool_started":
                             event_tools += 1
-                        elif kind == "tool_finished" and not payload.get("ok", True) and not payload.get("skipped"):
-                            event_failed += 1
+                        elif kind == "tool_finished":
+                            if not payload.get("ok", True) and not payload.get("skipped"):
+                                event_failed += 1
+                            elif (
+                                payload.get("name") == "bot_set_title"
+                                and payload.get("ok", True)
+                                and not payload.get("skipped")
+                            ):
+                                updated_title = _extract_bot_set_title(payload.get("output"))
+                                if updated_title:
+                                    self.sink.on_title(self.session_key, updated_title)
                     project_server_event(
                         self.session_key,
                         self.transcript,

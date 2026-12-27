@@ -869,7 +869,7 @@ class ConfigMixin(ShellState):
         actions = (
             Action(
                 "save",
-                f"Save {plugin_name} settings",
+                "Save settings",
                 f"write {tables_text} to config.toml",
                 saves=True,
             ),

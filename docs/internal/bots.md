@@ -155,13 +155,22 @@ when it is omitted; `note=""` clears the note.
   recorded as a task, while its own follow-up re-review and verification daemons are plain daemons, not new task
   records. No role mentions the removed review tool, dependency graph, or wakeups.
 - **Tools.** In `mode="bot"` (and never for a subagent run) the plugin registers `bot_dispatch_task(title, prompt,
-  branch=..., base_ref=..., permission=..., model=..., effort=...)`, `bot_list_tasks(status=None)`,
+  branch=..., base_ref=..., permission=..., model=..., effort=..., harness=...)`, `bot_list_tasks(status=None)`,
   `bot_get_task(task_id)` (record + live daemon info + bounded last reply), `bot_update_task(task_id, status=None,
-  note=None)`, `bot_cancel_task(task_id, cleanup_worktree=False)`, and `bot_delete_task(task_id,
-  remove_worktree=False)`. The `bot_dispatch_task` guidelines say the same as the role prompts: the tool is only for
-  a user-assigned task, and internal review or verification daemons are spawned directly as plain daemons and never
-  recorded. `bot_list_tasks` and `bot_get_task` describe their records as user-assigned tasks; the distinction is
-  prompt guidance only, not a runtime check.
+  note=None)`, `bot_cancel_task(task_id, cleanup_worktree=False)`, `bot_delete_task(task_id,
+  remove_worktree=False)`, and `bot_set_title(title)`. The `bot_dispatch_task` guidelines say the same as the role
+  prompts: the tool is only for a user-assigned task, and internal review or verification daemons are spawned directly
+  as plain daemons and never recorded. `bot_list_tasks` and `bot_get_task` describe their records as user-assigned
+  tasks; the distinction is prompt guidance only, not a runtime check.
+- **Conversation title (`bot_set_title`).** `bot_set_title(title)` lets a Bot name or rename its **own** current
+  conversation — strictly distinct from worktree task titles (`bot_dispatch_task(title=...)` and the Bot Tasks panel).
+  It takes no `session_id` argument and is enforced to target only the Bot's own bound conversation session. Titles
+  are trimmed (embedded line breaks collapsed to spaces) and validated with the same 1–200 character (`MAX_TITLE`)
+  bounds as `Session.rename` / `SessionStore.set_title`. Persistence flows through `BotCoordinator.set_bot_session_title`
+  (preferring the hosted `Client.session.rename`, which updates `metadata.json` atomically and pushes the new title to
+  the broker roster, with a scoped `SESSION_STORE` fallback for non-hosted daemon runs); a Bot-set title behaves like
+  a user-set manual title so background automatic titling (`title_session`) will not overwrite it, and live TUI
+  (primary and server-hosted secondary), sidebar, and Gateway views refresh immediately.
 - **Panel.** `BotTasksPanel` groups rows by stored status (`Running`, `Completed`, `Failed`, `Cancelled`), newest
   first within a group, with collapsible sections and a details overlay carrying the task record, overview and log
   tabs, live daemon state, and the last worker reply. List keys: `Enter`/`i`/space open details, `o`/`L` open details

@@ -118,6 +118,7 @@ from ..agent.conversation.shimmer import (
 )
 from ..agent.conversation.tips import TipDeck
 from ..agent.conversation.transcript import Transcript
+from ..agent.session_driver import _extract_bot_set_title
 from ..operator_inbox import InboxStore
 from .bars import BarsMixin
 from .commands import ShellCommands
@@ -2089,6 +2090,15 @@ class ZettCodeApp(
             async with run:
                 async for event in run:
                     tally.see(event)
+                    if (
+                        isinstance(event, ToolFinished)
+                        and event.name == "bot_set_title"
+                        and event.ok
+                        and not event.skipped
+                    ):
+                        updated_title = _extract_bot_set_title(event.output)
+                        if updated_title:
+                            self.notify_session_title(session, updated_title)
                     self._refresh_tasks()
                     self.app.invalidate()
             self._turn_answer = run.result.text if run.result is not None else None
