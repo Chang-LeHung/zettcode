@@ -3475,12 +3475,14 @@ source = { editable = "packages/zettcode-jit-harness" }
 dependencies = [
     { name = "zett-agent" },
     { name = "zettcode-engine" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "zett-agent", specifier = ">=0.3.8,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
