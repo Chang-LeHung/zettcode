@@ -373,3 +373,155 @@ def test_overlay_provider_is_an_abc_and_callable_adapter_handles_zero_and_one_ar
     assert isinstance(zero_arg.build(ctx), DummyWidget)
     assert isinstance(one_arg.build(ctx), DummyWidget)
     assert seen == [ctx]
+
+
+def test_sidebar_section_provider_is_an_abc_with_safe_default_hooks():
+    from zettcode.plugin_api import (
+        RESERVED_SIDEBAR_SECTIONS,
+        SIDEBAR_SECTION_ID,
+        SidebarSectionContext,
+        SidebarSectionItem,
+        SidebarSectionProvider,
+        TuiPlugins,
+    )
+
+    with pytest.raises(TypeError):
+        SidebarSectionProvider()  # type: ignore[abstract]
+
+    class BookmarksSection(SidebarSectionProvider):
+        id = "bookmarks"
+        title = "BOOKMARKS"
+        priority = 40
+
+        def items(self):
+            return (SidebarSectionItem(id="b1", label="README.md", badge="1", pinned=True),)
+
+    provider = BookmarksSection()
+    assert SIDEBAR_SECTION_ID.fullmatch(provider.id)
+    assert "workspaces" in RESERVED_SIDEBAR_SECTIONS
+    assert provider.can_create is False
+    assert provider.can_edit is False
+    assert provider.can_delete is False
+    assert provider.can_pin is False
+    ctx = SidebarSectionContext()
+    provider.on_activate("b1", ctx)
+    provider.on_new(ctx)
+    provider.on_edit("b1", ctx)
+    provider.on_delete("b1", ctx)
+    provider.on_toggle_pin("b1", ctx)
+    provider.on_refresh(ctx)
+    assert TuiPlugins(sidebar_sections=(provider,)).sidebar_sections == (provider,)
+
+
+async def test_command_host_provides_safe_defaults_for_workbench_and_bot_hooks(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from zettcode.plugin_api import CommandHost
+
+    closed: list[bool] = []
+
+    class MinimalHost(CommandHost):
+        @property
+        def client(self):
+            return SimpleNamespace(
+                workspace=tmp_path,
+                config=SimpleNamespace(store=tmp_path / "sessions"),
+                bot_roles=(),
+                session=SimpleNamespace(title="stub"),
+            )
+
+        @property
+        def commands(self):
+            return ()
+
+        @property
+        def agent(self):
+            return SimpleNamespace()
+
+        @property
+        def transcript(self):
+            return SimpleNamespace()
+
+        def close_page(self) -> None:
+            closed.append(True)
+
+        def request_layout(self) -> None:
+            pass
+
+        async def wait_for_frame(self) -> None:
+            pass
+
+        def offer(self, command: str) -> None:
+            del command
+
+        def quit(self) -> None:
+            pass
+
+        def select_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
+            del session_id, allow_foreground
+
+        async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
+            del session_id, allow_foreground
+
+        async def fork_session(self) -> str:
+            return "f"
+
+        def run_operation(self, label: str, operation) -> None:
+            del label, operation
+
+        @property
+        def draft(self) -> str:
+            return ""
+
+        def set_draft(self, text: str) -> None:
+            del text
+
+        async def rename_session(self, title: str) -> str:
+            return title
+
+        async def run_continue(self) -> None:
+            pass
+
+        async def run_side_question(self, question: str, *, draft: str | None = None) -> None:
+            del question, draft
+
+        async def prompt(self, text: str, *, shown: str | None = None, cache: str | None = None) -> bool:
+            del text, shown, cache
+            return False
+
+        def change_model(self, name):
+            return name
+
+        def select_model(self, name) -> None:
+            del name
+
+        def change_effort(self, name: str) -> str:
+            return name
+
+        def change_permission(self, name: str) -> str:
+            return name
+
+    host = MinimalHost()
+    assert host.screen_height == 0
+    assert host.top_modal is None
+    assert host.session_store_root == tmp_path / "sessions"
+    assert host.bot_roles == ()
+    assert host.is_bot_session_busy("b1") is False
+    assert host.bot_session_client("b1") is None
+    assert await host.open_bot_session("b1") is None
+    assert await host.leave_deleted_bot_session("b1") is None
+    host.add_workbench_startup(lambda: None)
+    host.add_workbench_cleanup(lambda: None)
+    host.add_workbench_async_cleanup(lambda: None)
+    host.set_on_session_deleted(None)
+    host.set_on_bot_session_bound(None)
+    host.set_on_new_bot(None)
+    host.set_on_edit_bot(None)
+    host.set_on_delete_bot(None)
+    host.set_on_activate_bot(None)
+    host.set_on_toggle_pin_bot(None)
+    host.sync_bot_entries(())
+    host.close_modal(None)
+    assert closed == [True]
+    host.close_modal(object())
+    assert closed == [True], "mismatched modal token must not close the current screen"

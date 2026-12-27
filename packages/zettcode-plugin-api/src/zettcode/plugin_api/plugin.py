@@ -13,15 +13,16 @@ from typing import TYPE_CHECKING
 
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin, Plugins
+from zettcode.plugin_api.groups import TuiGroup
 from zettcode.plugin_api.mixins import PluginUiMixin
 from zettcode.plugin_api.state import TurnSegment, UiRow
-from zettcode.plugin_tui import TuiGroup
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
     from zettcode.plugin_api.commands import Command
     from zettcode.plugin_api.overlay import OverlayProvider
     from zettcode.plugin_api.presenters import Presenter
     from zettcode.plugin_api.right_panel import RightPanelProvider
+    from zettcode.plugin_api.sidebar import SidebarSectionProvider
     from zettcode.tui import ThemeSource
 
     from .pets import PetSource
@@ -36,6 +37,8 @@ def require_tui(ctx: PluginContext) -> TuiGroup:
     """
     if ctx.tui is None:
         raise RuntimeError("this plugin needs the terminal, and this process has no screen")
+    if not isinstance(ctx.tui, TuiGroup):
+        raise RuntimeError("this terminal group does not implement zettcode.plugin_api.TuiGroup")
     return ctx.tui
 
 
@@ -82,3 +85,4 @@ class TuiPlugins(Plugins):
     turn_end_handlers: tuple[Callable[[bool], None], ...] = ()
     right_panels: tuple[RightPanelProvider, ...] = ()
     overlays: tuple[OverlayProvider, ...] = ()
+    sidebar_sections: tuple[SidebarSectionProvider, ...] = ()

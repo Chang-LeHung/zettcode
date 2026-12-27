@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from zettcode.plugin_api.commands import PAGE_SCREEN as PAGE_SCREEN
@@ -86,7 +87,6 @@ MAX_FOLLOW_UPS = 8
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
     import asyncio
     from collections.abc import Sequence
-    from pathlib import Path
 
     from zettcode.daemon.external_usage import ExternalUsage
     from zettcode.harness import HarnessCommand
@@ -302,6 +302,27 @@ class ShellState:
 
     def push_modal(self, widget: Widget) -> None:
         """Open a modal overlay widget above the conversation."""
+
+    @property
+    def screen_height(self) -> int:
+        """Return the current terminal height in rows, or ``0`` when headless."""
+        app = getattr(self, "app", None)
+        height = getattr(app, "height", 0) if app is not None else 0
+        return height if isinstance(height, int) else 0
+
+    @property
+    def top_modal(self) -> object | None:
+        """Return an opaque token identifying the topmost screen on the stack, if mounted."""
+        app = getattr(self, "app", None)
+        screens = getattr(app, "screens", None)
+        return getattr(screens, "top", None)
+
+    @property
+    def session_store_root(self) -> Path | None:
+        """Return the session store root directory for the host's primary workspace, if configured."""
+        config = getattr(self.client, "config", None)
+        store = getattr(config, "store", None)
+        return store if isinstance(store, Path) else None
 
     def create_history_viewer(
         self,
