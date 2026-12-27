@@ -66,4 +66,4 @@ class SkillTool(Plugin[PluginContext]):
 
             return SessionSkills(config.skill_search_roots())
 
-        ctx.agent.register_extension_factory("SkillExtension", build)
+        ctx.agent.register_extension_factory("SkillExtension", build, child_shared=True)

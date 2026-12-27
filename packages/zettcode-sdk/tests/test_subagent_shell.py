@@ -37,6 +37,7 @@ from zettcode.engine.extensions.usage import UsageExtension
 from zettcode.engine.permission import DENIED_MESSAGE, Permission, ShellDenyExtension, ShellPolicy
 from zettcode.engine.permission.approval import ShellApprovalMemory
 from zettcode.engine.permission.sandbox import ShellSandbox
+from zettcode.engine.plugins.state import tag_child_shared
 from zettcode.engine.storage import SessionStore
 from zettcode.messaging.extension import SessionMessagingExtension
 from zettcode.sdk.builtins import _shared_with_children
@@ -114,16 +115,19 @@ class _World:
 
     async def build(self) -> Agent:
         extensions = [
-            self.store,
-            ShellDenyExtension(self.policy),
-            ShellApprovalExtension(ShellApprovalMemory(self.policy)),
-            CodingBundle(self.policy),
-            AskUserExtension(),
-            TodoWriteExtension(),
-            SessionMessagingExtension(object()),  # type: ignore[arg-type] - only the tools' presence is looked at
-            UsageExtension(),
-            SideQuestions(),
-            self.capabilities,
+            tag_child_shared(self.store, False),
+            tag_child_shared(ShellDenyExtension(self.policy), True),
+            tag_child_shared(ShellApprovalExtension(ShellApprovalMemory(self.policy)), True),
+            tag_child_shared(CodingBundle(self.policy), True),
+            tag_child_shared(AskUserExtension(), False),
+            tag_child_shared(TodoWriteExtension(), False),
+            tag_child_shared(
+                SessionMessagingExtension(object()),  # type: ignore[arg-type] - only the tools' presence is looked at
+                lambda cfg: cfg.subagent_messaging,
+            ),
+            tag_child_shared(UsageExtension(), False),
+            tag_child_shared(SideQuestions(), False),
+            tag_child_shared(self.capabilities, False),
             *self.extra,  # type: ignore[misc]
         ]
         shell = subagent_extension(
@@ -135,7 +139,7 @@ class _World:
         return await Agent.create(
             self.provider,  # type: ignore[arg-type]
             config=AgentRunConfig(session_id="parent"),
-            extensions=[*extensions, shell, ToolGuidelinesExtension()],
+            extensions=[*extensions, shell, tag_child_shared(ToolGuidelinesExtension(), False)],
         )
 
     async def run(self, *, decision: str = "execute") -> AssistantMessage:
@@ -211,27 +215,69 @@ async def test_the_session_messaging_tools_are_given_to_the_child_when_the_confi
 
 
 def test_what_is_shared_with_a_child_and_what_is_not(tmp_path: Path):
-    store = SessionStore(tmp_path, tmp_path)
-    capabilities = ModelCapabilities({})
-    policy = ShellPolicy(Permission.ASK, tmp_path)
-    own = (
-        store,
-        capabilities,
-        UsageExtension(),
-        SideQuestions(),
-        SessionMessagingExtension(object()),  # type: ignore[arg-type]
-        AskUserExtension(),
-        TodoWriteExtension(),
+    from zett_agent.extensions.internal_message import InternalMessageExtension
+    from zett_agent.extensions.steering import SteeringExtension
+
+    from plugin_helpers import agent_extensions
+    from zettcode.config import ZettCodeConfig
+    from zettcode.engine.plugins.extension import PluginExtension
+    from zettcode.messaging.messenger import SESSION_LINK, Messenger
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="m", token="t"),),
+        mcp_config=tmp_path / "absent-mcp.json",
+        todowrite_enabled=True,
+        subagent_enabled=True,
+        skills_enabled=True,
+        ask_user_enabled=True,
+        agents_md_enabled=True,
+        sessions_enabled=False,
     )
-    shared = (CodingBundle(policy), ShellDenyExtension(policy))
+    messenger = object.__new__(Messenger)
+    built = agent_extensions(config, **{SESSION_LINK: messenger})
+    by_name = {extension.name: extension for extension in built}
 
-    without = _shared_with_children(messaging=False)
-    with_messaging = _shared_with_children(messaging=True)
+    without = _shared_with_children(messaging=False, config=config)
+    with_messaging = _shared_with_children(messaging=True, config=config)
 
-    assert [type(extension).__name__ for extension in own if without(extension)] == []
-    assert all(without(extension) for extension in shared)
-    messaging = own[4]
-    assert with_messaging(messaging) and not with_messaging(store), "only the messaging tools are a switch"
+    always_private = (
+        "SessionStore",
+        "ModelCapabilities",
+        "UsageExtension",
+        "ContextExtension",
+        "SideQuestions",
+        "ParentModelSubAgents",
+        "SwitchedHarness",
+        "AskUserExtension",
+        "TodoWriteExtension",
+        "AgentsMdExtension",
+        "ToolGuidelinesExtension",
+    )
+    always_shared = (
+        "CodingBundle",
+        "PluginChildEnvironment",
+        "ShellDenyExtension",
+        "ShellApprovalExtension",
+        "OnDemandCompaction",
+        "SkillExtension",
+    )
+
+    assert [name for name in always_private if without(by_name[name])] == []
+    assert [name for name in always_private if with_messaging(by_name[name])] == []
+    assert all(without(by_name[name]) for name in always_shared)
+    assert all(with_messaging(by_name[name]) for name in always_shared)
+
+    # Messaging extension is controlled by subagent_messaging via its declarative predicate.
+    msg_ext = by_name["SessionMessagingExtension"]
+    assert not without(msg_ext)
+    assert with_messaging(msg_ext)
+
+    # Framework-injected extensions and the plugin host are always private.
+    assert not without(InternalMessageExtension())
+    assert not without(SteeringExtension())
+    assert not without(PluginExtension(()))
 
 
 def test_an_extension_a_third_party_plugin_brings_reaches_a_child_by_default(tmp_path: Path):
@@ -240,7 +286,11 @@ def test_an_extension_a_third_party_plugin_brings_reaches_a_child_by_default(tmp
     class Extra(AgentExtension):
         name = "Extra"
 
+    class OptOut(AgentExtension):
+        name = "OptOut"
+
     assert _shared_with_children(messaging=False)(Extra())
+    assert not _shared_with_children(messaging=False)(tag_child_shared(OptOut(), False))
 
 
 # -- the child's shell is under the parent's permission level ------------------------------------------------------

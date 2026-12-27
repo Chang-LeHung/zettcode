@@ -26,4 +26,4 @@ class TodoPlan(Plugin[PluginContext]):
         extension = TodoWriteExtension()
         ctx.agent.provide(TODOS, extension)
         if ctx.config.todowrite_enabled:
-            ctx.agent.register_extension(extension)
+            ctx.agent.register_extension(extension, child_shared=False)
