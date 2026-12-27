@@ -12,15 +12,6 @@ from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Literal
 
-from zettcode.app.ui.widgets.chrome import (
-    EMPTY_VALUE,
-    KeyHint,
-    accent_ink,
-    draw_key_footer,
-    draw_rule,
-    state_colour,
-    state_glyph,
-)
 from zettcode.app.ui.widgets.effort_page import heat_colour
 from zettcode.app.ui.widgets.form_page import LineArea
 from zettcode.daemon import HARNESS_AGY, PERMISSIONS
@@ -47,6 +38,15 @@ from zettcode.tui import (
 )
 from zettcode.tui.core.geometry import Point
 from zettcode.tui.render import blend, display_width, truncate, wrap_words
+from zettcode.tui.widgets.chrome import (
+    EMPTY_VALUE,
+    KeyHint,
+    accent_ink,
+    draw_key_footer,
+    draw_rule,
+    state_colour,
+    state_glyph,
+)
 from zettcode.tui.widgets.textarea import TextArea, layout_input
 from zettcode.wire import HARNESS_ZETTCODE
 

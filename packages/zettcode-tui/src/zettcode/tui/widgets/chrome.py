@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ..core.theme import Theme
 from ..glyphs import SEPARATOR
-from ..render import Canvas, Span, Style, contrast, display_width, truncate_spans
+from ..render import Canvas, Span, Style, blend, contrast, display_width, truncate_spans
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from .document_page import DetailPage as DetailPage
 
 #: Horizontal rule glyph used under headers and above footers.
 RULE_GLYPH = "\u2500"
@@ -15,8 +20,17 @@ RULE_GLYPH = "\u2500"
 #: Placeholder for unavailable cell values.
 EMPTY_VALUE = "\u2014"
 
+#: Minimum cache-hit colour blend so even low measured rates read distinctly from dashes.
+_CACHE_FLOOR = 0.4
+
+#: ANSI escape sequences and non-printable C0/C1 controls stripped from detail values.
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
 #: Key-value hint pair shown in a page footer, e.g. ``("i", "details")``.
 KeyHint = tuple[str, str]
+
+#: One grouped section in :class:`DetailPage`: ``(heading, ((label, value), ...))``.
+DetailSection = tuple[str, Sequence[tuple[str, str]]]
 
 #: Inclusive-start, exclusive-end column range and tab index recorded by :func:`draw_tab_bar`.
 TabHitbox = tuple[int, int, int]
@@ -273,3 +287,62 @@ def draw_key_footer(
         if label:
             spans.append(Span(f" {label}" if key else label, label_style))
     canvas.draw_spans(x, y, truncate_spans(tuple(spans), room), max_width=room)
+
+
+def _safe_text(text: str) -> str:
+    """Strip terminal escapes and control characters while keeping tabs and newlines readable."""
+    cleaned = _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    return "".join(ch if ch == "\n" or (ord(ch) >= 32 and ord(ch) != 127) else "\ufffd" for ch in cleaned)
+
+
+def state_glyph(state: str) -> str:
+    """Return a shape-distinct status glyph that stays legible even without colour."""
+    if state == "working":
+        return "\u25cf"  # ●
+    if state in ("idle", "live"):
+        return "\u25cb"  # ○
+    if state == "external":
+        return "\u25c7"  # ◇
+    if state in ("offline", "dead"):
+        return "\u25cc"  # ◌
+    if state in ("unknown", "unseen"):
+        return "?"
+    return "\u25d0"  # ◐ starting / stopping / transitional
+
+
+def state_colour(theme: Theme, state: str) -> str:
+    """Return the semantic foreground colour for a session or daemon state."""
+    if state == "working":
+        return theme.accent_bright
+    if state in ("idle", "live"):
+        return theme.accent
+    if state in ("external", "starting", "stopping", "unknown", "unseen"):
+        return theme.warning
+    return theme.muted
+
+
+def context_colour(theme: Theme, percent: float | None) -> str:
+    """Return a calm-to-hot semantic colour for a context-window fill percentage (0..100)."""
+    if percent is None:
+        return theme.muted
+    if percent >= 80.0:
+        return theme.error
+    if percent >= 60.0:
+        return theme.warning
+    return theme.text
+
+
+def cache_colour(theme: Theme, rate: float | None) -> str:
+    """Return a softly scaled accent colour for a cache hit ratio (0..1)."""
+    if rate is None:
+        return theme.muted
+    clamped = min(1.0, max(0.0, rate))
+    return blend(theme.subtle, theme.accent, _CACHE_FLOOR + (1.0 - _CACHE_FLOOR) * clamped)
+
+
+def __getattr__(name: str) -> object:
+    if name == "DetailPage":
+        from .document_page import DetailPage
+
+        return DetailPage
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

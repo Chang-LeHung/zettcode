@@ -212,8 +212,8 @@ LAYERS = (
         ("zettcode.app", "zettcode.server", "zettcode.tui", "zettcode.cli", "zettcode.config"),
     ),
     # The gateway is the SDK's other front end besides the server: a web page over the agent and the daemons. It owns no
-    # agent, reads nothing of the terminal, and reaches the broker, the engine and the daemons' records through the
-    # SDK only.
+    # agent, reads nothing of the terminal, and never imports the engine directly (it speaks to the broker directly for
+    # ExternalSession and gateway agent plugins, and uses the SDK for everything else).
     (
         "zettcode.gateway",
         (
@@ -222,7 +222,6 @@ LAYERS = (
             "zettcode.config",
             "zettcode.tui",
             "zettcode.engine",
-            "zettcode.broker",
             "zettcode.daemon",
             "zettcode.server",
         ),
@@ -243,16 +242,15 @@ FACADES = (
 
 
 def _sources() -> list[tuple[pathlib.Path, str, bool]]:
-    """Return every module as ``(path, dotted name, is package)``."""
-    # `…/src/zettcode`, so the dotted name carries `app` as its first part.
-    root = APP.parent
+    """Return every shipped module across all workspace packages as ``(path, dotted name, is package)``."""
     modules: list[tuple[pathlib.Path, str, bool]] = []
-    for path in sorted(root.rglob("*.py")):
-        parts = list(path.relative_to(root).with_suffix("").parts)
-        is_package = parts[-1] == "__init__"
-        if is_package:
-            parts.pop()
-        modules.append((path, ".".join(["zettcode", *parts]), is_package))
+    for root in sorted((ROOT / "packages").glob("*/src/zettcode")):
+        for path in sorted(root.rglob("*.py")):
+            parts = list(path.relative_to(root).with_suffix("").parts)
+            is_package = parts[-1] == "__init__"
+            if is_package:
+                parts.pop()
+            modules.append((path, ".".join(["zettcode", *parts]), is_package))
     return modules
 
 
@@ -264,10 +262,22 @@ def _resolved(module: str, is_package: bool, level: int, imported: str | None) -
     return f"{package}.{imported}" if imported else package
 
 
+def _is_type_checking_guard(node: ast.If) -> bool:
+    test = node.test
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
 def _imports(path: pathlib.Path, module: str, is_package: bool) -> list[tuple[int, str, bool]]:
-    """Return ``(line, dotted target, is relative)`` for every import in a file."""
+    """Return ``(line, dotted target, is relative)`` for every runtime import in a file."""
     found: list[tuple[int, str, bool]] = []
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and _is_type_checking_guard(node):
+            for child in node.orelse:
+                visit(child)
+            return
         if isinstance(node, ast.Import):
             found.extend((node.lineno, alias.name, False) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -275,6 +285,10 @@ def _imports(path: pathlib.Path, module: str, is_package: bool) -> list[tuple[in
                 found.append((node.lineno, _resolved(module, is_package, node.level, node.module), True))
             elif node.module:
                 found.append((node.lineno, node.module, False))
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(ast.parse(path.read_text(encoding="utf-8")))
     return found
 
 

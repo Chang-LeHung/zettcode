@@ -1135,7 +1135,7 @@ def create_app(
         return BotsOut(bots=[bot_out(bot, tasks) for bot, tasks in zip(bots, ledgers, strict=True)])
 
     def _runner_store_root(runner: Runner, workspace: Path) -> Path | None:
-        from zettcode.config import load_config
+        from zettcode.sdk.session import store_root_for
 
         is_local = workspace.expanduser().resolve() == runner.settings.workspace.expanduser().resolve()
         if is_local:
@@ -1146,11 +1146,7 @@ def create_app(
             if isinstance(store_root, Path):
                 return store_root
         with suppress(Exception):
-            return load_config(
-                workspace,
-                path=runner.settings.config_path if is_local else None,
-                require_models=False,
-            ).store
+            return store_root_for(workspace, config_path=runner.settings.config_path if is_local else None)
         return None
 
     def _validate_bot_session_binding(

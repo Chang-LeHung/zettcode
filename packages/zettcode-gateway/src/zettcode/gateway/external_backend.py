@@ -22,13 +22,12 @@ from zettcode.broker.files import broker_dir, read_note
 from zettcode.broker.models import Incoming as BrokerIncoming
 from zettcode.broker.models import Receipt as BrokerReceipt
 from zettcode.broker.protocol import KIND_EXTERNAL
-from zettcode.engine.storage.store import SessionStore
 from zettcode.modes import MODE_FOLLOWUP
 from zettcode.sdk import daemons as sdk_daemons
 from zettcode.sdk.errors import SendError, SessionNotFoundError
 from zettcode.sdk.external_history import HistoryPage
 from zettcode.sdk.models import add_model, available_models, remove_model, update_model
-from zettcode.sdk.session import messages_of
+from zettcode.sdk.session import messages_of, open_session_store
 from zettcode.sdk.types import (
     DaemonInfo,
     Delivered,
@@ -75,7 +74,7 @@ class ExternalBackend(Backend):
         self._session: ExternalSession | None = None
         self._owner: httpx.AsyncClient | None = None
         self._on_message: Callable[[IncomingMessage], Receipt] | None = None
-        self._stores: dict[Path, SessionStore] = {}
+        self._stores: dict[Path, Any] = {}
 
     async def start(self, on_message: Callable[[IncomingMessage], Receipt], on_change: Callable[[], None]) -> None:
         """Register as an external session and open the owner client used for reads."""
@@ -347,12 +346,12 @@ class ExternalBackend(Backend):
     def store_root(self) -> Path | None:
         return self.sessions_root
 
-    def _store(self, workspace: str) -> SessionStore:
+    def _store(self, workspace: str) -> Any:
         """Return the store of a workspace, opened once and reused so a conversation is parsed only when it moved."""
         target = Path(workspace).expanduser().resolve()
         store = self._stores.get(target)
         if store is None:
-            store = self._stores[target] = SessionStore(self.sessions_root, workspace=target)
+            store = self._stores[target] = open_session_store(self.sessions_root, workspace=target)
         return store
 
     def locked(self, session_id: str, workspace: str) -> bool:

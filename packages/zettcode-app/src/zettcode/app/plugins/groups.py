@@ -332,6 +332,7 @@ class TuiGroups(TuiGroup):
         background: bool = False,
         modes: Any = (),
         external_visible: bool = False,
+        preview: Any = None,
     ) -> Any:
         """Register one slash command the shell will offer and run.
 
@@ -396,6 +397,7 @@ class TuiGroups(TuiGroup):
                         background=background,
                         modes=norm_modes,
                         external_visible=bool(external_visible),
+                        preview=preview,
                     ),
                 )
             )

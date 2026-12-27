@@ -62,6 +62,7 @@ class TuiGroup(ABC):
         background: bool = False,
         modes: Any = (),
         external_visible: bool = False,
+        preview: Any = None,
     ) -> Any:
         """Add a command that may open a page, ask the shell to act, or wait for a request to end.
 

@@ -354,6 +354,12 @@ assert len(set(AGENT_PLUGINS)) == len(AGENT_PLUGINS), "AGENT_PLUGINS lists a cla
 #: files, ...) are ordinary plugins: they load when installed, and a reader may leave one out.
 REQUIRED_AGENT_NAMES: tuple[str, ...] = tuple(plugin.name for plugin in AGENT_PLUGINS)
 
+#: The terminal-only plugins the shell cannot run without (shared with the CLI without importing ``zettcode.app``).
+REQUIRED_TUI_PLUGINS: tuple[str, ...] = ("shell", "turn-line", "presenters", "help", "commands")
+
+#: Every plugin name the program refuses to disable via ``[plugins] disable``.
+REQUIRED_NAMES: tuple[str, ...] = (*REQUIRED_AGENT_NAMES, *REQUIRED_TUI_PLUGINS)
+
 #: What the SDK's tests and the CLI mean by "the plugins that compose the agent's core".
 AGENT_PLUGIN_NAMES = REQUIRED_AGENT_NAMES
 
