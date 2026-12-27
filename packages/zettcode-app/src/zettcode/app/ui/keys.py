@@ -765,7 +765,8 @@ class KeysMixin(ShellState):
 
     def _transcript_scrolled_up(self) -> bool:
         """Return whether Escape should jump the conversation back to its tail."""
-        return self.app.screens.top.name != PAGE_SCREEN and self.view.scrolled_up
+        top = next((screen for screen in reversed(self.app.screens) if screen.interactive), self.app.screens.base)
+        return top is self.app.screens.base and self.view.scrolled_up
 
     def _scroll_end(self, event: AnyEvent, host: Host) -> bool:
         """Follow the newest line again, as the transcript's return badge does."""

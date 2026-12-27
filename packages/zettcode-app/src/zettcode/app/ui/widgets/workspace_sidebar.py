@@ -3192,7 +3192,10 @@ class WorkspaceSidebar(Widget):
             and layout.ws_body_h > 0
             and layout.ws_body_y <= event.y < layout.ws_body_y + layout.ws_body_h
         )
-        if event.action in (MouseAction.MOVE, MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+        under_modal = self.app is not None and any(
+            screen.interactive and screen is not self.app.screens.base for screen in self.app.screens
+        )
+        if not under_modal and event.action in (MouseAction.MOVE, MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
             was_footer_hovered = self._footer_hovered()
             was_splitter_hovered = (
                 self._pointer is not None and layout.splitter_y is not None and self._pointer[1] == layout.splitter_y
