@@ -164,13 +164,7 @@ def replay_external(
                     synth_call = f"{event.turn}:subagent:{agent_id}"
                     if transcript._find_tool(synth_call) is None:
                         pending[synth_call] = None
-                        tool_name = "subagent" if harness == "codex" else "Task"
-                        transcript.start_external_tool(
-                            harness,
-                            synth_call,
-                            tool_name,
-                            {"subagent_type": name, "description": detail or name},
-                        )
+                        transcript.start_external_subagent(synth_call, name, detail)
                         anchor = synth_call
                     if status_str in ("completed", "failed"):
                         pending.pop(synth_call, None)

@@ -1196,29 +1196,41 @@ def test_contract_v2_edge_cases_preview_thinking_agy_reclassify_codex_subagent_a
     t.finish_running_rows("Ended")
     assert committed.status is EntryStatus.COMPLETED
 
-    # 2. AGY ToolCall with empty rawInput reclassifies from generic ToolEntry -> ShellEntry on ToolUpdate.
+    # 2. AGY ToolCall with empty rawInput reclassifies from generic ToolEntry -> ShellEntry on ToolUpdate,
+    #    preserving explicit prior custom title and merging even when initial arguments exceed display limit.
     t_agy = Transcript()
-    draw_external_event(t_agy, ToolCall("agy-1", "run_command", {}), harness="agy")
+    draw_external_event(t_agy, ToolCall("agy-1", "run_command", {"BigPayload": "x" * 20_000}), harness="agy")
     assert not isinstance(t_agy.entries[-1], ShellEntry)
-    draw_external_event(
-        t_agy, ToolUpdate("agy-1", arguments={"CommandLine": "pytest -q", "toolSummary": "Run tests"}), harness="agy"
-    )
+    draw_external_event(t_agy, ToolUpdate("agy-1", title="Run tests"), harness="agy")
+    draw_external_event(t_agy, ToolUpdate("agy-1", arguments={"CommandLine": "pytest -q"}), harness="agy")
     upgraded = t_agy.entries[-1]
     assert isinstance(upgraded, ShellEntry)
     assert upgraded.command == "pytest -q"
-    assert "Run tests" in upgraded.title or "pytest" in upgraded.title
+    assert upgraded.title == "Run tests"
+    assert "BigPayload" in (upgraded.external_arguments or "")
 
-    # 3. Codex standalone SubagentActivity(call_id=None) opens a TaskEntry, renders live activity via TranscriptSource,
-    #    and settles cleanly live & on replay.
+    # 3. Standalone SubagentActivity(call_id=None) works for any harness, is scoped to the active turn
+    #    (never mutating an earlier turn's settled row), and renders live activity via TranscriptSource.
     t_codex = Transcript()
+    t_codex.user_message("turn 1")
+    t_codex.wait_for_model()
     draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "started", "started"), harness="codex")
-    draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "progress", "interacted"), harness="codex")
+    t_codex.finish_running_rows("Turn 1 ended")
+    t_codex.settle_wait("done", ())
+    first_task = [e for e in t_codex.entries if isinstance(e, TaskEntry)][0]
+    assert first_task.status is EntryStatus.SKIPPED
+
+    t_codex.user_message("turn 2")
+    t_codex.wait_for_model()
+    draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "progress", "interacted"), harness="agy")
     source = TranscriptSource(t_codex, theme=DARK)
     rendered = [source.line(i, 80).text for i in range(source.count(80))]
     assert any("interacted" in line for line in rendered)
-    draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "completed", "completed"), harness="codex")
+    draw_external_event(t_codex, SubagentActivity("sub-1", "explorer", "completed", "completed"), harness="agy")
     tasks = [e for e in t_codex.entries if isinstance(e, TaskEntry)]
-    assert len(tasks) == 1 and tasks[0].status is EntryStatus.COMPLETED
+    assert len(tasks) == 2
+    assert tasks[0].status is EntryStatus.SKIPPED
+    assert tasks[1].status is EntryStatus.COMPLETED
 
     # Replay Codex standalone SubagentActivity and /compact (TurnEnd text=None -> no duplicate answer row).
     replayed = Transcript()

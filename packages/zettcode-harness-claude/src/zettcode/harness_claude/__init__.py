@@ -455,11 +455,12 @@ class ClaudeConversation(Conversation):
                     if update is not None:
                         yield update
                 elif isinstance(event, TaskStartedMessage):
-                    if (
-                        event.session_id == self._resume_handle
-                        and not unrelated
-                        and (bound or preview_bound or (event.tool_use_id is not None and event.tool_use_id in calls))
-                    ):
+                    attributed = (
+                        event.tool_use_id in calls
+                        if event.tool_use_id is not None
+                        else (not unrelated and (bound or preview_bound))
+                    )
+                    if event.session_id == self._resume_handle and attributed:
                         yield SubagentActivity(
                             agent_id=event.task_id,
                             name=_clean_text(event.task_type) or "subagent",
@@ -468,11 +469,12 @@ class ClaudeConversation(Conversation):
                             call_id=event.tool_use_id,
                         )
                 elif isinstance(event, TaskProgressMessage):
-                    if (
-                        event.session_id == self._resume_handle
-                        and not unrelated
-                        and (bound or preview_bound or (event.tool_use_id is not None and event.tool_use_id in calls))
-                    ):
+                    attributed = (
+                        event.tool_use_id in calls
+                        if event.tool_use_id is not None
+                        else (not unrelated and (bound or preview_bound))
+                    )
+                    if event.session_id == self._resume_handle and attributed:
                         parts = [p for p in (_clean_text(event.last_tool_name), _clean_text(event.description)) if p]
                         yield SubagentActivity(
                             agent_id=event.task_id,
@@ -482,11 +484,12 @@ class ClaudeConversation(Conversation):
                             call_id=event.tool_use_id,
                         )
                 elif isinstance(event, TaskNotificationMessage):
-                    if (
-                        event.session_id == self._resume_handle
-                        and not unrelated
-                        and (bound or preview_bound or (event.tool_use_id is not None and event.tool_use_id in calls))
-                    ):
+                    attributed = (
+                        event.tool_use_id in calls
+                        if event.tool_use_id is not None
+                        else (not unrelated and (bound or preview_bound))
+                    )
+                    if event.session_id == self._resume_handle and attributed:
                         yield SubagentActivity(
                             agent_id=event.task_id,
                             name="subagent",
@@ -500,11 +503,7 @@ class ClaudeConversation(Conversation):
                             model = _catalog_text(event.data.get("model"))
                         self._merge_commands(_parse_init_commands(event.data))
                 elif isinstance(event, SystemMessage) and event.subtype == "compact_boundary":
-                    if (
-                        event.data.get("session_id") == self._resume_handle
-                        and (bound or preview_bound)
-                        and not unrelated
-                    ):
+                    if event.data.get("session_id") == self._resume_handle and not unrelated:
                         meta = event.data.get("compact_metadata")
                         before = _tokens(meta, "pre_tokens") if isinstance(meta, Mapping) else None
                         after = _tokens(meta, "post_tokens") if isinstance(meta, Mapping) else None

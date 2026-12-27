@@ -150,24 +150,17 @@ class ExternalUsage:
     def cumulative_cost_delta(self, total: float | None) -> float | None:
         """Return this turn's USD spend delta from a vendor's running session cost ledger.
 
-        A fresh session starts from 0.0; a monotonically increasing running total yields only its delta;
-        a lower running total after a vendor process reset contributes its full value; a resumed session
-        with no stored ``cost_total`` baseline records the baseline without inventing a delta across the gap.
+        Unlike ``generation_total`` (which pairs with output rate and drops across gaps), ``cost_usd`` is a
+        cumulative session spend total: ``cost_total`` is preserved across interrupted or cost-omitting turns
+        so a monotonically increasing running ledger yields only its incremental delta, a fresh or first
+        cumulative observation contributes its value, and a lower running total after a vendor process reset
+        contributes the new process's spend.
         """
         if total is None:
             return None
         prior = self.cost_total
         if prior is None:
-            if not (
-                self.complete
-                and self.cost_usd is None
-                and self.sent is None
-                and self.made is None
-                and self.seconds is None
-                and self.requests is None
-            ):
-                return None
-            prior = 0.0
+            return total
         if total >= prior:
             return total - prior
         # Vendor process restarted with a fresh running ledger.
@@ -175,8 +168,8 @@ class ExternalUsage:
 
     def observe(self, report: TurnTelemetry | None) -> ExternalUsage:
         if not isinstance(report, TurnTelemetry):
-            # Count the gap in turn coverage without adding an input denominator. A gap also drops both
-            # pairing baselines: a later total or deltas may include the unmeasured turn's spend.
+            # Count the gap in turn coverage without adding an input denominator. Drop timing/thread
+            # pairing baselines, but preserve ``cost_total`` so session spend is not undercounted later.
             if self.cache is not None and self.cache.scope == "turn":
                 return self.observe(TurnTelemetry())
             cache = self.cache
@@ -190,7 +183,6 @@ class ExternalUsage:
                 complete=False,
                 generation_total=None,
                 output_baseline=None,
-                cost_total=None,
             )
         context = tokens(report.context_tokens)
         window = (tokens(report.context_window) or None) if context is not None else None
@@ -200,6 +192,7 @@ class ExternalUsage:
         calls = tokens(report.requests)
         cost = nonnegative_float(report.cost_usd)
         cost_total = nonnegative_float(report.cost_total_usd)
+        next_cost_total = cost_total if cost_total is not None else self.cost_total
         cache_created = tokens(report.cache_creation_input_tokens)
         reasoning = tokens(report.reasoning_output_tokens)
         cache = self.cache
@@ -244,7 +237,7 @@ class ExternalUsage:
                 cost_usd=next_cost,
                 cache_creation_tokens=cache_created if cache_created is not None else self.cache_creation_tokens,
                 reasoning_tokens=reasoning if valid else None,
-                cost_total=cost_total,
+                cost_total=next_cost_total,
             )
         # A vendor that reports its conversation's cumulative generation time instead of a turn window is
         # paired by delta; an explicit per-turn window wins when both are supplied. Either way a turn with
@@ -270,7 +263,7 @@ class ExternalUsage:
                 cost_usd=self._add_float(self.cost_usd, turn_cost),
                 cache_creation_tokens=self._add(self.cache_creation_tokens, cache_created),
                 reasoning_tokens=self._add(self.reasoning_tokens, reasoning),
-                cost_total=cost_total,
+                cost_total=next_cost_total,
             )
         prior_cache = cache if cache is not None and cache.scope == "turn" else SessionCache(scope="turn")
         measured = sent is not None and sent > 0 and read is not None and read <= sent
@@ -299,7 +292,7 @@ class ExternalUsage:
             cost_usd=self._add_float(self.cost_usd, turn_cost),
             cache_creation_tokens=self._add(self.cache_creation_tokens, cache_created),
             reasoning_tokens=self._add(self.reasoning_tokens, reasoning),
-            cost_total=cost_total,
+            cost_total=next_cost_total,
         )
 
     def _add(self, before: int | None, now: int | None) -> int | None:

@@ -405,7 +405,7 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
     )
     # Deduplicated: only one Compaction emitted despite both notification and thread item.
     assert [e for e in events if isinstance(e, Compaction)] == [Compaction("Context compacted")]
-    # Pre-compaction usage was cleared so the baseline reset survives turn/completed.
+    # Pre-compaction usage was NOT re-seeded as baseline, while accounted turn spend is still preserved.
     assert conv._usage_baseline is None
     # SubagentActivity uses enum .value and maps interacted->progress, interrupted->failed.
     assert SubagentActivity("sub-1", "explorer", "progress", "interacted") in events
@@ -414,5 +414,5 @@ async def test_codex_contract_v2_streaming_events_and_reasoning_tokens(tmp_path:
     assert isinstance(end, TurnEnd)
     assert end.stop_reason == "completed"
     assert end.telemetry is not None
-    # Since usage was cleared on compaction with no post-compaction usage update, reasoning_output_tokens is None.
-    assert end.telemetry.reasoning_output_tokens is None
+    assert end.telemetry.context_tokens is None
+    assert end.telemetry.reasoning_output_tokens == 20

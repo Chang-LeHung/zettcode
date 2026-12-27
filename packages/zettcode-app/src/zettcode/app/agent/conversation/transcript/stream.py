@@ -262,6 +262,46 @@ class StreamMixin(TurnMixin):
                         self.version += 1
                 break
 
+    def find_turn_tool(self, call_id: str) -> ToolEntry | None:
+        """Return a tool entry matching ``call_id`` in the active turn only, never an earlier turn."""
+        for index in range(len(self.entries) - 1, self._turn_from - 1, -1):
+            entry = self.entries[index]
+            if isinstance(entry, ToolEntry) and entry.call_id == call_id:
+                return entry
+        return None
+
+    def start_external_subagent(self, call_id: str, name: str, detail: str) -> TaskEntry:
+        """Open a harness-agnostic external ``TaskEntry`` for a standalone subagent activity event."""
+        from zettcode.presenters.text import terminal_safe
+
+        from ..external_tools import _literal
+        from ..rendering import DEFAULT_RENDERERS
+
+        self.complete_thinking()
+        args: dict[str, object] = {"subagent_type": name or "subagent", "description": detail or name or "subagent"}
+        entry = DEFAULT_RENDERERS.open_tool("task", args, id=self._next_id, call_id=call_id, started_at=self.clock())
+        assert isinstance(entry, TaskEntry)
+        entry.tool = "subagent"
+        entry.external_family = "task"
+        entry.title = terminal_safe(entry.title).replace("\n", " ⏎ ")
+        entry.external_arguments = _literal(args)
+        self._add(entry)
+        return entry
+
+    def _external_args_store(self) -> dict[str, dict[str, object]]:
+        store = getattr(self, "_external_tool_raw_args", None)
+        if store is None:
+            store = {}
+            self._external_tool_raw_args = store
+        return store
+
+    def _external_custom_titles(self) -> set[str]:
+        titles = getattr(self, "_external_tool_custom_titles", None)
+        if titles is None:
+            titles = set()
+            self._external_tool_custom_titles = titles
+        return titles
+
     def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
         """Open a display-only row from a vendor call or its locally journaled payload."""
         self.complete_thinking()
@@ -271,6 +311,8 @@ class StreamMixin(TurnMixin):
             raw_path = Path(entry.path).expanduser()
             if not raw_path.is_absolute():
                 entry.path = str(workspace / raw_path)
+        self._external_args_store()[call_id] = dict(arguments) if isinstance(arguments, Mapping) else {}
+        self._external_custom_titles().discard(call_id)
         self._add(entry)
 
     def update_external_tool(
@@ -283,12 +325,11 @@ class StreamMixin(TurnMixin):
     ) -> None:
         """Refine a running external tool row when the vendor streams updated title or arguments.
 
-        ``arguments`` is merged over the row's existing arguments; when ``harness`` is supplied and the merged
-        arguments classify into a richer native row subclass (e.g. generic ``ToolEntry`` -> ``ShellEntry``),
-        the entry is upgraded in place while preserving its identity, live output, and expansion state.
+        ``arguments`` is merged over the call's full untruncated arguments dict; when ``harness`` is supplied and
+        the merged arguments classify into a richer native row subclass (e.g. generic ``ToolEntry`` -> ``ShellEntry``),
+        the entry is upgraded in place while preserving its identity, expansion/scroll state, and any explicit title
+        set by an earlier ``ToolUpdate``.
         """
-        import json
-
         from zettcode.presenters.text import terminal_safe
 
         from ..external_tools import _literal
@@ -297,16 +338,16 @@ class StreamMixin(TurnMixin):
         if entry is None or entry.external_arguments is None:
             return
         changed = False
-        merged_args: dict[str, object] | None = None
+        custom_titles = self._external_custom_titles()
+        has_custom_title = call_id in custom_titles
+        safe_title = terminal_safe(title).replace("\n", " ⏎ ") if title else ""
         if arguments:
-            existing_args: dict[str, object] = {}
-            try:
-                parsed = json.loads(entry.external_arguments)
-                if isinstance(parsed, dict):
-                    existing_args = parsed
-            except (ValueError, TypeError):
+            args_store = self._external_args_store()
+            existing_args = args_store.get(call_id)
+            if existing_args is None:
                 existing_args = {}
-            merged_args = {**existing_args, **arguments}
+            merged_args: dict[str, object] = {**existing_args, **arguments}
+            args_store[call_id] = merged_args
             if harness:
                 candidate = open_external_tool(
                     harness,
@@ -321,12 +362,13 @@ class StreamMixin(TurnMixin):
                     candidate.text = entry.text
                     candidate.status = entry.status
                     candidate.duration = entry.duration
-                    if isinstance(candidate, ShellEntry) and isinstance(entry, ShellEntry):
-                        candidate.live_output = entry.live_output
-                    if title:
-                        safe_title = terminal_safe(title).replace("\n", " ⏎ ")
-                        if safe_title:
-                            candidate.title = safe_title
+                    candidate.scroll_offset = entry.scroll_offset
+                    candidate.scroll_edge = entry.scroll_edge
+                    if safe_title:
+                        candidate.title = safe_title
+                        custom_titles.add(call_id)
+                    elif has_custom_title:
+                        candidate.title = entry.title
                     for index in range(len(self.entries) - 1, -1, -1):
                         if self.entries[index] is entry:
                             self.entries[index] = candidate
@@ -335,7 +377,7 @@ class StreamMixin(TurnMixin):
                             self.version += 1
                             return
                 else:
-                    if not title and candidate.title and candidate.title != entry.title:
+                    if not safe_title and not has_custom_title and candidate.title and candidate.title != entry.title:
                         entry.title = candidate.title
                         changed = True
             formatted = _literal(merged_args)
@@ -351,9 +393,9 @@ class StreamMixin(TurnMixin):
                 if desc and entry.description != desc:
                     entry.description = desc
                     changed = True
-        if title:
-            safe_title = terminal_safe(title).replace("\n", " ⏎ ")
-            if safe_title and entry.title != safe_title:
+        if safe_title:
+            custom_titles.add(call_id)
+            if entry.title != safe_title:
                 entry.title = safe_title
                 changed = True
         if changed:
@@ -404,6 +446,8 @@ class StreamMixin(TurnMixin):
             # The count is of the whole result, not the preview, and depends on whether the call worked.
             self.renderers.finished(entry, body, outcome)
         entry.finish(outcome, self.clock())
+        self._external_args_store().pop(call_id, None)
+        self._external_custom_titles().discard(call_id)
         self._changed(entry)
         # The loop calls the model again once the batch has produced its
         # results, so the reader is told that work continues.

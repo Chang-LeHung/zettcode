@@ -132,8 +132,6 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
                 record["arguments"] = merged_args
             if isinstance(title := payload.get("title"), str) and title.strip():
                 record["title"] = title.strip()
-            if isinstance(status := payload.get("status"), str) and status.strip():
-                record["status"] = status.strip()
     ours = {value for value in (gateway_id, handle) if value}
     items: list[dict[str, object]] = []
     said: list[str] = []
@@ -183,8 +181,6 @@ def items_of_events(events: Sequence[HistoryEvent], gateway_id: str, *, handle: 
                 if update_rec is not None and tool_item.get("kind") == "tool":
                     if not tool_item.get("brief") and isinstance(upd_title := update_rec.get("title"), str):
                         tool_item["brief"] = upd_title
-                    if "ok" not in tool_item and isinstance(upd_status := update_rec.get("status"), str):
-                        tool_item["status"] = upd_status
                 items.append(tool_item)
     if said:
         _add_said(items, said)

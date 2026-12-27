@@ -172,6 +172,21 @@ def test_external_usage_cumulative_cost_deltas_and_thread_total_invalidation():
     assert u3.cost_usd == pytest.approx(0.035) and u3.cost_total == pytest.approx(0.005)
     assert ExternalUsage.from_wire(u3.to_wire()) == u3
 
+    # Interrupted / omitted-cost turns preserve cost_total so later turns never undercount spend.
+    u_gap = u1.observe(None)
+    assert u_gap.cost_total == pytest.approx(0.01)
+    u_after_gap = u_gap.observe(
+        TurnTelemetry(model="claude", input_tokens=100, cached_input_tokens=0, output_tokens=20, cost_total_usd=0.05)
+    )
+    assert u_after_gap.cost_usd == pytest.approx(0.05) and u_after_gap.cost_total == pytest.approx(0.05)
+
+    # Interrupted first turn followed by first cumulative cost still records spend (never None).
+    u_first_interrupted = ExternalUsage(complete=True).observe(None)
+    u_second = u_first_interrupted.observe(
+        TurnTelemetry(model="claude", input_tokens=100, cached_input_tokens=0, output_tokens=20, cost_total_usd=0.01)
+    )
+    assert u_second.cost_usd == pytest.approx(0.01) and u_second.cost_total == pytest.approx(0.01)
+
     # Zero-value cost/tokens are preserved rather than dropped.
     z = ExternalUsage(complete=True).observe(
         TurnTelemetry(
