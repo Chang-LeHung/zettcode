@@ -174,6 +174,10 @@ class StreamMixin(TurnMixin):
                 self._remove(row)
             return None
         if row is None:
+            # Close any still-running committed reasoning row first so _add() never steals
+            # _open_thinking and leaves an earlier committed thinking row stuck running.
+            if self._open_thinking is not None and self._open_thinking.running:
+                self.complete_thinking()
             row = self._add(ThinkingEntry(id=self._next_id, started_at=self.clock()))
         self.heard()
         row.text += self.renderers.text(THINKING, delta, opening=not row.text)
@@ -273,10 +277,18 @@ class StreamMixin(TurnMixin):
         self,
         call_id: str,
         *,
+        harness: str | None = None,
         title: str | None = None,
         arguments: Mapping[str, object] | None = None,
     ) -> None:
-        """Refine a running external tool row when the vendor streams updated title or arguments."""
+        """Refine a running external tool row when the vendor streams updated title or arguments.
+
+        ``arguments`` is merged over the row's existing arguments; when ``harness`` is supplied and the merged
+        arguments classify into a richer native row subclass (e.g. generic ``ToolEntry`` -> ``ShellEntry``),
+        the entry is upgraded in place while preserving its identity, live output, and expansion state.
+        """
+        import json
+
         from zettcode.presenters.text import terminal_safe
 
         from ..external_tools import _literal
@@ -285,25 +297,65 @@ class StreamMixin(TurnMixin):
         if entry is None or entry.external_arguments is None:
             return
         changed = False
+        merged_args: dict[str, object] | None = None
+        if arguments:
+            existing_args: dict[str, object] = {}
+            try:
+                parsed = json.loads(entry.external_arguments)
+                if isinstance(parsed, dict):
+                    existing_args = parsed
+            except (ValueError, TypeError):
+                existing_args = {}
+            merged_args = {**existing_args, **arguments}
+            if harness:
+                candidate = open_external_tool(
+                    harness,
+                    entry.tool,
+                    merged_args,
+                    id=entry.id,
+                    call_id=entry.call_id,
+                    now=entry.started_at if entry.started_at is not None else self.clock(),
+                )
+                if type(candidate) is not type(entry):
+                    candidate.expanded = entry.expanded
+                    candidate.text = entry.text
+                    candidate.status = entry.status
+                    candidate.duration = entry.duration
+                    if isinstance(candidate, ShellEntry) and isinstance(entry, ShellEntry):
+                        candidate.live_output = entry.live_output
+                    if title:
+                        safe_title = terminal_safe(title).replace("\n", " ⏎ ")
+                        if safe_title:
+                            candidate.title = safe_title
+                    for index in range(len(self.entries) - 1, -1, -1):
+                        if self.entries[index] is entry:
+                            self.entries[index] = candidate
+                            self._tools_by_call_id[call_id] = candidate
+                            self._touch(index)
+                            self.version += 1
+                            return
+                else:
+                    if not title and candidate.title and candidate.title != entry.title:
+                        entry.title = candidate.title
+                        changed = True
+            formatted = _literal(merged_args)
+            if formatted != entry.external_arguments:
+                entry.external_arguments = formatted
+                changed = True
+            if isinstance(entry, ShellEntry):
+                cmd = argument(merged_args, "command") or argument(merged_args, "CommandLine")
+                if cmd and entry.command != cmd:
+                    entry.command = cmd
+                    changed = True
+                desc = argument(merged_args, "description") or argument(merged_args, "toolSummary")
+                if desc and entry.description != desc:
+                    entry.description = desc
+                    changed = True
         if title:
             safe_title = terminal_safe(title).replace("\n", " ⏎ ")
             if safe_title and entry.title != safe_title:
                 entry.title = safe_title
                 changed = True
-        if arguments:
-            formatted = _literal(dict(arguments))
-            if formatted != entry.external_arguments:
-                entry.external_arguments = formatted
-                changed = True
-            if isinstance(entry, ShellEntry):
-                cmd = argument(arguments, "command") or argument(arguments, "CommandLine")
-                if cmd and entry.command != cmd:
-                    entry.command = cmd
-                    changed = True
-                desc = argument(arguments, "description") or argument(arguments, "toolSummary")
-                if desc and entry.description != desc:
-                    entry.description = desc
-                    changed = True
         if changed:
             self._changed(entry)
 

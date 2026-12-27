@@ -145,7 +145,8 @@ class OpenOptions:
     # run on transport threads; the gate serializes a synchronous nonblocking send with host revocation.
     begin_interaction: Callable[[], None] | None = None
     commit_interaction: Callable[[Callable[[], None] | None], bool] | None = None
-    # Opt in to transient display updates; never journal or relay them.
+    # Opt in to transient display/ephemeral updates (AssistantPreview, ReasoningPreview, ToolProgress,
+    # UsageUpdated); never journal or relay them.
     preview_text: bool = False
 
 
@@ -191,7 +192,10 @@ class ToolCall:
 
 @dataclass(frozen=True, slots=True)
 class ToolUpdate:
-    """Incremental refinement to an active tool call (e.g. updated title, status, or arguments)."""
+    """Incremental refinement to an active tool call (e.g. updated title, status, or arguments).
+
+    ``arguments``, when supplied, is merged over the call's existing arguments (partial or full update).
+    """
 
     call_id: str
     title: str | None = None
@@ -265,6 +269,13 @@ class TurnTelemetry:
     host pairs with the turn's output-token delta from consecutive snapshots, while ``requests``
     (when reported) is a thread total that replaces the previous count. A zero, negative or invalid
     window and an invalid count are ignored rather than believed.
+
+    ``cost_usd`` follows ``thread_totals`` (per-turn USD cost when ``False``, thread-total USD cost when
+    ``True``); ``cost_total_usd`` is the vendor conversation's cumulative USD cost running total when the
+    vendor reports a running ledger instead of per-turn cost (like ``generation_total_seconds``, the host
+    tracks the baseline and adds only increases; ``cost_usd`` wins when both are supplied).
+    ``cache_creation_input_tokens`` and ``reasoning_output_tokens`` follow ``thread_totals`` (turn delta
+    when ``False``, thread snapshot when ``True``).
     """
 
     model: str | None = None
@@ -281,6 +292,7 @@ class TurnTelemetry:
     cost_usd: float | None = None
     cache_creation_input_tokens: int | None = None
     reasoning_output_tokens: int | None = None
+    cost_total_usd: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

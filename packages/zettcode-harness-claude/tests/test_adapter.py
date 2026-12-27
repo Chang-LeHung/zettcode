@@ -648,6 +648,13 @@ async def test_claude_contract_v2_events_and_telemetry():
             subtype="compact_boundary",
             data={"session_id": VENDOR_ID, "compact_metadata": {"pre_tokens": 90_000, "post_tokens": 12_000}},
         )
+        yield AssistantMessage(
+            [ToolUseBlock("tool-1", "Task", {"subagent_type": "Explore", "description": "Inspect repo"})],
+            "claude-opus",
+            session_id=VENDOR_ID,
+            message_id="m0",
+            user_message_uuid=prompt_id,
+        )
         yield TaskStartedMessage(
             subtype="task_started",
             data={},
@@ -722,5 +729,56 @@ async def test_claude_contract_v2_events_and_telemetry():
     assert isinstance(end, TurnEnd)
     assert end.stop_reason == "end_turn"
     assert end.telemetry is not None
-    assert end.telemetry.cost_usd == pytest.approx(0.0125)
+    assert end.telemetry.cost_usd is None
+    assert end.telemetry.cost_total_usd == pytest.approx(0.0125)
     assert end.telemetry.cache_creation_input_tokens == 30
+
+
+async def test_claude_error_result_preserves_stop_reason_and_ignores_unattributed_task_events():
+    from claude_agent_sdk import TaskStartedMessage
+
+    from zettcode.harness import SubagentActivity
+
+    client = AsyncMock()
+    prompt_id = None
+
+    async def query(messages):
+        nonlocal prompt_id
+        prompt_id = [msg async for msg in messages][0]["uuid"]
+
+    async def events():
+        assert prompt_id is not None
+        # Arrives before prompt attribution on the connection: must not leak into this turn.
+        yield TaskStartedMessage(
+            subtype="task_started",
+            data={},
+            task_id="bg-1",
+            description="Unrelated background task",
+            uuid="u0",
+            session_id=VENDOR_ID,
+            tool_use_id="foreign-tool",
+            task_type="Explore",
+        )
+        yield ResultMessage(
+            "error_max_turns",
+            500,
+            250,
+            True,
+            3,
+            VENDOR_ID,
+            stop_reason="max_turns",
+            result="hit turn limit",
+            user_message_uuid=prompt_id,
+        )
+
+    client.query = query
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    got = [event async for event in conversation.turn(Prompt("hi"))]
+    assert not any(isinstance(e, SubagentActivity) for e in got)
+    assert got[-1] == TurnEnd(
+        error="hit turn limit",
+        error_kind="unknown",
+        conversation_closed=False,
+        stop_reason="max_turns",
+    )

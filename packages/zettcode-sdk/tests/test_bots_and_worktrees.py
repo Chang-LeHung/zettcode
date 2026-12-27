@@ -1938,3 +1938,34 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
     assert any(m.role == "user" and "Audit module" in m.text for m in transcript.messages)
     assert any(m.role == "tool" and m.tool_name == "Read" and m.text == "contents" for m in transcript.messages)
     assert any(m.role == "assistant" and m.text == "All clean." for m in transcript.messages)
+
+    # BotRecord.from_dict never assigns native "full" to an external bot if role/concurrency is malformed,
+    # and falls back to the harness's valid daemon permission (e.g. Codex workspace-write/read-only).
+    from zettcode.sdk.bots import BotRecord
+    from zettcode.sdk.harnesses import daemon_default_permission
+
+    bad_role_ext = BotRecord.from_dict(
+        {
+            "bot_id": "ext-role",
+            "name": "Ext",
+            "workspace": str(repo),
+            "harness": "claude-code",
+            "role": "INVALID ROLE!!!",
+            "worker_permission": "auto",
+        }
+    )
+    assert bad_role_ext is not None
+    assert bad_role_ext.role == "orchestrator"
+    assert bad_role_ext.worker_permission == "auto"
+
+    bad_perm_codex = BotRecord.from_dict(
+        {
+            "bot_id": "ext-codex",
+            "name": "Codex",
+            "workspace": str(repo),
+            "harness": "codex",
+            "worker_permission": "full",
+        }
+    )
+    assert bad_perm_codex is not None
+    assert bad_perm_codex.worker_permission == daemon_default_permission("codex")

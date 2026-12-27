@@ -73,6 +73,7 @@ from zettcode.harness import (
     ReasoningPreview,
     ReasoningText,
     SubagentActivity,
+    SubagentStatus,
     ToolCall,
     ToolOutcome,
     ToolProgress,
@@ -618,7 +619,7 @@ class _Conversation(Conversation):
                     self._closed = True
             message = "Compacted Codex thread context."
             yield Compaction(message)
-            yield TurnEnd(text=message, stop_reason="completed")
+            yield TurnEnd(text=None, stop_reason="completed")
             return
         self._active = True
         self._finished = False
@@ -632,6 +633,8 @@ class _Conversation(Conversation):
         baseline = self._usage_baseline
         model, effort = self._model, self._effort
         usage = None
+        compaction_notified = 0
+        compaction_items = 0
         window = _GenerationWindow()
         self._client.expect_turn()
         self._starting = asyncio.create_task(
@@ -665,7 +668,12 @@ class _Conversation(Conversation):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
                         self._usage_baseline = None
                         baseline = None
-                        yield Compaction("Context compacted")
+                        usage = None
+                        if compaction_items > 0:
+                            compaction_items -= 1
+                        else:
+                            compaction_notified += 1
+                            yield Compaction("Context compacted")
                 elif isinstance(payload, CommandExecutionOutputDeltaNotification):
                     if (payload.thread_id, payload.turn_id) != (self._thread_id, turn_id):
                         raise HarnessUnavailable("connection", "Codex returned command output for another turn")
@@ -751,16 +759,30 @@ class _Conversation(Conversation):
                             seen_items.add(item.id)
                             self._usage_baseline = None
                             baseline = None
-                            yield Compaction("Context compacted")
+                            usage = None
+                            if compaction_notified > 0:
+                                compaction_notified -= 1
+                            else:
+                                compaction_items += 1
+                                yield Compaction("Context compacted")
                     elif isinstance(item, SubAgentActivityThreadItem):
                         if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
                             raise HarnessUnavailable("connection", "Codex returned a subagent item for another turn")
-                        started_item = isinstance(payload, ItemStartedNotification)
+                        kind_val = item.kind.value if hasattr(item.kind, "value") else str(item.kind)
+                        sub_status: SubagentStatus
+                        if kind_val == "interrupted":
+                            sub_status = "failed"
+                        elif kind_val == "interacted":
+                            sub_status = "progress"
+                        elif kind_val == "completed" or isinstance(payload, ItemCompletedNotification):
+                            sub_status = "completed"
+                        else:
+                            sub_status = "started"
                         yield SubagentActivity(
                             agent_id=item.agent_thread_id or item.id,
                             name=item.agent_path or "subagent",
-                            status="started" if started_item else "completed",
-                            detail=str(item.kind or ""),
+                            status=sub_status,
+                            detail=kind_val,
                         )
                     elif isinstance(payload, ItemCompletedNotification) and isinstance(item, ReasoningThreadItem):
                         if payload.thread_id != self._thread_id or payload.turn_id != turn_id:

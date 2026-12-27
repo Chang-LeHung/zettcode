@@ -783,6 +783,10 @@ class ExternalDaemon:
                 or usage.seconds is not None
                 or usage.requests is not None
                 or usage.generation_total is not None
+                or usage.cost_usd is not None
+                or usage.cost_total is not None
+                or usage.cache_creation_tokens is not None
+                or usage.reasoning_tokens is not None
                 or (report is not None and report.thread_totals)
             ):
                 # An invalid thread replacement must not resurrect the old tally on resume.
@@ -1035,7 +1039,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             effort=effort,
             workspace_write=workspace_write,
             collaboration_mode=options.collaboration_mode,
-            preview_text=capabilities.foreground_preview,
+            preview_text=True,
             begin_interaction=daemon.begin_interaction if daemon._deferred_interactions else None,
             commit_interaction=daemon.commit_interaction if daemon._deferred_interactions else None,
         )

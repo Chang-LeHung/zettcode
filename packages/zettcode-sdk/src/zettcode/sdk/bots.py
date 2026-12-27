@@ -340,21 +340,29 @@ class BotRecord:
         harness = raw_harness.lower() if raw_harness is not None else DEFAULT_BOT_HARNESS
         try:
             role = _normalize_role(data.get("role") if isinstance(data.get("role"), str) else None)
-            raw_perm = data.get("worker_permission") if isinstance(data.get("worker_permission"), str) else None
-            if harness == DEFAULT_BOT_HARNESS:
+        except ConfigurationError:
+            role = DEFAULT_BOT_ROLE
+        raw_perm = data.get("worker_permission") if isinstance(data.get("worker_permission"), str) else None
+        if harness == DEFAULT_BOT_HARNESS:
+            try:
                 permission = _normalize_permission(raw_perm)
-            else:
-                try:
-                    permission = _normalize_permission_for_harness(raw_perm, harness)
-                except ConfigurationError:
+            except ConfigurationError:
+                permission = DEFAULT_BOT_WORKER_PERMISSION
+        else:
+            try:
+                permission = _normalize_permission_for_harness(raw_perm, harness)
+            except ConfigurationError:
+                default_ext = daemon_default_permission(harness)
+                if default_ext is not None:
+                    permission = default_ext
+                else:
                     # Preserve a stored permission if the external harness plugin is currently uninstalled.
                     permission = raw_perm.strip().lower() if raw_perm and raw_perm.strip() else "auto"
+        try:
             concurrency = _normalize_concurrency(
                 data.get("max_concurrency") if isinstance(data.get("max_concurrency"), int) else None
             )
         except ConfigurationError:
-            role = DEFAULT_BOT_ROLE
-            permission = DEFAULT_BOT_WORKER_PERMISSION
             concurrency = DEFAULT_BOT_MAX_CONCURRENCY
         created = data.get("created_at")
         updated = data.get("updated_at")

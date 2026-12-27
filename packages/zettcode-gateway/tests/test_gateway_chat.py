@@ -301,14 +301,20 @@ def test_a_repeated_journal_call_id_pairs_deterministically_with_the_last_result
 def test_journal_tool_update_refines_brief_and_compaction_renders_note():
     events = [
         journal(1, "tool_call", call_id="c1", name="run_command", arguments={}),
-        journal(1, "tool_update", call_id="c1", title="Run tests", arguments={"command": "pytest -q"}),
+        journal(
+            1, "tool_update", call_id="c1", title="Run tests", status="in_progress", arguments={"command": "pytest -q"}
+        ),
         journal(1, "tool_result", call_id="c1", text="ok", error=False),
-        journal(1, "compaction", text="Context compacted", tokens_before=40_000, tokens_after=9_000),
+        # Turn 2 reuses call_id="c1" — must not overwrite turn 1's brief or result.
+        journal(2, "tool_call", call_id="c1", name="run_command", arguments={}),
+        journal(2, "tool_update", call_id="c1", title="Running build", status="in_progress"),
+        journal(2, "compaction", text="Context compacted", tokens_before=40_000, tokens_after=9_000),
     ]
     items = items_of_events(events, GATEWAY)
     assert items == [
         {"kind": "tool", "name": "run_command", "brief": "pytest -q", "ok": True, "output": "ok"},
-        {"kind": "note", "text": "Context compacted"},
+        {"kind": "tool", "name": "run_command", "brief": "Running build", "status": "in_progress"},
+        {"kind": "note", "text": "Context compacted (40,000 → 9,000 tokens)"},
     ]
 
 

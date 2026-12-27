@@ -847,7 +847,7 @@ def draw_external_event(
         if on_plan is not None and (plan := extract_external_plan(harness, event.name, event.arguments)) is not None:
             on_plan(plan)
     elif isinstance(event, ToolUpdate):
-        transcript.update_external_tool(event.call_id, title=event.title, arguments=event.arguments)
+        transcript.update_external_tool(event.call_id, harness=harness, title=event.title, arguments=event.arguments)
     elif isinstance(event, ToolOutcome):
         status = (
             EntryStatus.FAILED if event.error else EntryStatus.SKIPPED if event.cancelled else EntryStatus.COMPLETED
@@ -860,6 +860,25 @@ def draw_external_event(
         label = _format_subagent_activity(event.name, event.status, event.detail)
         if event.call_id:
             transcript.update_external_task_activity(event.call_id, label)
+        else:
+            synth_id = f"subagent:{event.agent_id}"
+            if transcript._find_tool(synth_id) is None:
+                tool_name = "subagent" if harness == "codex" else "Task"
+                transcript.start_external_tool(
+                    harness,
+                    synth_id,
+                    tool_name,
+                    {"subagent_type": event.name, "description": event.detail or event.name},
+                )
+            if event.status in ("completed", "failed"):
+                transcript.complete_tool(
+                    synth_id,
+                    event.detail or event.status,
+                    status=EntryStatus.FAILED if event.status == "failed" else EntryStatus.COMPLETED,
+                    wait=False,
+                )
+            else:
+                transcript.update_external_task_activity(synth_id, label)
 
 
 @dataclass

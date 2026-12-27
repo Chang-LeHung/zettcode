@@ -72,6 +72,10 @@ async def read_external_turn(
 
     The caller owns conversation lifetime and commits the terminal result. In particular, a daemon may still
     need to wait for the interrupt acknowledgement before it can record an interrupted turn.
+
+    ``on_preview`` receives ``AssistantPreview.delta``; ``on_ephemeral`` receives the other non-journaled
+    ephemeral events (``ReasoningPreview``, ``ToolProgress``, ``UsageUpdated``). Neither channel duplicates
+    the other.
     """
     end = None
     with history.open_writer():
@@ -86,8 +90,6 @@ async def read_external_turn(
             if isinstance(event, AssistantPreview):
                 if on_preview is not None:
                     on_preview(event.delta)
-                if on_ephemeral is not None:
-                    on_ephemeral(event)
                 continue
             if isinstance(event, (ReasoningPreview, ToolProgress, UsageUpdated)):
                 if on_ephemeral is not None:
