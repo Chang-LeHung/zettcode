@@ -351,8 +351,8 @@ class UsageUpdated:
 VisibleEvent = (
     AssistantText | ReasoningText | PlanUpdate | ToolCall | ToolUpdate | ToolOutcome | Compaction | SubagentActivity
 )
-EphemeralEvent = AssistantPreview | ReasoningPreview | ToolProgress | UsageUpdated
-TurnEvent = VisibleEvent | EphemeralEvent | TurnEnd
+EphemeralEvent = ReasoningPreview | ToolProgress | UsageUpdated
+TurnEvent = VisibleEvent | AssistantPreview | EphemeralEvent | TurnEnd
 
 
 class Conversation(ABC):

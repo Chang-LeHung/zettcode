@@ -313,7 +313,7 @@ def test_journal_tool_update_refines_brief_and_compaction_renders_note():
     items = items_of_events(events, GATEWAY)
     assert items == [
         {"kind": "tool", "name": "run_command", "brief": "pytest -q", "ok": True, "output": "ok"},
-        {"kind": "tool", "name": "run_command", "brief": "Running build", "status": "in_progress"},
+        {"kind": "tool", "name": "run_command", "brief": "Running build"},
         {"kind": "note", "text": "Context compacted (40,000 → 9,000 tokens)"},
     ]
 

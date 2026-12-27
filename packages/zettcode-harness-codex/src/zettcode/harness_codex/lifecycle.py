@@ -635,6 +635,8 @@ class _Conversation(Conversation):
         usage = None
         compaction_notified = 0
         compaction_items = 0
+        compacted = False
+        usage_after_compaction = False
         window = _GenerationWindow()
         self._client.expect_turn()
         self._starting = asyncio.create_task(
@@ -654,6 +656,8 @@ class _Conversation(Conversation):
                 if isinstance(payload, ThreadTokenUsageUpdatedNotification):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
                         usage = payload.token_usage
+                        if compacted:
+                            usage_after_compaction = True
                         if baseline is None and _accounted(usage):
                             baseline = (usage.total.total_tokens, usage.last)
                         if self._preview_text and _accounted(usage):
@@ -666,13 +670,14 @@ class _Conversation(Conversation):
                             )
                 elif isinstance(payload, ContextCompactedNotification):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
-                        self._usage_baseline = None
-                        baseline = None
-                        usage = None
                         if compaction_items > 0:
                             compaction_items -= 1
                         else:
                             compaction_notified += 1
+                            compacted = True
+                            usage_after_compaction = False
+                            self._usage_baseline = None
+                            baseline = None
                             yield Compaction("Context compacted")
                 elif isinstance(payload, CommandExecutionOutputDeltaNotification):
                     if (payload.thread_id, payload.turn_id) != (self._thread_id, turn_id):
@@ -757,13 +762,14 @@ class _Conversation(Conversation):
                             raise HarnessUnavailable("connection", "Codex returned a compaction item for another turn")
                         if item.id not in seen_items:
                             seen_items.add(item.id)
-                            self._usage_baseline = None
-                            baseline = None
-                            usage = None
                             if compaction_notified > 0:
                                 compaction_notified -= 1
                             else:
                                 compaction_items += 1
+                                compacted = True
+                                usage_after_compaction = False
+                                self._usage_baseline = None
+                                baseline = None
                                 yield Compaction("Context compacted")
                     elif isinstance(item, SubAgentActivityThreadItem):
                         if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
@@ -845,7 +851,7 @@ class _Conversation(Conversation):
                     overflow |= info is not None and info.root == CodexErrorInfoValue.context_window_exceeded
                     invalidated = overflow or (usage is not None and not _accounted(usage))
                     fresh = False
-                    if invalidated:
+                    if invalidated or (compacted and not usage_after_compaction):
                         self._usage_baseline = None
                     elif usage is not None:
                         # Failed resamples can advance spending while preserving the previous occupancy.

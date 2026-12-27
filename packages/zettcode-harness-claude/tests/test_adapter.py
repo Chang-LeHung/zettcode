@@ -782,3 +782,50 @@ async def test_claude_error_result_preserves_stop_reason_and_ignores_unattribute
         conversation_closed=False,
         stop_reason="max_turns",
     )
+
+
+async def test_claude_rejects_foreign_task_after_bound_and_accepts_pure_compact_without_preview():
+    from claude_agent_sdk import TaskStartedMessage
+
+    from zettcode.harness import Compaction, SubagentActivity
+
+    client = AsyncMock()
+    prompt_id = None
+
+    async def query(messages):
+        nonlocal prompt_id
+        prompt_id = [msg async for msg in messages][0]["uuid"]
+
+    async def events():
+        assert prompt_id is not None
+        # Pure /compact boundary with preview_text=False before any AssistantMessage must be accepted.
+        yield SystemMessage(
+            subtype="compact_boundary",
+            data={"session_id": VENDOR_ID, "compact_metadata": {"pre_tokens": 50_000, "post_tokens": 8_000}},
+        )
+        yield AssistantMessage(
+            [TextBlock("hi")],
+            "claude-opus",
+            session_id=VENDOR_ID,
+            message_id="m1",
+            user_message_uuid=prompt_id,
+        )
+        # Foreign task with unknown tool_use_id arriving AFTER bound AssistantMessage must still be rejected.
+        yield TaskStartedMessage(
+            subtype="task_started",
+            data={},
+            task_id="bg-foreign",
+            description="Foreign task",
+            uuid="u2",
+            session_id=VENDOR_ID,
+            tool_use_id="unknown-tool-id",
+            task_type="Explore",
+        )
+        yield ResultMessage("success", 100, 50, False, 1, VENDOR_ID, result="hi", user_message_uuid=prompt_id)
+
+    client.query = query
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=False)
+    got = [event async for event in conversation.turn(Prompt("/compact"))]
+    assert Compaction("Context compacted", tokens_before=50_000, tokens_after=8_000) in got
+    assert not any(isinstance(e, SubagentActivity) for e in got)

@@ -862,14 +862,8 @@ def draw_external_event(
             transcript.update_external_task_activity(event.call_id, label)
         else:
             synth_id = f"subagent:{event.agent_id}"
-            if transcript._find_tool(synth_id) is None:
-                tool_name = "subagent" if harness == "codex" else "Task"
-                transcript.start_external_tool(
-                    harness,
-                    synth_id,
-                    tool_name,
-                    {"subagent_type": event.name, "description": event.detail or event.name},
-                )
+            if transcript.find_turn_tool(synth_id) is None:
+                transcript.start_external_subagent(synth_id, event.name, event.detail)
             if event.status in ("completed", "failed"):
                 transcript.complete_tool(
                     synth_id,
