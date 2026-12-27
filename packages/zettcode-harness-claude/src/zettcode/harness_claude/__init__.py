@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -291,16 +292,22 @@ async def discover_input(workspace: Path) -> HarnessInputCatalog:
 
 
 async def _prompt_message(prompt: Prompt, prompt_id: str) -> AsyncIterator[dict[str, Any]]:
-    content = [
+    blocks: list[dict[str, object]] = [
         {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
         for image in prompt.images
     ]
+    if blocks:
+        if prompt.text:
+            blocks.append({"type": "text", "text": prompt.text})
+        body: str | list[dict[str, object]] = blocks
+    else:
+        body = prompt.text
     yield {
         "type": "user",
         "uuid": prompt_id,
         "message": {
             "role": "user",
-            "content": [*content, {"type": "text", "text": prompt.text}] if content else prompt.text,
+            "content": body,
         },
         "parent_tool_use_id": None,
     }
@@ -611,10 +618,10 @@ class ClaudeHarness(Harness):
                     stack.callback(approvals.end_turn)
                 if questions is not None:
                     stack.callback(questions.end_turn)
-                await client.connect()
+                await asyncio.wait_for(client.connect(), CLAUDE_CODE.startup_timeout)
                 info: object = None
                 if options.operator_approval:
-                    info = await client.get_server_info()
+                    info = await asyncio.wait_for(client.get_server_info(), CLAUDE_CODE.startup_timeout)
                     if _server_permission_mode(info) != "auto":
                         raise HarnessUnavailable(
                             "configuration",
@@ -623,8 +630,10 @@ class ClaudeHarness(Harness):
                 elif options.vendor_managed_tools:
                     get_info = getattr(client, "get_server_info", None)
                     if callable(get_info):
-                        info = await get_info()
+                        info = await asyncio.wait_for(get_info(), CLAUDE_CODE.startup_timeout)
                 available_commands = _parse_server_commands(info) if options.vendor_managed_tools else ()
+            except asyncio.TimeoutError as error:
+                raise HarnessUnavailable("connection", "Timed out starting Claude Code") from error
             except (CLINotFoundError, FileNotFoundError) as error:
                 raise HarnessUnavailable(
                     "unavailable", "Claude Code executable not found; reinstall the adapter or install Claude Code"

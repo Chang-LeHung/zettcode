@@ -341,3 +341,49 @@ def test_external_usage_output_rate_is_none_when_the_measured_ratio_overflows():
     )
     assert (usage.seconds, usage.timed_output) == (1e-300, 2**53 - 1)
     assert usage.output_rate is None
+
+
+def test_external_usage_wire_roundtrip_preserves_context_and_window():
+    one = ExternalUsage(complete=True).observe(
+        TurnTelemetry(model="agy-model", context_tokens=24_000, context_window=200_000)
+    )
+    assert (one.context, one.window) == (24_000, 200_000)
+    restored = ExternalUsage.from_wire(one.to_wire())
+    assert restored == one
+    assert (restored.context, restored.window) == (24_000, 200_000)
+
+
+async def test_read_external_turn_coalesces_adjacent_text_and_reasoning_chunks(tmp_path):
+    from zettcode.harness import AssistantText, Conversation, Prompt, ReasoningText, ToolCall, TurnEnd
+    from zettcode.sdk.external_history import ExternalHistory
+    from zettcode.sdk.external_turn import read_external_turn
+
+    class ChunkyConversation(Conversation):
+        resume_handle = "chunky"
+
+        async def turn(self, prompt: Prompt):
+            del prompt
+            yield ReasoningText("think ")
+            yield ReasoningText("hard")
+            yield AssistantText("hel")
+            yield AssistantText("lo ")
+            yield AssistantText("world")
+            yield ToolCall("c1", "bash", {"command": "ls"})
+            yield AssistantText("done")
+            yield TurnEnd("hello worlddone")
+
+    history = ExternalHistory(tmp_path / "events.jsonl")
+    history.initialize("s1", "agy", "m1")
+    seen = []
+    end = await read_external_turn(ChunkyConversation(), Prompt("hi"), history, 1, on_event=seen.append)
+    assert end.text == "hello worlddone"
+    # Live UI still receives every streaming chunk immediately.
+    assert len(seen) == 7
+    # Journal coalesces adjacent reasoning/assistant chunks instead of writing once per token.
+    recorded = [(ev.kind, ev.payload) for ev in history.events() if ev.turn == 1]
+    assert recorded == [
+        ("reasoning", {"text": "think hard"}),
+        ("assistant", {"text": "hello world"}),
+        ("tool_call", {"call_id": "c1", "name": "bash", "arguments": {"command": "ls"}}),
+        ("assistant", {"text": "done"}),
+    ]

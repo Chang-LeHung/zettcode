@@ -326,7 +326,7 @@ class _Interaction:
 
 class _Turn:
     def __init__(self) -> None:
-        self.events: asyncio.Queue[VisibleEvent] = asyncio.Queue(maxsize=1024)
+        self.events: asyncio.Queue[VisibleEvent] = asyncio.Queue()
         self.active = False
         self.interrupted = False
         self.sent = False

@@ -304,7 +304,8 @@ class ExternalDaemon:
                     self.record.save(replace(current, status="working", work_started_at=time.time()))
                 with self._interaction_guard:
                     pending = self._choice_in_flight if self._deferred_interactions else self.choice_task is not None
-                    if self.active is not None and (pending or message.mode == MODE_STEER):
+                    can_steer = capabilities.interrupt_timeout is not None
+                    if self.active is not None and (pending or (message.mode == MODE_STEER and can_steer)):
                         # A followup stops a turn with an uncommitted reply, not one with only broker cleanup left.
                         self._withdraw_choice()
                         self.steer.set()
@@ -555,6 +556,33 @@ class ExternalDaemon:
         except (ExternalError, SendError) as error:
             self.record.log(f"could not reply to {message.sender.handle}: {error}")
 
+    def _write_result(self, status: str, text: str, message: Incoming) -> None:
+        """Write a direct turn's outcome to the optional result file, matching native daemon semantics."""
+        from .run import write_execution_result
+
+        path = self.options.result_file
+        if path is None:
+            return
+        parent = self.options.parent_session_id
+        if parent is None:
+            self.record.log(f"no execution result was written to {path}: the worker has no parent session")
+            return
+        if message.sender.session_id != parent:
+            return
+        try:
+            written = write_execution_result(
+                path,
+                status=status,
+                text=text,
+                daemon_session_id=self.initial.session_id,
+                sender_id=message.sender.session_id,
+            )
+        except Exception as error:  # noqa: BLE001 - a result file must never fail a turn
+            self.record.log(f"the execution result could not be written to {path}: {type(error).__name__}: {error}")
+            return
+        if not written:
+            self.record.log(f"the execution result was not written to {path}: it already exists or failed")
+
     async def work(self, conversation: Conversation) -> None:
         title = self.harness.title
         while not self.stopping.is_set():
@@ -579,12 +607,17 @@ class ExternalDaemon:
                 if interrupted:
                     self.record.log("turn interrupted")
                     if message.direct:
+                        self._write_result("cancelled", DIRECT_UNFINISHED, message)
                         await self.tell(message, DIRECT_UNFINISHED)
                 elif result.error is not None:
                     self.record.log(f"{title} turn failed: {result.error}")
+                    if message.direct:
+                        self._write_result("failed", result.error, message)
                     await self.tell(message, f"{DIRECT_FAILED}{result.error}"[:500])
                 elif message.direct:
-                    await self.tell(message, result.text or DIRECT_EMPTY)
+                    answer = result.text or DIRECT_EMPTY
+                    self._write_result("completed", answer, message)
+                    await self.tell(message, answer)
                 if result.conversation_closed:
                     self.refresh("working")
                     await self.fail_pending(result.error or f"{title} closed the conversation")
@@ -595,6 +628,8 @@ class ExternalDaemon:
                 self.refresh("working")
                 self.record.log(f"{title} stream failed: {type(error).__name__}: {error}")
                 reason = str(error) if isinstance(error, HarnessUnavailable) else f"{title} connection lost"
+                if message.direct:
+                    self._write_result("failed", reason, message)
                 advice = (
                     "; resume the daemon to retry."
                     if not isinstance(error, HarnessUnavailable) or error.kind == "connection"
@@ -679,7 +714,13 @@ class ExternalDaemon:
                     group=message.group,
                 )
                 prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(message)))
-            number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
+            number = self.history.begin(
+                visible,
+                sender=message.sender.handle,
+                via=message.via,
+                group=message.group,
+                sender_id=message.sender.session_id,
+            )
             handle = conversation.resume_handle
             end, interrupted = await self._read_turn(conversation, prompt, number, message)
             if handle is not None and conversation.resume_handle != handle:
@@ -693,7 +734,9 @@ class ExternalDaemon:
                 report = replace(report, context_tokens=None, context_window=None)
             usage = self.usage.observe(report)
             if (
-                usage.cache is not None
+                usage.context is not None
+                or usage.window is not None
+                or usage.cache is not None
                 or usage.sent is not None
                 or usage.made is not None
                 or usage.seconds is not None

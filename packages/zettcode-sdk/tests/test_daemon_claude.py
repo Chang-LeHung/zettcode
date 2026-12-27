@@ -242,7 +242,18 @@ async def test_no_terminal_result_fails_closed_and_never_runs_pending_turns(daem
     }
     assert list(daemon.history.events()) == [
         HistoryEvent(0, "open", {"model": None}),
-        HistoryEvent(1, "user", {"text": "old", "images": [], "sender": "old", "via": VIA_USER, "group": old.group}),
+        HistoryEvent(
+            1,
+            "user",
+            {
+                "text": "old",
+                "images": [],
+                "sender": "old",
+                "via": VIA_USER,
+                "group": old.group,
+                "sender_id": old.sender.session_id,
+            },
+        ),
         HistoryEvent(1, "assistant", {"text": "partial answer"}),
     ]
 
