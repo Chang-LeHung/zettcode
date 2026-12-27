@@ -216,8 +216,8 @@ class ShellState:
     _theme_before: Theme | None
     #: The pet in front of the one the ``/pet`` menu is previewing, or ``None`` when nothing is previewed.
     _pet_before: Pet | None
-    #: The pet over the conversation.
-    pet: PetView
+    #: The pet over the conversation, or ``None`` when the ``pet-overlay`` plugin is disabled.
+    pet: PetView | None
     #: The command whose menu is showing its words as it is walked (see ``Command.preview``).
     _previewing: Command | None
     #: The plugin rows, in paint order.
@@ -494,6 +494,9 @@ class ShellState:
 
     def offer_update(self) -> UpdateState | None:
         """Show the panel a stored newer version asks for, if there is one."""
+
+    def _register_startup_hook(self, hook: Any) -> None:
+        """Register a callback invoked when :meth:`start_background` runs."""
 
     def _refresh_tasks(self) -> None:
         """Mirror the agent's plan into the panel above the composer."""

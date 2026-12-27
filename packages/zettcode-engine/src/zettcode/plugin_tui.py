@@ -147,6 +147,26 @@ class TuiGroup(ABC):
         """Register a right-sidebar panel provider (see ``zettcode.plugin_api.RightPanelProvider``)."""
         raise NotImplementedError("This terminal group does not support right-sidebar panels")
 
+    @property
+    def overlays(self) -> Any:
+        """Return the floating overlay providers registered so far, in registration order."""
+        return ()
+
+    def register_overlay(
+        self,
+        name_or_provider: Any,
+        factory: Any = None,
+        *,
+        priority: int = 100,
+    ) -> Any:
+        """Register a floating overlay rendered above the main body on the terminal root.
+
+        Accepts either an :class:`~zettcode.plugin_api.OverlayProvider` instance or ``(name, factory)`` where
+        ``factory`` takes zero arguments or an :class:`~zettcode.plugin_api.OverlayContext` and returns a
+        :class:`~zettcode.tui.Widget` (or ``None`` to skip mounting).
+        """
+        raise NotImplementedError("This terminal group does not support overlays")
+
     @abstractmethod
     def register_focus_handler(self, handler: Any) -> Any:
         """Be told when the terminal window gains or loses focus: ``handler(focused: bool)``.

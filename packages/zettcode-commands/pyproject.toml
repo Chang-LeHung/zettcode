@@ -36,6 +36,7 @@ swarm = "zettcode.commands.swarm:Swarm"
 [project.entry-points."zettcode.tui"]
 help = "zettcode.commands.help:HelpCommand"
 commands = "zettcode.commands.plugin:CommandsPlugin"
+hub = "zettcode.commands.hub_plugin:HubPlugin"
 usage = "zettcode.commands.usage:UsageCommand"
 context = "zettcode.commands.context:ContextPagePlugin"
 

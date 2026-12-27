@@ -35,6 +35,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.engine.plugins.loader import OfferedPlugin
     from zettcode.engine.plugins.plugin import Plugin
     from zettcode.plugin_api.commands import Command, CommandContext
+    from zettcode.plugin_api.overlay import OverlayProvider
     from zettcode.plugin_api.pets import PetSource
     from zettcode.plugin_api.presenters import Presenter
     from zettcode.plugin_api.right_panel import RightPanelProvider
@@ -198,10 +199,12 @@ class TerminalLoader(Loader):
         self.turn_start_handlers: list[Callable[[], None]] = []
         self.turn_end_handlers: list[Callable[[bool], None]] = []
         self.right_panels: list[RightPanelProvider] = []
+        self.overlays: list[OverlayProvider] = []
         self._claimed: set[str] = set()
         self._theme_names: set[str] = set(RESERVED_THEMES)
         self._pet_names: set[str] = set()
         self._right_panel_names: set[str] = set()
+        self._overlay_names: set[str] = set()
 
     def new_context(self, name: str = "") -> PluginContext:
         # Seed the registry with what is already loaded, so a segment that
@@ -251,6 +254,11 @@ class TerminalLoader(Loader):
         )
         if panel_clash is not None:
             return f"right panel {panel_clash} is already registered"
+        overlay_clash = next(
+            (provider.name for provider in terminal.overlays if provider.name in self._overlay_names), None
+        )
+        if overlay_clash is not None:
+            return f"overlay {overlay_clash} is already registered"
         return None
 
     def merge(self, context: PluginContext) -> None:
@@ -271,6 +279,8 @@ class TerminalLoader(Loader):
         self.turn_end_handlers.extend(terminal.turn_end_handlers)
         self._right_panel_names.update(provider.name for provider in terminal.right_panels)
         self.right_panels.extend(terminal.right_panels)
+        self._overlay_names.update(provider.name for provider in terminal.overlays)
+        self.overlays.extend(terminal.overlays)
         self._claimed.update(command.name for command in terminal.registered_commands)
         self.commands.extend(terminal.registered_commands)
         help_service = self.services.get(HELP)
@@ -306,4 +316,5 @@ class TerminalLoader(Loader):
             turn_start_handlers=tuple(self.turn_start_handlers),
             turn_end_handlers=tuple(self.turn_end_handlers),
             right_panels=tuple(sorted(self.right_panels, key=lambda provider: provider.priority)),
+            overlays=tuple(sorted(self.overlays, key=lambda provider: provider.priority)),
         )

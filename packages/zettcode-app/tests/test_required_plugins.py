@@ -14,9 +14,14 @@ import pytest
 
 from zettcode.app.plugins import load_terminal_plugins
 from zettcode.app.plugins.builtins import BuiltinThemes
+from zettcode.app.plugins.inbox import InboxPlugin
 from zettcode.app.plugins.loader import REQUIRED_NAMES, REQUIRED_PLUGINS
+from zettcode.app.plugins.pet_overlay import PetOverlayPlugin
+from zettcode.app.plugins.tree import TreePlugin
+from zettcode.app.plugins.updater import UpdaterPlugin
 from zettcode.commands.context import ContextPagePlugin
 from zettcode.commands.help import HelpCommand
+from zettcode.commands.hub_plugin import HubPlugin
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.commands.usage import UsageCommand
 from zettcode.config import ModelConfig, ZettCodeConfig
@@ -50,8 +55,13 @@ REQUIRED_POINTS = [
 #: Every part found through an entry point: the required ones, and the ones a reader may switch off.
 POINTS = [
     *REQUIRED_POINTS,
+    Point("hub", HubPlugin),
+    Point("inbox", InboxPlugin),
+    Point("pet-overlay", PetOverlayPlugin),
     Point("pets", PetsPlugin),
     Point("themes", BuiltinThemes),
+    Point("tree", TreePlugin),
+    Point("updater", UpdaterPlugin),
     Point("usage", UsageCommand),
     Point("context", ContextPagePlugin),
 ]
@@ -153,7 +163,32 @@ def test_the_plugins_page_lists_a_required_part_without_a_switch(tmp_path: Path)
 
     assert set(REQUIRED) <= set(rows), "every plugin has a row, the required ones too"
     assert all(not rows[name].switchable and rows[name].required for name in REQUIRED), "but none to press"
-    assert all(rows[name].switchable for name in ("pets", "themes", "usage", "context")), "the others have one"
+    assert all(
+        rows[name].switchable
+        for name in ("hub", "inbox", "pet-overlay", "pets", "themes", "tree", "updater", "usage", "context")
+    ), "the others have one"
+
+
+def test_disabling_hub_removes_slash_hub_while_keeping_required_commands_active(tmp_path: Path):
+    """`/hub` is optional: `[plugins] disable = ["hub"]` omits `/hub` without disturbing core `commands`."""
+    enabled = _load(tmp_path)
+    disabled = _load(tmp_path, disabled_plugins=("hub",))
+
+    assert "/hub" in {command.name for command in enabled.commands}
+    assert "/hub" not in {command.name for command in disabled.commands}
+    assert {"/plugins", "/model", "/resume", "/clear"} <= {command.name for command in disabled.commands}
+    assert "hub" not in REQUIRED_PLUGINS
+
+
+def test_disabling_extracted_tui_feature_plugins_leaves_core_shell_intact(tmp_path: Path):
+    """`pet-overlay`, `tree`, `inbox`, and `updater` are all optional TUI plugins."""
+    plugins = _load(tmp_path, disabled_plugins=("pet-overlay", "tree", "inbox", "updater"))
+    command_names = {command.name for command in plugins.commands}
+
+    assert {"/pet", "/tree", "/inbox"}.isdisjoint(command_names)
+    assert plugins.overlays == ()
+    assert {"/plugins", "/model", "/help"} <= command_names
+    assert plugins.presenters
 
 
 def test_the_pets_and_the_palettes_are_parts_a_reader_may_switch_off(tmp_path: Path):

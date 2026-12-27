@@ -19,9 +19,14 @@ from zettcode.app.plugins import (
     load_terminal_plugins,
 )
 from zettcode.app.plugins.builtins import BuiltinThemes
+from zettcode.app.plugins.inbox import InboxPlugin
 from zettcode.app.plugins.loader import terminal_context, terminal_plugins
+from zettcode.app.plugins.pet_overlay import PetOverlayPlugin
+from zettcode.app.plugins.tree import TreePlugin
+from zettcode.app.plugins.updater import UpdaterPlugin
 from zettcode.commands.context import ContextPagePlugin
 from zettcode.commands.help import HelpCommand
+from zettcode.commands.hub_plugin import HubPlugin
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.commands.usage import UsageCommand
 from zettcode.config import ModelConfig, ZettCodeConfig
@@ -137,11 +142,16 @@ def with_parts(*points: FakeEntryPoint) -> list[FakeEntryPoint]:
         FakeEntryPoint("commands", CommandsPlugin, "zettcode.terminal"),
         FakeEntryPoint("harness-command", HarnessCommand, "zettcode.terminal"),
         FakeEntryPoint("help", HelpCommand, "zettcode.terminal"),
+        FakeEntryPoint("hub", HubPlugin, "zettcode.terminal"),
+        FakeEntryPoint("inbox", InboxPlugin, "zettcode.terminal"),
+        FakeEntryPoint("pet-overlay", PetOverlayPlugin, "zettcode.terminal"),
         FakeEntryPoint("pets", PetsPlugin, "zettcode.terminal"),
         FakeEntryPoint("presenters", PresentersPlugin, "zettcode.terminal"),
         FakeEntryPoint("shell", ShellRows, "zettcode.terminal"),
         FakeEntryPoint("turn-line", TurnLine, "zettcode.terminal"),
         FakeEntryPoint("themes", BuiltinThemes, "zettcode.terminal"),
+        FakeEntryPoint("tree", TreePlugin, "zettcode.terminal"),
+        FakeEntryPoint("updater", UpdaterPlugin, "zettcode.terminal"),
         FakeEntryPoint("usage", UsageCommand, "zettcode.terminal"),
         FakeEntryPoint("context", ContextPagePlugin, "zettcode.terminal"),
         *points,
@@ -1010,8 +1020,13 @@ async def test_the_runtime_preview_installs_plugin_extensions_and_commands(tmp_p
         "presenters",
         "help",
         "commands",
+        "hub",
+        "inbox",
+        "pet-overlay",
         "pets",
         "themes",
+        "tree",
+        "updater",
         "usage",
         "context",
         "ask-user",
@@ -1527,3 +1542,57 @@ def test_a_plugin_can_register_a_fallback_presenter(tmp_path: Path):
     )
 
     assert any(presenter.__class__.__name__ == "AnyRow" for presenter in plugins.presenters)
+
+
+def test_register_overlay_supports_provider_and_callable_and_rejects_clashes(tmp_path: Path):
+    from zettcode.plugin_api.overlay import OverlayContext, OverlayProvider
+    from zettcode.tui import Widget
+
+    class BadgeWidget(Widget):
+        pass
+
+    class HighOverlay(OverlayProvider):
+        name = "badge-high"
+        priority = 200
+
+        def build(self, context: OverlayContext) -> Widget:
+            return BadgeWidget()
+
+    class First(TuiPlugin):
+        name = "first-overlay"
+
+        def activate(self, ctx: PluginContext) -> None:
+            assert ctx.tui is not None
+            ctx.tui.register_overlay(HighOverlay())
+            ctx.tui.register_overlay("badge-low", lambda: BadgeWidget(), priority=10)
+
+    class Clashing(TuiPlugin):
+        name = "clashing-overlay"
+
+        def activate(self, ctx: PluginContext) -> None:
+            assert ctx.tui is not None
+            ctx.tui.register_overlay("badge-low", lambda: BadgeWidget())
+
+    plugins = load_terminal_plugins(
+        make_config(tmp_path),
+        entry_points=with_parts(FakeEntryPoint("first", First), FakeEntryPoint("clash", Clashing)),
+    )
+
+    assert [provider.name for provider in plugins.overlays] == ["badge-low", "pet", "badge-high"]
+    assert any("overlay badge-low is already registered" in failure for failure in plugins.failures)
+
+
+def test_register_overlay_validates_name_factory_and_priority(tmp_path: Path):
+    ctx = terminal_context(make_config(tmp_path))
+    assert ctx.tui is not None
+
+    with pytest.raises(ValueError, match="lowercase slug"):
+        ctx.tui.register_overlay("Bad Name", lambda: None)
+    with pytest.raises(ValueError, match="callable"):
+        ctx.tui.register_overlay("good", "not-callable")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="integer"):
+        ctx.tui.register_overlay("good", lambda: None, priority=True)  # type: ignore[arg-type]
+
+    ctx.tui.register_overlay("once", lambda: None)
+    with pytest.raises(ValueError, match="already registered"):
+        ctx.tui.register_overlay("once", lambda: None)

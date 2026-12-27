@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.plugin_api.commands import Command, CommandList, CommandProvider
+from zettcode.plugin_api.overlay import OVERLAY_NAME, CallableOverlayProvider, OverlayProvider
 from zettcode.plugin_api.pets import PET_NAME, Pet, PetSource
 from zettcode.plugin_api.plugin import require_tui as require_tui
 from zettcode.plugin_api.presenters import Presenter
@@ -144,6 +145,7 @@ class TuiGroups(TuiGroup):
         self._turn_start_handlers: list[Callable[[], None]] = []
         self._turn_end_handlers: list[Callable[[bool], None]] = []
         self._right_panels: list[RightPanelProvider] = []
+        self._overlays: list[OverlayProvider] = []
 
     @property
     def focus_handlers(self) -> tuple[Callable[[bool], None], ...]:
@@ -550,4 +552,43 @@ class TuiGroups(TuiGroup):
         if any(existing.name == name for existing in self._right_panels):
             raise ValueError(f"Right panel already registered: {name}")
         self._right_panels.append(provider)
+        return provider
+
+    @property
+    def overlays(self) -> tuple[OverlayProvider, ...]:
+        """Return the floating overlay providers registered so far, in registration order."""
+        return tuple(self._overlays)
+
+    def register_overlay(
+        self,
+        name_or_provider: OverlayProvider | str,
+        factory: Callable[..., Any] | None = None,
+        *,
+        priority: int = 100,
+    ) -> OverlayProvider:
+        """Register a floating overlay rendered above the terminal's main body.
+
+        Accepts either an :class:`~zettcode.plugin_api.OverlayProvider` instance or ``(name, factory)`` where
+        ``factory`` returns a :class:`~zettcode.tui.Widget` (or ``None`` to skip mounting).
+        """
+        if isinstance(name_or_provider, OverlayProvider):
+            if factory is not None:
+                raise ValueError("Cannot pass both an OverlayProvider and a factory callable")
+            provider = name_or_provider
+        elif isinstance(name_or_provider, str):
+            if not callable(factory):
+                raise ValueError("An overlay factory must be callable")
+            if isinstance(priority, bool) or not isinstance(priority, int):
+                raise ValueError(f"Overlay priority must be an integer, not {type(priority).__name__}")
+            provider = CallableOverlayProvider(name_or_provider.strip(), factory, priority=priority)
+        else:
+            raise ValueError("An overlay must be a zettcode.plugin_api.OverlayProvider or a (name, factory) pair")
+        name = provider.name
+        if not isinstance(name, str) or not OVERLAY_NAME.fullmatch(name):
+            raise ValueError(f"Overlay name must be a lowercase slug starting with a letter: {name!r}")
+        if isinstance(provider.priority, bool) or not isinstance(provider.priority, int):
+            raise ValueError(f"Overlay priority must be an integer, not {type(provider.priority).__name__}")
+        if any(existing.name == name for existing in self._overlays):
+            raise ValueError(f"Overlay already registered: {name}")
+        self._overlays.append(provider)
         return provider

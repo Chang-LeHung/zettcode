@@ -46,7 +46,11 @@ from zettcode.app.plugins import (
     UiBuilder,
 )
 from zettcode.app.plugins.builtins import BuiltinThemes
+from zettcode.app.plugins.inbox import InboxPlugin
 from zettcode.app.plugins.loader import plain_commands, terminal_context
+from zettcode.app.plugins.pet_overlay import PetOverlayPlugin
+from zettcode.app.plugins.tree import TreePlugin
+from zettcode.app.plugins.updater import UpdaterPlugin
 from zettcode.app.ui import app as app_module
 from zettcode.app.ui import demo
 from zettcode.app.ui import keys as keys_module
@@ -74,6 +78,7 @@ from zettcode.app.ui.widgets.follow_up import OPTION
 from zettcode.commands.context import ContextPagePlugin
 from zettcode.commands.context_page import ContextPage
 from zettcode.commands.help import HelpCommand, help_text
+from zettcode.commands.hub_plugin import HubPlugin
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.commands.sessions_page import SessionsPage
 from zettcode.commands.usage import UsageCommand
@@ -645,11 +650,16 @@ def rows_and_commands(
         TurnLine(),
         HelpCommand(),
         CommandsPlugin(),
+        HubPlugin(),
         UsageCommand(),
         ContextPagePlugin(),
         HarnessCommand(),
         BuiltinThemes(),
         PetsPlugin(),
+        PetOverlayPlugin(),
+        InboxPlugin(),
+        TreePlugin(),
+        UpdaterPlugin(),
         PresentersPlugin(),
     ):
         plugin.activate(ctx)
@@ -680,6 +690,7 @@ def rows_and_commands(
         pets=ctx.tui.pets,
         presenters=ctx.tui.presenters,
         turn_segments=ctx.tui.turn_segments,
+        overlays=ctx.tui.overlays,
         services={
             HOST_LINK: link,
             INBOX: Inbox(IdleDelivery(), cap=inbox_cap),
@@ -13107,3 +13118,76 @@ async def test_the_harness_command_lists_sessions_with_harnesses(tmp_path):
     assert "kit" in said and "small helpers" in said, said
     assert "old" in said and "hollow" in said, "a repository that cannot load is still a row"
     assert "other" in said and "notes" in said, said
+
+
+def test_plugin_registered_overlay_mounts_and_renders_on_root():
+    """`ctx.tui.register_overlay` mounts arbitrary plugin overlays onto `ZettCodeRoot` without editing `app.py`."""
+    from zettcode.plugin_api.overlay import CallableOverlayProvider
+    from zettcode.tui import Rect, Style, Widget
+
+    class CornerTag(Widget):
+        def layout(self, rect: Rect) -> None:
+            super().layout(Rect(rect.x + 2, rect.y + 3, 9, 1))
+
+        def render(self, canvas: Canvas) -> None:
+            canvas.draw_text(self.rect.x, self.rect.y, "OVERLAY!!", Style())
+
+    tag = CornerTag()
+    base = rows_and_commands()
+    plugins = replace(base, overlays=(*base.overlays, CallableOverlayProvider("corner-tag", lambda: tag, priority=90)))
+    app = build_app(plugins=plugins)
+    harness = _harness(app)
+    harness.resize(80, 24)
+
+    assert tag in app.root.overlays
+    assert tag in app.root.children
+    assert "OVERLAY!!" in harness.render().text
+
+
+async def test_disabling_optional_tui_feature_plugins_runs_shell_cleanly(tmp_path: Path, monkeypatch):
+    """Disabling `hub`, `pet-overlay`, `tree`, `inbox`, and `updater` omits each feature without crashing the shell."""
+    from zettcode.app.agent import TerminalAgent
+    from zettcode.app.ui.app import ZettCodeApp
+    from zettcode.config import ModelConfig, ZettCodeConfig
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="test-model", token="t"),),
+        plugins_dir=tmp_path / "plugins",
+        plugins_file=tmp_path / "plugins.json",
+        themes_dir=tmp_path / "themes",
+        update_file=tmp_path / "update.json",
+        update_enabled=True,
+        disabled_plugins=("hub", "pet-overlay", "tree", "inbox", "updater"),
+    )
+    app = ZettCodeApp(TerminalAgent.preview(config), auto_theme=False)
+    harness = _harness(app)
+    harness.resize(100, 30)
+    harness.render()
+
+    command_names = {cmd.name for cmd in app.commands}
+    assert {"/hub", "/pet", "/tree", "/inbox"}.isdisjoint(command_names)
+    assert {"/plugins", "/model", "/help"} <= command_names
+    assert app.pet is None
+    assert app.root.overlays == ()
+
+    # Calling pet helpers defensively when pet-overlay is disabled must not crash.
+    app.preview_pet("cat")
+    app.preview_pet(None)
+
+    # Background startup must neither start the inbox watcher nor trigger the updater check/offer.
+    update_calls: list[str] = []
+    monkeypatch.setattr(app, "start_update_check", lambda: update_calls.append("check") or None)
+    monkeypatch.setattr(app, "offer_update", lambda: update_calls.append("offer") or None)
+    monkeypatch.setattr(app, "_warm_runtime", lambda: None)
+    monkeypatch.setattr(app, "_start_messaging", lambda: None)
+    monkeypatch.setattr(app, "_warm_mentions", lambda registry: None)
+    monkeypatch.setattr(app, "_run_workbench_startup", lambda: None)
+
+    app.start_background()
+    try:
+        assert app._operator_inbox_watch is None
+        assert update_calls == []
+    finally:
+        await app.stop_background()

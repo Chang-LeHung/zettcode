@@ -36,7 +36,11 @@ dependencies = [
 # Parts of the program that need a screen, loaded as plugins by the terminal only; see the engine's plugin loader.
 # Read only by a process with a screen: the SDK and the server never look at this group.
 [project.entry-points."zettcode.tui"]
+inbox = "zettcode.app.plugins.inbox:InboxPlugin"
+pet-overlay = "zettcode.app.plugins.pet_overlay:PetOverlayPlugin"
 themes = "zettcode.app.plugins.builtins:BuiltinThemes"
+tree = "zettcode.app.plugins.tree:TreePlugin"
+updater = "zettcode.app.plugins.updater:UpdaterPlugin"
 
 [project.urls]
 Repository = "https://github.com/Chang-LeHung/zettcode"
