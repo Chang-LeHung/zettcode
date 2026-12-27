@@ -2129,26 +2129,30 @@ class ZettCodeApp(
 
     def _submit_foreground(self, value: str) -> bool:
         """Validate without expanding host references, then reserve the foreground request slot."""
-        if not value.strip():
+        parts = tuple(self.composer.parts())
+        if not value.strip() and not carries_image(parts):
             return False
         choice = self._foreground_choice
         assert choice is not None
         if self._harness_draft and not any(item.argument == choice.argument for item in self._external_model_choices()):
             self.flash(f"{choice.argument} is no longer offered. Use /model to choose again.", level="error")
             return False
-        if carries_image(self.composer.parts()):
+        backend = external_backends().get(choice.harness)
+        if carries_image(parts) and (backend is None or backend.descriptor.capabilities.text_only):
             self.flash(f"{choice.title} foreground sessions take plain text only (no images).", level="error")
             return False
         self._harness_draft = False
         self._foreground_retry_text = None
         self._refresh_completions()
-        self._start_foreground(value)
+        self._start_foreground(value, parts=parts)
         return True
 
     def _start_foreground_relay(self, relayed: Relayed) -> None:
         self._start_foreground(relayed.text, relayed=relayed)
 
-    def _start_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
+    def _start_foreground(
+        self, value: str, *, relayed: Relayed | None = None, parts: Sequence[PromptPart] = ()
+    ) -> None:
         choice = self._foreground_choice
         assert choice is not None
         from zettcode.sdk.external_session import ForegroundStop
@@ -2173,7 +2177,11 @@ class ZettCodeApp(
         self._set_busy(True)
         if self._visible_is_primary():
             self._activity = Activity.RUNNING
-        turn = self._run_foreground(value) if relayed is None else self._run_foreground(value, relayed=relayed)
+        turn = (
+            self._run_foreground(value, parts=parts)
+            if relayed is None
+            else self._run_foreground(value, relayed=relayed)
+        )
         self._task = asyncio.create_task(turn)
         self._task.add_done_callback(self._foreground_done)
         self.app.invalidate()
@@ -2196,10 +2204,22 @@ class ZettCodeApp(
         if self._foreground_relay is not None and self._visible_is_primary():
             self._start_next_relayed()
 
-    async def _run_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
+    async def _run_foreground(
+        self, value: str, *, relayed: Relayed | None = None, parts: Sequence[PromptPart] = ()
+    ) -> None:
         """Open the bound harness and stream into the transcript without calling the native client."""
+        import base64
+
         from zettcode.harness import ApprovalDecision, AssistantText, Prompt, ToolCall, ToolOutcome, VisibleEvent
+        from zettcode.harness import Image as HarnessImage
         from zettcode.sdk.external_session import ForegroundSession, ForegroundStop
+
+        raw_images = tuple(part for part in parts if isinstance(part, tuple))
+        prompt_images = tuple(
+            HarnessImage(media_type=media_type, data=base64.b64encode(data).decode("ascii"))
+            for data, media_type in raw_images
+        )
+        prompt_payload = Prompt(value, prompt_images)
 
         task = asyncio.current_task()
         choice = self._foreground_choice
@@ -2253,10 +2273,11 @@ class ZettCodeApp(
 
         try:
             if relayed is None:
-                self._primary_transcript.user_message(value)
+                self._primary_transcript.user_message(value, images=raw_images)
             else:
                 self._primary_transcript.relayed_message(relayed)
             self._primary_transcript.wait_for_model(choice.title, tips=False)
+            self._tell_plugins(self.agent.plugin_turn_start_handlers)
             session = self._foreground_session
             if session is None:
                 session = ForegroundSession.create(
@@ -2318,11 +2339,13 @@ class ZettCodeApp(
                         messenger, session.id, messaging_current, messaging_only=choice.harness == "codex"
                     )
                 end = await session.prompt(
-                    Prompt(value),
+                    prompt_payload,
                     on_event=on_event,
                     stop=stop,
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
+                    approval_timeout=None,
+                    question_timeout=None,
                     is_current=messaging_current if relayed is not None else is_current,
                     tools=tools,
                     relayed=relayed,
@@ -2332,10 +2355,12 @@ class ZettCodeApp(
                 )
             elif stop is not None:
                 end = await session.prompt(
-                    Prompt(value),
+                    prompt_payload,
                     on_event=on_event,
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
+                    approval_timeout=None,
+                    question_timeout=None,
                     stop=stop,
                     on_preview=present_preview,
                     on_ready=ready if fresh_codex_write else None,
@@ -2343,16 +2368,18 @@ class ZettCodeApp(
                 )
             elif self.app.presenting:
                 end = await session.prompt(
-                    Prompt(value),
+                    prompt_payload,
                     on_event=on_event,
                     on_approval=approve,
                     on_question=ask,
+                    approval_timeout=None,
+                    question_timeout=None,
                     on_preview=present_preview,
                     on_commands=on_commands,
                 )
             else:
                 end = await session.prompt(
-                    Prompt(value), on_event=on_event, on_preview=present_preview, on_commands=on_commands
+                    prompt_payload, on_event=on_event, on_preview=present_preview, on_commands=on_commands
                 )
             on_preview(None)
             if self._foreground_session is session:
@@ -2410,6 +2437,7 @@ class ZettCodeApp(
                 messenger.answering = None
             self._close_run()
             self._settle_wait(outcome, turn=turn_summary)
+            self._tell_plugins(self.agent.plugin_turn_end_handlers, turn_summary is not None)
             self._clear_primary_pending()
             self._finish_foreground()
 

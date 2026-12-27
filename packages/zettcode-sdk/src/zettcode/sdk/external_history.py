@@ -66,6 +66,8 @@ class _Metadata:
     foreground_messaging: bool = False
     # The last model a daemon turn confirmed, for display only. It never opens the vendor conversation.
     effective_model: str | None = None
+    # User-visible session title, independent of the vendor resume handle.
+    title: str | None = None
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -140,6 +142,8 @@ class ExternalHistory:
                     fields.pop("foreground_collaboration_mode")
                 if not metadata.foreground_messaging:
                     fields.pop("foreground_messaging")
+                if metadata.title is None:
+                    fields.pop("title")
                 json.dump(fields, target, ensure_ascii=False)
                 target.write("\n")
                 target.close()
@@ -274,6 +278,22 @@ class ExternalHistory:
     def set_effort(self, effort: str | None, *, handle: str | None = None) -> None:
         metadata = self._metadata()
         self._save_metadata(replace(metadata, effort=effort, handle=handle or metadata.handle))
+
+    def title(self) -> str | None:
+        raw = self._metadata().title
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            raise ValueError("invalid saved external title")
+        cleaned = raw.strip()
+        return cleaned or None
+
+    def set_title(self, title: str | None) -> None:
+        metadata = self._metadata()
+        cleaned = title.strip() if isinstance(title, str) else None
+        normalized = cleaned or None
+        if metadata.title != normalized:
+            self._save_metadata(replace(metadata, title=normalized))
 
     def effective_model(self) -> str | None:
         effective = self._metadata().effective_model

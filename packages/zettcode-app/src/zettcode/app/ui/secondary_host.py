@@ -999,7 +999,11 @@ class SecondaryCommandHost(CommandHost, CommandUi):
         store = self._shell._workbench_store()
         # Reload the currently active secondary session in place (e.g. right after /rewind).
         if self._session.session_id == session_id:
-            await self._shell._reload_secondary_native_session(self._session)
+            if self._session.runtime_kind == "external":
+                self._session.loaded = False
+                await self._shell._load_unloaded_session(self._session)
+            else:
+                await self._shell._reload_secondary_native_session(self._session)
             return
 
         # Match existing workbench entry by exact id, prefix, or title within this workspace.
@@ -1196,6 +1200,8 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def change_permission(self, name: str) -> str:
         from zettcode.modes import approval_mode_for_permission
 
+        if self._session.runtime_kind == "external":
+            raise ValueError("Permissions are managed by the external harness for this session.")
         if self._session.locked:
             raise ValueError("Session is open in another ZettCode process (read-only)")
         raw = name.strip().lower()

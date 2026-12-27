@@ -49,7 +49,23 @@ def replay_external(
         if event.kind != REASONING:
             last_reasoning_turn = None
         if event.kind == USER:
-            text = str(data.get("text", "")) + ("\n[Image attachments]" if data.get("images") else "")
+            import base64
+
+            raw_imgs = data.get("images")
+            decoded_images: list[tuple[bytes, str]] = []
+            if isinstance(raw_imgs, list):
+                for item in raw_imgs:
+                    if (
+                        isinstance(item, dict)
+                        and isinstance(item.get("data"), str)
+                        and isinstance(item.get("media_type"), str)
+                    ):
+                        try:
+                            decoded_images.append((base64.b64decode(item["data"]), item["media_type"]))
+                        except Exception:  # noqa: BLE001
+                            continue
+            base_text = str(data.get("text", ""))
+            text = base_text + ("\n[Image attachments]" if raw_imgs and not decoded_images else "")
             sender, via, group = data.get("sender"), data.get("via"), data.get("group")
             sender_id = data.get("sender_id")
             # Earlier foreground journals recorded sender and origin but no stable ID.
@@ -62,13 +78,13 @@ def replay_external(
                     Relayed(
                         sender_id if isinstance(sender_id, str) else "",
                         sender,
-                        text,
+                        base_text + ("\n[Image attachments]" if raw_imgs else ""),
                         via=via,
                         group=group if isinstance(group, str) else "",
                     )
                 )
             else:
-                transcript.user_message(text)
+                transcript.user_message(text, images=tuple(decoded_images))
         elif event.kind == ASSISTANT:
             transcript.append_answer(str(data.get("text", "")))
         elif event.kind == REASONING:

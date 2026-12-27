@@ -176,7 +176,14 @@ class ShellCommands(CommandProvider):
     def codex_words(self) -> tuple[Subcommand, ...]:
         """Offer sandbox and collaboration choices only for an unbound Codex draft."""
         shell = self.shell
-        if shell._foreground_choice is None or shell._foreground_choice.harness != "codex" or not shell._harness_draft:
+        wb = getattr(shell, "_workbench", None)
+        active = wb.active_session() if wb is not None else None
+        if active is not None and not active.is_primary_local:
+            if active.runtime_kind != "external" or active.harness_id != "codex" or active.session_id is not None:
+                return ()
+        elif (
+            shell._foreground_choice is None or shell._foreground_choice.harness != "codex" or not shell._harness_draft
+        ):
             return ()
         write_supported = codex_workspace_write_supported()
         words = [Subcommand("read-only", "use the read-only sandbox" if write_supported else "use read-only (default)")]
@@ -189,10 +196,30 @@ class ShellCommands(CommandProvider):
     async def codex(self, context: CommandContext) -> CommandResult:
         """Inspect the Codex binding, or change modes before it is created."""
         shell = self.shell
+        wb = getattr(shell, "_workbench", None)
+        active = wb.active_session() if wb is not None else None
+        word = context.argument
+        if active is not None and not active.is_primary_local:
+            if active.runtime_kind != "external" or active.harness_id != "codex":
+                raise ValueError("Select a Codex model with /model first.")
+            if word:
+                if active.session_id is not None:
+                    raise ValueError("The Codex sandbox and collaboration mode are fixed for this session. Use /new.")
+                if word in ("read-only", "workspace-write"):
+                    if word == "workspace-write" and not codex_workspace_write_supported():
+                        raise ValueError("Codex workspace-write requires a supported POSIX sandbox.")
+                    active.workspace_write = word == "workspace-write"
+                    active.driver = None
+                elif word in ("default", "plan"):
+                    active.collaboration_mode = "plan" if word == "plan" else "default"
+                    active.driver = None
+                else:
+                    raise ValueError("Usage: /codex [read-only|workspace-write|default|plan]")
+            sandbox = "workspace-write" if active.workspace_write else "read-only"
+            return CommandResult(message=f"Codex: {sandbox} · {active.collaboration_mode.title()}", relayout=True)
         choice = shell._foreground_choice
         if choice is None or choice.harness != "codex":
             raise ValueError("Select a Codex model with /model first.")
-        word = context.argument
         if word:
             if not shell._harness_draft:
                 raise ValueError("The Codex sandbox and collaboration mode are fixed for this session. Use /new.")

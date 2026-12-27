@@ -477,3 +477,47 @@ async def test_uninstalled_harness_stays_listed_and_readable_but_cannot_resume(t
     with pytest.raises(SpawnFailed, match="second-harness.*not available"):
         Daemons(root).start(workspace, resume=session)
     assert root.find(session).state == state
+
+
+async def test_discovery_timeout_respects_descriptor_startup_timeout(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    seen_timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def recording_wait_for(awaitable, timeout):
+        seen_timeouts.append(timeout)
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(harnesses.asyncio, "wait_for", recording_wait_for)
+    slow_descriptor = replace(DESCRIPTOR, startup_timeout=45.0)
+
+    async def fake_models(_workspace):
+        return (HarnessModel("m1", "Model One"),)
+
+    backend = harnesses.ExternalBackend(
+        slow_descriptor,
+        lambda: (_ for _ in ()).throw(AssertionError("factory must not be called during discovery")),
+        model_discovery=fake_models,
+    )
+    models, fell_back = await backend.discover_models(tmp_path)
+    assert not fell_back
+    assert models == (HarnessModel("m1", "Model One"),)
+    assert seen_timeouts == [45.0]
+
+
+def test_rename_foreground_session_persists_title_in_listing(tmp_path, monkeypatch):
+    from zettcode.sdk.external_session import ForegroundSession, list_foreground_sessions, rename_foreground_session
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    session = ForegroundSession.create(workspace, "claude-code", "sonnet")
+    assert list_foreground_sessions(workspace)[0].title is None
+
+    rename_foreground_session(workspace, session.id, "Investigate parser bug")
+    listed = list_foreground_sessions(workspace)
+    assert len(listed) == 1
+    assert listed[0].id == session.id
+    assert listed[0].title == "Investigate parser bug"
+    assert ForegroundSession.read(workspace, session.id) == session

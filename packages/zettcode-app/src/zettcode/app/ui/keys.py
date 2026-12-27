@@ -940,15 +940,24 @@ class KeysMixin(ShellState):
         image" and sending the reader to copy it again. ``ZETTCODE_CLIPBOARD=system`` is the
         reader saying the server's clipboard is the right one.
         """
+        from zettcode.sdk.harnesses import external_backends
+
         wb = getattr(self, "_workbench", None)
         active = wb.active_session() if wb is not None else None
+        external_multimodal = False
         if active is not None and not active.is_primary_local:
             if active.runtime_kind == "external":
-                self.flash(f"{active.harness_id or 'External'} sessions take text only", level="error")
-                return True
+                backend = external_backends().get(active.harness_id or "")
+                if backend is None or backend.descriptor.capabilities.text_only:
+                    self.flash(f"{active.harness_id or 'External'} sessions take text only", level="error")
+                    return True
+                external_multimodal = True
         elif (choice := self._foreground_choice) is not None:
-            self.flash(f"{choice.title} foreground sessions take text only", level="error")
-            return True
+            backend = external_backends().get(choice.harness)
+            if backend is None or backend.descriptor.capabilities.text_only:
+                self.flash(f"{choice.title} foreground sessions take text only", level="error")
+                return True
+            external_multimodal = True
         if copy_route() == "terminal":
             self.transcript.notice(
                 "Ctrl-V cannot reach your clipboard over ssh — a terminal carries text, not pictures. "
@@ -969,6 +978,9 @@ class KeysMixin(ShellState):
         target_model = self._active_session_model()
         if image is None:
             self.transcript.notice("no image on the clipboard")
+        elif external_multimodal:
+            label = self.composer.attach_image(*image)
+            self._note = f"attached {label}"
         elif target_model is None:
             # Nothing would take the picture: say what to set up rather than reporting the model's limits. A
             # machine whose plugin offers models has something to pick, so the picker is the instruction.

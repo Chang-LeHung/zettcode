@@ -828,6 +828,20 @@ class WorkbenchMixin(ShellState):
             return
         if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
             if primary.pending_approval is not None or primary.pending_question is not None:
+                if (
+                    primary.pending_approval is not None
+                    and primary.pending_approval.external_future is not None
+                    and not primary.pending_approval.external_future.done()
+                ):
+                    from zettcode.harness import ApprovalDecision
+
+                    primary.pending_approval.external_future.set_result(ApprovalDecision.DENY)
+                if (
+                    primary.pending_question is not None
+                    and primary.pending_question.external_future is not None
+                    and not primary.pending_question.external_future.done()
+                ):
+                    primary.pending_question.external_future.set_result(None)
                 primary.pending_approval = None
                 primary.pending_question = None
                 primary.attention_since = None
@@ -2732,6 +2746,97 @@ class WorkbenchMixin(ShellState):
         self.flash(f"Question waiting in {session.title} (Ctrl+X ! to jump)", level="info")
         self._invalidate_workbench()
 
+    async def _park_primary_external_approval(
+        self,
+        harness: str,
+        request: Any,
+        capability: Any,
+        *,
+        is_current: Callable[[], bool],
+    ) -> Any:
+        from zettcode.harness import ApprovalCapability, ApprovalDecision
+
+        from ..agent.session_driver import PendingApproval
+
+        workbench = self._ensure_workbench()
+        if self._primary_session_key is None or not is_current():
+            return ApprovalDecision.DENY
+        session = workbench.sessions.get(self._primary_session_key)
+        if session is None:
+            return ApprovalDecision.DENY
+        future: asyncio.Future[ApprovalDecision] = asyncio.get_running_loop().create_future()
+        pending = PendingApproval(
+            session_key=session.key,
+            call_id=request.request_id,
+            command=request.details,
+            work_dir=request.work_dir,
+            remember_supported=capability is ApprovalCapability.FULL,
+            kind="external",
+            harness_id=harness,
+            external_request=request,
+            external_capability=capability,
+            external_future=future,
+        )
+        session.pending_approval = pending
+        session.status = "waiting_approval"
+        session.attention_since = time()
+        self.flash(f"Approval needed in {session.title} (Ctrl+X ! to jump)", level="info")
+        self._invalidate_workbench()
+        try:
+            decision = await future
+            return decision if is_current() else ApprovalDecision.DENY
+        finally:
+            if session.pending_approval is pending:
+                session.pending_approval = None
+                session.attention_since = None
+                if self._primary_running:
+                    session.status = "working"
+                self._invalidate_workbench()
+
+    async def _park_primary_external_question(
+        self,
+        harness: str,
+        request: Any,
+        *,
+        is_current: Callable[[], bool],
+    ) -> Any:
+        from ..agent.session_driver import PendingQuestion
+
+        workbench = self._ensure_workbench()
+        if self._primary_session_key is None or not is_current():
+            return None
+        session = workbench.sessions.get(self._primary_session_key)
+        if session is None or not request.questions:
+            return None
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        first_q = request.questions[0]
+        pending = PendingQuestion(
+            session_key=session.key,
+            call_id=request.request_id,
+            question=f"{first_q.title}\n{first_q.text}".strip(),
+            options=tuple(opt.label for opt in first_q.options),
+            allow_multiple=first_q.multi_select,
+            kind="external",
+            harness_id=harness,
+            external_request=request,
+            external_future=future,
+        )
+        session.pending_question = pending
+        session.status = "waiting_question"
+        session.attention_since = time()
+        self.flash(f"Question waiting in {session.title} (Ctrl+X ! to jump)", level="info")
+        self._invalidate_workbench()
+        try:
+            answers = await future
+            return answers if is_current() else None
+        finally:
+            if session.pending_question is pending:
+                session.pending_question = None
+                session.attention_since = None
+                if self._primary_running:
+                    session.status = "working"
+                self._invalidate_workbench()
+
     def _request_activate(self, session_key: str) -> None:
         asyncio.ensure_future(self._workbench_activate(session_key))
 
@@ -2933,6 +3038,7 @@ class WorkbenchMixin(ShellState):
                     harness=fg.harness,
                     has_older=page.older is not None,
                     anchors=anchors,
+                    on_plan=lambda items: self._on_driver_tasks(session.key, items),
                 )
                 session.transcript.clear()
                 session.transcript.replace_history(rows.entries)
@@ -3044,6 +3150,7 @@ class WorkbenchMixin(ShellState):
                 harness=str(getattr(fg, "harness", "")),
                 has_older=page.older is not None,
                 anchors=anchors,
+                on_plan=lambda items: self._on_driver_tasks(session.key, items),
             )
             expanded = {
                 row.call_id for row in session.transcript.entries if isinstance(row, ToolEntry) and row.expanded
@@ -3219,6 +3326,7 @@ class WorkbenchMixin(ShellState):
             session=fg,
             workspace_write=session.workspace_write,
             collaboration_mode=session.collaboration_mode,
+            effort=session.effort,
             external_usage=session.external_usage,
         )
 
@@ -3252,7 +3360,10 @@ class WorkbenchMixin(ShellState):
 
         parts = mention_parts(self.composer.parts(), self._mentions_for_workspace(session.workspace))
         if session.runtime_kind == "external":
-            if carries_image(parts):
+            from zettcode.sdk.harnesses import external_backends
+
+            backend = external_backends().get(session.harness_id or "")
+            if carries_image(parts) and (backend is None or backend.descriptor.capabilities.text_only):
                 self.flash(
                     f"{session.harness_id or 'External'} sessions take plain text only (no images).", level="error"
                 )
@@ -3449,11 +3560,22 @@ class WorkbenchMixin(ShellState):
                     session.driver = None
                     self.flash("Draft switched to native ZettCode", level="success")
                 else:
+                    from .foreground import codex_workspace_write_supported
+
                     backend = external_backends()[head]
                     session.runtime_kind = "external"
                     session.harness_id = head
-                    models = backend.descriptor.models
-                    session.model = models[0].id if models else ""
+                    session.workspace_write = codex_workspace_write_supported() if head == "codex" else False
+                    session.collaboration_mode = "default"
+                    session.effort = None
+                    cached = self._draft_model_choices()
+                    first_choice = next((c for c in cached if c.harness == head), None)
+                    if first_choice is not None:
+                        session.model = first_choice.model
+                    else:
+                        models = backend.descriptor.models
+                        session.model = models[0].id if models else ""
+                        asyncio.ensure_future(self._discover_secondary_harness_model(session, head))
                     session.driver = None
                     self.flash(f"Draft switched to {backend.title}", level="success")
                 self._invalidate_workbench()
@@ -3491,6 +3613,15 @@ class WorkbenchMixin(ShellState):
             if arg:
                 return self._workbench_set_model(session, arg)
             return self._workbench_pick_external_model(session)
+        if name == "/effort" and session.runtime_kind == "external":
+            if session.is_working or session.is_attention:
+                self.flash("/effort: wait for the current turn to finish or press Esc to stop it", level="info")
+                return False
+            if session.command_task is not None and not session.command_task.done():
+                self.flash("/effort: wait for the current command to finish or press Esc to stop it", level="info")
+                return False
+            session.command_task = asyncio.ensure_future(self._workbench_external_effort(session, arg))
+            return True
 
         if session.runtime_kind == "external":
             from .input_surface import EXTERNAL_BLOCKED_COMMANDS, HOST_RESERVED_COMMANDS
@@ -3778,7 +3909,9 @@ class WorkbenchMixin(ShellState):
 
     def _workbench_set_model(self, session: TuiSessionState, model_name: str) -> bool:
         if session.runtime_kind == "external" and session.session_id is not None:
-            self.flash("External session model is fixed once started. Use /clear or /new.", level="error")
+            self.flash(
+                "External session model is fixed once started. Use /new to start a fresh session.", level="error"
+            )
             return False
         if (
             session.runtime_kind != "external"
@@ -3859,12 +3992,167 @@ class WorkbenchMixin(ShellState):
         self._invalidate_workbench()
         return True
 
+    async def _discover_secondary_harness_model(self, session: TuiSessionState, harness_id: str) -> None:
+        from zettcode.sdk.harnesses import external_backends
+
+        backend = external_backends().get(harness_id)
+        if backend is None:
+            return
+        try:
+            models, _ = await backend.discover_models(session.workspace)
+        except Exception:  # noqa: BLE001
+            return
+        if (
+            self._workbench is None
+            or self._workbench.sessions.get(session.key) is not session
+            or session.runtime_kind != "external"
+            or session.harness_id != harness_id
+            or session.session_id is not None
+        ):
+            return
+        if models and not (session.model or "").strip():
+            session.model = models[0].id
+            session.driver = None
+            self.app.request_layout()
+            self._invalidate_workbench()
+
+    async def _workbench_external_effort(self, session: TuiSessionState, argument: str) -> None:
+        """Apply or open the vendor effort picker for a secondary external session."""
+        from zettcode.sdk.external_session import ForegroundSession
+        from zettcode.sdk.harnesses import external_backends
+
+        from .widgets import EffortPage
+
+        harness_id = session.harness_id or ""
+        backend = external_backends().get(harness_id)
+        title = backend.title if backend is not None else (harness_id or "External harness")
+        model = (session.model or "").strip()
+        if not model:
+            self.flash("Select a model with /model first.", level="error")
+            return
+        fg: ForegroundSession | None = getattr(session.driver, "session", None)
+        if fg is None and session.session_id is not None:
+            try:
+                fg = await asyncio.to_thread(ForegroundSession.read, session.workspace, session.session_id)
+                if session.driver is None:
+                    session.driver = self._build_external_driver(session, fg)
+            except Exception as error:  # noqa: BLE001
+                session.transcript.error(f"/effort: {describe_error(error)}")
+                self.app.request_layout()
+                return
+        try:
+            if argument:
+                if fg is None:
+                    fg = await ForegroundSession.create_with_effort(
+                        session.workspace,
+                        harness_id,
+                        model,
+                        argument,
+                        workspace_write=session.workspace_write,
+                        collaboration_mode=session.collaboration_mode,
+                    )
+                    session.driver = self._build_external_driver(session, fg)
+                    self._on_driver_session_bound(session.key, fg.id)
+                else:
+                    await fg.use_effort(argument)
+                previous = session.effort or ""
+                session.effort = argument
+                if hasattr(session.driver, "effort"):
+                    session.driver.effort = argument  # type: ignore[union-attr]
+                if argument != previous:
+                    self.start_effort_animation(previous, argument)
+                session.transcript.notice(f"{title} confirmed reasoning effort {argument} for the next turn.")
+                self.app.request_layout()
+                self._invalidate_workbench()
+                return
+
+            if fg is None:
+                if backend is not None and backend.descriptor.capabilities.bound_effort:
+                    fg, levels = await ForegroundSession.bind_efforts(
+                        session.workspace,
+                        harness_id,
+                        model,
+                        workspace_write=session.workspace_write,
+                        collaboration_mode=session.collaboration_mode,
+                    )
+                    session.driver = self._build_external_driver(session, fg)
+                    self._on_driver_session_bound(session.key, fg.id)
+                else:
+                    levels = await ForegroundSession.draft_efforts(
+                        session.workspace,
+                        harness_id,
+                        model,
+                        workspace_write=session.workspace_write,
+                        collaboration_mode=session.collaboration_mode,
+                    )
+                current = levels.current
+            else:
+                levels = await fg.efforts()
+                current = fg.saved_effort() or levels.current
+            if not levels.options:
+                session.transcript.notice(f"{title} does not offer reasoning effort for {model}.")
+                self.app.request_layout()
+                return
+
+            def select(level: str) -> None:
+                self.close_page()
+                if self._workbench is not None and self._workbench.sessions.get(session.key) is session:
+                    session.command_task = asyncio.ensure_future(self._workbench_external_effort(session, level))
+
+            page = EffortPage(
+                tuple(level.id for level in levels.options),
+                current,
+                notes={level.id: level.description for level in levels.options},
+                on_select=select,
+                on_cancel=self.close_page,
+            )
+            self.app.push_screen(Screen(bottom_panel(page, rows=12), name=PAGE_SCREEN, modal=True))
+            self.app.request_layout()
+        except Exception as error:  # noqa: BLE001
+            session.transcript.error(f"/effort: {describe_error(error)}")
+            self.app.request_layout()
+
     def _workbench_pick_external_model(self, session: TuiSessionState) -> bool:
         from zettcode.sdk.harnesses import external_backends
         from zettcode.tui import ListItem, ListPage
 
-        backend = external_backends().get(session.harness_id or "")
-        items = [ListItem(m.id, m.id, "") for m in backend.descriptor.models] if backend is not None else []
+        harness_id = session.harness_id or ""
+        backend = external_backends().get(harness_id)
+        cached = [c for c in self._draft_model_choices() if c.harness == harness_id]
+        if cached:
+            items = [ListItem(c.model, c.label or c.model, "") for c in cached]
+        elif backend is not None:
+            items = [ListItem(m.id, m.label or m.id, "") for m in backend.descriptor.models]
+        else:
+            items = []
+        if not items and backend is not None:
+
+            async def _discover_and_pick() -> None:
+                try:
+                    models, _ = await backend.discover_models(session.workspace)
+                except Exception as error:  # noqa: BLE001
+                    self.flash(f"Could not discover {backend.title} models: {describe_error(error)}", level="error")
+                    return
+                if not models:
+                    self.flash("No models available to select.", level="error")
+                    return
+                if self._workbench is None or self._workbench.active_session_key != session.key:
+                    return
+                discovered_items = [ListItem(m.id, m.label or m.id, "") for m in models]
+
+                def _choose_discovered(value: object) -> None:
+                    self.close_page()
+                    if isinstance(value, str):
+                        self._workbench_set_model(session, value)
+
+                list_page = ListPage(
+                    discovered_items, title="Select model", on_select=_choose_discovered, on_cancel=self.close_page
+                )
+                self.app.push_screen(Screen(bottom_panel(list_page, rows=12), name=PAGE_SCREEN, modal=True))
+                self.app.request_layout()
+
+            asyncio.ensure_future(_discover_and_pick())
+            return True
         if not items:
             self.flash("No models available to select.", level="error")
             return False
@@ -3970,7 +4258,25 @@ class WorkbenchMixin(ShellState):
             self._session_title = cleaned
         self.flash(f"renamed to {cleaned}", level="info")
         self._invalidate_workbench()
-        if session.is_primary_local:
+        if session.runtime_kind == "external":
+            sid = session.session_id or (
+                self._foreground_session.id
+                if session.is_primary_local and self._foreground_session is not None
+                else None
+            )
+            if sid:
+                workspace = session.workspace
+
+                async def _rename_external() -> None:
+                    from zettcode.sdk.external_session import rename_foreground_session
+
+                    try:
+                        await asyncio.to_thread(rename_foreground_session, workspace, sid, cleaned)
+                    except Exception as error:  # noqa: BLE001 - show inline save failure
+                        self.flash(f"Could not save title: {describe_error(error)}", level="error")
+
+                asyncio.ensure_future(_rename_external())
+        elif session.is_primary_local:
             rename = getattr(self, "rename_session", None)
             if callable(rename):
 
@@ -5229,7 +5535,7 @@ class WorkbenchMixin(ShellState):
         if workbench is None:
             return
         session = workbench.sessions.get(pending.session_key)
-        if session is None or session.driver is None:
+        if session is None or (session.driver is None and pending.external_future is None):
             return
 
         if (
@@ -5249,11 +5555,14 @@ class WorkbenchMixin(ShellState):
                     return
                 answered = True
                 self.close_page()
-                asyncio.ensure_future(
-                    session.driver.resolve_approval(  # type: ignore[union-attr]
-                        pending, approve=(decision is not ApprovalDecision.DENY), decision=decision
+                if session.driver is not None:
+                    asyncio.ensure_future(
+                        session.driver.resolve_approval(
+                            pending, approve=(decision is not ApprovalDecision.DENY), decision=decision
+                        )
                     )
-                )
+                elif pending.external_future is not None and not pending.external_future.done():
+                    pending.external_future.set_result(decision)
 
             page = HarnessApprovalPage(
                 pending.harness_id or "external",
@@ -5304,7 +5613,7 @@ class WorkbenchMixin(ShellState):
         if workbench is None:
             return
         session = workbench.sessions.get(pending.session_key)
-        if session is None or session.driver is None:
+        if session is None or (session.driver is None and pending.external_future is None):
             return
 
         if pending.kind == "external" and pending.external_request is not None:
@@ -5326,10 +5635,16 @@ class WorkbenchMixin(ShellState):
 
         request = pending.external_request
         driver = session.driver
-        if request is None or driver is None:
+        if request is None or (driver is None and pending.external_future is None):
             return
         tui = self.app
         harness = pending.harness_id or "external"
+
+        async def finish(result: tuple[QuestionAnswer, ...] | None) -> None:
+            if driver is not None:
+                await driver.resolve_question(pending, external_answers=result, answer=None)
+            elif pending.external_future is not None and not pending.external_future.done():
+                pending.external_future.set_result(result)
 
         def top_interactive() -> Screen:
             return next(screen for screen in reversed(tui.screens) if screen.interactive)
@@ -5381,14 +5696,14 @@ class WorkbenchMixin(ShellState):
             if self._workbench.active_session_key != session.key:
                 return
             if top_interactive() is not tui.screens.base:
-                await driver.resolve_question(pending, external_answers=None, answer=None)
+                await finish(None)
                 return
             picked = await show(index)
             if picked is None:
-                await driver.resolve_question(pending, external_answers=None, answer=None)
+                await finish(None)
                 return
             answers.append(picked)
-        await driver.resolve_question(pending, external_answers=tuple(answers))
+        await finish(tuple(answers))
 
     # -- driver sink callbacks ----------------------------------------------
     def _on_driver_session_bound(self, session_key: str, session_id: str) -> None:
