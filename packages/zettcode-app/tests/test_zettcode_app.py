@@ -86,7 +86,7 @@ from zettcode.engine.extensions.harness_switch import HarnessSwitch
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageExtension, UsageSnapshot
 from zettcode.engine.permission import Permission, parse_permission
 from zettcode.engine.storage import STORE_FILE, SessionInfo, SessionStore
-from zettcode.jit_harness.command import HarnessCommand
+from zettcode.jit_harness_tui.command import HarnessCommand
 from zettcode.mentions import Mention, MentionProvider, MentionRegistry
 from zettcode.messaging.inbox import INBOX, Inbox
 from zettcode.messaging.relayed import Relayed
@@ -3546,7 +3546,7 @@ async def test_enter_straight_after_the_space_on_harness_stays_the_panel(tmp_pat
 
 async def test_the_harness_command_asks_for_a_tool_when_gen_is_the_word(tmp_path):
     """`/harness gen` moves the switch and starts one ordinary turn; the reader sees the command, not the brief."""
-    from zettcode.jit_harness.command import GEN_BRIEF
+    from zettcode.jit_harness.brief import GEN_BRIEF
 
     app = build_app([AgentEvent(AgentEventType.TEXT_DELTA, "s", delta="built it")])
     harness = _harness(app)
@@ -3565,7 +3565,7 @@ async def test_the_harness_command_asks_for_a_tool_when_gen_is_the_word(tmp_path
 async def test_the_harness_command_carries_the_description_the_reader_typed(tmp_path):
     """The rest of the line is the reader's requirement: the transcript shows the command, the model reads the
     collapsed command first, then the brief, then the description verbatim."""
-    from zettcode.jit_harness.command import GEN_BRIEF, GEN_FLOOR_LAST
+    from zettcode.jit_harness.brief import GEN_BRIEF, GEN_FLOOR_LAST
 
     app = build_app([AgentEvent(AgentEventType.TEXT_DELTA, "s", delta="built it")])
     harness = _harness(app)
@@ -3595,6 +3595,7 @@ def test_the_harness_command_is_registered_by_the_part_only_where_the_shell_is(t
     from sdk_helpers import config_for
     from zettcode.engine.plugins.context import PluginContext
     from zettcode.jit_harness.plugin import Harness
+    from zettcode.jit_harness_tui.command import HarnessCommand
     from zettcode.plugin_api.host import HOST_LINK, HostLink
 
     config = config_for(tmp_path)
@@ -3602,14 +3603,17 @@ def test_the_harness_command_is_registered_by_the_part_only_where_the_shell_is(t
 
     plain = PluginContext(config, services)
     Harness().activate(plain)
-    assert plain.tui is None, "a process with no terminal holds no command"
+    assert plain.tui is None, "a process with no terminal holds no TUI command"
+    assert [command.name for command in plain.commands.commands] == ["/harness"]
 
     screen_only = terminal_context(config, services)
     Harness().activate(screen_only)
+    HarnessCommand().activate(screen_only)
     assert screen_only.tui is not None and screen_only.tui.registered_commands == ()
 
     with_shell = terminal_context(config, {**services, HOST_LINK: HostLink()})
     Harness().activate(with_shell)
+    HarnessCommand().activate(with_shell)
     assert with_shell.tui is not None
     assert [command.name for command in with_shell.tui.registered_commands] == ["/harness"]
 
@@ -12932,7 +12936,7 @@ def test_a_row_on_screen_is_drawn_by_the_presenter_a_plugin_registered():
 
 
 async def test_harness_browsing_during_a_reply_does_not_queue_a_switch(tmp_path):
-    from zettcode.engine.harness_paths import harness_root
+    from zettcode.jit_harness.harness_paths import harness_root
     from zettcode.jit_harness.selection import HarnessChoices
 
     app = build_app(hold=True)
@@ -13060,7 +13064,7 @@ async def test_foreground_paging_does_not_start_or_replace_a_visible_secondary(t
 
 async def test_the_harness_command_lists_sessions_with_harnesses(tmp_path):
     """`/harness` lists repositories with their session, name and manifest description."""
-    from zettcode.engine.harness_paths import harness_root, session_directory
+    from zettcode.jit_harness.harness_paths import harness_root, session_directory
 
     app = build_app()
     harness = _harness(app)

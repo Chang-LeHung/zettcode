@@ -253,7 +253,7 @@ def test_every_english_guide_page_has_a_chinese_counterpart():
 @pytest.mark.parametrize("path", ["docs/guide/terminal/commands.md", "docs/zh/guide/terminal/commands.md"])
 def test_the_harness_row_promises_the_limits_the_command_uses(path):
     """The two numbers a reader is told about are the command's own constants, not a second copy of them."""
-    from zettcode.jit_harness.command import MAX_DESCRIPTION, MAX_SHOWN
+    from zettcode.jit_harness.brief import MAX_DESCRIPTION, MAX_SHOWN
 
     (row,) = [
         line for line in (ROOT / path).read_text(encoding="utf-8").splitlines() if line.startswith("| `/harness` |")

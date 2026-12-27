@@ -7,25 +7,8 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.engine.harness_library import entries as library_entries
-from zettcode.engine.harness_paths import harness_root, session_directory
-from zettcode.engine.harness_workspace import (
-    HarnessScope,
-    WorkspaceHarnessEntry,
-    WorkspaceHarnessError,
-    clear_workspace_default,
-    delete_workspace_harness,
-    inspect_lock,
-    list_workspace_harnesses,
-    read_workspace_default,
-    write_workspace_default,
-)
-from zettcode.plugin_api.commands import BusyPolicy, CommandContext, CommandResult
-from zettcode.plugin_api.plugin import TuiPlugin
-from zettcode.tui.render import truncate
-
-from . import library
-from .brief import (
+from zettcode.jit_harness import library
+from zettcode.jit_harness.brief import (
     CACHE_MISS,
     GEN_ASKED,
     GEN_BRIEF,
@@ -39,8 +22,26 @@ from .brief import (
     parse_gen_argument,
     split_argument,
 )
+from zettcode.jit_harness.harness_library import entries as library_entries
+from zettcode.jit_harness.harness_paths import harness_root, session_directory
+from zettcode.jit_harness.harness_workspace import (
+    HarnessScope,
+    WorkspaceHarnessEntry,
+    WorkspaceHarnessError,
+    clear_workspace_default,
+    delete_workspace_harness,
+    inspect_lock,
+    list_workspace_harnesses,
+    read_workspace_default,
+    write_workspace_default,
+)
+from zettcode.jit_harness.selection import HARNESS_CHOICES, HarnessChoice, HarnessChoices
+from zettcode.plugin_api.commands import BusyPolicy, CommandContext, CommandResult
+from zettcode.plugin_api.host import HOST_LINK, HostLink
+from zettcode.plugin_api.plugin import TuiPlugin
+from zettcode.tui.render import truncate
+
 from .page import HarnessPage, HarnessTarget, TableRow, TableView
-from .selection import HARNESS_CHOICES, HarnessChoice, HarnessChoices
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
@@ -87,13 +88,15 @@ class HarnessCommand(TuiPlugin):
     description = (
         "workspace JIT harnesses: /harness (browser), new, gen, use, unload, default, rename, delete, save, fork"
     )
+    #: Activate after ``Harness`` (rank 0) so ``HARNESS_CHOICES`` is already provided in the container.
+    rank = 1
 
     def __init__(self) -> None:
         self.choices: HarnessChoices | None = None
 
     def activate(self, ctx: PluginContext) -> None:
-        """Register the browsable panel and subcommands."""
-        if ctx.tui is None:
+        """Register the browsable panel and subcommands when attached to a terminal shell."""
+        if ctx.tui is None or ctx.find(HOST_LINK, HostLink) is None:
             return
         self.choices = ctx.find(HARNESS_CHOICES, HarnessChoices)
         ctx.tui.register_command(

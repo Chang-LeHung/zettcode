@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from zettcode.config import ModelConfig, ZettCodeConfig
-from zettcode.engine import harness_library as library
-from zettcode.engine.harness_library import Source
+from zettcode.jit_harness import harness_library as library
+from zettcode.jit_harness.harness_library import Source
 from zettcode.sdk.harness_library import HarnessLibrary
 
 

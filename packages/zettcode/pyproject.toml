@@ -46,6 +46,7 @@ dependencies = [
   "zettcode-mcp>=0.7.0,<0.8",
   "zettcode-files>=0.7.0,<0.8",
   "zettcode-jit-harness>=0.7.0,<0.8",
+  "zettcode-jit-harness-tui>=0.7.0,<0.8",
   "zettcode-ask-user>=0.7.0,<0.8",
   "zettcode-instructions>=0.7.0,<0.8",
   "zettcode-memory>=0.7.0,<0.8",

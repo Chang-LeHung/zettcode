@@ -290,7 +290,7 @@ async def test_the_library_answers_before_a_model_is_configured(tmp_path: Path, 
 
 def test_the_wire_types_say_every_field_the_sdk_returns():
     """A field added to the SDK's value is added to the endpoint's answer, or this says which one was left out."""
-    from zettcode.engine.harness_library import EntryInfo, RepositoryInfo
+    from zettcode.jit_harness.harness_library import EntryInfo, RepositoryInfo
     from zettcode.sdk.types import HarnessEntry, HarnessPreview, HarnessRepository
     from zettcode.server.schemas import HarnessOut, HarnessPreviewOut, HarnessRepositoryOut
 
@@ -321,7 +321,7 @@ async def test_a_harness_is_not_replaced_or_removed_while_a_conversation_running
 def test_the_state_a_harness_can_have_is_the_set_the_engine_answers_with():
     from typing import get_args
 
-    from zettcode.engine.harness_library import UPDATE_STATES
+    from zettcode.jit_harness.harness_library import UPDATE_STATES
     from zettcode.server.schemas import HarnessOut
 
     allowed = set(get_args(HarnessOut.model_fields["state"].annotation))

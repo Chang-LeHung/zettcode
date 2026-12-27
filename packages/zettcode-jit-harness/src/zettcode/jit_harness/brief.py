@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zettcode.plugin_api.subcommand import Subcommand
+from zettcode.subcommand import Subcommand
 
 SUBCOMMANDS: tuple[Subcommand, ...] = (
     Subcommand(

@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from zettcode.config import ModelConfig, ZettCodeConfig
-from zettcode.engine import harness_workspace as hw
-from zettcode.engine.harness_paths import harness_root
+from zettcode.jit_harness import harness_workspace as hw
+from zettcode.jit_harness.harness_paths import harness_root
 
 
 def _config(tmp_path: Path) -> ZettCodeConfig:

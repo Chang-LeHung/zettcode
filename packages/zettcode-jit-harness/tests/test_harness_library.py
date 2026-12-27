@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from zettcode.config import ModelConfig, ZettCodeConfig
-from zettcode.engine import harness_library as library
-from zettcode.engine.harness_library import GitMissingError, LibraryError, Source
+from zettcode.jit_harness import harness_library as library
+from zettcode.jit_harness.harness_library import GitMissingError, LibraryError, Source
 
 
 def _config(tmp_path: Path, *, use: str = "") -> ZettCodeConfig:
@@ -214,7 +214,7 @@ def test_fork_copies_the_harness_without_an_upstream_so_the_copy_can_change(tmp_
 
 
 def _session_harness(config: ZettCodeConfig, session: str, *, manifest: bool = True) -> Path:
-    from zettcode.engine.harness_paths import session_path
+    from zettcode.jit_harness.harness_paths import session_path
 
     folder = session_path(config, session)
     (folder / "kit").mkdir(parents=True)

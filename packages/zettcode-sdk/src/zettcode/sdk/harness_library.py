@@ -1,7 +1,7 @@
 """The user-level library of named harnesses, for a program that is not the terminal.
 
 ``zettcode harness`` and ``/harness`` keep harnesses by name under ``<harness_dir>/library`` (see
-:mod:`zettcode.engine.harness_library`). This is the same library as a group of methods on the client, so an editor can
+:mod:`zettcode.jit_harness.harness_library`). This is the same library as a group of methods on the client, so an editor can
 draw it: list what is there, show one, install from GitHub, update, fork and remove.
 
 Installing and updating are two calls, because a download must be seen before it is kept: ``preview_add`` /
@@ -32,7 +32,7 @@ from .types import HarnessEntry, HarnessPreview, HarnessRepository
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
-    from zettcode.engine.harness_library import Entry, Prepared, Source
+    from zettcode.jit_harness.harness_library import Entry, Prepared, Source
 
 _T = TypeVar("_T")
 
@@ -40,7 +40,7 @@ _T = TypeVar("_T")
 def _entry(
     config: ZettCodeConfig, entry: Entry, *, detail: bool = True, use: str | None = None, settings: Path | None = None
 ) -> HarnessEntry:
-    from zettcode.engine.harness_library import describe
+    from zettcode.jit_harness.harness_library import describe
 
     info = describe(config, entry, detail=detail, use=use, settings_file=settings)
     return HarnessEntry(
@@ -90,7 +90,7 @@ class HarnessLibrary:
         ``alone`` refuses the call while another such call runs: downloads are minutes long, and the threads they use
         are the ones the rest of the process shares.
         """
-        from zettcode.engine.harness_library import LibraryError
+        from zettcode.jit_harness.harness_library import LibraryError
 
         if self._check_open is not None:
             self._check_open()
@@ -110,7 +110,7 @@ class HarnessLibrary:
         A repository carries ``file_count`` and not its ``files``, and ``state`` is ``""``: reading it takes every byte
         of the harness. ``entry(name)`` has both.
         """
-        from zettcode.engine.harness_library import current_use, entries
+        from zettcode.jit_harness.harness_library import current_use, entries
 
         def work() -> list[HarnessEntry]:
             config, settings = self._config(), self._settings()
@@ -125,7 +125,7 @@ class HarnessLibrary:
         Raises:
             ValueError: When the library has no harness of that name.
         """
-        from zettcode.engine.harness_library import get
+        from zettcode.jit_harness.harness_library import get
 
         def work() -> HarnessEntry:
             config = self._config()
@@ -139,7 +139,7 @@ class HarnessLibrary:
         Raises:
             ValueError: When git is missing, the source is not a harness, ``name`` is taken, or another download runs.
         """
-        from zettcode.engine.harness_library import CAUTION, library_root, parse_source, prepare, valid_name
+        from zettcode.jit_harness.harness_library import CAUTION, library_root, parse_source, prepare, valid_name
 
         def work() -> HarnessPreview:
             config = self._config()
@@ -180,7 +180,14 @@ class HarnessLibrary:
             ValueError: When ``commit`` or ``digest`` is not what a preview reports, when the download at ``commit`` is
                 not what was shown, when the name is taken, or when another download runs.
         """
-        from zettcode.engine.harness_library import Source, install, parse_source, prepare, valid_commit, valid_digest
+        from zettcode.jit_harness.harness_library import (
+            Source,
+            install,
+            parse_source,
+            prepare,
+            valid_commit,
+            valid_digest,
+        )
 
         def work() -> HarnessEntry:
             config = self._config()
@@ -204,7 +211,7 @@ class HarnessLibrary:
             ValueError: When the harness has no upstream, or an update is refused (it was changed since it was
                 installed, its repository is missing, or its record is damaged) and ``force`` does not say otherwise.
         """
-        from zettcode.engine.harness_library import (
+        from zettcode.jit_harness.harness_library import (
             CAUTION,
             changes,
             get,
@@ -263,7 +270,14 @@ class HarnessLibrary:
             ValueError: When ``commit`` or ``digest`` is not what a preview reports, when the download at ``commit`` is
                 not what was shown, when the update is refused, or when another download runs.
         """
-        from zettcode.engine.harness_library import get, refetch, update, update_refusal, valid_commit, valid_digest
+        from zettcode.jit_harness.harness_library import (
+            get,
+            refetch,
+            update,
+            update_refusal,
+            valid_commit,
+            valid_digest,
+        )
 
         def work() -> HarnessEntry:
             config = self._config()
@@ -284,7 +298,7 @@ class HarnessLibrary:
 
     async def fork(self, name: str, new: str) -> HarnessEntry:
         """Copy a harness under a new name, with no upstream, so the copy can change without touching it."""
-        from zettcode.engine.harness_library import fork
+        from zettcode.jit_harness.harness_library import fork
 
         def work() -> HarnessEntry:
             config = self._config()
@@ -297,7 +311,7 @@ class HarnessLibrary:
 
         ``guard`` is called from the worker right before the files are removed (see :meth:`update`).
         """
-        from zettcode.engine.harness_library import remove
+        from zettcode.jit_harness.harness_library import remove
 
         def work() -> None:
             config = self._config()

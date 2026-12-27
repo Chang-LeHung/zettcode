@@ -17,7 +17,7 @@ from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension
 from zett_agent.messages import SystemMessage
 
-from zettcode.engine.harness_paths import workspace_directory_name
+from zettcode.paths import workspace_directory_name
 
 #: Where the memories live: one folder per repository, and the reader's own personal folder beside them.
 PROJECT_MEMORY_ROOT = Path.home() / ".zettcode" / "memory"

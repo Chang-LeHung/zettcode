@@ -28,8 +28,8 @@ from zett_agent.tools.base import AgentTool, ToolExecutionMode, ToolResult, tool
 from zettcode.engine.dialogue.side import is_side_run
 from zettcode.engine.extensions.harness_switch import HarnessSwitch
 from zettcode.engine.extensions.mcp_notice import HARNESS_NOTICE_EVENT_NAME, notice_payload
-from zettcode.engine.harness_workspace import inspect_lock
 
+from .harness_workspace import inspect_lock
 from .selection import ALL_SESSIONS, HarnessChoice, HarnessChoices
 from .stats import Scan, UsageReport, build_report, scan_tool_calls
 
@@ -185,7 +185,7 @@ class SwitchedHarness(JITHarnessExtension):
         if is_side_run(context):
             return
         if not self._workspace_mode and self._legacy_root is not None:
-            from zettcode.engine.harness_paths import move_session
+            from .harness_paths import move_session
 
             move_session(self._legacy_root, self._root, context.session_id)
         if not self._switch.on:

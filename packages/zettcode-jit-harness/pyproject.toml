@@ -1,6 +1,6 @@
 [project]
 name = "zettcode-jit-harness"
-description = "The just-in-time tool harness of ZettCode: its extension, its page and the command that opens it"
+description = "The headless just-in-time tool harness of ZettCode: its extension, workspace/library storage, and plain /harness command"
 requires-python = ">=3.10"
 dynamic = ["version"]
 license = "MIT"
@@ -19,16 +19,13 @@ classifiers = [
 dependencies = [
   # The plugin base classes, the switch the runtime provides, the shell policy and the notice the transcript knows.
   "zettcode-engine>=0.7.0,<0.8",
-  # The widget framework the `/harness` page is drawn with, and the contract the command is written against.
-  "zettcode-tui>=0.7.0,<0.8",
-  "zettcode-plugin-api>=0.7.0,<0.8",
   # The harness this subclasses.
   "zett-agent>=0.3.8,<0.4",
 ]
 
 # A part of the program, not a plugin: the `[tool.zettcode] plugin = true` marker is what the plugin release line looks for. It is
-# activated with the agent's other parts and `[harness] jit` is what turns it on. Its page and its command live here
-# with it, so the part owns the whole screen and the command no longer ships with the shell's own commands.
+# activated with the agent's other parts and `[harness] jit` is what turns it on. This distribution is strictly
+# headless (no TUI or plugin-api dependency); the terminal's `/harness` browser page lives in `zettcode-jit-harness-tui`.
 [project.entry-points."zettcode.plugin"]
 harness = "zettcode.jit_harness.plugin:Harness"
 
