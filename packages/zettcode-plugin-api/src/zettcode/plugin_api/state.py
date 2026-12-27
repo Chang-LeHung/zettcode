@@ -47,6 +47,9 @@ UiBuilderResult: TypeAlias = "UiSegmentValue | tuple[UiSegmentValue, bool]"
 #: One plugin-drawn segment: the callable that paints it.
 UiBuilder: TypeAlias = Callable[["ShellContext"], UiBuilderResult]
 
+#: Optional cache-key selector for a UI segment: returns a hashable snapshot key, or ``None`` to opt out of caching.
+UiCacheKey: TypeAlias = Callable[["ShellContext"], object]
+
 
 @dataclass(frozen=True, slots=True)
 class SessionState:
@@ -200,10 +203,15 @@ class UiSegment:
             already exists replaces that one in place, which is how a plugin
             takes a slot over from the builtin rows.
         builder: Called once per paint with the current :class:`ShellContext`.
+        cache_key: Optional callable ``(ShellContext) -> Hashable | None`` declaring the
+            inputs that determine this segment's rendered output. When every segment on a bar
+            side supplies a ``cache_key`` returning a non-``None`` hashable key, the shell
+            reuses the painted line across unchanged frames instead of calling ``builder``.
     """
 
     name: str
     builder: UiBuilder
+    cache_key: UiCacheKey | None = None
 
 
 @dataclass(frozen=True, slots=True)

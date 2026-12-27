@@ -422,10 +422,12 @@ class Runner:
         applied over it.
         """
         runtime = getattr(getattr(client, "_agent", None), "runtime", None)
+        delete_attr = getattr(runtime, "delete_session_attr", None)
         # Always refresh mode/bot_id caches from disk on lock acquisition, even when no per-session
         # permission/effort overrides exist, because another owner may have updated the session mode.
-        for cache in ("_modes", "_bot_ids"):
-            getattr(runtime, cache, {}).pop(session_id, None)
+        if callable(delete_attr):
+            for key in ("mode", "bot_id"):
+                delete_attr(session_id, "core", key)
         adopt_mode = getattr(runtime, "_adopt_mode", None)
         if callable(adopt_mode) and getattr(runtime, "session_id", session_id) == session_id:
             with suppress(Exception):
@@ -435,8 +437,9 @@ class Runner:
             return
         # The runtime keeps what it read for a session until told otherwise, and taking another session's lock does
         # not tell it; the file may have changed since, so read it again.
-        for cache in ("_permissions", "_efforts"):
-            getattr(runtime, cache, {}).pop(session_id, None)
+        if callable(delete_attr):
+            for key in ("permission", "effort"):
+                delete_attr(session_id, "core", key)
         for adopt in ("_adopt_permission", "adopt_effort"):
             # The level now in force may be the cache's; put the file's in force.
             hook = getattr(runtime, adopt, None)

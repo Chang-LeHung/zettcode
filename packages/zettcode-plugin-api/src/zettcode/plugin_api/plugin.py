@@ -19,6 +19,7 @@ from zettcode.plugin_api.state import TurnSegment, UiRow
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
     from zettcode.plugin_api.commands import Command
+    from zettcode.plugin_api.composer_slot import ComposerSlotProvider
     from zettcode.plugin_api.overlay import OverlayProvider
     from zettcode.plugin_api.presenters import Presenter
     from zettcode.plugin_api.right_panel import RightPanelProvider
@@ -86,3 +87,4 @@ class TuiPlugins(Plugins):
     right_panels: tuple[RightPanelProvider, ...] = ()
     overlays: tuple[OverlayProvider, ...] = ()
     sidebar_sections: tuple[SidebarSectionProvider, ...] = ()
+    composer_slots: tuple[ComposerSlotProvider, ...] = ()
