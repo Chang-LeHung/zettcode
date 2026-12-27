@@ -1142,6 +1142,24 @@ class SecondaryCommandHost(CommandHost, CommandUi):
         self._session.command_task = asyncio.ensure_future(_run())
 
     async def rename_session(self, title: str) -> str:
+        if self._session.runtime_kind == "external" and self._session.session_id:
+            from zettcode.presenters.text import terminal_safe
+            from zettcode.sdk.external_session import rename_foreground_session
+
+            cleaned = terminal_safe(title.strip())[:64]
+            if not cleaned:
+                raise ValueError("Session title must not be empty")
+            if self._session.title_task is not None and not self._session.title_task.done():
+                self._session.title_task.cancel()
+            self._session.title_task = None
+            await asyncio.to_thread(
+                rename_foreground_session, self._session.workspace, self._session.session_id, cleaned
+            )
+            self._session.title = cleaned
+            if self._shell._workbench is not None and self._shell._workbench.active_session_key == self._session.key:
+                self._shell._session_title = cleaned
+            self._shell._invalidate_workbench()
+            return cleaned
         self._shell._workbench_rename_session(self._session.key, title)
         return self._session.title
 
