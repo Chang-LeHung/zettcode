@@ -1,9 +1,10 @@
-"""A single-prompt stdio MCP bridge for one AGY process and session.
+"""Turn-gated stdio MCP bridge for one persistent AGY process and session.
 
 MCP has no turn identity. The adapter must give this descriptor to only one ACP
-process/session, arm just before its sole prompt, and await teardown before ending
-that turn or using another process. This is not isolation from malicious code running
-as the same user (which could, for example, inspect the shim's command line).
+process/session, arm just before each prompt, disarm immediately when a turn
+settles, and permanently revoke before tearing down or using another process.
+This is not isolation from malicious code running as the same user (which could,
+for example, inspect the shim's command line).
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
 
-from zettcode.harness import Tool
+from zettcode.harness import Tool, ToolResult
 
 _FRAME_LIMIT = 256 * 1024  # Includes the newline.
 _CALL_LIMIT = 128
@@ -90,12 +91,23 @@ class McpBridge:
         self._listener: asyncio.AbstractServer | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._peer: asyncio.Task[None] | None = None
+        self._tool_task: asyncio.Task[ToolResult] | None = None
         self._closing: asyncio.Task[None] | None = None
         self._claimed = False
         self._initialized = False
         self._armed = False
         self._closed = False
         self._calls = 0
+
+    @property
+    def alive(self) -> bool:
+        """Whether the bridge is still open and its peer connection has not exited."""
+        return not self._closed and (self._peer is None or not self._peer.done())
+
+    @property
+    def busy(self) -> bool:
+        """Whether a host tool closure is currently executing."""
+        return self._tool_task is not None and not self._tool_task.done()
 
     def is_active_message_tool(self, name: str) -> bool:
         """Recognize send_message on this turn's own authenticated bridge, never an external MCP server."""
@@ -155,13 +167,19 @@ class McpBridge:
         await self.revoke()
 
     def arm(self) -> None:
-        """Allow tools for the sole prompt. This transition cannot be repeated."""
+        """Allow tools for the active prompt. Cannot be called while armed or after revocation."""
         if self._listener is None or self._closed or self._armed:
             raise RuntimeError("MCP bridge cannot be armed")
         self._armed = True
+        self._calls = 0
 
     def disarm(self) -> None:
-        """Close admission and cancel the current tool immediately, before waking the turn consumer."""
+        """Close tool admission for the ended turn and cancel any in-flight tool immediately."""
+        self._armed = False
+        if self._tool_task is not None and not self._tool_task.done():
+            self._tool_task.cancel()
+
+    def _begin_close(self) -> None:
         if self._closing is None:
             self._closed = True
             self._armed = False
@@ -169,13 +187,16 @@ class McpBridge:
                 self._listener.close()
             if self._writer is not None:
                 self._writer.transport.abort()
+            tool_task = self._tool_task
+            if tool_task is not None and not tool_task.done():
+                tool_task.cancel()
             if self._peer is not None:
                 self._peer.cancel()
-            self._closing = asyncio.create_task(self._finish_close())
+            self._closing = asyncio.create_task(self._finish_close(tool_task))
 
     async def revoke(self) -> None:
         """Permanently disarm and join the connection/tool task."""
-        self.disarm()
+        self._begin_close()
         assert self._closing is not None
         # A canceled waiter must not cancel cleanup or return while an old tool
         # closure could still be running against the host's active turn.
@@ -189,8 +210,10 @@ class McpBridge:
         if interrupted:
             raise asyncio.CancelledError
 
-    async def _finish_close(self) -> None:
+    async def _finish_close(self, tool_task: asyncio.Task[ToolResult] | None) -> None:
         try:
+            if tool_task is not None:
+                await asyncio.gather(tool_task, return_exceptions=True)
             if self._peer is not None:
                 await asyncio.gather(self._peer, return_exceptions=True)
             if self._writer is not None:
@@ -299,10 +322,28 @@ class McpBridge:
             if self._calls >= _CALL_LIMIT:
                 return _error(ident, -32000, "MCP tool call limit reached")
             self._calls += 1
+
+            async def _invoke() -> ToolResult:
+                return await tool.call(arguments)
+
+            task: asyncio.Task[ToolResult] = asyncio.create_task(_invoke())
+            self._tool_task = task
             try:
-                outcome = await tool.call(arguments)
+                outcome = await task
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                if self._closed:
+                    raise
+                return _error(ident, -32000, "MCP tools are not active")
             except Exception:
                 return _error(ident, -32603, "Tool failed")
+            finally:
+                if self._tool_task is task:
+                    self._tool_task = None
+            if not self._armed or self._closed:
+                return _error(ident, -32000, "MCP tools are not active")
             if len(outcome.text) > _FRAME_LIMIT:
                 return _error(ident, -32603, "Tool result exceeds frame limit")
             result = {"content": [{"type": "text", "text": outcome.text}], "isError": outcome.error}

@@ -256,7 +256,8 @@ async def test_any_acp_v1_vendor_version_opens_and_turns(fake, version):
             AssistantText("ok"),
             TurnEnd(text="ok", telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn"),
         ]
-        assert agent.closed
+        assert not agent.closed
+    assert agent.closed
 
 
 @pytest.mark.parametrize(
@@ -332,26 +333,45 @@ async def test_protocol_error_names_acp_v1_and_recommended_version(fake):
 
 @run_async
 async def test_settings_in_order_on_new_and_exact_resume(fake):
-    context, agents = fake(model="picked", effort="high", instructions="custom")
-    async with context as conversation:
+    first_ctx, first_agents = fake(model="picked", effort="high", instructions="custom")
+    async with first_ctx as conversation:
         assert conversation.resume_handle == SID
-        for _ in range(2):
-            running = asyncio.create_task(consume(conversation))
-            while not agents or agents[-1].closed:
-                await asyncio.sleep(0)
-            agent = agents[-1]
-            prompt = await agent.next()
-            agent.feed(
-                update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "last"}),
-                reply(prompt, {"stopReason": "end_turn"}),
-                update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "late"}),
-            )
-            assert await running == [
-                AssistantText("last"),
-                TurnEnd(text="last", telemetry=TurnTelemetry("picked", "high"), stop_reason="end_turn"),
-            ]
-            assert agent.closed
-    first, second = (agent.setup for agent in agents)
+        agent = first_agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "last"}),
+            reply(prompt, {"stopReason": "end_turn"}),
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "late"}),
+        )
+        assert await running == [
+            AssistantText("last"),
+            TurnEnd(text="last", telemetry=TurnTelemetry("picked", "high"), stop_reason="end_turn"),
+        ]
+        assert not agent.closed
+    assert first_agents[0].closed
+
+    second_ctx, second_agents = fake(
+        model="picked", effort="high", instructions="custom", resuming=True, resume_handle=SID
+    )
+    async with second_ctx as conversation:
+        assert conversation.resume_handle == SID
+        agent = second_agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "last"}),
+            reply(prompt, {"stopReason": "end_turn"}),
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "late"}),
+        )
+        assert await running == [
+            AssistantText("last"),
+            TurnEnd(text="last", telemetry=TurnTelemetry("picked", "high"), stop_reason="end_turn"),
+        ]
+        assert not agent.closed
+    assert second_agents[0].closed
+
+    first, second = first_agents[0].setup, second_agents[0].setup
     assert first[1][0] == "session/new"
     assert first[1][1]["_meta"] == {"antigravity": {"systemPrompt": {"append": "custom"}}}
     assert second[1][0] == "session/resume"
@@ -405,11 +425,10 @@ async def test_default_selection_and_context_use_only_this_sessions_active_turn(
         foreign["params"]["sessionId"] = "foreign"
         agent.feed(valid, foreign, reply(prompt, {"stopReason": "end_turn"}), foreign)
         assert await running == [TurnEnd(telemetry=TurnTelemetry("other", "low", 0, 1000), stop_reason="end_turn")]
+        # Turn 2 reuses the same live connection without respawning.
         running = asyncio.create_task(consume(conversation))
-        while len(agents) < 2:
-            await asyncio.sleep(0)
-        agent = agents[1]
         prompt = await agent.next()
+        assert len(agents) == 1
         agent.controls["model"] = "picked"
         agent.feed(
             valid,
@@ -578,10 +597,8 @@ async def test_full_access_allows_following_requests_on_the_connection_and_reset
 
     context, agents = fake(request_approval=approve)
     async with context as conversation:
+        agent = agents[0]
         running = asyncio.create_task(consume(conversation))
-        while not agents:
-            await asyncio.sleep(0)
-        agent = agents[-1]
         prompt = await agent.next()
         agent.feed(update(**tool("a")), permission("first", tool("a")))
         assert (await agent.next())["result"] == ALLOW
@@ -596,14 +613,32 @@ async def test_full_access_allows_following_requests_on_the_connection_and_reset
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
         assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")
         assert len(shown) == 1
+        assert not agent.closed
 
-        # A new turn opens a fresh ACP connection at vendor Auto; host-side Full is not carried over.
+        # Turn 2 on the same live connection reuses the process and preserves Full access.
         running = asyncio.create_task(consume(conversation))
-        while len(agents) < 2:
-            await asyncio.sleep(0)
-        agent = agents[-1]
         prompt = await agent.next()
+        assert len(agents) == 1
         agent.feed(update(**tool("d")), permission("third", tool("d")))
+        assert (await agent.next())["result"] == ALLOW
+        # Scope mismatch still fails closed on turn 2 even with Full access preserved.
+        agent.feed(
+            update(**tool("e")),
+            permission("bad-2", tool("e", args={"sample": False}, rawInput={"sample": False})),
+        )
+        assert (await agent.next())["result"] == DENY
+        agent.feed(reply(prompt, {"stopReason": "end_turn"}))
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")
+        assert len(shown) == 1
+    assert agents[0].closed
+
+    # Resuming opens a fresh ACP connection at vendor Auto; host-side Full is never carried over.
+    resumed_ctx, resumed_agents = fake(request_approval=approve, resuming=True, resume_handle=SID)
+    async with resumed_ctx as conversation:
+        agent = resumed_agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(update(**tool("f")), permission("fourth", tool("f")))
         assert (await agent.next())["result"] == ALLOW
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
         assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")
@@ -1116,3 +1151,262 @@ async def test_agy_emits_live_usage_updated_and_tool_update_and_stop_reason(fake
         assert UsageUpdated(context_tokens=12_345, context_window=200_000) in events
         assert ToolUpdate("t-1", title="Run tests", status="in_progress", arguments={"CommandLine": "pytest"}) in events
         assert events[-1].stop_reason == "end_turn"
+
+
+@run_async
+async def test_persistent_process_reused_across_multiple_turns_until_close(fake):
+    context, agents = fake(model="picked", effort="high")
+    async with context as conversation:
+        assert len(agents) == 1
+        agent = agents[0]
+        for idx in range(3):
+            running = asyncio.create_task(consume(conversation))
+            prompt = await agent.next()
+            assert prompt["method"] == "session/prompt"
+            agent.feed(
+                update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": f"turn-{idx}"}),
+                reply(prompt, {"stopReason": "end_turn"}),
+            )
+            assert await running == [
+                AssistantText(f"turn-{idx}"),
+                TurnEnd(text=f"turn-{idx}", telemetry=TurnTelemetry("picked", "high"), stop_reason="end_turn"),
+            ]
+            assert not agent.closed
+        assert len(agents) == 1
+        assert [method for method, _ in agent.setup] == [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/set_config_option",
+            "session/set_config_option",
+        ]
+        # Explicit close tears down the live connection and is idempotent.
+        await conversation.close()
+        assert agent.closed
+        assert agent.setup[-1][0] == "session/close"
+        await conversation.close()
+    assert len(agents) == 1
+
+
+@run_async
+async def test_idle_process_exit_reconnects_via_resume_and_resets_full_access(fake):
+    shown = []
+
+    async def approve(request):
+        shown.append(request)
+        return ApprovalDecision.FULL if len(shown) == 1 else ApprovalDecision.ALLOW_ONCE
+
+    context, agents = fake(request_approval=approve)
+    async with context as conversation:
+        first = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await first.next()
+        first.feed(update(**tool("a")), permission("p1", tool("a")))
+        assert (await first.next())["result"] == ALLOW
+        first.feed(reply(prompt, {"stopReason": "end_turn"}))
+        await running
+        assert len(shown) == 1
+        assert not first.closed
+
+        # Simulate the child process exiting while idle between turns.
+        first.reader.feed_eof()
+        await asyncio.sleep(0)
+        assert conversation.rpc is not None and conversation.rpc.closed
+
+        # Next turn detects the dead connection, tears it down, reopens via session/resume, and resets FULL.
+        running = asyncio.create_task(consume(conversation))
+        while len(agents) < 2:
+            await asyncio.sleep(0)
+        assert first.closed
+        second = agents[1]
+        prompt = await second.next()
+        assert second.setup[1][0] == "session/resume"
+        second.feed(update(**tool("b")), permission("p2", tool("b")))
+        assert (await second.next())["result"] == ALLOW
+        second.feed(reply(prompt, {"stopReason": "end_turn"}))
+        await running
+        assert len(shown) == 2
+        assert not second.closed
+    assert agents[1].closed
+
+
+@run_async
+async def test_connection_error_during_turn_tears_down_and_poisons(fake):
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        await agent.next()
+        agent.reader.feed_eof()
+        with pytest.raises(HarnessUnavailable, match="stream closed"):
+            await running
+        assert agent.closed
+        with pytest.raises(HarnessUnavailable, match="cannot continue"):
+            await consume(conversation)
+    assert len(agents) == 1
+
+
+@pytest.mark.parametrize(
+    ("code", "vendor_message", "expected_kind", "expected_fragment"),
+    [
+        (-32000, "OAuth token expired\x1b[31m\nre-login", "authentication", "OAuth token expired re-login"),
+        (-32603, "Backend overloaded: retry later", "connection", "Backend overloaded: retry later"),
+        (-32602, "", "connection", "AGY rejected the prompt"),
+    ],
+)
+@run_async
+async def test_rpc_error_message_preserved_and_sanitized_on_prompt(
+    fake, code, vendor_message, expected_kind, expected_fragment
+):
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed({"id": prompt["id"], "error": {"code": code, "message": vendor_message}})
+        with pytest.raises(HarnessUnavailable) as exc_info:
+            await running
+        assert exc_info.value.kind == expected_kind
+        assert expected_fragment in str(exc_info.value)
+        assert "\x1b" not in str(exc_info.value)
+        assert "\n" not in str(exc_info.value)
+        assert agent.closed
+
+
+@pytest.mark.parametrize(
+    ("code", "vendor_message", "expected_kind", "expected_fragment"),
+    [
+        (-32000, "Credentials missing\x1b[0m", "authentication", "Credentials missing"),
+        (-32002, "Session vanished on disk", "configuration", "Session vanished on disk"),
+        (-32602, "Invalid workspace path", "configuration", "Invalid workspace path"),
+    ],
+)
+@run_async
+async def test_rpc_error_message_preserved_on_setup(
+    monkeypatch, tmp_path, code, vendor_message, expected_kind, expected_fragment
+):
+    class FailingRpc:
+        closed = False
+
+        async def request(self, method, params, *, settled=None):
+            if method == "initialize":
+                return {
+                    "protocolVersion": 1,
+                    "agentInfo": {"name": "Antigravity ACP Server", "version": "1.6.4"},
+                    "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+                }
+            raise lifecycle.RpcError(code, vendor_message)
+
+    @asynccontextmanager
+    async def fake_connect(_binary, _cwd, _env, _handle):
+        yield FailingRpc()
+
+    monkeypatch.setattr(lifecycle, "connect", fake_connect)
+    monkeypatch.setattr(lifecycle, "_launch", lambda: ("fake-agy", {}))
+    with pytest.raises(HarnessUnavailable) as exc_info:
+        async with lifecycle.AgyHarness().open(OpenOptions("host", tmp_path, vendor_managed_tools=True)):
+            pytest.fail("setup should fail")
+    assert exc_info.value.kind == expected_kind
+    assert expected_fragment in str(exc_info.value)
+    assert "\x1b" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_error", "expected_kind"),
+    [
+        ("max_tokens", None, None),
+        ("max_turn_requests", None, None),
+        ("refusal", "AGY refused the request", "permission"),
+    ],
+)
+@run_async
+async def test_stop_reasons_surface_status_and_keep_connection_alive(fake, reason, expected_error, expected_kind):
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "partial"}),
+            reply(prompt, {"stopReason": reason}),
+        )
+        events = await running
+        assert events == [
+            AssistantText("partial"),
+            TurnEnd(
+                text="partial",
+                error=expected_error,
+                error_kind=expected_kind,
+                interrupted=False,
+                conversation_closed=False,
+                telemetry=TurnTelemetry("other", "low"),
+                stop_reason=reason,
+            ),
+        ]
+        assert not agent.closed
+
+        # Connection stays usable for the next turn after max_tokens / max_turn_requests / refusal.
+        follow = asyncio.create_task(consume(conversation))
+        prompt2 = await agent.next()
+        agent.feed(reply(prompt2, {"stopReason": "end_turn"}))
+        assert (await follow)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"), stop_reason="end_turn")
+        assert len(agents) == 1
+    assert agents[0].closed
+
+
+@run_async
+async def test_persistent_bridge_arms_and_disarms_across_turns_and_revokes_on_close(fake):
+    events = []
+
+    class Bridge:
+        armed = False
+        alive = True
+        busy = False
+
+        def arm(self):
+            assert not self.armed
+            self.armed = True
+            events.append("arm")
+
+        def disarm(self):
+            self.armed = False
+            events.append("disarm")
+
+        async def revoke(self):
+            self.armed = False
+            self.alive = False
+            events.append("revoke")
+
+    bridge = Bridge()
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        conversation.bridge = bridge
+        for _ in range(2):
+            running = asyncio.create_task(consume(conversation))
+            prompt = await agent.next()
+            assert bridge.armed
+            agent.feed(reply(prompt, {"stopReason": "end_turn"}))
+            await running
+            assert not bridge.armed
+            assert not agent.closed
+        assert "revoke" not in events
+    assert "revoke" in events
+    assert agents[0].closed
+
+
+@run_async
+async def test_mode_drift_immediately_after_end_turn_poisons_and_retires_connection(fake):
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(
+            reply(prompt, {"stopReason": "end_turn"}),
+            update(sessionUpdate="current_mode_update", currentModeId="default"),
+        )
+        await running
+        assert agent.closed
+        with pytest.raises(HarnessUnavailable, match="cannot continue"):
+            await consume(conversation)
