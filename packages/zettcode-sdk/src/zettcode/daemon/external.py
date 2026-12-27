@@ -809,48 +809,48 @@ class ExternalDaemon:
         block_started = False
         streaming_current = False
         streamed_uncommitted = ""
+        uncommitted_blocks = 0
 
         def preview(delta: str | None) -> None:
-            nonlocal block_started, streaming_current, streamed_uncommitted
+            nonlocal block_started, streaming_current, streamed_uncommitted, uncommitted_blocks
             # The broker stream is append-only: stream provisional deltas only for a block whose
-            # start was observed while watched and when no earlier streamed block is still awaiting
-            # its committed AssistantText. This guarantees strict committed ordering, avoids duplicate
-            # suffixes when a watcher joins mid-block, and isolates discarded previews.
-            if not self.broker.watched:
-                streaming_current = False
-                streamed_uncommitted = ""
-                if delta is None:
-                    block_started = False
-                elif delta:
-                    block_started = True
-                return
+            # start was observed while watched and when no earlier uncommitted provisional block
+            # (watched or unwatched) is still awaiting its committed AssistantText. This guarantees
+            # strict committed ordering, prevents duplicate/out-of-order text when watchers join
+            # mid-block or between blocks, and isolates discarded previews across tool boundaries.
             if delta is None:
                 block_started = False
                 streaming_current = False
+                if not self.broker.watched:
+                    streamed_uncommitted = ""
                 return
             if not delta:
                 return
             if not block_started:
                 block_started = True
-                streaming_current = not streamed_uncommitted
+                streaming_current = self.broker.watched and uncommitted_blocks == 0
+                uncommitted_blocks += 1
+            if not self.broker.watched:
+                streaming_current = False
+                streamed_uncommitted = ""
+                return
             if not streaming_current:
                 return
             streamed_uncommitted += delta
             self.broker.stream("text", text=delta)
 
         def forward(event: VisibleEvent) -> None:
-            nonlocal block_started, streaming_current, streamed_uncommitted
+            nonlocal block_started, streaming_current, streamed_uncommitted, uncommitted_blocks
             # The broker stream is a view only; the journal above is what the turn actually left behind.
-            if not self.broker.watched:
-                block_started = False
-                streaming_current = False
-                streamed_uncommitted = ""
-                return
             if isinstance(event, AssistantText):
+                if uncommitted_blocks > 0:
+                    uncommitted_blocks -= 1
                 shown = streamed_uncommitted
                 streamed_uncommitted = ""
                 block_started = False
                 streaming_current = False
+                if not self.broker.watched:
+                    return
                 if not shown:
                     self.broker.stream("text", text=event.text)
                 elif event.text.startswith(shown):
@@ -862,17 +862,22 @@ class ExternalDaemon:
                 else:
                     self.broker.stream("text", text=event.text)
             elif isinstance(event, ReasoningText):
-                self.broker.stream("thinking")
+                if self.broker.watched:
+                    self.broker.stream("thinking")
             elif isinstance(event, ToolCall):
+                uncommitted_blocks = 0
                 streamed_uncommitted = ""
                 block_started = False
                 streaming_current = False
-                self.broker.stream("tool", id=event.call_id, name=event.name, brief=brief_of(event.arguments))
+                if self.broker.watched:
+                    self.broker.stream("tool", id=event.call_id, name=event.name, brief=brief_of(event.arguments))
             elif isinstance(event, ToolOutcome):
+                uncommitted_blocks = 0
                 streamed_uncommitted = ""
                 block_started = False
                 streaming_current = False
-                self.broker.stream("tool_end", id=event.call_id, ok=not (event.error or event.cancelled))
+                if self.broker.watched:
+                    self.broker.stream("tool_end", id=event.call_id, ok=not (event.error or event.cancelled))
 
         async def stream() -> TurnEnd:
             self._tool_turn = message
