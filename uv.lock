@@ -50,6 +50,7 @@ members = [
     "zettcode-tools",
     "zettcode-truncation",
     "zettcode-tui",
+    "zettcode-wire",
     "zettcode-workspace",
 ]
 
@@ -3067,6 +3068,7 @@ dependencies = [
     { name = "zettcode-tools" },
     { name = "zettcode-truncation" },
     { name = "zettcode-tui" },
+    { name = "zettcode-wire" },
 ]
 
 [package.optional-dependencies]
@@ -3139,6 +3141,7 @@ requires-dist = [
     { name = "zettcode-tools", editable = "packages/zettcode-tools" },
     { name = "zettcode-truncation", editable = "packages/zettcode-truncation" },
     { name = "zettcode-tui", editable = "packages/zettcode-tui" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 provides-extras = ["all", "claude-code", "code-agents", "git-status", "models", "monitor", "recap", "ssh"]
 
@@ -3156,6 +3159,7 @@ dependencies = [
     { name = "zettcode-presenters" },
     { name = "zettcode-sdk" },
     { name = "zettcode-tui" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3170,6 +3174,7 @@ requires-dist = [
     { name = "zettcode-presenters", editable = "packages/zettcode-presenters" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
     { name = "zettcode-tui", editable = "packages/zettcode-tui" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
@@ -3215,7 +3220,7 @@ dependencies = [
     { name = "starlette", version = "1.9.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "uvicorn" },
     { name = "websockets" },
-    { name = "zettcode-engine" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3224,7 +3229,7 @@ requires-dist = [
     { name = "starlette", specifier = ">=0.51,<2" },
     { name = "uvicorn", specifier = ">=0.35,<1" },
     { name = "websockets", specifier = ">=15,<17" },
-    { name = "zettcode-engine", editable = "packages/zettcode-engine" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
@@ -3265,6 +3270,7 @@ dependencies = [
     { name = "zettcode-presenters" },
     { name = "zettcode-sdk" },
     { name = "zettcode-tui" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3275,6 +3281,7 @@ requires-dist = [
     { name = "zettcode-presenters", editable = "packages/zettcode-presenters" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
     { name = "zettcode-tui", editable = "packages/zettcode-tui" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
@@ -3286,6 +3293,7 @@ dependencies = [
     { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "zett-agent" },
     { name = "zettcode-tools" },
+    { name = "zettcode-wire" },
 ]
 
 [package.optional-dependencies]
@@ -3301,6 +3309,7 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2,<3" },
     { name = "zett-agent", specifier = ">=0.3.8,<0.4" },
     { name = "zettcode-tools", editable = "packages/zettcode-tools" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 provides-extras = ["tiktoken"]
 
@@ -3325,6 +3334,7 @@ dependencies = [
     { name = "zettcode-broker" },
     { name = "zettcode-engine" },
     { name = "zettcode-sdk" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3335,6 +3345,7 @@ requires-dist = [
     { name = "zettcode-broker", editable = "packages/zettcode-broker" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
@@ -3428,6 +3439,7 @@ dependencies = [
     { name = "zettcode-broker" },
     { name = "zettcode-engine" },
     { name = "zettcode-sdk" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3437,6 +3449,7 @@ requires-dist = [
     { name = "zettcode-broker", editable = "packages/zettcode-broker" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
@@ -3506,6 +3519,7 @@ dependencies = [
     { name = "zett-agent" },
     { name = "zettcode-broker" },
     { name = "zettcode-engine" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3513,6 +3527,7 @@ requires-dist = [
     { name = "zett-agent", specifier = ">=0.3.8,<0.4" },
     { name = "zettcode-broker", editable = "packages/zettcode-broker" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
@@ -3678,6 +3693,7 @@ dependencies = [
     { name = "zettcode-todos" },
     { name = "zettcode-tool-output" },
     { name = "zettcode-truncation" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3703,6 +3719,7 @@ requires-dist = [
     { name = "zettcode-todos", editable = "packages/zettcode-todos" },
     { name = "zettcode-tool-output", editable = "packages/zettcode-tool-output" },
     { name = "zettcode-truncation", editable = "packages/zettcode-truncation" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 provides-extras = ["claude-code"]
 
@@ -3717,6 +3734,7 @@ dependencies = [
     { name = "uvicorn" },
     { name = "zettcode-engine" },
     { name = "zettcode-sdk" },
+    { name = "zettcode-wire" },
 ]
 
 [package.metadata]
@@ -3727,6 +3745,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.35,<1" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
+    { name = "zettcode-wire", editable = "packages/zettcode-wire" },
 ]
 
 [[package]]
@@ -3844,6 +3863,10 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2,<3" },
     { name = "wcwidth", specifier = ">=0.2,<1" },
 ]
+
+[[package]]
+name = "zettcode-wire"
+source = { editable = "packages/zettcode-wire" }
 
 [[package]]
 name = "zettcode-workspace"

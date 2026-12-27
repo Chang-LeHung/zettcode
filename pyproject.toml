@@ -57,6 +57,7 @@ zettcode = { workspace = true }
 zettcode-app = { workspace = true }
 zettcode-broker = { workspace = true }
 zettcode-engine = { workspace = true }
+zettcode-wire = { workspace = true }
 zettcode-tools = { workspace = true }
 zettcode-memory = { workspace = true }
 zettcode-gateway = { workspace = true }
@@ -98,6 +99,7 @@ python_version = "3.10"
 # a module is named for the namespace, not for the directory mypy happened to find it in.
 explicit_package_bases = true
 mypy_path = [
+  "packages/zettcode-wire/src",
   "packages/zettcode-engine/src",
   "packages/zettcode-tools/src",
   "packages/zettcode-memory/src",
@@ -138,6 +140,7 @@ mypy_path = [
   ".github/scripts",
 ]
 files = [
+  "packages/zettcode-wire/src",
   "packages/zettcode-engine/src",
   "packages/zettcode-tools/src",
   "packages/zettcode-memory/src",

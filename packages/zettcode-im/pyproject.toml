@@ -21,8 +21,9 @@ dependencies = [
   "agim>=0.0.3,<0.1",
   # The code a login puts in the terminal. No image library: the modules are drawn with block characters.
   "qrcode>=8,<9",
-  # The daemon it owns is the SDK's, the session it talks over is the broker's, and the lock and the version are
+  # The daemon it owns is the SDK's, the session it talks over is the broker's, the lock is wire's, and the version is
   # the engine's.
+  "zettcode-wire>=0.7.0,<0.8",
   "zettcode-engine>=0.7.0,<0.8",
   "zettcode-broker>=0.7.0,<0.8",
   "zettcode-sdk>=0.7.0,<0.8",

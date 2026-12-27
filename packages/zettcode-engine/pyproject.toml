@@ -17,6 +17,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
+  # Pure-stdlib wire, lock, logging, process, and message-mode leaves shared with the broker.
+  "zettcode-wire>=0.7.0,<0.8",
   # The coding tools the runtime hands the model, a leaf of its own beneath the engine.
   "zettcode-tools>=0.7.0,<0.8",
   # The runtime this is a core over. Imported directly: the agent, the message types, the approval mode.

@@ -269,8 +269,9 @@ jobs:
         run: |
           set -euo pipefail
           wheel=(dist-engine/zettcode_engine-*-"${{ matrix.verify_tag }}".whl)
-          # The engine wheel depends on zettcode-tools; build that wheel from this checkout so verification works
-          # before this release is on PyPI.
+          # The engine wheel depends on zettcode-wire and zettcode-tools; build both from this checkout so verification
+          # works before this release is on PyPI.
+          uv build --wheel packages/zettcode-wire --out-dir dist-deps
           uv build --wheel packages/zettcode-tools --out-dir dist-deps
           for pyver in 3.10 3.15; do
             echo "::group::Verify ${wheel[0]} on Python $pyver"

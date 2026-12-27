@@ -39,10 +39,11 @@ union of what is installed and every distribution contributes its own parts to i
 
 | Distribution | Ships | Depends on |
 | --- | --- | --- |
+| `zettcode-wire` | `zettcode/{filelock,logging_setup,modes,processes,wire}.py`: the pure-stdlib leaves shared between the broker and the runtime — file locks, JSONL logging setup, message delivery modes, process-command probing, and wire shapes (`RosterPeer`, `ImageData`, `SessionCache`, `BranchCache`, `VIA_*`, `HARNESS_*`) | Standard library only |
 | `zettcode-tools` | `zettcode/tools/**`: the coding tools — `read`, `read_file`, `glob`, `grep`, `write_file`, `edit` and `bash` (`files`, `shell`), what they are built from (`workspace`, `output`, `images`), and the sandbox contract the shell tool asks the permission level for (`boundary`) | `zett-agent`, `pydantic` |
-| `zettcode-engine` | `zettcode/engine/**`, and the leaves the runtime needs: `config`, `config_edit`, `paths`, `providers`, `prompt`, `relay` (the marker), `required_plugins`, `wire`, `wording`, `filelock`, `error_text`, `budget`, `modes`, `session_mode`, `logging_setup`, `processes`, `registry`, `statusline_parts`, `_compat`, `plugin_tui`, `mention` (the protocol and the registry), `version` | `zettcode-tools`, `zett-agent`, `pydantic` |
+| `zettcode-engine` | `zettcode/engine/**`, and the leaves the runtime needs: `config`, `config_edit`, `paths`, `providers`, `prompt`, `relay` (the marker), `required_plugins`, `wording`, `error_text`, `budget`, `session_mode`, `registry`, `statusline_parts`, `_compat`, `plugin_tui`, `mention` (the protocol and the registry), `version` | `zettcode-wire`, `zettcode-tools`, `zett-agent`, `pydantic` |
 | `zettcode-tui` | `zettcode/tui/**` and a local `tui/_compat.py` | — (no distribution of ours) |
-| `zettcode-broker` | `zettcode/broker/**` | `zettcode-engine` (filelock, logging_setup, modes, processes) |
+| `zettcode-broker` | `zettcode/broker/**` | `zettcode-wire` |
 | `zettcode-harness` | `zettcode/harness/**`: the host-neutral contract for publishing a catalog via `zettcode.harnesses` and running an external agent conversation. No daemon, broker, TUI or vendor types cross it. | Standard library only |
 | `zettcode-harness-agy` | `zettcode/harness_agy/**`: Antigravity CLI's lazy `zettcode.harnesses` registration, ACP lifecycle and turn-scoped stdio bridge. Installed by default; `agy` itself is installed and authenticated separately. | `zettcode-harness` |
 | `zettcode-harness-claude` | `zettcode/harness_claude/**`: the Claude Agent SDK adapter; `zettcode/harness_claude_catalog.py` publishes its `claude-code` descriptor and lazy factory through `zettcode.harnesses`. Installed by default, opened only when selected. | `zettcode-harness`, `claude-agent-sdk` |
@@ -82,18 +83,19 @@ line, depending only on `zettcode-plugin-api`), so no distribution has a top-lev
 `zettcode` stays the distribution a reader installs: it keeps both console scripts (the rules for that are in
 `AGENTS.md`) and depends on the server, so one `pip install zettcode` is unchanged in effect.
 
-`zettcode-broker` needs four leaf modules that live in the engine package. That edge is accepted: the alternative is a
-`zettcode-base` package between them, which would put a second dependency back in front of a plugin.
+`zettcode-broker` depends only on `zettcode-wire`, the pure-stdlib leaf distribution (`filelock`, `logging_setup`,
+`modes`, `processes`, `wire`), so installing or running the broker pulls in nothing of the engine or `zett-agent`.
 
 ## Who owns the loose modules
 
 | Module | Owner | Why |
 | --- | --- | --- |
 | `_compat` | engine | `StrEnum`/`tomllib`; the engine's storage and permission use it. `tui` ships a copy of the shim it needs (`tui/_compat.py`), so the framework depends on nothing of ours — only `wcwidth`, `pyperclip`, and `tomli` on 3.10. |
-| `budget`, `error_text`, `filelock`, `logging_setup`, `modes`, `paths`, `processes`, `prompt`, `providers`, `session_mode`, `wording`, `config`, `config_edit` | engine | Leaves with no dependency of ours; the runtime or its settings need them, and everything above imports them from here rather than re-owning them. |
+| `filelock`, `logging_setup`, `modes`, `processes`, `wire` | wire | Pure-stdlib leaves shared by the broker, the engine, and every layer above them; keeping them in `zettcode-wire` keeps `zettcode-broker` free of `zettcode-engine`. |
+| `budget`, `error_text`, `paths`, `prompt`, `providers`, `session_mode`, `wording`, `config`, `config_edit` | engine | Leaves with no dependency of ours; the runtime or its settings need them, and everything above imports them from here rather than re-owning them. |
 | `plugin_tui` | engine | The `TuiGroup` ABC the engine's plugin context names; the terminal implements it. It is also the first thing `zettcode-plugin-api` re-exports. |
 | `mentions` | split: the protocol and the registry in engine (`zettcode/mention.py`), `SessionMentions` in sdk, `FileMentions` in `zettcode-files`, `SkillMentions` in `zettcode-skills` | The engine needs the type and the registry that collects it (`prompt.py` takes one); the implementations read the workspace and the broker. |
-| `relay` | `Relayed`, `relay_of` and the batch helpers in `zettcode-messaging` (`relayed.py`); the roster shape (`RosterPeer`) is the engine leaf in `zettcode/wire.py`, inherited by the broker's entry and the SDK's `Peer`; `RELAY` and `relay_sender` stay in the engine (`zettcode/relay.py`) | The session message is the messaging part's; the engine keeps only the stored attribute's name and a reader an export uses. |
+| `relay` | `Relayed`, `relay_of` and the batch helpers in `zettcode-messaging` (`relayed.py`); the roster shape (`RosterPeer`) is the wire leaf in `zettcode/wire.py`, inherited by the broker's entry and the SDK's `Peer`; `RELAY` and `relay_sender` stay in the engine (`zettcode/relay.py`) | The session message is the messaging part's; the engine keeps only the stored attribute's name and a reader an export uses. |
 | `statusline` | split: `NAMES`/`TURN_PREFIX` in engine, the rendering in `zettcode-presenters` | `config.py` validates the `[statusline]` table and must not import the statusline's sdk and tui edges. |
 | `collector` | app | The terminal's collector policy. |
 | `doctor` | sdk | It runs model checks through the SDK. |

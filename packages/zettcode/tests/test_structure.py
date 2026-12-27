@@ -140,8 +140,8 @@ LAYERS = (
         "zettcode.server",
         ("zettcode.app", "zettcode.engine", "zettcode.tui", "zettcode.cli", "zettcode.broker", "zettcode.config"),
     ),
-    # The broker is standard library only, and the shell imports it, never the other way round.
-    ("zettcode.broker", ("zettcode.app", "zettcode.cli", "zettcode.config", "zettcode.tui")),
+    # The broker sits on the pure-stdlib wire leaves only, never on the engine or any front end.
+    ("zettcode.broker", ("zettcode.app", "zettcode.cli", "zettcode.config", "zettcode.engine", "zettcode.tui")),
     # Three leaves every layer may use, so none may grow an import upward: the names a message's mode can have, the
     # command-line reader a package uses before it ends a process of its own, and the plain-text layout a command
     # prints with.
@@ -226,7 +226,51 @@ LAYERS = (
             "zettcode.server",
         ),
     ),
-    ("zettcode.filelock", ("zettcode.app", "zettcode.cli", "zettcode.config", "zettcode.tui", "zettcode.broker")),
+    (
+        "zettcode.filelock",
+        (
+            "zettcode.app",
+            "zettcode.tui",
+            "zettcode.cli",
+            "zettcode.config",
+            "zettcode.sdk",
+            "zettcode.server",
+            "zettcode.gateway",
+            "zettcode.engine",
+            "zettcode.broker",
+            "zettcode.daemon",
+        ),
+    ),
+    (
+        "zettcode.logging_setup",
+        (
+            "zettcode.app",
+            "zettcode.tui",
+            "zettcode.cli",
+            "zettcode.config",
+            "zettcode.sdk",
+            "zettcode.server",
+            "zettcode.gateway",
+            "zettcode.engine",
+            "zettcode.broker",
+            "zettcode.daemon",
+        ),
+    ),
+    (
+        "zettcode.wire",
+        (
+            "zettcode.app",
+            "zettcode.tui",
+            "zettcode.cli",
+            "zettcode.config",
+            "zettcode.sdk",
+            "zettcode.server",
+            "zettcode.gateway",
+            "zettcode.engine",
+            "zettcode.broker",
+            "zettcode.daemon",
+        ),
+    ),
 )
 
 #: Packages that re-export their subpackages lazily through ``__getattr__``.
@@ -704,6 +748,9 @@ def test_the_hub_and_the_roster_know_nothing_of_the_web():
     assert found == []
 
 
+#: Pure-stdlib leaf modules shared by the broker and the engine, shipped by ``zettcode-wire``.
+WIRE_LEAVES = frozenset({"filelock", "logging_setup", "modes", "processes", "wire"})
+
 #: What the engine's distribution ships besides its own tree: the leaves the runtime is written on. They are the
 #: engine's because it may not import anything above it, which is what lets a plugin depend on the engine alone.
 ENGINE_LEAVES = frozenset(
@@ -713,14 +760,10 @@ ENGINE_LEAVES = frozenset(
         "config",
         "config_edit",
         "error_text",
-        "filelock",
         "keybinds",
-        "logging_setup",
         "mention",
-        "modes",
         "paths",
         "plugin_tui",
-        "processes",
         "prompt",
         "providers",
         "registry",
@@ -729,18 +772,18 @@ ENGINE_LEAVES = frozenset(
         "session_mode",
         "statusline_parts",
         "version",
-        "wire",
         "wording",
     }
 )
 
-#: The engine also imports the coding tools, a distribution below it. They are not leaves it ships: the shells, the
-#: schemas and the sandbox contract live in ``zettcode-tools`` so a reader can take them without the runtime.
-ENGINE_IMPORTS = ENGINE_LEAVES | {"tools"}
+#: The engine also imports the pure-stdlib wire leaves and the coding tools, two distributions below it. Neither is
+#: shipped by the engine: the wire leaves live in ``zettcode-wire`` so the broker needs nothing of the engine, and the
+#: shells, schemas and sandbox contract live in ``zettcode-tools`` so a reader can take them without the runtime.
+ENGINE_IMPORTS = ENGINE_LEAVES | WIRE_LEAVES | {"tools"}
 
 
 def test_the_engine_imports_only_the_tools_and_the_leaves_it_ships():
-    """The engine sits above the tool distribution and below everything else: those are the only things it imports.
+    """The engine sits above the wire and tool distributions and below everything else: those are the only things it imports.
 
     An import of anything above it — the SDK, the terminal, the broker, the server — is a dependency a plugin would
     have to carry to use the engine, and one the namespace split cannot express without a cycle. `docs/internal/
@@ -768,7 +811,26 @@ def test_the_engine_imports_only_the_tools_and_the_leaves_it_ships():
     assert sorted(offenders) == []
     missing = sorted(name for name in ENGINE_LEAVES if not (source / f"{name}.py").is_file())
     assert missing == [], f"the engine's leaves are all present; missing {missing}"
-    assert _shipped_distributions()["zettcode-tools"].declared == set(), "the tools are the root: nothing of ours above"
+    distributions = _shipped_distributions()
+    assert distributions["zettcode-tools"].declared == set(), "the tools are the root: nothing of ours above"
+    assert distributions["zettcode-wire"].declared == set(), "the wire leaves are a root: nothing of ours above"
+
+
+def test_the_broker_depends_on_wire_leaves_and_not_the_engine():
+    """The broker stays free of the agent runtime by depending only on ``zettcode-wire``."""
+    wire_project = tomllib.loads((ROOT / "packages/zettcode-wire/pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]
+    assert wire_project["dependencies"] == [], "zettcode-wire is standard library only"
+
+    distributions = _shipped_distributions()
+    assert distributions["zettcode-wire"].shipped == WIRE_LEAVES
+    assert _declared("zettcode-broker") == {"zettcode-wire"}
+    assert "zettcode-engine" not in _declared("zettcode-broker")
+
+    order = _release_order()
+    assert order.index("zettcode-wire") < order.index("zettcode-broker")
+    assert order.index("zettcode-wire") < order.index("zettcode-engine")
 
 
 def test_a_plugin_depends_on_one_package_of_ours_and_imports_from_it():
