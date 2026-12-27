@@ -107,7 +107,9 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
         handle = conversation.resume_handle
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
         assert end == TurnEnd(
-            "mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort), stop_reason="completed"
+            "mock answer",
+            telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort),
+            stop_reason="completed",
         )
     resumed = replace(opening, resuming=True, has_turns=True, resume_handle=handle, effort="high")
     with pytest.raises(HarnessUnavailable, match="did not confirm"):
@@ -121,7 +123,9 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
         assert conversation.resume_handle == handle and conversation.confirmed_effort == "high"
         end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
         assert end == TurnEnd(
-            "mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort), stop_reason="completed"
+            "mock answer",
+            telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort),
+            stop_reason="completed",
         )
 
     question = AsyncMock(return_value=((0,),))
@@ -483,9 +487,14 @@ async def test_native_command_items_are_observed_once_without_dispatch(opening, 
         ]
     )
     if mode == "command-failed-turn":
-        expected.append(TurnEnd(
-    error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True, stop_reason="failed"
-))
+        expected.append(
+            TurnEnd(
+                error="Codex reported a failed turn",
+                error_kind="unknown",
+                conversation_closed=True,
+                stop_reason="failed",
+            )
+        )
     else:
         expected.append(TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"))
     assert events == expected
@@ -745,8 +754,8 @@ async def test_raw_exec_rows_precede_a_failed_terminal(opening):
         ),
     ]
     assert events[-1] == TurnEnd(
-    error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True, stop_reason="failed"
-)
+        error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True, stop_reason="failed"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1090,10 +1099,14 @@ async def test_plan_withdrawal_cancels_pending_review_without_stale_reply(openin
                 with pytest.raises(HarnessUnavailable, match="lost its stream"):
                     await read_turn()
             else:
-                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+                assert (await read_turn())[-1] == TurnEnd(
+                    "mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"
+                )
             await cancelled.wait()
             if case != "disconnect":
-                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+                assert (await read_turn())[-1] == TurnEnd(
+                    "mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"
+                )
 
     await asyncio.wait_for(exercise(), 8)
 
@@ -1128,7 +1141,9 @@ async def test_interrupt_declines_the_pending_command_before_next_turn(opening):
                 await conversation.interrupt()
                 assert (await task)[-1] == TurnEnd("mock answer", interrupted=True, stop_reason="interrupted")
                 await cancelled.wait()
-                assert (await read_turn())[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed")
+                assert (await read_turn())[-1] == TurnEnd(
+                    "mock answer", telemetry=TurnTelemetry("opening-model"), stop_reason="completed"
+                )
                 assert calls == 2
             finally:
                 task.cancel()
