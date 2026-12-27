@@ -119,19 +119,27 @@ class TuiGroup(ABC):
         """Add a presenter to the chain; its ``handle`` claims a row or passes it to the next presenter."""
 
     @abstractmethod
-    def register_header_left(self, builder: Any, *, name: str = "", override: bool = False) -> tuple[Any, bool]:
+    def register_header_left(
+        self, builder: Any, *, name: str = "", override: bool = False, cache_key: Any = None
+    ) -> tuple[Any, bool]:
         """Draw a segment on the header's left side."""
 
     @abstractmethod
-    def register_header_right(self, builder: Any, *, name: str = "", override: bool = False) -> tuple[Any, bool]:
+    def register_header_right(
+        self, builder: Any, *, name: str = "", override: bool = False, cache_key: Any = None
+    ) -> tuple[Any, bool]:
         """Draw a segment on the header's right side."""
 
     @abstractmethod
-    def register_status_left(self, builder: Any, *, name: str = "", override: bool = False) -> tuple[Any, bool]:
+    def register_status_left(
+        self, builder: Any, *, name: str = "", override: bool = False, cache_key: Any = None
+    ) -> tuple[Any, bool]:
         """Draw a segment on the status line's left side."""
 
     @abstractmethod
-    def register_status_right(self, builder: Any, *, name: str = "", override: bool = False) -> tuple[Any, bool]:
+    def register_status_right(
+        self, builder: Any, *, name: str = "", override: bool = False, cache_key: Any = None
+    ) -> tuple[Any, bool]:
         """Draw a segment on the status line's right side."""
 
     @abstractmethod
@@ -166,6 +174,35 @@ class TuiGroup(ABC):
         :class:`~zettcode.tui.Widget` (or ``None`` to skip mounting).
         """
         raise NotImplementedError("This terminal group does not support overlays")
+
+    @property
+    def sidebar_sections(self) -> Any:
+        """Return the left-sidebar section providers registered so far, in registration order."""
+        return ()
+
+    def register_sidebar_section(self, provider: Any) -> Any:
+        """Register a left-sidebar section provider (see ``zettcode.plugin_api.SidebarSectionProvider``)."""
+        raise NotImplementedError("This terminal group does not support sidebar sections")
+
+    @property
+    def composer_slots(self) -> Any:
+        """Return the composer-slot providers registered so far, in registration order."""
+        return ()
+
+    def register_composer_slot(
+        self,
+        name_or_provider: Any,
+        factory: Any = None,
+        *,
+        priority: int = 100,
+    ) -> Any:
+        """Register a widget mounted above the composer in the main pane.
+
+        Accepts either a :class:`~zettcode.plugin_api.ComposerSlotProvider` instance or ``(name, factory)`` where
+        ``factory`` takes zero arguments or a :class:`~zettcode.plugin_api.ComposerSlotContext` and returns a
+        :class:`~zettcode.tui.Widget` (or ``None`` to skip mounting).
+        """
+        raise NotImplementedError("This terminal group does not support composer slots")
 
     @abstractmethod
     def register_focus_handler(self, handler: Any) -> Any:

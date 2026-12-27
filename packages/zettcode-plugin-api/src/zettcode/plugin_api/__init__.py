@@ -31,6 +31,10 @@ _EXPORTS = {
     "BOT_ROLE_KEY": "zettcode.session_mode",
     "BotRole": "zettcode.session_mode",
     "BusyPolicy": ".commands",
+    "COMPOSER_SLOT_NAME": ".composer_slot",
+    "CallableComposerSlotProvider": ".composer_slot",
+    "ComposerSlotContext": ".composer_slot",
+    "ComposerSlotProvider": ".composer_slot",
     "CONTENT_INDENT": ".presenters",
     "CONTENT_RIGHT_MARGIN": ".presenters",
     "ContextReport": "zettcode.engine.extensions.context",
@@ -155,6 +159,7 @@ _EXPORTS = {
     "CommandGroups": "zettcode.engine.plugins.commands",
     "PluginSettings": "zettcode.engine.plugins.settings",
     "PluginSettingSpec": "zettcode.engine.plugins.settings",
+    "SettingDescriptor": "zettcode.engine.plugins.settings",
     "ModelCapabilities": "zettcode.engine.extensions.capabilities",
     "ShellPolicy": "zettcode.engine.permission",
     "is_side_run": "zettcode.engine.dialogue.side",
@@ -208,6 +213,7 @@ _EXPORTS = {
     "TurnContext": ".state",
     "TurnSegment": ".state",
     "UiBuilder": ".state",
+    "UiCacheKey": ".state",
     "UiRegion": ".state",
     "UiRow": ".state",
     "UiSegment": ".state",
@@ -296,7 +302,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         TODOS,
         USAGE,
     )
-    from zettcode.engine.plugins.settings import PluginSettings, PluginSettingSpec
+    from zettcode.engine.plugins.settings import PluginSettings, PluginSettingSpec, SettingDescriptor
     from zettcode.engine.service_contracts import (
         CONTEXT_PAGE,
         CONTEXT_REPORT,
@@ -349,6 +355,12 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         HistoryViewerFactory,
         Subcommand,
         bot_command,
+    )
+    from .composer_slot import (
+        COMPOSER_SLOT_NAME,
+        CallableComposerSlotProvider,
+        ComposerSlotContext,
+        ComposerSlotProvider,
     )
     from .entries import (
         ChangesEntry,
@@ -410,6 +422,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         TurnContext,
         TurnSegment,
         UiBuilder,
+        UiCacheKey,
         UiRegion,
         UiRow,
         UiSegment,
@@ -444,6 +457,10 @@ __all__ = [
     "AgentBuild",
     "BusyPolicy",
     "bot_command",
+    "COMPOSER_SLOT_NAME",
+    "CallableComposerSlotProvider",
+    "ComposerSlotContext",
+    "ComposerSlotProvider",
     "CONTENT_INDENT",
     "CONTENT_RIGHT_MARGIN",
     "CONTEXT_PAGE",
@@ -564,6 +581,7 @@ __all__ = [
     "CommandGroups",
     "PluginSettings",
     "PluginSettingSpec",
+    "SettingDescriptor",
     "ModelCapabilities",
     "ShellPolicy",
     "is_side_run",
@@ -622,6 +640,7 @@ __all__ = [
     "TurnContext",
     "TurnSegment",
     "UiBuilder",
+    "UiCacheKey",
     "UiRegion",
     "UiRow",
     "UiSegment",

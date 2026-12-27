@@ -525,3 +525,45 @@ async def test_command_host_provides_safe_defaults_for_workbench_and_bot_hooks(t
     assert closed == [True]
     host.close_modal(object())
     assert closed == [True], "mismatched modal token must not close the current screen"
+
+
+def test_composer_slot_provider_is_an_abc_and_callable_adapter_handles_zero_and_one_arg_factories():
+    from zettcode.plugin_api import (
+        COMPOSER_SLOT_NAME,
+        CallableComposerSlotProvider,
+        ComposerSlotContext,
+        ComposerSlotProvider,
+        TuiPlugins,
+        UiSegment,
+    )
+    from zettcode.tui import Widget
+
+    class DummySlotWidget(Widget):
+        pass
+
+    with pytest.raises(TypeError):
+        ComposerSlotProvider()  # type: ignore[abstract]
+
+    ctx = ComposerSlotContext()
+    seen: list[ComposerSlotContext] = []
+    zero_arg = CallableComposerSlotProvider("zero", lambda: DummySlotWidget(), priority=10)
+    one_arg = CallableComposerSlotProvider("one", lambda c: (seen.append(c), DummySlotWidget())[1], priority=20)
+
+    assert COMPOSER_SLOT_NAME.fullmatch(zero_arg.name)
+    assert isinstance(zero_arg, ComposerSlotProvider)
+    assert isinstance(zero_arg.build(ctx), DummySlotWidget)
+    assert isinstance(one_arg.build(ctx), DummySlotWidget)
+    assert seen == [ctx]
+    assert TuiPlugins(composer_slots=(zero_arg, one_arg)).composer_slots == (zero_arg, one_arg)
+
+    seg = UiSegment("custom", lambda _ctx: "hi", cache_key=lambda _ctx: "k")
+    assert seg.cache_key is not None
+
+
+def test_engine_tui_group_declares_sidebar_section_and_composer_slot_stubs():
+    from zettcode.plugin_tui import TuiGroup
+
+    assert isinstance(TuiGroup.sidebar_sections, property)
+    assert hasattr(TuiGroup, "register_sidebar_section")
+    assert isinstance(TuiGroup.composer_slots, property)
+    assert hasattr(TuiGroup, "register_composer_slot")

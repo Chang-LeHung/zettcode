@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
-    from zettcode.plugin_api.state import ShellContext, UiBuilder, UiBuilderResult, UiRegion, UiSide
+    from zettcode.plugin_api.state import ShellContext, UiBuilder, UiBuilderResult, UiCacheKey, UiRegion, UiSide
 
 #: ``(method, region, side)`` for every slot the UI mixin exposes, in paint
 #: order. The method name minus its prefix is the segment name a plugin's
@@ -52,6 +52,15 @@ class PluginUiMixin:
 
     def render_status_right(self, context: ShellContext) -> UiBuilderResult:
         """Return the status line's right segment, or ``(segment, True)`` to take the side over."""
+        return None
+
+    def slot_cache_key(self, region: UiRegion, side: UiSide) -> UiCacheKey | None:
+        """Return an optional cross-frame cache-key function for the overridden ``(region, side)`` slot.
+
+        Returns ``None`` by default so a plugin segment is rebuilt on every paint unless it explicitly
+        declares its cache inputs.
+        """
+        del region, side
         return None
 
     def ui_slots(self) -> tuple[tuple[UiRegion, UiSide, str, UiBuilder], ...]:
