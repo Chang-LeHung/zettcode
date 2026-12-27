@@ -147,15 +147,26 @@ async def test_the_command_is_offered_with_the_two_words_it_takes():
             )
 
     class Context:
-        def __init__(self) -> None:
+        def __init__(self, *, with_choices: bool = True) -> None:
             self.tui = Tui()
+            self._with_choices = with_choices
 
         def find(self, name, _kind):
+            from zettcode.jit_harness.selection import HARNESS_CHOICES, HarnessChoices
             from zettcode.plugin_api.host import HOST_LINK, HostLink
 
-            return HostLink() if name == HOST_LINK else None
+            if name == HOST_LINK:
+                return HostLink()
+            if name == HARNESS_CHOICES and self._with_choices:
+                return HarnessChoices(Path("."))
+            return None
 
-    context = Context()
+    # When the headless `harness` plugin is disabled (HARNESS_CHOICES absent), /harness must not register.
+    disabled_context = Context(with_choices=False)
+    HarnessCommand().activate(disabled_context)  # type: ignore[arg-type]
+    assert disabled_context.tui.registered == []
+
+    context = Context(with_choices=True)
     HarnessCommand().activate(context)  # type: ignore[arg-type]
 
     (command,) = context.tui.registered

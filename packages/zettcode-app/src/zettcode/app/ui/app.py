@@ -294,7 +294,10 @@ class ZettCodeApp(
         """
         self._agent = agent
         self._client = agent.client
-        self._startup_hooks: list[Callable[[], None]] = []
+        self._busy = False
+        #: Whether :meth:`start_background` ran: the warm-up belongs to a shell with a first frame to warm behind.
+        self._background_started = False
+        self._startup_hooks: dict[str, Callable[[], None]] = {}
         self._init_operator_inbox(InboxStore())
         self._harness_draft = fresh_session
         # The launcher builds this shell off the input loop. A restored native shell defers static catalog
@@ -498,10 +501,7 @@ class ZettCodeApp(
         self._previewing = None
         #: The runtime warm-up this shell started, released on the way out.
         self._warm: asyncio.Task[object] | None = None
-        #: Whether :meth:`start_background` ran: the warm-up belongs to a shell with a first frame to warm behind.
-        self._background_started = False
         self._color_degraded_noticed = False
-        self._busy = False
         #: When the garbage collector may run: while work is in flight, and not while the reader types.
         self.collector = CollectorPolicy()
         self._steering: list[str] = []
@@ -553,7 +553,7 @@ class ZettCodeApp(
         """Build every floating overlay contributed by loaded plugins, isolating plugin errors."""
         context = OverlayContext(
             area=self._pet_area,
-            busy=lambda: self._busy,
+            busy=lambda: getattr(self, "_busy", False),
             scroll_target=self.view,
             request_layout=lambda: self.app.request_layout() if hasattr(self, "app") else None,
             invalidate=lambda: self.app.invalidate() if hasattr(self, "app") else None,
@@ -570,18 +570,24 @@ class ZettCodeApp(
                 mounted[provider.name] = widget
         return mounted
 
-    def _register_startup_hook(self, hook: Callable[[], None]) -> None:
-        """Register a callback invoked once when :meth:`start_background` runs."""
-        if hook not in self._startup_hooks:
-            self._startup_hooks.append(hook)
-
-    def _run_startup_hooks(self) -> None:
-        """Run plugin-registered background startup hooks, isolating failures."""
-        for hook in tuple(self._startup_hooks):
+    def _register_startup_hook(self, name: str, hook: Callable[[], None]) -> None:
+        """Register a named callback invoked once when :meth:`start_background` runs (or immediately if already started)."""
+        if name in self._startup_hooks:
+            return
+        self._startup_hooks[name] = hook
+        if self._background_started:
             try:
                 hook()
             except Exception as error:  # noqa: BLE001 - isolate plugin startup failures from shell startup
-                logger.warning("startup_hook.failed", extra={"reason": str(error)})
+                logger.warning("startup_hook.failed", extra={"hook": name, "reason": str(error)})
+
+    def _run_startup_hooks(self) -> None:
+        """Run plugin-registered background startup hooks, isolating failures."""
+        for name, hook in tuple(self._startup_hooks.items()):
+            try:
+                hook()
+            except Exception as error:  # noqa: BLE001 - isolate plugin startup failures from shell startup
+                logger.warning("startup_hook.failed", extra={"hook": name, "reason": str(error)})
 
     @property
     def busy(self) -> bool:

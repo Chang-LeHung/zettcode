@@ -495,8 +495,8 @@ class ShellState:
     def offer_update(self) -> UpdateState | None:
         """Show the panel a stored newer version asks for, if there is one."""
 
-    def _register_startup_hook(self, hook: Any) -> None:
-        """Register a callback invoked when :meth:`start_background` runs."""
+    def _register_startup_hook(self, name: str, hook: Any) -> None:
+        """Register a named callback invoked when :meth:`start_background` runs."""
 
     def _refresh_tasks(self) -> None:
         """Mirror the agent's plan into the panel above the composer."""

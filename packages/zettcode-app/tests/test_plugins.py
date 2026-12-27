@@ -1596,3 +1596,70 @@ def test_register_overlay_validates_name_factory_and_priority(tmp_path: Path):
     ctx.tui.register_overlay("once", lambda: None)
     with pytest.raises(ValueError, match="already registered"):
         ctx.tui.register_overlay("once", lambda: None)
+
+
+async def test_overlay_build_can_read_busy_and_startup_hooks_deduplicate_unsubscribe_and_run_late(
+    tmp_path: Path,
+):
+    from test_zettcode_app import FakeClient, FakeRuntime
+
+    from zettcode.app.agent.agent import TerminalAgent
+    from zettcode.app.plugins.inbox import InboxPlugin
+    from zettcode.app.plugins.updater import UpdaterPlugin
+    from zettcode.app.ui.app import ZettCodeApp
+    from zettcode.plugin_api.host import HOST_LINK, HostLink
+    from zettcode.plugin_api.overlay import OverlayContext, OverlayProvider
+    from zettcode.tui import Widget
+
+    # 1. Overlay factory can call context.busy() during ZettCodeApp.__init__ without AttributeError.
+    observed_busy: list[bool] = []
+
+    class BusyAwareOverlay(OverlayProvider):
+        name = "busy-aware"
+        priority = 50
+
+        def build(self, context: OverlayContext) -> Widget:
+            observed_busy.append(context.busy())
+            return Widget()
+
+    class OverlayPlugin(TuiPlugin):
+        name = "overlay-busy-test"
+
+        def activate(self, ctx: PluginContext) -> None:
+            assert ctx.tui is not None
+            ctx.tui.register_overlay(BusyAwareOverlay())
+
+    config = make_config(tmp_path)
+    plugins = load_terminal_plugins(
+        config,
+        entry_points=with_parts(FakeEntryPoint("overlay-busy-test", OverlayPlugin)),
+    )
+    shell = ZettCodeApp(TerminalAgent(FakeRuntime(FakeClient([]), config=config, plugins=plugins)), auto_theme=False)
+    assert observed_busy == [False]
+    assert "busy-aware" in shell._overlays
+
+    # 2. Re-attaching UpdaterPlugin / InboxPlugin deduplicates named startup hooks, aclose() unsubscribes,
+    #    and a hook registered after start_background() runs immediately.
+    link = HostLink()
+    ctx = terminal_context(make_config(tmp_path), {HOST_LINK: link})
+    inbox_plugin = InboxPlugin()
+    updater_plugin = UpdaterPlugin()
+    inbox_plugin.activate(ctx)
+    updater_plugin.activate(ctx)
+
+    link.attach(shell)
+    link.attach(shell)
+    assert list(shell._startup_hooks).count("updater") == 1
+    assert list(shell._startup_hooks).count("inbox") == 1
+
+    await inbox_plugin.aclose()
+    await updater_plugin.aclose()
+    assert inbox_plugin._unsub_attach is None
+    assert updater_plugin._unsub_attach is None
+    assert link._on_attach == []
+
+    late_calls: list[str] = []
+    shell._background_started = True
+    shell._register_startup_hook("late-plugin", lambda: late_calls.append("ran"))
+    shell._register_startup_hook("late-plugin", lambda: late_calls.append("dup"))
+    assert late_calls == ["ran"]
