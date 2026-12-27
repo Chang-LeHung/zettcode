@@ -584,3 +584,41 @@ def test_daemons_delete_removes_stopped_external_daemon_history_and_writes_resul
     )
     empty_daemon._write_result("completed", "   ", parent_msg)
     assert json.loads(empty_result_file.read_text(encoding="utf-8"))["text"] == external.DIRECT_EMPTY
+
+    failed_result_file = tmp_path / "failed.json"
+    failed_opts = run.Options(
+        workspace, "tok4", harness="claude-code", parent_session_id="parent-1", result_file=failed_result_file
+    )
+    failed_daemon = external.ExternalDaemon(
+        failed_opts, str(uuid4()), harnesses.external_backends()["claude-code"].load()
+    )
+    failed_daemon._write_result("failed", external.DIRECT_UNFINISHED, parent_msg)
+    assert json.loads(failed_result_file.read_text(encoding="utf-8"))["status"] == "failed"
+    assert json.loads(failed_result_file.read_text(encoding="utf-8"))["text"] == external.DIRECT_UNFINISHED
+
+    # Foreground journals are never erased by daemon deletion, and rmtree errors return False cleanly.
+    fg_sid = str(uuid4())
+    fg_journal = external.history_for(root, str(workspace), fg_sid)
+    fg_journal.initialize(fg_sid, "claude-code", "sonnet", foreground=True)
+    assert Daemons._erase_external(root, fg_sid, str(workspace)) is False
+    assert fg_journal.path.parent.is_dir()
+
+    fail_sid = str(uuid4())
+    fail_journal = external.history_for(root, str(workspace), fail_sid)
+    fail_journal.initialize(fail_sid, "claude-code", "sonnet", foreground=False)
+    monkeypatch.setattr("shutil.rmtree", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("busy")))
+    assert Daemons._erase_external(root, fail_sid, str(workspace)) is False
+    assert fail_journal.path.parent.is_dir()
+
+
+def test_foreground_session_create_persists_initial_title(tmp_path, monkeypatch):
+    from zettcode.sdk.external_session import ForegroundSession, list_foreground_sessions
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    session = ForegroundSession.create(workspace, "claude-code", "sonnet", title="  Initial Draft Title  ")
+    listed = list_foreground_sessions(workspace)
+    assert len(listed) == 1
+    assert listed[0].id == session.id
+    assert listed[0].title == "Initial Draft Title"

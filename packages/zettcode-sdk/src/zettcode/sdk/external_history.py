@@ -201,6 +201,7 @@ class ExternalHistory:
         parent_session_id: str | None = None,
         workspace_write: bool = False,
         collaboration_mode: Literal["default", "plan"] = "default",
+        title: str | None = None,
     ) -> None:
         if foreground and not model:
             raise ValueError("an interactive external conversation needs a model")
@@ -218,6 +219,7 @@ class ExternalHistory:
                     raise ValueError("external history has no session metadata") from None
             finally:
                 os.close(fd)
+            cleaned_title = title.strip() or None if isinstance(title, str) else None
             metadata = _Metadata(
                 session_id,
                 harness,
@@ -229,6 +231,7 @@ class ExternalHistory:
                 parent_session_id=parent_session_id,
                 foreground_workspace_write=workspace_write,
                 foreground_collaboration_mode=collaboration_mode,
+                title=cleaned_title,
             )
         else:
             if not self.path.is_file():

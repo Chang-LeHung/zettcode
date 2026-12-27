@@ -305,6 +305,7 @@ class ZettCodeApp(
         self._foreground_tasks: tuple[tuple[str, str], ...] = ()
         self._foreground_model: str | None = None
         self._foreground_effort: str | None = None
+        self._foreground_draft_title: str | None = None
         self._foreground_workspace_write = False
         self._foreground_collaboration = "default"
         self._foreground_stop = None
@@ -1758,6 +1759,8 @@ class ZettCodeApp(
             raise ValueError(f"{choice.argument} is no longer offered. Use /model to choose again.")
         if argument:
             if session is None:
+                draft_title = self._normalized_draft_title(self._foreground_draft_title)
+                title_kw: dict[str, Any] = {"title": draft_title} if draft_title is not None else {}
                 session = await ForegroundSession.create_with_effort(
                     self.client.workspace,
                     choice.harness,
@@ -1765,6 +1768,7 @@ class ZettCodeApp(
                     argument,
                     workspace_write=self._foreground_workspace_write,
                     collaboration_mode=self._foreground_collaboration,
+                    **title_kw,
                 )
                 self._bind_foreground_effort_session(session)
             else:
@@ -1777,12 +1781,15 @@ class ZettCodeApp(
         if session is None:
             backend = external_backends().get(choice.harness)
             if backend is not None and backend.descriptor.capabilities.bound_effort:
+                draft_title = self._normalized_draft_title(self._foreground_draft_title)
+                title_kw = {"title": draft_title} if draft_title is not None else {}
                 session, levels = await ForegroundSession.bind_efforts(
                     self.client.workspace,
                     choice.harness,
                     choice.model,
                     workspace_write=self._foreground_workspace_write,
                     collaboration_mode=self._foreground_collaboration,
+                    **title_kw,
                 )
                 self._bind_foreground_effort_session(session)
             else:
@@ -1821,6 +1828,7 @@ class ZettCodeApp(
 
     def _bind_foreground_effort_session(self, session: ForegroundSession) -> None:
         self._foreground_session = session
+        self._foreground_draft_title = None
         self._harness_draft = False
         self._sync_messaging()
         self.composer._hits = None
@@ -2279,14 +2287,18 @@ class ZettCodeApp(
             self._primary_transcript.wait_for_model(choice.title, tips=False)
             session = self._foreground_session
             if session is None:
+                draft_title = self._normalized_draft_title(self._foreground_draft_title)
+                title_kw: dict[str, Any] = {"title": draft_title} if draft_title is not None else {}
                 session = ForegroundSession.create(
                     self.client.workspace,
                     choice.harness,
                     choice.model,
                     workspace_write=self._foreground_workspace_write,
                     collaboration_mode=self._foreground_collaboration,
+                    **title_kw,
                 )
                 self._foreground_session = session
+                self._foreground_draft_title = None
                 self._sync_messaging()
                 self._sync_primary_workbench()
 

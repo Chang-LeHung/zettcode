@@ -238,6 +238,7 @@ class ShellState:
     _foreground_tasks: tuple[tuple[str, str], ...]
     _foreground_model: str | None
     _foreground_effort: str | None
+    _foreground_draft_title: str | None
     _foreground_workspace_write: bool
     _foreground_collaboration: Literal["default", "plan"]
     _foreground_stop: asyncio.Event | None
