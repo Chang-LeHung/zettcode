@@ -38,6 +38,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Mapping
 
     from zettcode.harness import Capabilities
+    from zettcode.sdk.external_history import ExternalHistory, _Metadata
 
     from .run import Options
 
@@ -194,7 +195,16 @@ class Daemons:
                 saved_state is None or saved_state.permission_revision != expected_permission_revision
             ):
                 raise SpawnFailed("another permission update replaced this one; refusing to restart")
-            harness = _resume_harness(harness, resume, saved_state)
+            fg_found = _find_foreground_external(self.registry, workspace, resume) if resume is not None else None
+            fg_summary = fg_found[1] if fg_found is not None else None
+            harness = _resume_harness(harness, resume, saved_state, fg_summary=fg_summary)
+            if fg_found is not None:
+                from zettcode.filelock import is_held
+
+                if is_held(fg_found[0].path.with_suffix(".lock")):
+                    raise SpawnFailed(
+                        "the foreground external session is currently open or busy; close it before resuming as a daemon"
+                    )
             backend = external_backends().get(harness)
             if harness != HARNESS_ZETTCODE and backend is None:
                 raise SpawnFailed(f"the saved daemon's harness {harness!r} is not available")
@@ -208,6 +218,14 @@ class Daemons:
                     and inherited_permission in PERMISSIONS
                 ):
                     permission = inherited_permission
+                elif saved_state is None and fg_summary is not None and backend is not None:
+                    caps = backend.descriptor.capabilities
+                    if fg_summary.foreground_workspace_write and "workspace-write" in _external_modes(harness, caps):
+                        permission = "workspace-write"
+                    elif caps.daemon_read_only:
+                        permission = "read-only"
+                    else:
+                        permission = _default_permission(harness, resuming=False, saved=None, capabilities=caps)
                 else:
                     permission = _default_permission(
                         harness,
@@ -218,7 +236,17 @@ class Daemons:
             if collaboration_mode is not None and (backend is None or not backend.descriptor.capabilities.daemon_plan):
                 raise SpawnFailed("--collaboration-mode requires an external harness that supports it")
             if collaboration_mode is None:
-                collaboration_mode = saved_state.collaboration_mode if saved_state is not None else "default"
+                if saved_state is not None:
+                    collaboration_mode = saved_state.collaboration_mode
+                elif (
+                    fg_summary is not None
+                    and fg_summary.foreground_collaboration_mode == "plan"
+                    and backend is not None
+                    and backend.descriptor.capabilities.daemon_plan
+                ):
+                    collaboration_mode = "plan"
+                else:
+                    collaboration_mode = "default"
             if backend is None and permission not in PERMISSIONS:
                 if permission == "auto":
                     raise SpawnFailed("--permission auto is only available for external harnesses that support it")
@@ -763,8 +791,16 @@ class Daemons:
                 raise UpdateFailed(f"{harness_title} daemons only support --permission {modes[0]}")
             if role_changed and state.harness == HARNESS_AGY:
                 raise UpdateFailed(f"{harness_title} daemons do not support changing --system on resume")
-            if title is not None and not title.strip():
-                raise UpdateFailed("a title needs at least one character")
+            if title is not None:
+                from zettcode.engine.storage import MAX_TITLE
+
+                cleaned_ext_title = title.strip()
+                if not cleaned_ext_title:
+                    raise UpdateFailed("a title needs at least one character")
+                if len(cleaned_ext_title) > MAX_TITLE:
+                    raise UpdateFailed(f"Session title must contain between 1 and {MAX_TITLE} characters")
+            else:
+                cleaned_ext_title = None
             if title is None and not role_changed:
                 if name is None:
                     return record
@@ -774,26 +810,51 @@ class Daemons:
                         current or state, name=(name.strip() or None) if name is not None else (current or state).name
                     ),
                 )
+            ext_request: TitleUpdate | None = None
             try:
                 with record.editing() as current:
                     current = self._update_target(current, state)
-                    # The external harness has no native session lock to protect a stale heartbeat case.
                     if record.beating() and pid_runs(current.pid):
-                        if title is not None:
+                        if role_changed:
+                            raise UpdateFailed(
+                                f"{harness_title} daemons do not support live role updates; stop it first"
+                            )
+                        assert cleaned_ext_title is not None
+                        if not current.live_title:
                             raise UpdateFailed(
                                 f"{harness_title} daemons do not support live title updates; stop it first"
                             )
-                        raise UpdateFailed(f"{harness_title} daemons do not support live role updates; stop it first")
-                    record.save(
-                        dataclasses.replace(
-                            current,
-                            title=title.strip() if title is not None else current.title,
-                            name=(name.strip() or None) if name is not None else current.name,
-                            system_prompt=cleaned_role if role_changed else current.system_prompt,
+                        if current.status not in ("idle", "working"):
+                            raise UpdateFailed(f"the daemon is {current.status}; try again once it is ready")
+                        pending = current.title_update
+                        now = time.monotonic()
+                        if pending is not None and pending.deadline > now:
+                            raise UpdateFailed("another title update is in progress; try again")
+                        ext_request = TitleUpdate(secrets.token_hex(16), cleaned_ext_title, now + TITLE_SECONDS)
+                        record.save(
+                            dataclasses.replace(
+                                current,
+                                name=(name.strip() or None) if name is not None else current.name,
+                                title_update=ext_request,
+                            )
                         )
-                    )
+                    else:
+                        if cleaned_ext_title is not None:
+                            self._rename_external(
+                                self.registry, current.session_id, current.workspace, cleaned_ext_title
+                            )
+                        record.save(
+                            dataclasses.replace(
+                                current,
+                                title=cleaned_ext_title if cleaned_ext_title is not None else current.title,
+                                name=(name.strip() or None) if name is not None else current.name,
+                                system_prompt=cleaned_role if role_changed else current.system_prompt,
+                            )
+                        )
             except OSError as error:
                 raise UpdateFailed(f"the daemon's record could not be written: {error}") from error
+            if ext_request is not None:
+                return self._await_title(record, state, ext_request)
             return record
         cleaned = None if title is None else title.strip()
         label = None if name is None else (name.strip() or None)
@@ -1188,6 +1249,36 @@ class Daemons:
         return record
 
     @staticmethod
+    def _rename_external(registry: Registry, session_id: str, workspace: str, title: str) -> None:
+        """Persist a stopped external daemon's title to its ``ExternalHistory`` journal when present."""
+        from .external import history_for
+
+        try:
+            journal = history_for(registry, workspace, session_id)
+        except ValueError:
+            return
+        if not journal.path.is_file():
+            return
+        lifecycle = journal.lifecycle_lock()
+        if not lifecycle.acquire(wait=2.0):
+            raise UpdateFailed("the external session is open in another process, so its name is not ours to write")
+        try:
+            if not journal.path.is_file() or journal.summary(session_id) is None:
+                return
+            lock = journal.writer_lock()
+            if not lock.acquire():
+                raise UpdateFailed("the external session is open in another process, so its name is not ours to write")
+            try:
+                if journal.summary(session_id) is not None:
+                    journal.set_title(title)
+            except (OSError, ValueError) as error:
+                raise UpdateFailed(str(error)) from error
+            finally:
+                lock.release()
+        finally:
+            lifecycle.release()
+
+    @staticmethod
     def _rename(session_id: str, workspace: str, title: str) -> None:
         """Write the session's title into its metadata, holding the session's lock while it is written.
 
@@ -1300,12 +1391,47 @@ def _options(
     )
 
 
-def _resume_harness(harness: str | None, resume: str | None, saved: State | None) -> str:
-    """Only a saved daemon can authorize resuming its external conversation."""
+def _find_foreground_external(
+    registry: Registry, workspace: Path, session_id: str
+) -> tuple[ExternalHistory, _Metadata] | None:
+    """Locate a saved foreground external journal for ``(workspace, session_id)``, or return ``None``."""
+    from .external import history_for
+
+    try:
+        journal = history_for(registry, str(workspace), session_id)
+    except ValueError:
+        return None
+    if not journal.path.is_file():
+        return None
+    summary = journal.summary(session_id)
+    if summary is None or not summary.foreground:
+        return None
+    return journal, summary
+
+
+def _resume_harness(
+    harness: str | None,
+    resume: str | None,
+    saved: State | None,
+    *,
+    fg_summary: object | None = None,
+    workspace: Path | None = None,
+    registry: Registry | None = None,
+) -> str:
+    """Only a saved daemon record or a saved foreground external journal can authorize resuming an external conversation."""
     if saved is not None:
         if harness is not None and harness != saved.harness:
             raise SpawnFailed(f"cannot resume a {saved.harness} daemon with --harness {harness}")
         return saved.harness
+    if fg_summary is None and resume is not None and workspace is not None:
+        found = _find_foreground_external(registry or Registry(), workspace, resume)
+        fg_summary = found[1] if found is not None else None
+    if fg_summary is not None:
+        fg_harness = getattr(fg_summary, "harness", None)
+        if isinstance(fg_harness, str) and fg_harness:
+            if harness is not None and harness != fg_harness:
+                raise SpawnFailed(f"cannot resume a {fg_harness} session with --harness {harness}")
+            return fg_harness
     if resume is not None and harness is not None and (backend := external_backends().get(harness)):
         raise SpawnFailed(f"{backend.title} --resume requires a saved {backend.title} daemon record")
     return harness if harness is not None else "zettcode"

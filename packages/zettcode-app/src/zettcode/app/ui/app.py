@@ -1789,6 +1789,15 @@ class ZettCodeApp(
                 self._refresh_completions(keep_selection=True)
             self.app.invalidate()
 
+    async def _harness_export(self, argument: str) -> CommandResult:
+        """Export the bound foreground external session's local history to Markdown."""
+        session = self._foreground_session
+        if session is None:
+            raise ValueError("Nothing to export yet — send a message first.")
+        target = argument.strip() or None
+        written = await asyncio.to_thread(session.export_markdown, target)
+        return CommandResult(message=f"Exported to `{written}`")
+
     async def _harness_effort(self, argument: str) -> CommandResult:
         """Use the vendor's choices and confirm while the ordinary command slot is held."""
         from zettcode.sdk.external_session import ForegroundSession
@@ -2370,9 +2379,27 @@ class ZettCodeApp(
         )
         observed = False
 
+        def sync_auto_title() -> None:
+            if relayed is not None or session is None or self._foreground_session is not session:
+                return
+            read_title = getattr(session, "saved_title", None)
+            saved = read_title() if callable(read_title) else None
+            if not saved:
+                return
+            placeholders = (None, "", "New session", UNTITLED_SESSION, choice.title)
+            if self._visible_is_primary() and self._session_title in placeholders:
+                self._session_title = saved
+            if self._workbench is not None and self._primary_session_key is not None:
+                primary = self._workbench.sessions.get(self._primary_session_key)
+                if primary is not None and primary.title in placeholders:
+                    primary.title = saved
+            self._sync_messaging()
+            self._invalidate_workbench()
+
         def ready() -> None:
             nonlocal fresh_codex_write
             fresh_codex_write = False
+            sync_auto_title()
             self._sync_messaging()
 
         def on_commands(commands: tuple[HarnessCommand, ...]) -> None:
@@ -2460,7 +2487,7 @@ class ZettCodeApp(
                     relayed=relayed,
                     on_preview=present_preview,
                     on_ephemeral=on_ephemeral,
-                    on_ready=ready if choice.harness == "codex" else None,
+                    on_ready=ready,
                     on_commands=on_commands,
                 )
             elif stop is not None:
@@ -2472,7 +2499,7 @@ class ZettCodeApp(
                     stop=stop,
                     on_preview=present_preview,
                     on_ephemeral=on_ephemeral,
-                    on_ready=ready if fresh_codex_write else None,
+                    on_ready=ready,
                     on_commands=on_commands,
                 )
             elif self.app.presenting:
@@ -2483,6 +2510,7 @@ class ZettCodeApp(
                     on_question=ask,
                     on_preview=present_preview,
                     on_ephemeral=on_ephemeral,
+                    on_ready=ready,
                     on_commands=on_commands,
                 )
             else:
@@ -2491,10 +2519,12 @@ class ZettCodeApp(
                     on_event=on_event,
                     on_preview=present_preview,
                     on_ephemeral=on_ephemeral,
+                    on_ready=ready,
                     on_commands=on_commands,
                 )
             on_preview(None)
             clear_thinking_preview()
+            sync_auto_title()
             if self._foreground_session is session:
                 self._foreground_usage = before_usage.observe(end.telemetry)
                 if end.telemetry is not None:
@@ -3009,6 +3039,8 @@ class ZettCodeApp(
                         self._foreground_catalog = await asyncio.to_thread(foreground_choices)
                     if name == "/effort" and self._foreground_choice is not None:
                         result = await self._harness_effort(argument)
+                    elif name == "/export" and self._foreground_choice is not None:
+                        result = await self._harness_export(argument)
                     else:
                         if (
                             name == "/new"

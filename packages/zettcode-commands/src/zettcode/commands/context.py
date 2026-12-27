@@ -31,6 +31,61 @@ class ContextPagePlugin(TuiPlugin):
         async def show(context: CommandContext) -> CommandResult:
             """Open the context page, or say why there is nothing to measure yet."""
             host = context.require_host()
+            external_snapshot = getattr(host, "external_context_snapshot", None)
+            if callable(external_snapshot) and (snap := external_snapshot()) is not None:
+                from zettcode.sdk.types import ContextReport
+
+                harness_title, model_label, ext_workspace, journal_path, ext_usage = snap
+                if ext_usage.context is not None:
+                    ext_report = ContextReport(
+                        window=ext_usage.window or 0,
+                        used=ext_usage.context,
+                        measured_by=f"vendor ({harness_title})",
+                        shares=(),
+                        partial=False,
+                        from_provider=True,
+                    )
+                    label = f"{harness_title} · {model_label}" if model_label else harness_title
+                    return CommandResult(
+                        widget=ContextPage(
+                            ext_report,
+                            path=journal_path,
+                            workspace=ext_workspace,
+                            model=label,
+                            trigger=None,
+                            compact_percent=None,
+                            cache_hit_rate=ext_usage.cache.rate if ext_usage.cache is not None else None,
+                            cache_read_tokens=ext_usage.cache.read_tokens if ext_usage.cache is not None else 0,
+                            on_apply=None,
+                            on_cancel=host.close_page,
+                        )
+                    )
+                if ext_usage.sent is not None or ext_usage.made is not None or ext_usage.requests is not None:
+                    parts: list[str] = []
+                    if ext_usage.sent is not None:
+                        parts.append(f"input {ext_usage.sent:,}")
+                    if ext_usage.made is not None:
+                        parts.append(f"output {ext_usage.made:,}")
+                    if ext_usage.cache is not None and ext_usage.cache.read_tokens:
+                        parts.append(f"cache read {ext_usage.cache.read_tokens:,}")
+                    if ext_usage.requests is not None:
+                        parts.append(f"requests {ext_usage.requests:,}")
+                    if ext_usage.cost_usd is not None:
+                        parts.append(f"cost ${ext_usage.cost_usd:.4f}")
+                    totals = ", ".join(parts)
+                    label = f"{harness_title} ({model_label})" if model_label else harness_title
+                    return CommandResult(
+                        message=(
+                            f"{label} did not report live context occupancy or window size yet. "
+                            f"Vendor-reported session totals: {totals}."
+                        )
+                    )
+                return CommandResult(
+                    message=(
+                        f"No context usage reported by {harness_title} yet \u2014 send a prompt first, "
+                        "then `/context` shows vendor-reported context usage."
+                    )
+                )
             if host.client.active_model is None:
                 if host.client.models:
                     message = (

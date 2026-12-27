@@ -42,7 +42,7 @@ from zettcode.messaging.relayed import REPLY_TOOL, Relayed
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from .external_effort import confirm_open_effort, discover_effort, open_bound_effort, require_effort
-from .external_history import ExternalHistory, HistoryPage
+from .external_history import ExternalHistory, HistoryPage, concise_external_title, render_external_markdown
 from .external_turn import interruptible_external_turn, read_external_turn
 from .harnesses import ExternalBackend, external_backends, sanitize_commands
 from .types import SessionInfo
@@ -556,6 +556,110 @@ class ForegroundSession:
         return cls._read_journal(workspace, session_id, _journal(workspace, session_id))
 
     @classmethod
+    def adopt_daemon(
+        cls,
+        workspace: Path,
+        session_id: str,
+        *,
+        model: str | None = None,
+        workspace_write: bool = False,
+        collaboration_mode: Literal["default", "plan"] = "default",
+    ) -> ForegroundSession:
+        """Cold-handoff a stopped external daemon journal to foreground interactive ownership.
+
+        Refuses any session whose daemon record is currently live or whose journal writer lock is held.
+        If the journal is already a foreground session, returns its binding unchanged.
+        """
+        from zettcode.daemon.state import Registry
+
+        workspace = workspace.expanduser().resolve()
+        journal = _journal(workspace, session_id)
+        if not journal.path.is_file():
+            raise SessionNotFoundError(f"No external session {session_id} in this workspace")
+        registry = Registry()
+        record = registry.find(session_id)
+        if record is not None and record.alive:
+            raise SessionLockedError(
+                f"External daemon {session_id} is currently running; stop it before resuming in foreground"
+            )
+        lock = _acquire_external_writer(
+            journal,
+            busy_message=f"External session {session_id} is currently open in another process",
+        )
+        try:
+            if not journal.path.is_file():
+                raise SessionNotFoundError(f"No external session {session_id} in this workspace")
+            record = registry.find(session_id)
+            if record is not None and record.alive:
+                raise SessionLockedError(
+                    f"External daemon {session_id} is currently running; stop it before resuming in foreground"
+                )
+            summary = journal.summary(session_id)
+            if summary is None:
+                raise SessionNotFoundError(f"No external session {session_id} in this workspace")
+            if summary.foreground:
+                return cls._read_journal(workspace, session_id, journal)
+            backend = external_backends().get(summary.harness)
+            if backend is None:
+                raise ConfigurationError(f"Unknown external harness: {summary.harness}")
+            capabilities = backend.descriptor.capabilities
+            if not (capabilities.resume and capabilities.select_model):
+                raise ConfigurationError(f"{backend.title} does not support resumable model-bound sessions")
+            _check_modes(capabilities, workspace_write, collaboration_mode)
+            daemon_model = (
+                record.state.model
+                if record is not None and record.state is not None and record.state.harness == summary.harness
+                else None
+            )
+            resolved_model = (
+                (model.strip() if isinstance(model, str) else "")
+                or (summary.model or "").strip()
+                or (summary.effective_model or "").strip()
+                or (daemon_model or "").strip()
+            )
+            if not resolved_model:
+                raise ConfigurationError(
+                    f"External daemon {session_id} has no recorded model; specify a model to adopt it in foreground"
+                )
+            journal.adopt_foreground(
+                session_id,
+                model=resolved_model,
+                workspace_write=workspace_write,
+                collaboration_mode=collaboration_mode,
+            )
+            if (
+                journal.title() is None
+                and record is not None
+                and record.state is not None
+                and record.state.title
+                and record.state.title != backend.title
+            ):
+                journal.set_title(record.state.title)
+            return cls._read_journal(workspace, session_id, journal)
+        finally:
+            lock.release()
+
+    @property
+    def journal_path(self) -> Path:
+        """Return the local journal file path for this foreground external session."""
+        return _journal(self.workspace, self.id).path
+
+    def export_markdown(self, path: str | Path | None = None) -> Path:
+        """Export this foreground external session's local history turns to a Markdown file."""
+        if self.read(self.workspace, self.id) != self:
+            raise ConfigurationError("The requested harness, model or modes do not match the saved session")
+        journal = _journal(self.workspace, self.id)
+        markdown = render_external_markdown(journal, workspace=self.workspace)
+        if path is None:
+            target = self.workspace / f"zettcode-{self.id[:8]}.md"
+        else:
+            candidate = Path(path).expanduser()
+            target = candidate if candidate.is_absolute() else self.workspace / candidate
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(markdown, encoding="utf-8")
+        return target.resolve()
+
+    @classmethod
     def _read_journal(cls, workspace: Path, session_id: str, journal: ExternalHistory) -> ForegroundSession:
         missing = f"No interactive external session {session_id} in this workspace"
         try:
@@ -957,6 +1061,9 @@ class ForegroundSession:
                     conversation.resume_handle,
                     foreground_messaging=can_reply if track_messaging and not resuming else None,
                 )
+                if relayed is None and not has_turns and journal.title() is None:
+                    if (auto_title := concise_external_title(prompt.text)) is not None:
+                        journal.set_title(auto_title)
                 raw, unfinished = journal.latest_daemon_usage()
                 previous, previous_model, previous_effort = _foreground_status(raw, unfinished, effort)
                 if relayed is None:

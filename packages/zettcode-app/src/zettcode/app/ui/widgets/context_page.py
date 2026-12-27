@@ -152,7 +152,14 @@ class ContextPage(Widget):
     @property
     def title(self) -> str:
         """Return the heading: the page's name and how much of the window the request fills."""
+        if self.report.window <= 0:
+            return f"Context  {self.report.used:,} tokens"
         return f"Context  {self.report.used:,} / {self.report.window:,} tokens"
+
+    @property
+    def _vendor_only(self) -> bool:
+        """Return whether this report carries vendor-reported totals without native per-bucket shares."""
+        return not self.report.shares and self.report.from_provider and not self.report.partial
 
     def lines(self, width: int) -> list[charts.Line]:
         """Return the responsive body at ``width`` columns, scaling gauges, bars, and tables to the full page."""
@@ -173,6 +180,38 @@ class ContextPage(Widget):
         trigger = self._trigger()
         cells = max(1, width)
         used = report.used
+        if report.window <= 0:
+            unbounded: list[charts.Line] = [
+                self._fitted(
+                    width,
+                    [
+                        [
+                            ("\u25c6 ", "accent"),
+                            ("Context", "heading"),
+                            (f"   {used:,} tokens", "value"),
+                            ("   window unreported by vendor", "subtle"),
+                        ],
+                        [
+                            ("Context", "heading"),
+                            (f"   {used:,} tokens", "value"),
+                            ("   window unreported", "subtle"),
+                        ],
+                        [(f"{used:,} tokens", "value")],
+                    ],
+                ),
+                [],
+                [("\u25cf ", "accent"), ("Used ", "subtle"), (f"{used:,}", "value")],
+            ]
+            if self.cache_hit_rate is not None:
+                unbounded.append(
+                    [
+                        ("\u25c6 ", "accent"),
+                        ("Cache hit ", "subtle"),
+                        (f"{self.cache_read_tokens:,}", "text"),
+                        (f"  {self.cache_hit_rate * 100:.1f}%", "accent"),
+                    ]
+                )
+            return unbounded
         limit = min(trigger, report.window) if trigger else report.window
         role = charts.gauge_role(used, limit)
         lines: list[charts.Line] = [
@@ -299,6 +338,14 @@ class ContextPage(Widget):
     def _makeup_lines(self, width: int) -> list[charts.Line]:
         """Return the full-width stacked source bar and full-width aligned breakdown table."""
         report = self.report
+        if self._vendor_only:
+            heading: charts.Line = [("\u25c6 ", "accent"), ("Vendor-reported context", "heading")]
+            detail = (
+                "Per-bucket source breakdown (system prompt, tool schemas, history bytes) is not reported "
+                "by this external harness; only the vendor-reported context total is shown."
+            )
+            wrapped = [[(row, "subtle")] for row in textwrap.wrap(detail, max(10, width))]
+            return [heading, [], *wrapped]
         cells = max(1, width)
         measured = report.measured
         tokens = charts.tokens_by_source(report)
@@ -381,6 +428,12 @@ class ContextPage(Widget):
     def _note_lines(self, width: int) -> list[charts.Line]:
         """Return explanatory notes wrapped to the full available page width."""
         report = self.report
+        if self._vendor_only:
+            words = (
+                f"Totals come directly from {report.measured_by}, rather than ZettCode's local tokenizer. "
+                "Compaction is managed by the external harness."
+            )
+            return [[(row, "muted")] for row in textwrap.wrap(words, max(10, width))]
         if report.from_provider and not report.partial:
             words = (
                 "Total from the provider, which counts what it bills. "

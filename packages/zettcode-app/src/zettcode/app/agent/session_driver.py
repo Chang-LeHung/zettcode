@@ -1087,6 +1087,16 @@ class ExternalSessionDriver(SessionDriver):
         observed = False
         try:
             session = await self._ensure_session_async()
+
+            def sync_auto_title() -> None:
+                if session is None:
+                    return
+                read_title = getattr(session, "saved_title", None)
+                saved = read_title() if callable(read_title) else None
+                if isinstance(saved, str) and saved and self.title is None:
+                    self.title = saved
+                    self.sink.on_title(self.session_key, saved)
+
             backend = external_backends().get(self.harness_id)
             present_preview = (
                 on_preview if backend is not None and backend.descriptor.capabilities.foreground_preview else None
@@ -1096,12 +1106,14 @@ class ExternalSessionDriver(SessionDriver):
                 on_event=on_event,
                 on_preview=present_preview,
                 on_ephemeral=on_ephemeral,
+                on_ready=sync_auto_title,
                 on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds, workspace=self.workspace),
                 on_approval=on_approval,
                 on_question=on_question,
                 stop=stop,
                 is_current=lambda: not self._closed,
             )
+            sync_auto_title()
             self.external_usage = before_usage.observe(end.telemetry)
             observed = True
             reported_model = end.telemetry.model if end.telemetry is not None else None

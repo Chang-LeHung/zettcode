@@ -6,9 +6,10 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -43,21 +44,47 @@ from zettcode.harness import (
     VisibleEvent,
 )
 from zettcode.messaging.history import format_history
-from zettcode.messaging.relayed import REPLY_TOOL, Relayed
+from zettcode.messaging.relayed import MERGE_CHARS, MERGE_MESSAGES, REPLY_TOOL, Relayed, merge
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER, MODES
 from zettcode.sdk.external_effort import confirm_open_effort, require_effort
-from zettcode.sdk.external_history import ExternalHistory
+from zettcode.sdk.external_history import ExternalHistory, concise_external_title
 from zettcode.sdk.external_turn import read_external_turn
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED, brief_of
 from zettcode.wire import HARNESS_CLAUDE_CODE
 
 from . import HARNESS_AGY
 from .external_usage import ExternalUsage, effort_id, model_id
-from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, _failed, _stop_on_signals
-from .state import Registry, State
+from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, RETRY_DELAYS, TURN_RETRIES, _failed, _stop_on_signals
+from .state import Registry, State, TitleUpdate
 
 if TYPE_CHECKING:
     from .run import Options
+
+_TRANSIENT_ERROR_RE = re.compile(
+    r"\b(?:429|502|503|504|529)\b"
+    r"|rate[\s_-]?limit"
+    r"|too many requests"
+    r"|overloaded"
+    r"|temporarily unavailable"
+    r"|service unavailable"
+    r"|timed?\s*out"
+    r"|connection\s+(?:reset|refused|closed|aborted|dropped)"
+    r"|network\s+error"
+    r"|bad gateway"
+    r"|gateway timeout",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_turn_error(end: TurnEnd) -> bool:
+    """Return whether an open-stream ``TurnEnd`` error is safe to retry before any visible output."""
+    if end.error is None or end.conversation_closed or end.interrupted:
+        return False
+    if end.error_kind in ("rate_limit", "connection"):
+        return True
+    if end.error_kind in ("authentication", "permission", "quota", "configuration", "unavailable"):
+        return False
+    return bool(_TRANSIENT_ERROR_RE.search(end.error))
 
 
 def history_for(registry: Registry, workspace: str, session_id: str) -> ExternalHistory:
@@ -113,6 +140,7 @@ class ExternalDaemon:
             system_prompt=options.system_prompt,
             parent_session_id=options.parent_session_id,
             harness=harness.id,
+            live_title=True,
         )
         self.displaced: State | None = None
         self.confirmed_effort: str | None = None
@@ -127,11 +155,15 @@ class ExternalDaemon:
         self.priority: deque[Incoming] = deque()
         self.followups: deque[Incoming] = deque()
         self.active: Incoming | None = None
+        self._active_batch: tuple[Incoming, ...] = ()
         self.work_started_at: float | None = None
         self._auto_titled = options.title is not None or options.name is not None
+        self._title_result: TitleUpdate | None = None
         self.reply_tool_registered = False
         # The inbox remains busy while publishing status and sending replies. Only the vendor stream can call tools.
         self._tool_turn: Incoming | None = None
+        self._tool_batch: tuple[Incoming, ...] = ()
+        self._tool_relayed: Relayed | None = None
         self.choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
         self.choice_revoked = asyncio.Event()
         # An answer may have left the broker but still be waiting to commit on the vendor transport.
@@ -352,9 +384,13 @@ class ExternalDaemon:
                 return ToolResult("Provide exactly one of to/group, a nonblank message, and steer or followup.", True)
             try:
                 if group.strip():
-                    sent = await self.broker.send_group(
-                        group.strip().removeprefix("#"), text, mode=mode, hops=active.hops
+                    target_group = group.strip().removeprefix("#")
+                    hops = (
+                        self._tool_relayed.hops_for(group=target_group)
+                        if self._tool_relayed is not None
+                        else active.hops
                     )
+                    sent = await self.broker.send_group(target_group, text, mode=mode, hops=hops)
                     return ToolResult(
                         json.dumps(
                             {
@@ -364,12 +400,14 @@ class ExternalDaemon:
                         )
                     )
                 target = target.strip()
+                hops = self._tool_relayed.hops_for(to=target) if self._tool_relayed is not None else active.hops
+                batch = self._tool_batch or (active,)
                 # Reply guidance's targets are the sender's exact ID: a departed sender must never resolve as another
                 # peer's alias, whether the turn came privately or from a group.
-                if not active.direct and target == active.sender.session_id:
-                    delivery = await self.broker.send(target, text, mode=mode, hops=active.hops, exact=True)
+                if any(not item.direct and target == item.sender.session_id for item in batch):
+                    delivery = await self.broker.send(target, text, mode=mode, hops=hops, exact=True)
                 else:
-                    delivery = await self.broker.send(target, text, mode=mode, hops=active.hops)
+                    delivery = await self.broker.send(target, text, mode=mode, hops=hops)
                 return ToolResult(f"{delivery.to.handle}: {delivery.disposition}")
             except (ExternalError, SendError) as error:
                 return ToolResult(str(error), True)
@@ -529,9 +567,67 @@ class ExternalDaemon:
             await asyncio.sleep(BEAT_SECONDS)
             if not self.stopping.is_set():
                 if self.accepting:
+                    if self.active is None:
+                        await self._apply_title()
                     await self.report("working" if self.active is not None or self.ready.is_set() else "idle")
                 else:
                     self.refresh("starting")
+
+    async def _apply_title(self) -> None:
+        """Apply an online ``title_update`` request when idle/between turns, persisting to ``ExternalHistory``."""
+        if self.stopping.is_set() or self.active is not None:
+            return
+        state = State.load(self.record.folder)
+        if state is None or state.title_update is None or state.title_update.done:
+            return
+        renamed: str | None = None
+        try:
+            with self.record.editing(wait=0) as current:
+                if (
+                    current is None
+                    or current.token != self.options.token
+                    or current.pid != os.getpid()
+                    or current.session_id != self.initial.session_id
+                    or current.status not in ("idle", "working")
+                ):
+                    return
+                request = current.title_update
+                if request is None or request.done:
+                    return
+                result = self._title_result
+                if result is None or result.id != request.id:
+                    if time.monotonic() >= request.deadline:
+                        return
+                    cleaned = request.title.strip()
+                    if not cleaned:
+                        result = replace(request, done=True, error="a title needs at least one character")
+                    else:
+                        try:
+                            self.history.set_title(cleaned)
+                        except (OSError, ValueError) as error:
+                            result = replace(request, done=True, error=str(error))
+                        else:
+                            renamed = cleaned
+                            self._auto_titled = True
+                            result = replace(request, done=True, title=cleaned)
+                    self._title_result = result
+                saved_title = result.title if result.error is None else current.title
+                self.record.save(replace(current, title=saved_title, title_update=result))
+                self._title_result = None
+        except OSError as error:
+            self.record.log(f"the title update could not be acknowledged: {error}")
+        if renamed is not None:
+            self.broker.title = renamed
+            try:
+                await self.broker.set_status(
+                    "working" if self.active is not None or self.ready.is_set() else "idle",
+                    context_tokens=self.usage.context,
+                    context_window=self.usage.window,
+                    session_cache=self.usage.cache,
+                    work_started_at=self.record.state.work_started_at if self.record.state is not None else None,
+                )
+            except Exception as error:  # noqa: BLE001 - advertising title must not fail the heartbeat
+                self.record.log(f"the title could not be advertised to the broker: {error}")
 
     def refresh(self, status: str) -> None:
         try:
@@ -588,11 +684,48 @@ class ExternalDaemon:
         if not written:
             self.record.log(f"the execution result was not written to {path}: it already exists or failed")
 
+    def _pop_next_batch(self) -> tuple[Incoming, ...]:
+        """Dequeue the next turn: priority steers and direct prompts run alone; queued follow-ups batch together."""
+        if self.priority:
+            return (self.priority.popleft(),)
+        first = self.followups[0]
+        if first.direct or first.mode == MODE_STEER:
+            return (self.followups.popleft(),)
+        count, chars = 0, 0
+        for item in self.followups:
+            if item.direct or item.mode == MODE_STEER:
+                break
+            chars += len(item.text)
+            if count and (count >= MERGE_MESSAGES or chars > MERGE_CHARS):
+                break
+            count += 1
+        return tuple(self.followups.popleft() for _ in range(max(1, count)))
+
+    async def _wait_retry(self, delay: float) -> bool:
+        """Sleep for ``delay`` seconds unless stopping or steered; return whether it is safe to retry."""
+        if delay <= 0:
+            return not self.stopping.is_set() and not self.steer.is_set()
+        stop_task = asyncio.create_task(self.stopping.wait())
+        steer_task = asyncio.create_task(self.steer.wait())
+        tasks = (stop_task, steer_task)
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+            return not done and not self.stopping.is_set() and not self.steer.is_set()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def work(self, conversation: Conversation) -> None:
         title = self.harness.title
         while not self.stopping.is_set():
             await self.ready.wait()
-            self.active = message = (self.priority or self.followups).popleft()
+            await self._apply_title()
+            batch = self._pop_next_batch()
+            message = batch[0]
+            self.active = message
+            self._active_batch = batch
             with self._interaction_guard:
                 self.steer.clear()
                 self.choice_revoked.clear()
@@ -604,10 +737,15 @@ class ExternalDaemon:
             await self.report("working")
             if self.stopping.is_set():
                 self.active = None
+                self._active_batch = ()
                 return
-            self.record.log(f"turn from {message.sender.handle} ({message.via})")
+            if len(batch) == 1:
+                self.record.log(f"turn from {message.sender.handle} ({message.via})")
+            else:
+                senders = ", ".join(dict.fromkeys(item.sender.handle for item in batch))
+                self.record.log(f"batched turn ({len(batch)} messages) from {senders}")
             try:
-                result, interrupted = await self.turn(conversation, message)
+                result, interrupted = await self.turn(conversation, batch if len(batch) > 1 else message)
                 if result.conversation_closed:
                     self.stream_failed = True
                 if interrupted:
@@ -620,7 +758,8 @@ class ExternalDaemon:
                     failed_text = f"{DIRECT_FAILED}{result.error}"[:500]
                     if message.direct:
                         self._write_result("failed", failed_text, message)
-                    await self.tell(message, failed_text)
+                    for item in batch:
+                        await self.tell(item, failed_text)
                 elif message.direct:
                     answer = result.text if (result.text and result.text.strip()) else DIRECT_EMPTY
                     self._write_result("completed", answer, message)
@@ -643,11 +782,14 @@ class ExternalDaemon:
                 failed_text = f"{DIRECT_FAILED}{reason.rstrip('.')}{advice}"[:500]
                 if message.direct:
                     self._write_result("failed", failed_text, message)
-                await self.tell(message, failed_text)
+                for item in batch:
+                    await self.tell(item, failed_text)
                 await self.fail_pending(reason)
                 return
             finally:
                 self.active = None
+                self._active_batch = ()
+            await self._apply_title()
             if not self.ready.is_set():
                 self.work_started_at = None
                 await self.report("idle")
@@ -663,7 +805,7 @@ class ExternalDaemon:
         if current.title not in placeholder:
             self._auto_titled = True
             return
-        cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())[:64].strip()
+        cleaned = concise_external_title(text)
         if not cleaned:
             return
 
@@ -734,36 +876,98 @@ class ExternalDaemon:
             "do not retry or use another route, and do not claim delivery unless the tool confirms it."
         )
 
-    async def turn(self, conversation: Conversation, message: Incoming) -> tuple[TurnEnd, bool]:
+    async def turn(self, conversation: Conversation, message: Incoming | Sequence[Incoming]) -> tuple[TurnEnd, bool]:
         # A live view of the turn for whoever watches this session: ``begin`` when it starts, and exactly one
         # ``end`` in the finally, after the journal's own end event on success and after its last write on a
         # failure, so a watcher that refreshes on ``end`` reads what was stored and a torn turn never stays open.
         # ``stream`` itself is a no-op when nobody watches, the connection is gone or the session is closed.
+        items = (message,) if isinstance(message, Incoming) else tuple(message)
+        primary = items[0]
         self.broker.stream("begin")
         try:
-            visible = Prompt(message.text, tuple(Image(**image.to_wire()) for image in message.images))
-            prompt = visible
-            if not message.direct:
-                relayed = Relayed(
-                    message.sender.session_id,
-                    message.sender.handle,
-                    message.text,
-                    message.via,
-                    message.hops,
-                    group=message.group,
+            merged_relayed: Relayed | None = None
+            if len(items) == 1:
+                visible = Prompt(primary.text, tuple(Image(**image.to_wire()) for image in primary.images))
+                prompt = visible
+                if not primary.direct:
+                    relayed = Relayed(
+                        primary.sender.session_id,
+                        primary.sender.handle,
+                        primary.text,
+                        primary.via,
+                        primary.hops,
+                        group=primary.group,
+                    )
+                    prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(primary)))
+                number = self.history.begin(
+                    visible,
+                    sender=primary.sender.handle,
+                    via=primary.via,
+                    group=primary.group,
+                    sender_id=primary.sender.session_id,
                 )
-                prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(message)))
-            number = self.history.begin(
-                visible,
-                sender=message.sender.handle,
-                via=message.via,
-                group=message.group,
-                sender_id=message.sender.session_id,
-            )
+            else:
+                relayed_items = tuple(
+                    Relayed(
+                        item.sender.session_id,
+                        item.sender.handle,
+                        item.text,
+                        item.via,
+                        item.hops,
+                        group=item.group,
+                    )
+                    for item in items
+                )
+                merged_relayed = merge(relayed_items)
+                visible = Prompt(merged_relayed.text)
+                framed = merged_relayed.framed()
+                if not self.reply_tool_registered or not self.broker.connected:
+                    framed += "\n\n[No broker messaging tool is available for this turn.]"
+                prompt = Prompt(framed)
+                batch_records: list[dict[str, object]] = [
+                    {
+                        "sender": item.sender.handle,
+                        "sender_id": item.sender.session_id,
+                        "via": item.via,
+                        "group": item.group or None,
+                        "text": item.text,
+                    }
+                    for item in items
+                ]
+                number = self.history.begin(
+                    visible,
+                    sender=merged_relayed.sender,
+                    via=merged_relayed.via,
+                    group=merged_relayed.group or None,
+                    sender_id=merged_relayed.sender_id,
+                    batch=batch_records,
+                )
             handle = conversation.resume_handle
-            end, interrupted = await self._read_turn(conversation, prompt, number, message)
-            if handle is not None and conversation.resume_handle != handle:
-                raise HarnessUnavailable("connection", f"{self.harness.title} changed the open conversation")
+            for attempt in range(TURN_RETRIES + 1):
+                end, interrupted, emitted_visible = await self._read_turn(
+                    conversation, prompt, number, primary, batch=items, relayed=merged_relayed
+                )
+                if handle is not None and conversation.resume_handle != handle:
+                    raise HarnessUnavailable("connection", f"{self.harness.title} changed the open conversation")
+                handle = conversation.resume_handle or handle
+                if (
+                    emitted_visible
+                    or interrupted
+                    or self.stopping.is_set()
+                    or self.steer.is_set()
+                    or not _is_transient_turn_error(end)
+                    or attempt >= TURN_RETRIES
+                ):
+                    break
+                delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                self.record.log(
+                    f"{self.harness.title} transient turn error (attempt {attempt + 1} of {TURN_RETRIES + 1}): "
+                    f"{end.error}; retrying in {delay:.1f}s"
+                )
+                if not await self._wait_retry(delay):
+                    interrupted = True
+                    end = replace(end, interrupted=True)
+                    break
             self.history.set_resume_handle(conversation.resume_handle)
             detail: dict[str, object] = {"error_kind": end.error_kind} if end.error_kind is not None else {}
             if end.stop_reason is not None:
@@ -809,18 +1013,28 @@ class ExternalDaemon:
             self.broker.stream("end")
 
     async def _read_turn(
-        self, conversation: Conversation, prompt: Prompt, number: int, message: Incoming
-    ) -> tuple[TurnEnd, bool]:
+        self,
+        conversation: Conversation,
+        prompt: Prompt,
+        number: int,
+        message: Incoming,
+        *,
+        batch: tuple[Incoming, ...] = (),
+        relayed: Relayed | None = None,
+    ) -> tuple[TurnEnd, bool, bool]:
         def close_tools() -> None:
             self._tool_turn = None
+            self._tool_batch = ()
+            self._tool_relayed = None
 
         block_started = False
         streaming_current = False
         streamed_uncommitted = ""
         uncommitted_blocks = 0
+        emitted_visible = False
 
         def preview(delta: str | None) -> None:
-            nonlocal block_started, streaming_current, streamed_uncommitted, uncommitted_blocks
+            nonlocal block_started, streaming_current, streamed_uncommitted, uncommitted_blocks, emitted_visible
             # The broker stream is append-only: stream provisional deltas only for a block whose
             # start was observed while watched and when no earlier uncommitted provisional block
             # (watched or unwatched) is still awaiting its committed AssistantText. This guarantees
@@ -844,11 +1058,13 @@ class ExternalDaemon:
                 return
             if not streaming_current:
                 return
+            emitted_visible = True
             streamed_uncommitted += delta
             self.broker.stream("text", text=delta)
 
         def forward(event: VisibleEvent) -> None:
-            nonlocal block_started, streaming_current, streamed_uncommitted, uncommitted_blocks
+            nonlocal block_started, streaming_current, streamed_uncommitted, uncommitted_blocks, emitted_visible
+            emitted_visible = True
             # The broker stream is a view only; the journal above is what the turn actually left behind.
             if isinstance(event, AssistantText):
                 if uncommitted_blocks > 0:
@@ -895,6 +1111,8 @@ class ExternalDaemon:
 
         async def stream() -> TurnEnd:
             self._tool_turn = message
+            self._tool_batch = batch or (message,)
+            self._tool_relayed = relayed
             try:
                 return await read_external_turn(
                     conversation,
@@ -922,7 +1140,7 @@ class ExternalDaemon:
                     interrupted = True
                     await asyncio.wait_for(asyncio.shield(result), timeout)
             end = await result
-            return end, interrupted or end.interrupted
+            return end, interrupted or end.interrupted, emitted_visible
         finally:
             if (choice := self._withdraw_choice()) is not None:
                 await asyncio.shield(asyncio.gather(choice, return_exceptions=True))
@@ -982,14 +1200,39 @@ async def serve_external(options: Options, harness: Harness) -> int:
         beat = asyncio.create_task(daemon.heartbeat())
         exact = capabilities.resume_after_first_turn or capabilities.daemon_read_only
         require_existing = exact and options.session is not None
-        saved = daemon.history.daemon_resume(session_id, harness.id, require_existing=require_existing)
+        saved = daemon.history.daemon_resume(
+            session_id, harness.id, require_existing=require_existing, allow_foreground=True
+        )
+        # Preserve an existing journal title (e.g. from a foreground cold handoff) when no --title was supplied.
+        if (
+            saved is not None
+            and saved.title
+            and options.title is None
+            and daemon.record.state is not None
+            and daemon.record.state.title in (None, harness.title)
+        ):
+            daemon.broker.title = saved.title
+            daemon._auto_titled = True
+            saved_title = saved.title
+            daemon.record.change(
+                lambda cur: (
+                    replace(cur, title=saved_title)
+                    if cur is not None and cur.token == options.token
+                    else (cur or daemon.initial)
+                ),
+                wait=0,
+            )
         # A descriptor can lag the journal if an earlier launch committed its configuration but failed
         # before it became ready. Only pre-journal daemons inherit a model from the displaced descriptor.
         previous_model = saved.model if saved is not None else daemon.displaced.model if daemon.displaced else None
         model = options.model if options.model is not None else previous_model
         # What the daemon was asked to run is the only thing that opens the vendor. An observation belongs to the
         # request it was made under, so the same request shows it before the next turn instead of reopening on it.
-        observed = model_id(saved.effective_model) if saved is not None and saved.model == model else None
+        observed = (
+            model_id(saved.effective_model)
+            if saved is not None and not saved.foreground and saved.model == model
+            else None
+        )
         daemon.broker.model = observed or model
         effort = options.effort if options.effort is not None else saved.effort if saved is not None else None
         require_effort(harness, effort)
@@ -1000,7 +1243,9 @@ async def serve_external(options: Options, harness: Harness) -> int:
         resume = options.session is not None and (not exact or has_turns)
         if exact and resume and (not handle or not handle.strip()):
             return _failed(f"No {harness.title} resume handle; refusing to create a replacement")
-        saved_messaging = saved is not None and saved.daemon_messaging is True
+        saved_messaging = saved is not None and (
+            saved.daemon_messaging is True or (saved.foreground is True and saved.foreground_messaging is True)
+        )
         messaging = saved_messaging if exact and resume else capabilities.daemon_messaging
         if messaging and not capabilities.daemon_messaging:
             return _failed(f"{harness.title} no longer supports the saved daemon messaging tools")
@@ -1075,6 +1320,8 @@ async def serve_external(options: Options, harness: Harness) -> int:
                 handle=conversation.resume_handle,
                 daemon_messaging=messaging,
                 parent_session_id=options.parent_session_id,
+                title=options.title,
+                allow_handoff=True,
             )
             # A model the vendor confirms now is the newest observation; without one the record keeps the saved
             # observation or the request, so a resume shows what it knows before a turn instead of going blank.

@@ -376,14 +376,21 @@ def daemon_program(argv: Sequence[str] | None = None) -> int:
     if args.command == "spawn":
         plugin_values: dict[str, dict[str, object]] = {}
         saved_state = None
+        fg_harness = None
         if args.resume:
+            from .process import _find_foreground_external
             from .state import Registry
 
-            saved = Registry().find(args.resume.strip())
+            registry = Registry()
+            saved = registry.find(args.resume.strip())
             saved_state = saved.state if saved is not None else None
             if saved_state is not None and saved_state.plugin_arguments is not None:
                 plugin_values = {origin: dict(table) for origin, table in saved_state.plugin_arguments.items()}
-        harness = args.harness or (saved_state.harness if saved_state is not None else "zettcode")
+            elif saved_state is None:
+                found = _find_foreground_external(registry, args.workspace.expanduser().resolve(), args.resume.strip())
+                if found is not None:
+                    fg_harness = found[1].harness
+        harness = args.harness or (saved_state.harness if saved_state is not None else fg_harness or "zettcode")
         for origin, option, key in plugin_added:
             if hasattr(args, key):
                 plugin_values.setdefault(origin, {})[option.dest] = getattr(args, key)
