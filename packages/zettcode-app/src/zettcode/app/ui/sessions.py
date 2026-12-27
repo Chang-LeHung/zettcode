@@ -196,6 +196,16 @@ class SessionMixin(ShellState):
             self._usage,
         )
 
+    def external_context_snapshot(self) -> tuple[str, str, Path, Path | None, ExternalUsage] | None:
+        """Return ``(harness_title, model_label, workspace, journal_path, usage)`` for a foreground external session."""
+        choice = self._foreground_choice
+        if choice is None:
+            return None
+        fg = self._foreground_session
+        model_label = self._foreground_model or choice.model
+        journal_path = fg.journal_path if fg is not None else None
+        return (choice.title, model_label, self.client.workspace, journal_path, self._foreground_usage)
+
     async def rename_session(self, title: str) -> str:
         """Name the active session and show it in the status line.
 
@@ -327,7 +337,10 @@ class SessionMixin(ShellState):
     def _load_foreground(
         self, session_id: str
     ) -> tuple[ForegroundSession, ForegroundHistory, tuple[ExternalUsage, str | None, str | None]]:
-        session = ForegroundSession.read(self.client.workspace, session_id)
+        try:
+            session = ForegroundSession.read(self.client.workspace, session_id)
+        except SessionNotFoundError:
+            session = ForegroundSession.adopt_daemon(self.client.workspace, session_id)
         return session, self._read_foreground_page(session), session.saved_status()
 
     def _read_foreground_page(

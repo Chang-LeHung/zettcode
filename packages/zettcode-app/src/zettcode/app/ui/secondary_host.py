@@ -1087,6 +1087,34 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                                 )
                             )
                         break
+            if target_key is None:
+                from zettcode.sdk.external_session import ForegroundSession
+
+                try:
+                    adopted = await asyncio.to_thread(
+                        ForegroundSession.adopt_daemon, self._session.workspace, session_id
+                    )
+                except SessionNotFoundError:
+                    adopted = None
+                if adopted is not None:
+                    target_key = external_session_key(adopted.harness, adopted.id)
+                    if target_key not in workbench.sessions:
+                        workbench.add_session(
+                            TuiSessionState(
+                                key=target_key,
+                                workspace=self._session.workspace,
+                                runtime_kind="external",
+                                session_id=adopted.id,
+                                harness_id=adopted.harness,
+                                model=adopted.model,
+                                workspace_write=adopted.workspace_write,
+                                collaboration_mode=adopted.collaboration_mode,
+                                title=adopted.saved_title() or UNTITLED_SESSION,
+                                status="unloaded",
+                                has_messages=external_session_has_messages(self._session.workspace, adopted.id),
+                                conversation_bytes=external_session_bytes(self._session.workspace, adopted.id),
+                            )
+                        )
         if target_key is None:
             if len(session_id) >= 8:
                 target_key = native_session_key(session_id)
@@ -1176,6 +1204,33 @@ class SecondaryCommandHost(CommandHost, CommandUi):
             active_model.name if active_model is not None else "",
             self._session.usage,
         )
+
+    def external_context_snapshot(self) -> tuple[str, str, Path, Path | None, Any] | None:
+        """Return ``(harness_title, model_label, workspace, journal_path, usage)`` for a secondary external session."""
+        if self._session.runtime_kind != "external":
+            return None
+        from zettcode.daemon.external_usage import ExternalUsage
+        from zettcode.sdk.external_session import ForegroundSession
+        from zettcode.sdk.harnesses import external_backends
+
+        harness_id = self._session.harness_id or "external"
+        backend = external_backends().get(harness_id)
+        harness_title = backend.title if backend is not None else harness_id
+        model_label = self._session.model or ""
+        journal_path: Path | None = None
+        if self._session.session_id:
+            try:
+                candidate = ForegroundSession(
+                    self._session.workspace, self._session.session_id, harness_id, model_label or "default"
+                ).journal_path
+                if candidate.is_file():
+                    journal_path = candidate
+            except Exception:  # noqa: BLE001 - path display is optional
+                journal_path = None
+        usage = (
+            self._session.external_usage if isinstance(self._session.external_usage, ExternalUsage) else ExternalUsage()
+        )
+        return (harness_title, model_label, self._session.workspace, journal_path, usage)
 
     async def rename_session(self, title: str) -> str:
         if self._session.runtime_kind == "external" and self._session.session_id:

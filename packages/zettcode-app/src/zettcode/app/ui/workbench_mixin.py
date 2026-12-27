@@ -2075,7 +2075,13 @@ class WorkbenchMixin(
         provisional = session.title in ("New session", UNTITLED_SESSION)
         should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
         if provisional:
-            session.title = terminal_safe(display.strip().splitlines()[0])[:48]
+            if session.runtime_kind == "external":
+                from zettcode.sdk.external_history import concise_external_title
+
+                derived = concise_external_title(display)
+                session.title = derived or terminal_safe(display.strip().splitlines()[0])[:48]
+            else:
+                session.title = terminal_safe(display.strip().splitlines()[0])[:48]
             if self._workbench is not None and self._workbench.active_session_key == session.key:
                 self._session_title = session.title
         if should_name:
@@ -2222,12 +2228,12 @@ class WorkbenchMixin(
             self.app.request_layout()
             return True
         if name == "/export":
-            if session.runtime_kind != "native":
-                self.flash("/export is available for native ZettCode sessions.", level="info")
-                return False
             if not session.session_id:
                 self.flash("Nothing to export yet — send a message first.", level="info")
                 return False
+            if session.runtime_kind == "external":
+                asyncio.ensure_future(self._workbench_export_external(session, arg))
+                return True
             asyncio.ensure_future(self._workbench_export_remote(session, arg))
             return True
         if name == "/model" and session.session_id is None:
@@ -3131,6 +3137,21 @@ class WorkbenchMixin(
         session.side_task = task
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+    async def _workbench_export_external(self, session: TuiSessionState, raw_path: str) -> None:
+        from zettcode.sdk.external_session import ForegroundSession
+
+        sid = session.session_id
+        if not sid:
+            return
+        try:
+            fg = await asyncio.to_thread(ForegroundSession.read, session.workspace, sid)
+            written = await asyncio.to_thread(fg.export_markdown, raw_path.strip() or None)
+            session.transcript.notice(f"Exported conversation to {written}")
+        except Exception as error:  # noqa: BLE001
+            session.transcript.error(f"Could not export session: {describe_error(error)}")
+        self.app.request_layout()
+        self._invalidate_workbench()
 
     async def _workbench_export_remote(self, session: TuiSessionState, raw_path: str) -> None:
         sid = session.session_id

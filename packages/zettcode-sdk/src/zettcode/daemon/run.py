@@ -1096,7 +1096,12 @@ async def serve(options: Options) -> int:
                 if not backend.descriptor.capabilities.resume:
                     raise SpawnFailed(f"{backend.title} does not support resuming daemons")
                 saved = Registry().find(options.session)
-                _resume_harness(options.harness, options.session, saved.state if saved is not None else None)
+                _resume_harness(
+                    options.harness,
+                    options.session,
+                    saved.state if saved is not None else None,
+                    workspace=options.workspace,
+                )
         except SpawnFailed as error:
             return _failed(str(error))
         try:

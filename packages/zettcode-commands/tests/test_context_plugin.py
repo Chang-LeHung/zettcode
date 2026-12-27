@@ -162,3 +162,74 @@ async def test_a_remote_context_read_uses_the_session_endpoint_and_never_the_loc
 
     assert called == ["session.context"]
     assert result.widget is not None and result.widget.report.window == 5_000
+
+
+async def test_context_plugin_displays_vendor_context_page_for_external_session(tmp_path: Path):
+    """Foreground external sessions render vendor-reported context totals instead of native buckets."""
+    from zettcode.daemon.external_usage import ExternalUsage
+    from zettcode.wire import SessionCache
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    config = ZettCodeConfig(workspace=workspace, models=(ModelConfig(model="m", token="t"),))
+    ctx = terminal_context(config)
+    ContextPagePlugin().activate(ctx)
+    (command,) = ctx.tui.registered_commands
+
+    usage = ExternalUsage(
+        context=42_000,
+        window=200_000,
+        sent=60_000,
+        made=5_000,
+        cache=SessionCache(read_tokens=21_000, input_tokens=42_000, scope="turn"),
+    )
+    journal_path = workspace / "events.jsonl"
+    host = SimpleNamespace(
+        client=SimpleNamespace(active_model=None, models=()),
+        external_context_snapshot=lambda: ("Claude Code", "sonnet", workspace, journal_path, usage),
+        close_page=lambda: None,
+    )
+    result = await command.handler(CommandContext(argument="", ui=_Silent(), host=host))
+    assert result.widget is not None
+    assert result.widget.adjustable is False
+    assert result.widget.title == "Context  42,000 / 200,000 tokens"
+    body_text = "\n".join("".join(text for text, _ in line) for line in result.widget.lines(100))
+    assert "42,000 / 200,000" in body_text
+    assert "Vendor-reported context" in body_text
+    assert "not reported" in body_text
+
+    # Vendor reported context occupancy without a window size.
+    no_window = ExternalUsage(context=12_000, window=None)
+    host_no_window = SimpleNamespace(
+        client=SimpleNamespace(active_model=None, models=()),
+        external_context_snapshot=lambda: ("AGY", "gemini", workspace, journal_path, no_window),
+        close_page=lambda: None,
+    )
+    result_no_window = await command.handler(CommandContext(argument="", ui=_Silent(), host=host_no_window))
+    assert result_no_window.widget is not None
+    assert result_no_window.widget.title == "Context  12,000 tokens"
+    no_win_text = "\n".join("".join(text for text, _ in line) for line in result_no_window.widget.lines(100))
+    assert "window unreported" in no_win_text
+    assert "/ 0" not in no_win_text
+
+    # Vendor reported only cumulative totals (no live occupancy yet).
+    totals_only = ExternalUsage(sent=5_000, made=1_200, requests=2, cost_usd=0.0125)
+    host_totals = SimpleNamespace(
+        client=SimpleNamespace(active_model=None, models=()),
+        external_context_snapshot=lambda: ("Codex", "gpt-5", workspace, journal_path, totals_only),
+        close_page=lambda: None,
+    )
+    result_totals = await command.handler(CommandContext(argument="", ui=_Silent(), host=host_totals))
+    assert result_totals.widget is None
+    assert result_totals.message is not None
+    assert "input 5,000" in result_totals.message and "output 1,200" in result_totals.message
+
+    # Fresh external draft with no turns yet.
+    host_empty = SimpleNamespace(
+        client=SimpleNamespace(active_model=None, models=()),
+        external_context_snapshot=lambda: ("Claude Code", "sonnet", workspace, None, ExternalUsage()),
+        close_page=lambda: None,
+    )
+    result_empty = await command.handler(CommandContext(argument="", ui=_Silent(), host=host_empty))
+    assert result_empty.widget is None
+    assert result_empty.message is not None and "No context usage reported" in result_empty.message
