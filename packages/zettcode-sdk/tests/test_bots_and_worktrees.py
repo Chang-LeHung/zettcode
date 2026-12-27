@@ -1958,6 +1958,18 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
     assert bad_role_ext.role == "orchestrator"
     assert bad_role_ext.worker_permission == "auto"
 
+    bad_perm_claude = BotRecord.from_dict(
+        {
+            "bot_id": "ext-claude",
+            "name": "Claude",
+            "workspace": str(repo),
+            "harness": "claude-code",
+            "worker_permission": "full",
+        }
+    )
+    assert bad_perm_claude is not None
+    assert bad_perm_claude.worker_permission == daemon_default_permission("claude-code")
+
     bad_perm_codex = BotRecord.from_dict(
         {
             "bot_id": "ext-codex",
@@ -1968,4 +1980,9 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
         }
     )
     assert bad_perm_codex is not None
-    assert bad_perm_codex.worker_permission == daemon_default_permission("codex")
+    codex_default = daemon_default_permission("codex")
+    if codex_default is not None:
+        assert bad_perm_codex.worker_permission == codex_default
+    else:
+        # Codex daemons are POSIX-only; on Windows preserve the stored permission string.
+        assert bad_perm_codex.worker_permission == "full"
