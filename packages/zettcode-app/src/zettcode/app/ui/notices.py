@@ -151,7 +151,12 @@ class NoticesMixin(CommandUi, ShellState):
         def top_interactive() -> Screen:
             return next(screen for screen in reversed(tui.screens) if screen.interactive)
 
-        if not live():
+        if self.app is not tui or not tui.presenting or not is_current():
+            return ApprovalDecision.DENY
+        if not self._visible_is_primary():
+            park = getattr(self, "_park_primary_external_approval", None)
+            if callable(park):
+                return await park(harness, request, capability, is_current=is_current)
             return ApprovalDecision.DENY
         if top_interactive() is not tui.screens.base:
             self.transcript.notice("External approval denied because another panel is open.")
@@ -207,7 +212,12 @@ class NoticesMixin(CommandUi, ShellState):
         def top_interactive() -> Screen:
             return next(screen for screen in reversed(tui.screens) if screen.interactive)
 
-        if not live():
+        if self.app is not tui or not tui.presenting or not is_current():
+            return None
+        if not self._visible_is_primary():
+            park = getattr(self, "_park_primary_external_question", None)
+            if callable(park):
+                return await park(harness, request, is_current=is_current)
             return None
         if top_interactive() is not tui.screens.base:
             self.transcript.notice("External question declined because another panel is open.")

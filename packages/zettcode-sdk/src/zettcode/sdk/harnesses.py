@@ -50,7 +50,8 @@ class ExternalBackend:
         if self.model_discovery is None:
             return self.descriptor.models, False
         try:
-            models = await asyncio.wait_for(self.model_discovery(workspace), _MODEL_DISCOVERY_TIMEOUT)
+            timeout = max(_MODEL_DISCOVERY_TIMEOUT, self.descriptor.startup_timeout)
+            models = await asyncio.wait_for(self.model_discovery(workspace), timeout)
             if models and _valid_models(models):
                 return models, False
             _LOG.debug("Model discovery returned no usable models for harness %s", self.descriptor.id)
@@ -64,7 +65,8 @@ class ExternalBackend:
         if self.input_discovery is None:
             return static
         try:
-            discovered = await asyncio.wait_for(self.input_discovery(workspace), _INPUT_DISCOVERY_TIMEOUT)
+            timeout = max(_INPUT_DISCOVERY_TIMEOUT, self.descriptor.startup_timeout)
+            discovered = await asyncio.wait_for(self.input_discovery(workspace), timeout)
             if isinstance(discovered, HarnessInputCatalog):
                 commands = sanitize_commands((*self.descriptor.commands, *discovered.commands))
                 mentions = sanitize_mentions(discovered.mentions)

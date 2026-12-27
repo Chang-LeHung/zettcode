@@ -613,3 +613,78 @@ async def test_foreground_relay_queues_and_keeps_hops_while_tools_use_the_foregr
         await other.close()
         await app.stop_background()
         await broker.close()
+
+
+async def test_secondary_header_codex_and_multimodal_foreground_images(tmp_path, monkeypatch):
+    from zettcode.app.agent.workbench import TuiSessionState
+    from zettcode.app.ui.foreground import ForegroundChoice
+    from zettcode.harness import Prompt
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    app.app.resize(140, 30)
+
+    received: list[Prompt] = []
+
+    async def script(_options, prompt):
+        received.append(prompt)
+        return TurnTelemetry(model="vendor-model")
+
+    _vendor(tmp_path, monkeypatch, app, script, harness="agy")
+    try:
+        # Multimodal image forwarding works on non-text-only external foreground harnesses (e.g. AGY / Claude Code).
+        app.composer.attach_image(b"\x89PNG\r\n\x1a\nfake", "image/png")
+        assert app.submit("describe this")
+        await eventually(lambda: len(received) == 1)
+        assert len(received[0].images) == 1
+        assert received[0].images[0].media_type == "image/png"
+
+        # Switching to a secondary Codex draft shows secondary header (NOT primary AGY) and /codex edits secondary only.
+        wb = app._ensure_workbench()
+        secondary = TuiSessionState(
+            key="draft:sec-codex",
+            session_id=None,
+            workspace=app.client.workspace,
+            runtime_kind="external",
+            title="New session",
+            harness_id="codex",
+            model="gpt-5-codex",
+            workspace_write=False,
+            collaboration_mode="default",
+            is_primary_local=False,
+        )
+        wb.add_session(secondary)
+        wb.active_session_key = secondary.key
+
+        header_text = app._model_header_right().text
+        assert "gpt-5-codex" in header_text
+        assert "(draft)" in header_text
+        assert "vendor-model" not in header_text
+
+        ctx = app._build_shell_context()
+        assert ctx.activity.permission == ""
+        assert ctx.activity.auto_shell is False
+        assert ctx.model.effort == ""
+
+        # /codex plan updates the secondary draft without mutating primary _foreground_collaboration.
+        from zettcode.app.ui.commands import ShellCommands
+
+        shell_cmds = ShellCommands(app)
+        primary_collab_before = app._foreground_collaboration
+        res = await shell_cmds.codex(
+            type("Ctx", (), {"argument": "plan"})()  # type: ignore[arg-type]
+        )
+        assert "Plan" in (res.message or "")
+        assert secondary.collaboration_mode == "plan"
+        assert app._foreground_collaboration == primary_collab_before
+
+        # Keep primary untouched if primary choice is Codex too.
+        app._foreground_choice = ForegroundChoice("codex", "Codex", "primary-codex", "primary-codex")
+        res2 = await shell_cmds.codex(
+            type("Ctx", (), {"argument": "default"})()  # type: ignore[arg-type]
+        )
+        assert "Default" in (res2.message or "")
+        assert secondary.collaboration_mode == "default"
+    finally:
+        await app.stop_background()

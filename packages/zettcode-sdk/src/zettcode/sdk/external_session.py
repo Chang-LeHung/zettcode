@@ -300,7 +300,7 @@ def list_foreground_sessions(workspace: Path, *, limit: int = 20) -> list[Foregr
                 stat = journal.path.stat()
                 yield ForegroundSessionInfo(
                     session.id,
-                    None,
+                    journal.title(),
                     # On platforms without birth time, creation is only a best-effort estimate.
                     datetime.fromtimestamp(getattr(stat, "st_birthtime", stat.st_ctime), timezone.utc),
                     datetime.fromtimestamp(stat.st_mtime, timezone.utc),
@@ -386,6 +386,21 @@ def delete_foreground_session(workspace: Path, session_id: str) -> None:
                 lock.release()
     finally:
         lifecycle.release()
+
+
+def rename_foreground_session(workspace: Path, session_id: str, title: str) -> None:
+    """Persist a user-visible title on a local interactive external session journal."""
+    workspace = workspace.expanduser().resolve()
+    journal = _journal(workspace, session_id)
+    cleaned = title.strip()
+    if not cleaned:
+        raise ValueError("Session title must not be empty")
+    lock = _acquire_external_writer(journal, busy_message=f"External session {session_id} already has a writer")
+    try:
+        ForegroundSession._read_journal(workspace, session_id, journal)
+        journal.set_title(cleaned)
+    finally:
+        lock.release()
 
 
 def _foreground_status(

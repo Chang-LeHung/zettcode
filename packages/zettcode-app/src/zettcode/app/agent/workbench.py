@@ -2351,7 +2351,7 @@ def _scan_external_folder(
                 session_id=sid,
                 workspace=ws_path,
                 runtime_kind="external",
-                title=f"{summary.harness} {sid[:8]}",
+                title=summary.title or f"{summary.harness} {sid[:8]}",
                 harness_id=summary.harness,
                 model=summary.model if isinstance(summary.model, str) else None,
                 effort=summary.effort if isinstance(summary.effort, str) else None,

@@ -638,6 +638,38 @@ class BarsMixin(ShellState):
         moment a reader changed something here.
         """
         gauge = self._effort_gauge()
+        wb = getattr(self, "_workbench", None)
+        active = wb.active_session() if wb is not None else None
+        if active is not None and not active.is_primary_local:
+            if active.runtime_kind == "external":
+                model_label = active.model or (active.harness_id or "")
+                if isinstance(gauge, ShimmerFrame):
+                    return self._shimmer_row(gauge, model_label)
+                if gauge is not None:
+                    return self._gauge_row(gauge, model_label)
+                row = labels.header_right(model_label, active.effort or "")
+                rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
+                pieces = [
+                    piece
+                    for piece in (
+                        rendered,
+                        active.collaboration_mode.title() if active.harness_id == "codex" else "",
+                    )
+                    if piece
+                ]
+                label_text = f" {SEPARATOR} ".join(pieces)
+                if active.session_id is None:
+                    label_text = f"{label_text} (draft)" if label_text else "(draft)"
+                if not label_text:
+                    return TextLine(())
+                return self._breathe_ultra(TextLine((Span(f"{label_text}  "),)))
+            model = self._model_now()
+            if gauge is None or model is None:
+                return self._breathe_ultra(self._side("header", "right"))
+            label = active.model or model.name
+            if isinstance(gauge, ShimmerFrame):
+                return self._shimmer_row(gauge, label)
+            return self._gauge_row(gauge, label)
         if (choice := self._foreground_choice) is not None:
             model_label = self._foreground_model or choice.model
             if isinstance(gauge, ShimmerFrame):
@@ -666,14 +698,8 @@ class BarsMixin(ShellState):
             # between, so the segments a plugin registered stand.
             return self._breathe_ultra(self._side("header", "right"))
         if isinstance(gauge, ShimmerFrame):
-            wb = getattr(self, "_workbench", None)
-            active = wb.active_session() if wb is not None else None
-            label = (active.model if active is not None and not active.is_primary_local else None) or model.name
-            return self._shimmer_row(gauge, label)
-        wb = getattr(self, "_workbench", None)
-        active = wb.active_session() if wb is not None else None
-        label = (active.model if active is not None and not active.is_primary_local else None) or model.name
-        return self._gauge_row(gauge, label)
+            return self._shimmer_row(gauge, model.name)
+        return self._gauge_row(gauge, model.name)
 
     def _gauge_row(self, gauge: object, model_name: str) -> TextLine:
         """Render the effort transition gauge beside ``model_name``."""
@@ -1188,16 +1214,22 @@ class BarsMixin(ShellState):
                 model=ModelState(
                     config=sec_model,
                     name=active.model or ("" if model_now is None else model_now.name),
-                    effort=active.effort if active.effort is not None else self.client.effort,
-                    efforts=self.client.efforts,
+                    effort=(active.effort or "")
+                    if harness_id
+                    else (active.effort if active.effort is not None else self.client.effort),
+                    efforts=() if harness_id else self.client.efforts,
                 ),
                 activity=ActivityState(
                     busy=self._busy,
                     status=self._activity,
                     note=self._note,
-                    auto_shell=self.client.permission == "full",
-                    permission=self.client.permission,
-                    self_compact=self.client.self_compaction,
+                    auto_shell=False
+                    if harness_id
+                    else (active.permission or active.effective_permission or self.client.permission) == "full",
+                    permission=""
+                    if harness_id
+                    else (active.permission or active.effective_permission or self.client.permission),
+                    self_compact=False if harness_id else self.client.self_compaction,
                     usage=active.usage,
                     tasks=active.tasks,
                     frame=self.transcript.frame,

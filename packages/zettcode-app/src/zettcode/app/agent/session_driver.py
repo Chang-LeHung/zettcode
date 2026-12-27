@@ -838,6 +838,7 @@ class ExternalSessionDriver(SessionDriver):
     session: ForegroundSession | None = None
     workspace_write: bool = False
     collaboration_mode: Literal["default", "plan"] = "default"
+    effort: str | None = None
     external_usage: Any = None
     _stop: ForegroundStop | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
@@ -859,17 +860,27 @@ class ExternalSessionDriver(SessionDriver):
     def session_id(self) -> str | None:
         return None if self.session is None else self.session.id
 
-    def _ensure_session(self) -> ForegroundSession:
+    async def _ensure_session_async(self) -> ForegroundSession:
         if self.session is None:
             from zettcode.sdk.external_session import ForegroundSession
 
-            self.session = ForegroundSession.create(
-                self.workspace,
-                self.harness_id,
-                self.model,
-                workspace_write=self.workspace_write,
-                collaboration_mode=self.collaboration_mode,
-            )
+            if self.effort:
+                self.session = await ForegroundSession.create_with_effort(
+                    self.workspace,
+                    self.harness_id,
+                    self.model,
+                    self.effort,
+                    workspace_write=self.workspace_write,
+                    collaboration_mode=self.collaboration_mode,
+                )
+            else:
+                self.session = ForegroundSession.create(
+                    self.workspace,
+                    self.harness_id,
+                    self.model,
+                    workspace_write=self.workspace_write,
+                    collaboration_mode=self.collaboration_mode,
+                )
             self.sink.on_session_bound(self.session_key, self.session.id)
         return self.session
 
@@ -882,18 +893,36 @@ class ExternalSessionDriver(SessionDriver):
         instructions: str | None = None,
         cache: str | None = None,
     ) -> None:
-        del parts, instructions, cache
-        from zettcode.sdk.external_session import ForegroundStop
+        del instructions, cache
+        import base64
 
+        from zettcode.daemon.external_usage import ExternalUsage, generation_seconds, tokens
+        from zettcode.harness import Image as HarnessImage
+        from zettcode.plugin_api import TurnContext
+        from zettcode.sdk.external_session import ForegroundStop
+        from zettcode.sdk.harnesses import external_backends
+
+        raw_images = tuple(part for part in parts if isinstance(part, tuple))
+        prompt_images = tuple(
+            HarnessImage(media_type=media_type, data=base64.b64encode(data).decode("ascii"))
+            for data, media_type in raw_images
+        )
         stop = ForegroundStop()
         self._stop = stop
         self._running = True
-        self.transcript.begin_turn(shown or text)
+        self.transcript.user_message(shown or text, images=raw_images)
+        self.transcript.wait_for_model()
         self.sink.on_status(self.session_key, "working")
         self.sink.on_changed(self.session_key)
         started = asyncio.get_running_loop().time()
         completed = False
         streamed = False
+        tool_calls = 0
+        failed_tools = 0
+        turn_summary: TurnContext | None = None
+        before_usage = (
+            self.external_usage if isinstance(self.external_usage, ExternalUsage) else ExternalUsage(complete=True)
+        )
         preview: MarkdownEntry | None = None
         session: ForegroundSession | None = None
 
@@ -907,12 +936,16 @@ class ExternalSessionDriver(SessionDriver):
             self.sink.on_tasks(self.session_key, items)
 
         def on_event(event: VisibleEvent) -> None:
-            nonlocal streamed
-            from zettcode.harness import AssistantText
+            nonlocal streamed, tool_calls, failed_tools
+            from zettcode.harness import AssistantText, ToolCall, ToolOutcome
 
             on_preview(None)
             if isinstance(event, AssistantText) and event.text:
                 streamed = True
+            elif isinstance(event, ToolCall):
+                tool_calls += 1
+            elif isinstance(event, ToolOutcome) and event.error:
+                failed_tools += 1
             draw_external_event(self.transcript, event, harness=self.harness_id, on_plan=on_plan)
             self.sink.on_changed(self.session_key)
 
@@ -972,11 +1005,15 @@ class ExternalSessionDriver(SessionDriver):
 
         observed = False
         try:
-            session = self._ensure_session()
+            session = await self._ensure_session_async()
+            backend = external_backends().get(self.harness_id)
+            present_preview = (
+                on_preview if backend is not None and backend.descriptor.capabilities.foreground_preview else None
+            )
             end = await session.prompt(
-                Prompt(text),
+                Prompt(text, prompt_images),
                 on_event=on_event,
-                on_preview=on_preview,
+                on_preview=present_preview,
                 on_commands=lambda cmds: self.sink.on_commands(self.harness_id, cmds, workspace=self.workspace),
                 on_approval=on_approval,
                 on_question=on_question,
@@ -985,12 +1022,7 @@ class ExternalSessionDriver(SessionDriver):
                 stop=stop,
                 is_current=lambda: not self._closed,
             )
-            from zettcode.daemon.external_usage import ExternalUsage
-
-            current_usage = (
-                self.external_usage if isinstance(self.external_usage, ExternalUsage) else ExternalUsage(complete=True)
-            )
-            self.external_usage = current_usage.observe(end.telemetry)
+            self.external_usage = before_usage.observe(end.telemetry)
             observed = True
             reported_model = end.telemetry.model if end.telemetry is not None else None
             reported_effort = end.telemetry.effort if end.telemetry is not None else None
@@ -1008,6 +1040,48 @@ class ExternalSessionDriver(SessionDriver):
                     if self.transcript.turn_said_nothing():
                         self.transcript.notice(f"{self.harness_id} returned no reply.")
                     self.transcript.summarize_changes(self.workspace)
+                    elapsed_done = max(0.0, asyncio.get_running_loop().time() - started)
+                    telemetry = end.telemetry
+                    turn_usage = Usage()
+                    if telemetry is not None:
+                        inp = tokens(telemetry.input_tokens)
+                        out = tokens(telemetry.output_tokens)
+                        cached = tokens(telemetry.cached_input_tokens)
+                        if telemetry.thread_totals:
+                            baseline = before_usage.thread_baseline()
+                            if baseline is not None:
+                                inp = max(0, inp - baseline[0]) if inp is not None else None
+                                out = max(0, out - baseline[1]) if out is not None else None
+                                if before_usage.cache is None and baseline[0] > 0:
+                                    cached = None
+                                elif cached is not None:
+                                    prev_cached = (
+                                        before_usage.cache.read_tokens if before_usage.cache is not None else 0
+                                    )
+                                    cached = max(0, cached - prev_cached)
+                            else:
+                                inp = out = cached = None
+                        if inp is not None or out is not None:
+                            input_total = inp or 0
+                            cache_ok = cached is not None and input_total > 0 and cached <= input_total
+                            seconds = generation_seconds(telemetry.generation_seconds)
+                            if seconds is None and not telemetry.thread_totals:
+                                seconds = before_usage.cumulative_window(
+                                    generation_seconds(telemetry.generation_total_seconds)
+                                )
+                            calls = tokens(telemetry.requests)
+                            requests = calls if calls is not None and calls > 0 and not telemetry.thread_totals else 1
+                            turn_usage = Usage(
+                                input_tokens=input_total,
+                                output_tokens=out or 0,
+                                cache_read_tokens=cached if cache_ok and cached is not None else 0,
+                                seconds=seconds or 0.0,
+                                requests=requests,
+                                cache_reported=cache_ok,
+                            )
+                    turn_summary = TurnContext(
+                        "Processed", elapsed_done, clock_text(), turn_usage, tool_calls, failed_tools
+                    )
         except asyncio.CancelledError:
             self._abort_pending_interactions()
             raise
@@ -1016,8 +1090,6 @@ class ExternalSessionDriver(SessionDriver):
             self.transcript.error(str(error))
         finally:
             if not observed and self.external_usage is not None:
-                from zettcode.daemon.external_usage import ExternalUsage
-
                 if isinstance(self.external_usage, ExternalUsage):
                     self.external_usage = self.external_usage.observe(None)
                     self.sink.on_external_usage(self.session_key, self.external_usage)
@@ -1033,7 +1105,7 @@ class ExternalSessionDriver(SessionDriver):
             if not self.transcript.settle_wait(outcome):
                 self.transcript.notice(outcome)
             self.sink.on_status(self.session_key, "idle")
-            self.sink.on_finished(self.session_key, completed, outcome, None)
+            self.sink.on_finished(self.session_key, completed, outcome, turn_summary)
 
     async def steer(self, text: str, parts: Sequence[PromptPart] = ()) -> str | None:
         del text, parts
