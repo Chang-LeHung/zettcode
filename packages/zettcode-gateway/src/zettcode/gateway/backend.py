@@ -33,6 +33,7 @@ from zettcode.sdk.types import (
     SessionStatsInfo,
     StreamEvent,
 )
+from zettcode.wire import HARNESS_CLAUDE_CODE
 
 from .jsonfile import read_json, write_json
 
@@ -44,7 +45,19 @@ TITLE = "Web gateway"
 HOST_FILE = "host.json"
 
 #: Installed external harnesses that lead the catalog, in the order the new-bot form lists them.
-KNOWN_HARNESSES = ("codex", "claude-code", "agy")
+KNOWN_HARNESSES = ("codex", HARNESS_CLAUDE_CODE, "agy")
+
+
+def read_host_session(directory: Path) -> str | None:
+    """Return the gateway's remembered host session id from ``host.json``, or ``None`` if absent."""
+    data = read_json(directory / HOST_FILE)
+    session = data.get("session") if isinstance(data, dict) else None
+    return session if isinstance(session, str) and session else None
+
+
+def write_host_session(directory: Path, session_id: str) -> None:
+    """Persist the gateway's host session id to ``host.json`` so restarts keep the same broker identity."""
+    write_json(directory / HOST_FILE, {"session": session_id})
 
 
 def harness_catalog() -> list[dict[str, object]]:
@@ -381,12 +394,10 @@ class SdkBackend(Backend):
             raise GatewayStartError("another gateway is already running for this user") from error
 
     def _remembered(self) -> str | None:
-        data = read_json(self.directory / HOST_FILE)
-        session = data.get("session") if isinstance(data, dict) else None
-        return session if isinstance(session, str) and session else None
+        return read_host_session(self.directory)
 
     def _remember(self, session_id: str) -> None:
-        write_json(self.directory / HOST_FILE, {"session": session_id})
+        write_host_session(self.directory, session_id)
 
     @property
     def client(self) -> Client:

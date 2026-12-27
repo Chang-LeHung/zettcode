@@ -43,7 +43,6 @@ from zettcode.sdk.types import (
 )
 
 from .backend import (
-    HOST_FILE,
     TITLE,
     Backend,
     GatewayStartError,
@@ -52,8 +51,9 @@ from .backend import (
     harness_history_stamp,
     harness_model_choices,
     installed_harness_supports_effort,
+    read_host_session,
+    write_host_session,
 )
-from .jsonfile import read_json, write_json
 
 #: The agent types a gateway offers with no plugin installed. The page can still browse and write.
 DEFAULT_TITLE = TITLE
@@ -456,12 +456,10 @@ class ExternalBackend(Backend):
         return BrokerReceipt(receipt.accepted, receipt.reason, receipt.disposition, receipt.busy)
 
     def _remembered(self) -> str | None:
-        data = read_json(self.directory / HOST_FILE)
-        session = data.get("session") if isinstance(data, dict) else None
-        return session if isinstance(session, str) and session else None
+        return read_host_session(self.directory)
 
     def _remember(self, session_id: str) -> None:
-        write_json(self.directory / HOST_FILE, {"session": session_id})
+        write_host_session(self.directory, session_id)
 
 
 def _gateway_error(status: int, code: str, message: str) -> Any:
