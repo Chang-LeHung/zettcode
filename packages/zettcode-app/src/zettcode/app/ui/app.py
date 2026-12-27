@@ -2266,6 +2266,7 @@ class ZettCodeApp(
         messenger: SessionLink | None = None
         detach: Callable[[], None] | None = None
         session: ForegroundSession | None = None
+        created_draft_title: str | None = self._foreground_draft_title
         fresh_codex_write = (
             choice.harness == "codex" and self._foreground_workspace_write and self._foreground_session is None
         )
@@ -2286,7 +2287,6 @@ class ZettCodeApp(
                 self._primary_transcript.relayed_message(relayed)
             self._primary_transcript.wait_for_model(choice.title, tips=False)
             session = self._foreground_session
-            created_draft_title: str | None = None
             if session is None:
                 draft_title = self._normalized_draft_title(self._foreground_draft_title)
                 created_draft_title = draft_title
