@@ -547,10 +547,12 @@ class ZettCodeEngine:
             first_offered = offered[0]
             selected = first_offered
             effort = selected.accepted_effort(config.reasoning_effort)
+        session_locks = SessionLocks(persistence.session_dir)
+        persistence.bind_lock_guard(session_locks)
         runtime = cls(
             config=config,
             persistence=persistence,
-            session_locks=SessionLocks(persistence.session_dir),
+            session_locks=session_locks,
             policy=policy,
             default_permission=policy.level,
             tokenizer=Tokenizer(),

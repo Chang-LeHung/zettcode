@@ -39,8 +39,11 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 from weakref import WeakKeyDictionary
+
+if TYPE_CHECKING:
+    from .locks import SessionGuard
 
 from pydantic import ValidationError
 from zett_agent.agent import AgentRunContext
@@ -242,6 +245,7 @@ class SessionPersistenceMixin:
         self._readings: dict[str, _Reading] = {}
         # The non-repairing listing reuses even negative legacy header probes while the file is unchanged.
         self._listing_headers: dict[str, tuple[tuple[int, ...], SessionLine | None]] = {}
+        self._lock_guard: SessionGuard | None = None
         #: A read now runs on a worker thread for the framework's restore hook,
         #: while appends still fold into the same cache on the loop. The lock
         #: orders only the cache lookups and the publish; the parse itself runs
@@ -259,6 +263,15 @@ class SessionPersistenceMixin:
         #: Reads usage across every owned workspace under the store root; made lazily on demand.
         self._global_ledger: GlobalLedgerReader | None = None
         super().__init__()
+
+    def bind_lock_guard(self, guard: SessionGuard) -> None:
+        """Bind the runtime's session lock guard so out-of-band helpers can verify single-writer ownership."""
+        self._lock_guard = guard
+
+    def holds_session_lock(self, session_id: str) -> bool:
+        """Return whether the bound runtime currently owns the single-writer lock for ``session_id``."""
+        guard = self._lock_guard
+        return bool(guard is not None and guard.holds(session_id))
 
     @classmethod
     def parse_branch_cache(cls, path: Path, session_id: str, data: bytes) -> BranchCache | None:

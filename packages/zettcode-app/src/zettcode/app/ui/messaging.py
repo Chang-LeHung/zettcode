@@ -203,9 +203,10 @@ class MessagingMixin(ShellState):
             )
         self._messaging_session = session
         model = self.model
+        primary_title = self._session_title if self._visible_is_primary() else self.client.session.title
         messenger.describe(
             session,
-            self._session_title,
+            primary_title,
             busy=self._busy,
             model=model.name if model is not None else None,
             context_tokens=self.client.measured_context_tokens,

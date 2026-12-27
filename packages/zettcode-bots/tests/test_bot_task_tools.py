@@ -539,10 +539,14 @@ async def test_bot_set_title_persists_validates_scopes_and_blocks_auto_title_ove
     assert persistence.session_title(sid) == "Retry backoff follow-up"
     assert coordinator.list_tasks("planner") == []
 
-    # 4. Validation errors leave persisted metadata completely intact.
-    for bad in ("", "   \n\t  ", "x" * (MAX_TITLE + 1)):
+    # 4. Validation & ANSI/control sanitization leave persisted metadata intact on bad inputs.
+    for bad in ("", "   \n\t  ", "\x1b[31m\x00\x07", "x" * (MAX_TITLE + 1)):
         err = json.loads(await tool_obj.handler(title=bad))
         assert "between 1 and" in err["error"]
+    assert persistence.session_title(sid) == "Retry backoff follow-up"
+
+    sanitized = json.loads(await tool_obj.handler(title="\x1b[31mRetry\x1b[0m\tbackoff\x07 follow-up"))
+    assert sanitized["title"] == "Retry backoff follow-up"
     assert persistence.session_title(sid) == "Retry backoff follow-up"
 
     # 5. Missing bot_id, wrong session_id (cannot rename another session), and locked store fail cleanly.
@@ -558,12 +562,32 @@ async def test_bot_set_title_persists_validates_scopes_and_blocks_auto_title_ove
     assert persistence.session_title(sid) == "Retry backoff follow-up"
     hosted_session.fail_locked = False
 
-    # 6. Fallback store path works when no live host client is bound (e.g. daemon/non-hosted Bot session).
+    # 6. Fallback store path enforces bot mode/ownership and single-writer locking.
+    from zettcode.engine.storage.locks import LOCK_FILE
+    from zettcode.filelock import SingletonLock
+
     coordinator.bind_host()
+    # Held lock by another writer must refuse without corrupting metadata.json.
+    foreign_lock = SingletonLock(persistence.session_dir(sid) / LOCK_FILE)
+    assert foreign_lock.acquire()
+    try:
+        lock_err = json.loads(await tool_obj.handler(title="Should refuse while locked"))
+        assert "another process" in lock_err["error"]
+        assert persistence.session_title(sid) == "Retry backoff follow-up"
+    finally:
+        foreign_lock.release()
+
     fallback_res = json.loads(await tool_obj.handler(title="Daemon-hosted Bot title"))
     assert fallback_res["title"] == "Daemon-hosted Bot title"
     assert fallback_res["previous_title"] == "Retry backoff follow-up"
     assert persistence.session_title(sid) == "Daemon-hosted Bot title"
+
+    # A detached/general session (mode="general", bot_id=None) must be refused on the fallback path.
+    persistence.set_mode(sid, "general", bot_id=None)
+    detached_err = json.loads(await tool_obj.handler(title="Should refuse detached"))
+    assert "not in bot mode" in detached_err["error"]
+    assert persistence.session_title(sid) == "Daemon-hosted Bot title"
+    persistence.set_mode(sid, MODE_BOT, bot_id="planner")
 
     # Offline without fallback store refuses cleanly.
     ext_no_store = BotOrchestratorExtension(coordinator_provider=lambda: coordinator, session_store=None)
