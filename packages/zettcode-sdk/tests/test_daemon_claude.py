@@ -910,9 +910,72 @@ async def test_external_daemon_auto_titles_and_streams_preview_without_duplicate
 
     assert State.load(daemon.record.folder).title == "Inspect the daemon streaming pipeline"
     assert daemon.broker.title == "Inspect the daemon streaming pipeline"
-    text_chunks = [fields["text"] for kind, fields in streamed if kind == "text"]
-    assert "".join(text_chunks) == "Hello worldSecond!" or text_chunks == ["Hello ", "world", "Second", "!"]
-    assert text_chunks == ["Hello ", "world", "Second", "!"]
+    # Verify exact committed order: "Hello world!" before ToolCall, then "Second" after ToolCall.
+    events = [(kind, fields.get("text") if kind == "text" else fields.get("id")) for kind, fields in streamed]
+    assert events == [
+        ("begin", None),
+        ("text", "Hello "),
+        ("text", "world"),
+        ("text", "!"),
+        ("tool", "call-1"),
+        ("text", "Second"),
+        ("end", None),
+    ]
+
+
+async def test_external_daemon_preview_mid_block_watcher_join_and_discarded_preview(daemon, monkeypatch):
+    from zettcode.harness import AssistantPreview, AssistantText, ToolCall, TurnEnd
+
+    streamed: list[tuple[str, dict[str, object]]] = []
+    watched = False
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "set_status", AsyncMock())
+    monkeypatch.setattr(type(daemon.broker), "watched", PropertyMock(side_effect=lambda: watched))
+    monkeypatch.setattr(daemon.broker, "stream", lambda kind, **fields: streamed.append((kind, fields)))
+
+    class _MidJoinConversation:
+        resume_handle = SESSION_ID
+
+        async def turn(self, _prompt):
+            nonlocal watched
+            # Block 1 starts before any watcher joins; watcher joins mid-block.
+            yield AssistantPreview("Hello ")
+            watched = True
+            yield AssistantPreview("world")
+            yield AssistantText("Hello world!")
+            # Block 2 previews, is discarded before a ToolCall, and must not leak into Block 3.
+            yield AssistantPreview("discarded")
+            yield AssistantPreview(None)
+            yield ToolCall("call-2", "Read", {"path": "b.py"})
+            yield AssistantPreview("Final ")
+            yield AssistantText("Final reply")
+            yield TurnEnd("Hello world!\nFinal reply")
+
+        async def interrupt(self):
+            return None
+
+    worker = asyncio.create_task(daemon.work(_MidJoinConversation()))
+    try:
+        assert daemon.take(_message("Mid-join test")).accepted
+        for _ in range(100):
+            if streamed and streamed[-1][0] == "end":
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        daemon.stopping.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    events = [(kind, fields.get("text") if kind == "text" else fields.get("id")) for kind, fields in streamed]
+    assert events == [
+        ("begin", None),
+        ("text", "Hello world!"),
+        ("text", "discarded"),
+        ("tool", "call-2"),
+        ("text", "Final "),
+        ("text", "reply"),
+        ("end", None),
+    ]
 
 
 async def test_external_daemon_auto_title_respects_explicit_name_and_runs_once(options, monkeypatch):

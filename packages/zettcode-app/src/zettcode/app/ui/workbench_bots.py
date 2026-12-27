@@ -7,7 +7,6 @@ import contextlib
 import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from time import time
 from typing import TYPE_CHECKING, Any, cast
 
 from zettcode.error_text import describe_error
@@ -581,7 +580,7 @@ class WorkbenchBotsMixin(WorkbenchStateBase):
                 workbench.bots[bot_id].session_key = None
 
         if target_ws != primary_ws:
-            entry = workbench.ensure_workspace(target_ws, added_at=time())
+            entry = workbench.ensure_workspace(target_ws, added_at=self._now())
             entry.collapsed = False
             if session_id:
                 cand_key = native_session_key(session_id)
@@ -599,7 +598,7 @@ class WorkbenchBotsMixin(WorkbenchStateBase):
                         title=name or bot_id,
                         transcript=self._new_secondary_transcript(),
                         status="unloaded",
-                        last_activity_at=time(),
+                        last_activity_at=self._now(),
                     )
                     workbench.add_session(existing)
                 existing.mode = MODE_BOT
@@ -651,7 +650,7 @@ class WorkbenchBotsMixin(WorkbenchStateBase):
                 title=name or bot_id,
                 transcript=transcript,
                 status="idle",
-                last_activity_at=time(),
+                last_activity_at=self._now(),
             )
             workbench.add_session(session)
             if bot_id in workbench.bots:

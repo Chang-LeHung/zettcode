@@ -806,39 +806,51 @@ class ExternalDaemon:
         def close_tools() -> None:
             self._tool_turn = None
 
-        preview_blocks: deque[list[str]] = deque()
-        block_open = False
+        block_started = False
+        streaming_current = False
+        streamed_uncommitted = ""
 
         def preview(delta: str | None) -> None:
-            nonlocal block_open
-            # Track streamed deltas per provisional text block so multi-block messages
-            # (e.g. [TextBlock, TextBlock] or [TextBlock, ToolUseBlock, TextBlock]) match
-            # their committed AssistantText blocks in order without duplicating text.
+            nonlocal block_started, streaming_current, streamed_uncommitted
+            # The broker stream is append-only: stream provisional deltas only for a block whose
+            # start was observed while watched and when no earlier streamed block is still awaiting
+            # its committed AssistantText. This guarantees strict committed ordering, avoids duplicate
+            # suffixes when a watcher joins mid-block, and isolates discarded previews.
             if not self.broker.watched:
-                preview_blocks.clear()
-                block_open = False
+                streaming_current = False
+                streamed_uncommitted = ""
+                if delta is None:
+                    block_started = False
+                elif delta:
+                    block_started = True
                 return
             if delta is None:
-                block_open = False
+                block_started = False
+                streaming_current = False
                 return
-            if delta:
-                if not block_open or not preview_blocks:
-                    preview_blocks.append([])
-                    block_open = True
-                preview_blocks[-1].append(delta)
-                self.broker.stream("text", text=delta)
+            if not delta:
+                return
+            if not block_started:
+                block_started = True
+                streaming_current = not streamed_uncommitted
+            if not streaming_current:
+                return
+            streamed_uncommitted += delta
+            self.broker.stream("text", text=delta)
 
         def forward(event: VisibleEvent) -> None:
-            nonlocal block_open
+            nonlocal block_started, streaming_current, streamed_uncommitted
             # The broker stream is a view only; the journal above is what the turn actually left behind.
             if not self.broker.watched:
-                preview_blocks.clear()
-                block_open = False
+                block_started = False
+                streaming_current = False
+                streamed_uncommitted = ""
                 return
             if isinstance(event, AssistantText):
-                shown = "".join(preview_blocks.popleft()) if preview_blocks else ""
-                if not preview_blocks:
-                    block_open = False
+                shown = streamed_uncommitted
+                streamed_uncommitted = ""
+                block_started = False
+                streaming_current = False
                 if not shown:
                     self.broker.stream("text", text=event.text)
                 elif event.text.startswith(shown):
@@ -852,8 +864,14 @@ class ExternalDaemon:
             elif isinstance(event, ReasoningText):
                 self.broker.stream("thinking")
             elif isinstance(event, ToolCall):
+                streamed_uncommitted = ""
+                block_started = False
+                streaming_current = False
                 self.broker.stream("tool", id=event.call_id, name=event.name, brief=brief_of(event.arguments))
             elif isinstance(event, ToolOutcome):
+                streamed_uncommitted = ""
+                block_started = False
+                streaming_current = False
                 self.broker.stream("tool_end", id=event.call_id, ok=not (event.error or event.cancelled))
 
         async def stream() -> TurnEnd:
