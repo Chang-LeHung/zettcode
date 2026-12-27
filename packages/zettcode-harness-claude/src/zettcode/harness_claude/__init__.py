@@ -429,6 +429,9 @@ class ClaudeConversation(Conversation):
         preview_bound = False
         calls: set[str] = set()
         pending: set[str] = set()
+        tasks: set[str] = set()
+        pending_tasks: dict[str, list[SubagentActivity]] = {}
+        pending_compactions: list[Compaction] = []
         if self._approvals is not None:
             self._approvals.turn = object()
         if self._questions is not None:
@@ -454,49 +457,48 @@ class ClaudeConversation(Conversation):
                         update = preview.clear()
                     if update is not None:
                         yield update
-                elif isinstance(event, TaskStartedMessage):
-                    attributed = (
-                        event.tool_use_id in calls
-                        if event.tool_use_id is not None
-                        else (not unrelated and (bound or preview_bound))
-                    )
-                    if event.session_id == self._resume_handle and attributed:
-                        yield SubagentActivity(
+                elif isinstance(event, (TaskStartedMessage, TaskProgressMessage, TaskNotificationMessage)):
+                    if event.session_id != self._resume_handle:
+                        continue
+                    if isinstance(event, TaskStartedMessage):
+                        activity = SubagentActivity(
                             agent_id=event.task_id,
                             name=_clean_text(event.task_type) or "subagent",
                             status="started",
                             detail=_clean_text(event.description),
                             call_id=event.tool_use_id,
                         )
-                elif isinstance(event, TaskProgressMessage):
-                    attributed = (
-                        event.tool_use_id in calls
-                        if event.tool_use_id is not None
-                        else (not unrelated and (bound or preview_bound))
-                    )
-                    if event.session_id == self._resume_handle and attributed:
+                    elif isinstance(event, TaskProgressMessage):
                         parts = [p for p in (_clean_text(event.last_tool_name), _clean_text(event.description)) if p]
-                        yield SubagentActivity(
+                        activity = SubagentActivity(
                             agent_id=event.task_id,
                             name="subagent",
                             status="progress",
                             detail=": ".join(parts),
                             call_id=event.tool_use_id,
                         )
-                elif isinstance(event, TaskNotificationMessage):
-                    attributed = (
-                        event.tool_use_id in calls
-                        if event.tool_use_id is not None
-                        else (not unrelated and (bound or preview_bound))
-                    )
-                    if event.session_id == self._resume_handle and attributed:
-                        yield SubagentActivity(
+                    else:
+                        activity = SubagentActivity(
                             agent_id=event.task_id,
                             name="subagent",
                             status=_subagent_status(event.status),
                             detail=_clean_text(event.summary),
                             call_id=event.tool_use_id,
                         )
+                    if event.tool_use_id is not None:
+                        if event.tool_use_id in calls:
+                            tasks.add(event.task_id)
+                            yield activity
+                        elif not unrelated and (event.tool_use_id in pending_tasks or len(pending_tasks) < 64):
+                            # Buffer until the matching ToolUseBlock arrives in this turn's AssistantMessage;
+                            # foreign tool_use_ids never enter `calls` and are discarded at turn end.
+                            pending_tasks.setdefault(event.tool_use_id, []).append(activity)
+                    elif isinstance(event, TaskStartedMessage):
+                        if bound and not unrelated:
+                            tasks.add(event.task_id)
+                            yield activity
+                    elif event.task_id in tasks:
+                        yield activity
                 elif isinstance(event, SystemMessage) and event.subtype == "init":
                     if event.data.get("session_id") == self._resume_handle:
                         if model is None:
@@ -507,7 +509,11 @@ class ClaudeConversation(Conversation):
                         meta = event.data.get("compact_metadata")
                         before = _tokens(meta, "pre_tokens") if isinstance(meta, Mapping) else None
                         after = _tokens(meta, "post_tokens") if isinstance(meta, Mapping) else None
-                        yield Compaction("Context compacted", tokens_before=before, tokens_after=after)
+                        compaction = Compaction("Context compacted", tokens_before=before, tokens_after=after)
+                        if bound:
+                            yield compaction
+                        else:
+                            pending_compactions.append(compaction)
                 elif isinstance(event, (AssistantMessage, UserMessage)):
                     assistant = isinstance(event, AssistantMessage)
                     if isinstance(event, AssistantMessage):
@@ -522,7 +528,13 @@ class ClaudeConversation(Conversation):
                             if not preview_bound and preview is not None and (update := preview.clear()) is not None:
                                 yield update
                         if unrelated:
+                            pending_compactions.clear()
+                            pending_tasks.clear()
                             continue
+                        if bound and pending_compactions:
+                            for compaction in pending_compactions:
+                                yield compaction
+                            pending_compactions.clear()
                         code = event.error or code
                         if (
                             bound
@@ -555,6 +567,10 @@ class ClaudeConversation(Conversation):
                         if preview is not None:
                             preview.committed()
                         yield visible
+                        if isinstance(visible, ToolCall):
+                            for buffered in pending_tasks.pop(visible.call_id, ()):
+                                tasks.add(buffered.agent_id)
+                                yield buffered
                 elif isinstance(event, ResultMessage):
                     if event.session_id != self._resume_handle:
                         raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")
@@ -567,7 +583,12 @@ class ClaudeConversation(Conversation):
                     injected = bool(event.origin and event.origin.get("kind") != "human")
                     if not matches and (prompt_ids or injected):
                         bound = unrelated = preview_bound = False
+                        pending_compactions.clear()
+                        pending_tasks.clear()
                         continue
+                    for compaction in pending_compactions:
+                        yield compaction
+                    pending_compactions.clear()
                     self._end_questions()
                     if self._approvals is not None:
                         self._approvals.end_turn()

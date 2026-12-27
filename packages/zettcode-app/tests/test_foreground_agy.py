@@ -1209,6 +1209,24 @@ def test_contract_v2_edge_cases_preview_thinking_agy_reclassify_codex_subagent_a
     assert upgraded.title == "Run tests"
     assert "BigPayload" in (upgraded.external_arguments or "")
 
+    # 2b. Interrupted external tool calls prune raw-arg/custom-title caches on turn close, clear, and replace.
+    assert "agy-1" in t_agy._external_tool_raw_args
+    assert "agy-1" in t_agy._external_tool_custom_titles
+    t_agy.finish_running_rows("Interrupted")
+    assert t_agy._external_tool_raw_args == {}
+    assert t_agy._external_tool_custom_titles == set()
+    draw_external_event(t_agy, ToolCall("agy-2", "run_command", {"BigPayload": "y" * 1000}), harness="agy")
+    draw_external_event(t_agy, ToolUpdate("agy-2", title="Second run"), harness="agy")
+    assert "agy-2" in t_agy._external_tool_raw_args and "agy-2" in t_agy._external_tool_custom_titles
+    t_agy.clear()
+    assert t_agy._external_tool_raw_args == {}
+    assert t_agy._external_tool_custom_titles == set()
+    draw_external_event(t_agy, ToolCall("agy-3", "run_command", {"CommandLine": "echo hi"}), harness="agy")
+    draw_external_event(t_agy, ToolUpdate("agy-3", title="Third run"), harness="agy")
+    t_agy.replace([])
+    assert t_agy._external_tool_raw_args == {}
+    assert t_agy._external_tool_custom_titles == set()
+
     # 3. Standalone SubagentActivity(call_id=None) works for any harness, is scoped to the active turn
     #    (never mutating an earlier turn's settled row), and renders live activity via TranscriptSource.
     t_codex = Transcript()

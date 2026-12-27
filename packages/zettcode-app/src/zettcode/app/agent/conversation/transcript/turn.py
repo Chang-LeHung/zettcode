@@ -222,6 +222,7 @@ class TurnMixin(EntryLog):
             self._touch(index, in_place=True)
             self._note_foldable(entry)
             changed = True
+        self._prune_external_tool_state()
         if changed:
             self.version += 1
 
