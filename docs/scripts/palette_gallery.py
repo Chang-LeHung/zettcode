@@ -344,7 +344,7 @@ def header_scene(level: str, frames: tuple[float | None, ...]) -> Callable[[Env,
 
 
 def sessions_scene(env: Env, theme: Theme) -> Canvas:
-    from zettcode.app.ui.widgets import SessionsPage
+    from zettcode.commands.sessions_page import SessionsPage
     from zettcode.engine.storage import SessionInfo
 
     shell = env.app(theme, height=16)

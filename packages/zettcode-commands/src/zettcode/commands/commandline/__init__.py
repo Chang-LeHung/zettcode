@@ -1,7 +1,7 @@
 """Running a command from inside the program: the history it offers, the words Tab completes, the process.
 
 None of it draws anything. The screen is :class:`~zettcode.tui.ConsolePanel`, and
-:mod:`zettcode.app.ui.widgets.bash_page` joins the two.
+:mod:`zettcode.commands.bash_page` joins the two.
 """
 
 from __future__ import annotations

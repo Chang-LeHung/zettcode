@@ -65,7 +65,6 @@ from zettcode.app.ui.widgets import (
     FollowUpQueue,
     SendKind,
     SendKindPage,
-    SessionsPage,
     SteeringQueue,
     UpdatePage,
     bottom_panel,
@@ -76,6 +75,7 @@ from zettcode.commands.context import ContextPagePlugin
 from zettcode.commands.context_page import ContextPage
 from zettcode.commands.help import HelpCommand, help_text
 from zettcode.commands.plugin import CommandsPlugin
+from zettcode.commands.sessions_page import SessionsPage
 from zettcode.commands.usage import UsageCommand
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.core import ZettCodeEngine

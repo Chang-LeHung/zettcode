@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from zettcode.app.commandline import (
+from zettcode.commands.commandline import (
     BashHistory,
     CommandHistory,
     CommandPromptLauncher,
@@ -28,7 +28,7 @@ from zettcode.app.commandline import (
     arguments,
     detect_launcher,
 )
-from zettcode.app.commandline.history import preferred, read_tail
+from zettcode.commands.commandline.history import preferred, read_tail
 from zettcode.tui.widgets.console import COMMAND, DIRECTORY, EXECUTABLE, FILE, REFERENCE, SYMLINK
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX file system or shell")
@@ -107,7 +107,7 @@ def test_history_in_the_wrong_encoding_keeps_the_commands_that_survive(tmp_path:
 
 
 def test_only_the_tail_of_a_huge_history_is_read_and_its_half_line_is_dropped(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr("zettcode.app.commandline.history.TAIL_BYTES", 40)
+    monkeypatch.setattr("zettcode.commands.commandline.history.TAIL_BYTES", 40)
     path = tmp_path / "history"
     path.write_text("".join(f"command number {n}\n" for n in range(100)), encoding="utf-8")
 
@@ -140,7 +140,7 @@ def test_a_command_in_two_places_is_kept_once_at_its_newest_and_the_panels_own_c
 
 
 def test_the_history_is_capped_and_a_file_that_cannot_be_written_is_not_an_error(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr("zettcode.app.commandline.history.LIMIT", 3)
+    monkeypatch.setattr("zettcode.commands.commandline.history.LIMIT", 3)
     (tmp_path / ".bash_history").write_text("".join(f"c{n}\n" for n in range(10)), encoding="utf-8")
     history = CommandHistory(tmp_path / "own", home=tmp_path, env={}, platform="linux")
 
@@ -434,7 +434,7 @@ def test_a_git_that_is_missing_or_hangs_offers_nothing_and_does_not_raise(tmp_pa
     def broken(*arguments, **options):
         raise FileNotFoundError("git")
 
-    monkeypatch.setattr("zettcode.app.commandline.arguments.subprocess.run", broken)
+    monkeypatch.setattr("zettcode.commands.commandline.arguments.subprocess.run", broken)
     completer = ShellCompleter(lambda: tmp_path, path="", home=tmp_path)
 
     assert complete(completer, "git st") == []
@@ -449,7 +449,7 @@ def test_other_programs_are_not_given_the_git_subcommands(tmp_path: Path):
 
 
 def test_a_program_can_have_a_completer_of_its_own(tmp_path: Path):
-    from zettcode.app.commandline.arguments import ArgumentCompleter, Suggestions, matching
+    from zettcode.commands.commandline.arguments import ArgumentCompleter, Suggestions, matching
 
     class Make(ArgumentCompleter):
         commands = ("make",)

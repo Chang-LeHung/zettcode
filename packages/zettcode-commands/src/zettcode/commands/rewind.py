@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
 
-from zettcode.app.ui.widgets.sessions_page import NONE, format_ago
 from zettcode.plugin_api.commands import CommandHost
 from zettcode.sdk.session import NodeCursor, NodePage, Session, TreeNode
 from zettcode.tui import (
@@ -24,7 +23,8 @@ from zettcode.tui import (
     Theme,
 )
 from zettcode.tui.render import display_width, truncate, wrap_words
-from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
+from zettcode.tui.widgets.chrome import EMPTY_VALUE as NONE
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule, format_ago
 from zettcode.tui.widgets.list import Part
 
 

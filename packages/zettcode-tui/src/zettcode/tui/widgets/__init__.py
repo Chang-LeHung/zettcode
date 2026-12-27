@@ -25,6 +25,7 @@ _EXPORTS = {
     "DocumentPage": ".document_page",
     "EMPTY_VALUE": ".chrome",
     "KeyHint": ".chrome",
+    "LineArea": ".line_area",
     "ListItem": ".list",
     "ListPage": ".list_page",
     "ListView": ".list",
@@ -35,6 +36,7 @@ _EXPORTS = {
     "RULE_GLYPH": ".chrome",
     "RichText": ".rich_text",
     "Rule": ".text",
+    "SecretLine": ".line_area",
     "Spinner": ".progress",
     "StatusBar": ".status",
     "TabHitbox": ".chrome",
@@ -46,21 +48,29 @@ _EXPORTS = {
     "Toast": ".toast",
     "VRule": ".text",
     "accent_ink": ".chrome",
+    "bloom_background": ".chrome",
     "build_unified": ".diff",
     "cache_colour": ".chrome",
+    "compact": ".chrome",
     "context_colour": ".chrome",
     "draw_key_footer": ".chrome",
     "draw_rule": ".chrome",
+    "draw_search": ".search_field",
     "draw_tab_bar": ".chrome",
+    "format_ago": ".chrome",
+    "heat_colour": ".chrome",
     "layout_input": ".textarea",
     "next_word": ".textarea",
+    "overdrive_colour": ".chrome",
     "paired_rows": ".diff",
     "parse_unified": ".diff",
+    "plasma_colour": ".chrome",
     "previous_word": ".textarea",
     "render_markdown": ".markdown",
     "state_colour": ".chrome",
     "state_glyph": ".chrome",
     "tail_text": ".chrome",
+    "whole_if_whole": ".chrome",
     "word_diff": ".diff",
 }
 
@@ -74,14 +84,21 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         TabHitbox,
         TabItem,
         accent_ink,
+        bloom_background,
         cache_colour,
+        compact,
         context_colour,
         draw_key_footer,
         draw_rule,
         draw_tab_bar,
+        format_ago,
+        heat_colour,
+        overdrive_colour,
+        plasma_colour,
         state_colour,
         state_glyph,
         tail_text,
+        whole_if_whole,
     )
     from .collapsible import Collapsible
     from .completion import Completer, CompletionItem, CompletionPopup
@@ -89,11 +106,13 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .dialog import ConfirmAction, ConfirmDialog, Dialog, DialogAction
     from .diff import DiffLine, DiffSegment, DiffView, build_unified, paired_rows, parse_unified, word_diff
     from .document_page import DetailPage, DocumentPage
+    from .line_area import LineArea, SecretLine
     from .list import ListItem, ListView
     from .list_page import ListPage
     from .markdown import Markdown, MarkdownSource, MarkdownView, render_markdown
     from .progress import ProgressBar, Spinner
     from .rich_text import RichText
+    from .search_field import draw_search
     from .status import StatusBar
     from .table import Column, Table
     from .tasks import TaskPanel
@@ -141,6 +160,7 @@ __all__ = [
     "DocumentPage",
     "EMPTY_VALUE",
     "KeyHint",
+    "LineArea",
     "ListItem",
     "ListView",
     "ListPage",
@@ -151,6 +171,7 @@ __all__ = [
     "RULE_GLYPH",
     "RichText",
     "Rule",
+    "SecretLine",
     "Spinner",
     "StatusBar",
     "TabHitbox",
@@ -162,20 +183,28 @@ __all__ = [
     "Toast",
     "VRule",
     "accent_ink",
+    "bloom_background",
     "build_unified",
     "cache_colour",
+    "compact",
     "context_colour",
     "draw_key_footer",
     "draw_rule",
+    "draw_search",
     "draw_tab_bar",
+    "format_ago",
+    "heat_colour",
     "layout_input",
     "next_word",
+    "overdrive_colour",
     "paired_rows",
     "parse_unified",
+    "plasma_colour",
     "previous_word",
     "render_markdown",
     "state_colour",
     "state_glyph",
     "tail_text",
+    "whole_if_whole",
     "word_diff",
 ]

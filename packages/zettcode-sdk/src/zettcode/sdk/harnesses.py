@@ -406,3 +406,18 @@ def daemon_default_permission(
     if "auto" in modes:
         return "auto"
     return modes[0]
+
+
+def external_model_display(harness: str, model: str) -> tuple[str, str]:
+    """Return ``(harness_title, model_label)`` for a saved external harness binding."""
+    backend = external_backends().get(harness)
+    if backend is None:
+        return harness, model
+    label = (
+        model
+        if (
+            backend.model_discovery is not None or backend.catalog_discovery is not None
+        )  # A fallback label is not a claim about a saved binding.
+        else next((item.label for item in backend.descriptor.models if item.id == model), model)
+    )
+    return backend.title, label

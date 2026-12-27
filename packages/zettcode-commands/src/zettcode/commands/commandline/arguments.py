@@ -2,7 +2,7 @@
 
 ``git st`` is not a file name. A shell knows that because the shell's completion scripts know ``git``; this program
 does not run those, so the knowledge a Tab needs lives here, one :class:`ArgumentCompleter` per program. The
-completer for the whole line (:class:`~zettcode.app.commandline.ShellCompleter`) asks the one that claims the program
+completer for the whole line (:class:`~zettcode.commands.commandline.ShellCompleter`) asks the one that claims the program
 and falls back to paths and to the reader's own history when none does, which is all most programs need.
 
 Adding a program is adding a subclass and naming it in :data:`ARGUMENTS`; nothing else knows which programs have

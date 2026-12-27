@@ -952,6 +952,15 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def push_modal(self, widget: Any) -> None:
         self._shell.push_modal(widget)
 
+    def create_history_viewer(
+        self,
+        harness: str,
+        label: str,
+        repaint: Callable[[], None],
+        read_history: Callable[[int | None], Awaitable[Any]],
+    ) -> Any:
+        return self._shell.create_history_viewer(harness, label, repaint, read_history)
+
     def request_layout(self) -> None:
         self._shell.app.request_layout()
 

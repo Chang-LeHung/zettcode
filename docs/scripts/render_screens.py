@@ -47,19 +47,18 @@ from zettcode.app.ui.widgets import (
     FormPage,
     ModelPage,
     PetPage,
-    PluginsPage,
     SelfCompactPage,
-    SessionsPage,
     StatuslinePage,
     bottom_panel,
 )
 from zettcode.app.ui.widgets.effort_page import EFFORT_ROWS
 from zettcode.app.ui.widgets.form_page import Field, form_rows
 from zettcode.app.ui.widgets.pet_page import pet_rows
-from zettcode.app.ui.widgets.plugins_page import PluginRow
 from zettcode.app.ui.widgets.self_compact_page import SELF_COMPACT_ROWS
 from zettcode.commands.context_page import ContextPage
 from zettcode.commands.hub import DAEMONS, Daemon, HubData, HubPage
+from zettcode.commands.plugins_page import PluginRow, PluginsPage
+from zettcode.commands.sessions_page import SessionsPage
 from zettcode.commands.usage_page import UsagePage
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.core import ZettCodeEngine

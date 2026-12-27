@@ -271,6 +271,8 @@ LAYERS = (
             "zettcode.daemon",
         ),
     ),
+    # Slash commands are written against the plugin contract, widget framework, SDK, and presenters — never the shell.
+    ("zettcode.commands", ("zettcode.app",)),
 )
 
 #: Packages that re-export their subpackages lazily through ``__getattr__``.
@@ -1508,12 +1510,15 @@ def test_the_plugin_contract_sits_below_what_implements_it_and_below_the_applica
     on. So the contract needs the runtime and the widget framework, and nothing above them; the built-in rows
     need the contract; the application needs both; and a release publishes them in that order.
     """
-    api, rows, app = (_declared(name) for name in ("zettcode-plugin-api", "zettcode-presenters", "zettcode-app"))
+    api, rows, app, commands = (
+        _declared(name) for name in ("zettcode-plugin-api", "zettcode-presenters", "zettcode-app", "zettcode-commands")
+    )
 
     # No SDK among them: it is only needed to type-check a plugin, so it is the `types` extra and not a dependency.
     assert api == {"zettcode-engine", "zettcode-tui"}
     assert "zettcode-plugin-api" in rows and rows.isdisjoint({"zettcode-app", "zettcode-gateway", "zettcode-server"})
     assert {"zettcode-plugin-api", "zettcode-presenters"} <= app
+    assert "zettcode-app" not in commands and "zettcode-commands" not in app
 
     order = _release_order()
     assert order.index("zettcode-plugin-api") < order.index("zettcode-presenters") < order.index("zettcode-app")

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
 from zettcode.providers import Api, check_url
+from zettcode.tui.widgets.chrome import whole_if_whole
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.types import ModelInfo
@@ -274,11 +275,6 @@ def parse_percent(text: str) -> float:
     if not 0 < percent <= 100:
         raise ValueError("the percentage must be more than 0 and at most 100")
     return percent
-
-
-def whole_if_whole(number: float) -> int | float:
-    """Return ``80`` for ``80.0``, so the file reads ``compact_percent = 80`` and not ``80.0``."""
-    return int(number) if float(number).is_integer() else number
 
 
 def tokens_text(tokens: int) -> str:

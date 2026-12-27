@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 from test_zettcode_app import _harness, build_app
 
-from zettcode.app.commandline import CommandRunner, ShellLauncher
-from zettcode.app.ui.widgets import BashPage
+from zettcode.commands.bash_page import BashPage
+from zettcode.commands.commandline import CommandRunner, ShellLauncher
 
 
 class PythonLauncher(ShellLauncher):
@@ -27,7 +27,9 @@ class PythonLauncher(ShellLauncher):
 def isolated(tmp_path: Path, monkeypatch):
     """Run in a directory of the test's own, with a history file of its own and no real shell."""
     monkeypatch.setattr("zettcode.commands.handlers.DEFAULT_COMMAND_HISTORY", tmp_path / "command_history")
-    monkeypatch.setattr("zettcode.app.commandline.CommandRunner", lambda cwd: CommandRunner(tmp_path, PythonLauncher()))
+    monkeypatch.setattr(
+        "zettcode.commands.commandline.CommandRunner", lambda cwd: CommandRunner(tmp_path, PythonLauncher())
+    )
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 

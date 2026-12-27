@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
 from os import name as os_name
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.sdk.harnesses import ExternalBackend, external_backends
+from zettcode.plugin_api.model_page import ForegroundChoice
+from zettcode.sdk.harnesses import ExternalBackend, external_backends, external_model_display
 
 if TYPE_CHECKING:  # pragma: no cover - keep session_driver lazy at startup
     from zettcode.harness import HarnessInputCatalog, VisibleEvent
@@ -28,21 +28,6 @@ def draw_event(
     from ..agent.session_driver import draw_external_event
 
     draw_external_event(transcript, event, harness=harness, on_plan=on_plan)
-
-
-@dataclass(frozen=True, slots=True)
-class ForegroundChoice:
-    """A vendor alias, not a configured provider or a native ``ModelInfo``."""
-
-    harness: str
-    title: str
-    model: str
-    label: str
-
-    @property
-    def argument(self) -> str:
-        """Distinguish this choice from a native model with the same bare name."""
-        return f"{self.harness}:{self.model}"
 
 
 def codex_workspace_write_supported() -> bool:
@@ -104,14 +89,5 @@ async def discover_foreground_catalogs(
 
 def saved_choice(harness: str, model: str) -> ForegroundChoice:
     """Display a saved binding even when its catalog or model is gone."""
-    backend = external_backends().get(harness)
-    if backend is None:
-        return ForegroundChoice(harness, harness, model, model)
-    label = (
-        model
-        if (
-            backend.model_discovery is not None or backend.catalog_discovery is not None
-        )  # A fallback label is not a claim about a saved binding.
-        else next((item.label for item in backend.descriptor.models if item.id == model), model)
-    )
-    return ForegroundChoice(harness, backend.title, model, label)
+    title, label = external_model_display(harness, model)
+    return ForegroundChoice(harness, title, model, label)

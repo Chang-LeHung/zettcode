@@ -1588,7 +1588,8 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     assert app._sidebar_visible is True
 
     # /title and /context work against the secondary session via real plugin handlers (ContextPage modal!).
-    from zettcode.app.ui.widgets import ContextPage, EffortPage, ModelPage
+    from zettcode.app.ui.widgets import EffortPage, ModelPage
+    from zettcode.commands.context_page import ContextPage
     from zettcode.commands.rewind import RewindPage
     from zettcode.commands.usage_page import UsagePage
 
@@ -2733,7 +2734,7 @@ async def test_secondary_plugins_command_and_runtime_config_dataclass_replace(tm
     import dataclasses
 
     from zettcode.app.ui.secondary_host import SecondaryCommandHost
-    from zettcode.app.ui.widgets import PluginsPage
+    from zettcode.commands.plugins_page import PluginsPage
     from zettcode.config import ModelConfig, ZettCodeConfig
     from zettcode.tui import walk
 

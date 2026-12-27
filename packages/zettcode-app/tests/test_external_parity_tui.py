@@ -15,7 +15,7 @@ from zettcode.app.agent.workbench import TuiSessionState
 from zettcode.app.ui.foreground import ForegroundChoice
 from zettcode.app.ui.input_surface import ExternalInputSurface, HostCommandRoute
 from zettcode.app.ui.secondary_host import SecondaryCommandHost
-from zettcode.app.ui.widgets.context_page import ContextPage
+from zettcode.commands.context_page import ContextPage
 from zettcode.daemon import external, state
 from zettcode.harness import (
     AssistantText,

@@ -6,7 +6,7 @@ groups, what it draws, and what a key or a click does to it.
 
 from __future__ import annotations
 
-from zettcode.app.ui.widgets.plugins_page import LIST_TOP, OFF_IN_CONFIG, PluginRow, PluginsPage
+from zettcode.commands.plugins_page import LIST_TOP, OFF_IN_CONFIG, PluginRow, PluginsPage
 from zettcode.tui import DARK, FocusEvent, MouseAction, MouseEvent
 from zettcode.tui.testing import Harness, render_block
 

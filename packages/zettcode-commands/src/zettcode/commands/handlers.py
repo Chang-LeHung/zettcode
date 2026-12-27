@@ -118,9 +118,10 @@ class SessionCommands(TuiPlugin):
         if context.argument:
             await host.resume_session(context.argument, allow_foreground=True)
             return CommandResult(notification=f"resumed session {context.argument[:8]}", relayout=True)
-        from zettcode.app.ui.widgets import SessionsPage
         from zettcode.sdk.external_session import ForegroundSessionInfo, list_foreground_sessions
         from zettcode.sdk.harnesses import external_backends
+
+        from .sessions_page import SessionsPage
 
         def read_external() -> list[ForegroundSessionInfo]:
             rows = list_foreground_sessions(host.client.workspace, limit=RESUME_LIMIT)
@@ -315,7 +316,7 @@ class ModelCommands(TuiPlugin):
         if context.argument:
             host.change_model(context.argument)
             return CommandResult(relayout=True)
-        from zettcode.app.ui.widgets import ModelPage
+        from zettcode.plugin_api.model_page import ModelPage
 
         page = ModelPage(host.client, on_select=host.select_model, on_cancel=host.close_page)
         return CommandResult(widget=_panel(page))
@@ -345,7 +346,7 @@ class ModelCommands(TuiPlugin):
                 return CommandResult(message=str(error))
             return CommandResult(relayout=True)
 
-        from zettcode.app.ui.widgets import EFFORT_ROWS, EffortPage
+        from zettcode.plugin_api.effort_page import EFFORT_ROWS, EffortPage
 
         def select(level: str) -> None:
             # The page goes first so the header's gauge is visible to the reader while it plays.
@@ -445,8 +446,8 @@ class BashCommand(TuiPlugin):
 
     async def bash(self, context: CommandContext) -> CommandResult:
         """Open the panel in the workspace, with the history of the reader's shells for Up and Tab."""
-        from zettcode.app.commandline import CommandHistory, CommandRunner
-        from zettcode.app.ui.widgets import BashPage
+        from .bash_page import BashPage
+        from .commandline import CommandHistory, CommandRunner
 
         host = context.require_host()
         history = CommandHistory(self.history_file or DEFAULT_COMMAND_HISTORY)
@@ -513,7 +514,7 @@ class PluginCommand(TuiPlugin):
 
     def _page(self, context: CommandContext, config: ZettCodeConfig) -> Widget:
         """Return the page of switches, which writes what it can and closes itself when Enter is pressed."""
-        from zettcode.app.ui.widgets import PluginRow, PluginsPage
+        from .plugins_page import PluginRow, PluginsPage
 
         entries = catalog(config, context.require_host().agent.runtime.plugins)
 

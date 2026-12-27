@@ -7,6 +7,7 @@ class the wiring and the turn loop rather than one method per setting.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from zettcode.tui import Theme, Widget
@@ -14,7 +15,9 @@ from zettcode.tui import Theme, Widget
 from .shell import TOAST_SCREEN, ShellState
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zettcode.plugin_api.commands import HistoryViewer
     from zettcode.plugin_api.pets import Pet
+    from zettcode.sdk.history import HistoryRead
     from zettcode.sdk.types import ModelInfo
 
 
@@ -36,6 +39,18 @@ class SettingsMixin(ShellState):
 
         self.app.push_screen(Screen(widget, name=PAGE_SCREEN, modal=True))
         self.app.invalidate()
+
+    def create_history_viewer(
+        self,
+        harness: str,
+        label: str,
+        repaint: Callable[[], None],
+        read_history: Callable[[int | None], Awaitable[HistoryRead]],
+    ) -> HistoryViewer:
+        """Construct a read-only transcript viewer widget for a session history snapshot."""
+        from .widgets.history_view import HistoryView
+
+        return HistoryView(harness, label, repaint, read_history)
 
     def request_layout(self) -> None:
         """Lay the screen out again; the one call a command makes when what it changed alters the rows."""

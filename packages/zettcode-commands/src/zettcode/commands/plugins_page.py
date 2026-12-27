@@ -36,8 +36,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.render import Style, blend, display_width, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
-
-from .search_field import BOX_ROWS, draw_search
+from zettcode.tui.widgets.search_field import BOX_ROWS, draw_search
 
 #: Rows above the list in the full layout: the top margin, title, search box, column heading, and the rule under it.
 HEADER_ROWS = 2 + BOX_ROWS + 2
