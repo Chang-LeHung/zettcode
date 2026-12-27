@@ -65,6 +65,10 @@ class RightPanelModalHost(Widget):
     def children(self) -> tuple[Widget, ...]:
         return (self._body,)
 
+    @property
+    def passes_backdrop_scroll(self) -> bool:
+        return self._body.passes_backdrop_scroll
+
     def measure(self, constraints: Constraints) -> Size:
         return self._body.measure(constraints)
 

@@ -117,7 +117,13 @@ class Overlay(Widget):
     is always capped to the parent, and ``"stretch"`` fills it.
     """
 
-    def __init__(self, slots: Sequence[OverlaySlot], *, scrim: bool = False) -> None:
+    def __init__(
+        self,
+        slots: Sequence[OverlaySlot],
+        *,
+        scrim: bool = False,
+        pass_scroll: bool | None = None,
+    ) -> None:
         """Store the slots in paint order, so later slots sit on top.
 
         Args:
@@ -125,15 +131,23 @@ class Overlay(Widget):
                 rectangle before its anchor resolves the final position.
             scrim: When ``True``, dim the underlying canvas cells inside the
                 overlay rectangle before painting the slots.
+            pass_scroll: Whether wheel events landing on the uncovered backdrop
+                pass through to screens below. Defaults to ``not scrim``.
         """
         super().__init__()
         self.slots = tuple(slots)
         self.scrim = scrim
+        self._pass_scroll = (not scrim) if pass_scroll is None else bool(pass_scroll)
 
     @property
     def children(self) -> tuple[Widget, ...]:
         """Expose the anchored widgets in paint order."""
         return tuple(slot.widget for slot in self.slots)
+
+    @property
+    def passes_backdrop_scroll(self) -> bool:
+        """Let wheel scrolling over uncovered cells pass through when enabled (default: no scrim)."""
+        return self._pass_scroll
 
     def measure(self, constraints: Constraints) -> Size:
         """Report the smallest rectangle that fits every child."""

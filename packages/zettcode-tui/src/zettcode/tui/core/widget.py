@@ -59,6 +59,16 @@ class Widget:
         """
         return False
 
+    @property
+    def passes_backdrop_scroll(self) -> bool:
+        """Return whether wheel scrolling landing directly on this widget passes to screens below.
+
+        Used by transparent overlays (such as bottom panels) whose uncovered area
+        shows the conversation underneath: scrolling inside the panel hits a child
+        and stays there, while scrolling over the empty backdrop reaches the view below.
+        """
+        return False
+
     # -- tree ---------------------------------------------------------------
     @property
     def children(self) -> Sequence[Widget]:

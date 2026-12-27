@@ -753,6 +753,8 @@ class TuiApp(Host):
                 captured = self._captured_widget()
                 if captured is not None:
                     return captured
+            if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+                return self._hit_scroll(event.x, event.y)
             return self._hit(event.x, event.y)
         focused = self.focus_manager.focused
         return focused if focused is not None else self.screens.top.widget
@@ -775,6 +777,25 @@ class TuiApp(Host):
             if hit is not None:
                 return hit
         return routable[0].widget
+
+    def _hit_scroll(self, x: int, y: int) -> Widget:
+        """Return the topmost scrollable target at ``(x, y)``.
+
+        Wheel events that land on the uncovered backdrop of a non-scrim overlay
+        (such as a bottom panel) pass through to the visible screen underneath,
+        while scrolling inside the panel itself stays in the panel and dimmed
+        scrim dialogs or full-screen modals still trap scrolling.
+        """
+        interactive = [screen for screen in reversed(self.screens) if screen.interactive]
+        for screen in interactive:
+            hit = _hit_test(screen.widget, x, y)
+            if hit is not None:
+                if screen is not self.screens.base and _passes_scroll_through(hit, screen.widget):
+                    continue
+                return hit
+            if screen.modal:
+                break
+        return self._routable()[0].widget
 
     @staticmethod
     def _path(widget: Widget) -> list[Widget]:
@@ -803,6 +824,18 @@ def _holds(root: Widget, widget: Widget) -> bool:
     node: Widget | None = widget
     while node is not None:
         if node is root:
+            return True
+        node = node.parent
+    return False
+
+
+def _passes_scroll_through(hit: Widget, screen_root: Widget) -> bool:
+    """Return whether ``hit`` and every ancestor up to ``screen_root`` pass backdrop scroll through."""
+    node: Widget | None = hit
+    while node is not None:
+        if not node.passes_backdrop_scroll:
+            return False
+        if node is screen_root:
             return True
         node = node.parent
     return False

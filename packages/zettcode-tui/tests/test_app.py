@@ -449,6 +449,112 @@ def test_a_non_interactive_screen_lets_input_reach_the_layer_below():
     assert log == ["capture:base", "capture:base_leaf", "handle:base_leaf", "bubble:base"]
 
 
+def test_modal_bottom_overlay_passes_backdrop_scroll_to_base_but_traps_panel_clicks_and_keys():
+    log: list[str] = []
+    base_leaf = Pane("base_leaf", log, focusable=True)
+    base = Pane("base", log, kids=(base_leaf,))
+    panel = Pane("panel", log, focusable=True)
+    overlay = Overlay([OverlaySlot(panel, Anchor(horizontal="stretch", vertical="end", height=3))])
+    app = TuiApp(base, width=20, height=10)
+    app.mount()
+    app.push_screen(Screen(overlay, name="page", modal=True))
+    app.layout()
+
+    # Wheel scroll over the uncovered upper backdrop (y=2, above panel rows 7..9) reaches base.
+    log.clear()
+    app.dispatch(MouseEvent(x=5, y=2, action=MouseAction.SCROLL_UP))
+    assert log == ["capture:base", "capture:base_leaf", "handle:base_leaf", "bubble:base"]
+
+    # Wheel scroll inside the bottom panel itself (y=8) stays in the panel.
+    log.clear()
+    app.dispatch(MouseEvent(x=5, y=8, action=MouseAction.SCROLL_DOWN))
+    assert log == ["capture:panel", "handle:panel"]
+
+    # Clicks, drags, and keyboard input remain trapped by the modal layer even over the backdrop.
+    log.clear()
+    app.dispatch(MouseEvent(x=5, y=2, action=MouseAction.DOWN))
+    app.dispatch(MouseEvent(x=6, y=3, action=MouseAction.MOVE))
+    app.dispatch(MouseEvent(x=6, y=3, action=MouseAction.UP))
+    assert all("base" not in entry for entry in log)
+    log.clear()
+    app.dispatch(KeyEvent(key="a"))
+    assert log == ["capture:panel", "handle:panel"]
+
+    # Paint-only toast above the bottom panel still lets backdrop scroll reach base.
+    toast = Overlay([OverlaySlot(Pane("toast", log), Anchor(horizontal="end", vertical="end", width=5, height=1))])
+    app.push_screen(Screen(toast, name="toast", interactive=False))
+    app.layout()
+    log.clear()
+    app.dispatch(MouseEvent(x=5, y=2, action=MouseAction.SCROLL_UP))
+    assert log == ["capture:base", "capture:base_leaf", "handle:base_leaf", "bubble:base"]
+    app.pop_screen()
+
+    # A dimmed scrim overlay (e.g. confirmation dialog) still traps scroll on its backdrop.
+    dialog = Pane("dialog", log, focusable=True)
+    scrim = Overlay(
+        [OverlaySlot(dialog, Anchor(horizontal="center", vertical="center", width=10, height=3))], scrim=True
+    )
+    app.push_screen(Screen(scrim, name="confirm", modal=True))
+    app.layout()
+    log.clear()
+    app.dispatch(MouseEvent(x=1, y=0, action=MouseAction.SCROLL_UP))
+    assert all("base" not in entry for entry in log)
+    app.pop_screen()
+
+    # An explicit pass_scroll=False overlay traps backdrop scroll even without a scrim.
+    opaque_overlay = Overlay(
+        [OverlaySlot(Pane("boxed", log), Anchor(horizontal="center", vertical="center", width=10, height=3))],
+        pass_scroll=False,
+    )
+    app.push_screen(Screen(opaque_overlay, name="boxed", modal=True))
+    app.layout()
+    log.clear()
+    app.dispatch(MouseEvent(x=1, y=0, action=MouseAction.SCROLL_UP))
+    assert all("base" not in entry for entry in log)
+
+
+def test_backdrop_scroll_stops_at_intermediate_full_modal_and_opaque_ancestors():
+    log: list[str] = []
+    base = Pane("base", log, focusable=True)
+    full_modal = Pane("full_modal", log, focusable=True)
+    bottom = Pane("bottom", log, focusable=True)
+    bottom_overlay = Overlay([OverlaySlot(bottom, Anchor(horizontal="stretch", vertical="end", height=3))])
+
+    app = TuiApp(base, width=20, height=10)
+    app.mount()
+    app.push_screen(Screen(full_modal, name="full", modal=True))
+    app.push_screen(Screen(bottom_overlay, name="bottom", modal=True))
+    app.layout()
+
+    # Backdrop scroll above the bottom panel reaches the full-screen modal beneath it, never base.
+    log.clear()
+    app.dispatch(MouseEvent(x=5, y=2, action=MouseAction.SCROLL_UP))
+    assert log == ["capture:full_modal", "handle:full_modal"]
+
+    # Stacked bottom overlays of different heights route scroll to whichever layer is uncovered at y.
+    shorter = Pane("shorter", log, focusable=True)
+    shorter_overlay = Overlay([OverlaySlot(shorter, Anchor(horizontal="stretch", vertical="end", height=1))])
+    app.push_screen(Screen(shorter_overlay, name="shorter", modal=True))
+    app.layout()
+    log.clear()
+    app.dispatch(MouseEvent(x=5, y=8, action=MouseAction.SCROLL_UP))
+    assert log == ["capture:bottom", "handle:bottom"]
+    log.clear()
+    app.dispatch(MouseEvent(x=5, y=2, action=MouseAction.SCROLL_UP))
+    assert log == ["capture:full_modal", "handle:full_modal"]
+
+    # An internal non-scrim Overlay inside an opaque full-screen modal never leaks scroll to base.
+    inner_overlay = Overlay(
+        [OverlaySlot(Pane("badge", log), Anchor(horizontal="end", vertical="end", width=4, height=1))]
+    )
+    opaque_page = Pane("opaque_page", log, kids=(inner_overlay,), focusable=True)
+    app.push_screen(Screen(opaque_page, name="opaque_page", modal=True))
+    app.layout()
+    log.clear()
+    app.dispatch(MouseEvent(x=1, y=1, action=MouseAction.SCROLL_UP))
+    assert all("base" not in entry and "full_modal" not in entry for entry in log)
+
+
 def test_widgets_see_the_app_theme_and_unhandled_events_return_false():
     log: list[str] = []
     root = Pane("root", log)
