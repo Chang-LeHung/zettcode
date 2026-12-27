@@ -2786,11 +2786,20 @@ class WorkbenchMixin(ShellState):
             decision = await future
             return decision if is_current() else ApprovalDecision.DENY
         finally:
-            if session.pending_approval is pending:
-                session.pending_approval = None
-                session.attention_since = None
-                if self._primary_running:
-                    session.status = "working"
+            targets = [session]
+            if self._workbench is not None and self._primary_session_key is not None:
+                live_primary = self._workbench.sessions.get(self._primary_session_key)
+                if live_primary is not None and live_primary is not session:
+                    targets.append(live_primary)
+            cleared = False
+            for item in targets:
+                if item.pending_approval is pending:
+                    item.pending_approval = None
+                    item.attention_since = None
+                    if self._primary_running:
+                        item.status = "working"
+                    cleared = True
+            if cleared:
                 self._invalidate_workbench()
 
     async def _park_primary_external_question(
@@ -2830,11 +2839,20 @@ class WorkbenchMixin(ShellState):
             answers = await future
             return answers if is_current() else None
         finally:
-            if session.pending_question is pending:
-                session.pending_question = None
-                session.attention_since = None
-                if self._primary_running:
-                    session.status = "working"
+            targets = [session]
+            if self._workbench is not None and self._primary_session_key is not None:
+                live_primary = self._workbench.sessions.get(self._primary_session_key)
+                if live_primary is not None and live_primary is not session:
+                    targets.append(live_primary)
+            cleared = False
+            for item in targets:
+                if item.pending_question is pending:
+                    item.pending_question = None
+                    item.attention_since = None
+                    if self._primary_running:
+                        item.status = "working"
+                    cleared = True
+            if cleared:
                 self._invalidate_workbench()
 
     def _request_activate(self, session_key: str) -> None:
@@ -3426,7 +3444,10 @@ class WorkbenchMixin(ShellState):
     ) -> bool:
         """Send a prompt turn on ``session`` (used by turn-producing plugin commands and follow-ups)."""
         if session.runtime_kind == "external":
-            if carries_image(parts):
+            from zettcode.sdk.harnesses import external_backends
+
+            backend = external_backends().get(session.harness_id or "")
+            if carries_image(parts) and (backend is None or backend.descriptor.capabilities.text_only):
                 session.transcript.error(
                     f"{session.harness_id or 'External'} sessions take plain text only (no images)."
                 )
@@ -3557,6 +3578,9 @@ class WorkbenchMixin(ShellState):
                     session.runtime_kind = "native"
                     session.harness_id = None
                     session.model = self.model.name if self.model is not None else None
+                    session.workspace_write = False
+                    session.collaboration_mode = "default"
+                    session.effort = None
                     session.driver = None
                     self.flash("Draft switched to native ZettCode", level="success")
                 else:
@@ -3928,7 +3952,10 @@ class WorkbenchMixin(ShellState):
         session.model = model_name
         if previous != model_name:
             session.transcript.model_changed(previous, model_name)
-            self._clamp_session_effort(session)
+            if session.runtime_kind == "external":
+                session.effort = None
+            else:
+                self._clamp_session_effort(session)
         if session.session_id is None:
             session.driver = None
         elif session.runtime_kind == "native":
@@ -4055,12 +4082,9 @@ class WorkbenchMixin(ShellState):
                     self._on_driver_session_bound(session.key, fg.id)
                 else:
                     await fg.use_effort(argument)
-                previous = session.effort or ""
                 session.effort = argument
                 if hasattr(session.driver, "effort"):
                     session.driver.effort = argument  # type: ignore[union-attr]
-                if argument != previous:
-                    self.start_effort_animation(previous, argument)
                 session.transcript.notice(f"{title} confirmed reasoning effort {argument} for the next turn.")
                 self.app.request_layout()
                 self._invalidate_workbench()
@@ -5692,8 +5716,10 @@ class WorkbenchMixin(ShellState):
         answers: list[QuestionAnswer] = []
         for index in range(len(request.questions)):
             if session.pending_question is not pending or self._workbench is None:
+                await finish(None)
                 return
             if self._workbench.active_session_key != session.key:
+                await finish(None)
                 return
             if top_interactive() is not tui.screens.base:
                 await finish(None)
@@ -5732,6 +5758,18 @@ class WorkbenchMixin(ShellState):
             if sess.bot_id and self._on_bot_session_bound_callback is not None:
                 with contextlib.suppress(Exception):
                     self._on_bot_session_bound_callback(sess.bot_id, session_id)
+        elif sess is not None and sess.runtime_kind == "external":
+            title = (sess.title or "").strip()
+            if title and title not in ("New session", UNTITLED_SESSION):
+                workspace = sess.workspace
+
+                async def _persist_draft_title() -> None:
+                    from zettcode.sdk.external_session import rename_foreground_session
+
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(rename_foreground_session, workspace, session_id, title)
+
+                asyncio.ensure_future(_persist_draft_title())
         self._invalidate_workbench()
 
     def _on_driver_status(self, session_key: str, status: str) -> None:

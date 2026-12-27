@@ -1007,3 +1007,24 @@ async def test_stream_cancel_closes_and_poisons(fake):
         assert agents[0].closed
         with pytest.raises(HarnessUnavailable, match="cannot continue"):
             await consume(conversation)
+
+
+@run_async
+async def test_empty_chunks_are_dropped_and_large_bursts_do_not_overflow_queue(fake):
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        # Feed >1024 non-empty chunks plus empty chunks in a single burst before the consumer drains.
+        burst = [update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": ""}) for _ in range(20)]
+        burst.extend(
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": f"{i},"}) for i in range(1100)
+        )
+        burst.append(reply(prompt, {"stopReason": "end_turn"}))
+        agent.feed(*burst)
+        events = await running
+        texts = [event.text for event in events if isinstance(event, AssistantText)]
+        assert "" not in texts
+        assert len(texts) == 1100
+        assert texts[0] == "0," and texts[-1] == "1099,"

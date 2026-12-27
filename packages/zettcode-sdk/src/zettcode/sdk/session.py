@@ -1542,13 +1542,13 @@ def session_lock_filename() -> str:
     return LOCK_FILE
 
 
-def open_session_store(root: Path | None = None, *, workspace: Path | str | None = None) -> Any:
+def open_session_store(root: Path | None = None, *, workspace: Path | str | None = None, move: bool = False) -> Any:
     """Open a native session store for ``workspace`` through the SDK boundary."""
     from zettcode.engine.storage.store import SessionStore as _SessionStore
 
     if root is None:
-        return _SessionStore(workspace=workspace)
-    return _SessionStore(root, workspace=workspace)
+        return _SessionStore(workspace=workspace, move=move)
+    return _SessionStore(root, workspace=workspace, move=move)
 
 
 def persisted_session_mode(

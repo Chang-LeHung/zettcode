@@ -580,7 +580,7 @@ class Daemons:
         return f"{said}; its record was removed"
 
     def delete(self, record: Record) -> str:
-        """Remove a daemon record and, for ZettCode only, its stored conversation.
+        """Remove a daemon record and its stored conversation (native store or external daemon journal).
 
         Raises:
             StillRunning: The daemon's process is alive; stop it first.
@@ -663,13 +663,16 @@ class Daemons:
                 if os.name == "nt":
                     lock.release()
                     released = True
-                shutil.rmtree(folder, ignore_errors=True)
+                try:
+                    shutil.rmtree(folder)
+                except OSError:
+                    return False
             finally:
                 if not released:
                     lock.release()
         finally:
             lifecycle.release()
-        return True
+        return not folder.exists()
 
     # -- what a reader may change afterwards --------------------------------------------------------
     def update(

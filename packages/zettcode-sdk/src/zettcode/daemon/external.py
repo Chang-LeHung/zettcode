@@ -569,6 +569,8 @@ class ExternalDaemon:
             return
         if message.sender.session_id != parent:
             return
+        if status == "completed" and not text.strip():
+            text = DIRECT_EMPTY
         try:
             written = write_execution_result(
                 path,
@@ -607,15 +609,16 @@ class ExternalDaemon:
                 if interrupted:
                     self.record.log("turn interrupted")
                     if message.direct:
-                        self._write_result("cancelled", DIRECT_UNFINISHED, message)
+                        self._write_result("failed", DIRECT_UNFINISHED, message)
                         await self.tell(message, DIRECT_UNFINISHED)
                 elif result.error is not None:
                     self.record.log(f"{title} turn failed: {result.error}")
+                    failed_text = f"{DIRECT_FAILED}{result.error}"[:500]
                     if message.direct:
-                        self._write_result("failed", result.error, message)
-                    await self.tell(message, f"{DIRECT_FAILED}{result.error}"[:500])
+                        self._write_result("failed", failed_text, message)
+                    await self.tell(message, failed_text)
                 elif message.direct:
-                    answer = result.text or DIRECT_EMPTY
+                    answer = result.text if (result.text and result.text.strip()) else DIRECT_EMPTY
                     self._write_result("completed", answer, message)
                     await self.tell(message, answer)
                 if result.conversation_closed:
@@ -628,14 +631,15 @@ class ExternalDaemon:
                 self.refresh("working")
                 self.record.log(f"{title} stream failed: {type(error).__name__}: {error}")
                 reason = str(error) if isinstance(error, HarnessUnavailable) else f"{title} connection lost"
-                if message.direct:
-                    self._write_result("failed", reason, message)
                 advice = (
                     "; resume the daemon to retry."
                     if not isinstance(error, HarnessUnavailable) or error.kind == "connection"
                     else "; resolve the problem before resuming the daemon."
                 )
-                await self.tell(message, f"{DIRECT_FAILED}{reason.rstrip('.')}{advice}"[:500])
+                failed_text = f"{DIRECT_FAILED}{reason.rstrip('.')}{advice}"[:500]
+                if message.direct:
+                    self._write_result("failed", failed_text, message)
+                await self.tell(message, failed_text)
                 await self.fail_pending(reason)
                 return
             finally:

@@ -370,6 +370,7 @@ class _Turn:
                 isinstance(content, dict)
                 and content.get("type") == "text"
                 and isinstance(text := content.get("text"), str)
+                and text
             ):
                 self.text_size += len(text)
                 if self.text_size > 4 * 1024 * 1024:

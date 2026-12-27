@@ -269,12 +269,14 @@ def _is_type_checking_guard(node: ast.If) -> bool:
     )
 
 
-def _imports(path: pathlib.Path, module: str, is_package: bool) -> list[tuple[int, str, bool]]:
-    """Return ``(line, dotted target, is relative)`` for every runtime import in a file."""
+def _imports(
+    path: pathlib.Path, module: str, is_package: bool, *, include_type_checking: bool = True
+) -> list[tuple[int, str, bool]]:
+    """Return ``(line, dotted target, is relative)`` for imports in a file."""
     found: list[tuple[int, str, bool]] = []
 
     def visit(node: ast.AST) -> None:
-        if isinstance(node, ast.If) and _is_type_checking_guard(node):
+        if not include_type_checking and isinstance(node, ast.If) and _is_type_checking_guard(node):
             for child in node.orelse:
                 visit(child)
             return
@@ -324,7 +326,7 @@ def test_layers_only_import_downwards():
     """`ui` reads `agent`, `agent` builds on `tui`, and `tui` stands alone."""
     violations: list[str] = []
     for path, module, is_package in _sources():
-        for line, target, _ in _imports(path, module, is_package):
+        for line, target, _ in _imports(path, module, is_package, include_type_checking=False):
             for owner, forbidden in LAYERS:
                 if module.startswith(owner) and target.startswith(forbidden):
                     violations.append(f"{module}:{line} imports {target}")
@@ -629,7 +631,7 @@ def test_the_views_of_the_terminal_import_nothing_of_the_engine():
         f"{module}:{line} imports {target}"
         for path, module, is_package in _sources()
         if module.startswith("zettcode.app.ui") or module == "zettcode.plugin_api.commands"
-        for line, target, _relative in _imports(path, module, is_package)
+        for line, target, _relative in _imports(path, module, is_package, include_type_checking=False)
         if target.startswith("zettcode.engine")
     )
 

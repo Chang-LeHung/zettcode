@@ -526,3 +526,53 @@ async def test_raw_attribution_never_changes_committed_text_or_telemetry(raw_is_
     for preview_text in (False, True):
         conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=preview_text)
         assert [event async for event in conversation.turn(Prompt("hello"))] == expected
+
+
+async def test_open_startup_timeout_raises_harness_unavailable_and_disconnects(tmp_path, monkeypatch):
+    client = AsyncMock()
+
+    async def slow_connect():
+        await asyncio.sleep(5)
+
+    client.connect.side_effect = slow_connect
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", lambda **_: client)
+    monkeypatch.setattr(harness_claude, "get_session_info", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        harness_claude,
+        "CLAUDE_CODE",
+        type(
+            "Stub",
+            (),
+            {
+                "id": "claude-code",
+                "title": "Claude Code",
+                "capabilities": harness_claude.CLAUDE_CODE.capabilities,
+                "startup_timeout": 0.01,
+            },
+        )(),
+    )
+    opening = OpenOptions(HOST_ID, tmp_path, resume_handle=VENDOR_ID)
+    with pytest.raises(HarnessUnavailable, match="Timed out starting Claude Code") as exc_info:
+        async with harness_claude.ClaudeHarness().open(opening):
+            pytest.fail("timed-out startup should not yield a conversation")
+    assert exc_info.value.kind == "connection"
+    client.disconnect.assert_awaited_once_with()
+
+
+async def test_prompt_message_omits_empty_text_block_for_image_only_prompt():
+    from zettcode.harness import Image
+
+    image = Image("image/png", "AAAA")
+    frames = [frame async for frame in harness_claude._prompt_message(Prompt("", images=(image,)), "prompt-1")]
+    assert len(frames) == 1
+    assert frames[0]["message"]["content"] == [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    ]
+
+    frames_with_text = [
+        frame async for frame in harness_claude._prompt_message(Prompt("describe", images=(image,)), "prompt-2")
+    ]
+    assert frames_with_text[0]["message"]["content"] == [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+        {"type": "text", "text": "describe"},
+    ]

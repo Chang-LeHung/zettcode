@@ -21,7 +21,7 @@ from zettcode.harness import ApprovalDecision, ApprovalHandler, ApprovalRequest
 # Keep specialized scope checks for foreground file and shell tools. Other tools use literal review.
 _SCOPED_TOOLS = frozenset({"Read", "Edit", "Write", "Bash"})
 _PROMPT_METADATA = ("blocked_path", "title", "display_name", "description", "decision_reason")
-_TIMEOUT = 60.0
+_TIMEOUT = 300.0
 _DETAILS_LIMIT = 4096
 
 

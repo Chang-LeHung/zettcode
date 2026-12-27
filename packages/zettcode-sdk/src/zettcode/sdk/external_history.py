@@ -260,11 +260,13 @@ class ExternalHistory:
                 or not isinstance(metadata.harness, str)
                 or type(metadata.foreground) is not bool
                 or (metadata.parent_session_id is not None and not isinstance(metadata.parent_session_id, str))
+                or (metadata.title is not None and not isinstance(metadata.title, str))
             ):
                 return None
         except (OSError, TypeError, ValueError, RecursionError):
             return None
-        return replace(metadata, handle=None)
+        clean_title = metadata.title.strip() if isinstance(metadata.title, str) else None
+        return replace(metadata, handle=None, title=clean_title or None)
 
     def foreground_binding(self) -> tuple[str, str, str, bool, Literal["default", "plan"]] | None:
         """Return the fixed foreground binding, or None for a daemon journal."""
