@@ -1119,6 +1119,8 @@ async def test_file_change_patch_update_withdraws_pending_approval(opening):
 
 
 def test_interactions_edge_cases_for_file_change_and_additional_permissions(opening):
+    import json
+
     from zettcode.harness_codex._interactions import COMMAND, FILE_CHANGE, _additional_permissions, interaction
 
     approve = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
@@ -1143,7 +1145,13 @@ def test_interactions_edge_cases_for_file_change_and_additional_permissions(open
 
     # Compact fallback fits medium diffs whose indented JSON exceeds 4096 bytes without clipping.
     mid_path = str(opening.workspace / "mid.py")
-    base_len = len(f'{{"changes":[{{"path":"{mid_path}","kind":"add","diff":""}}],"reason":null}}')
+    base_len = len(
+        json.dumps(
+            {"changes": [{"diff": "", "kind": "add", "path": mid_path}], "reason": None},
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
+    )
     medium = [{"path": mid_path, "kind": {"type": "add"}, "diff": "x" * (4090 - base_len)}]
     assert interaction(opts, 3, FILE_CHANGE, params, file_changes=medium) is not None
 
