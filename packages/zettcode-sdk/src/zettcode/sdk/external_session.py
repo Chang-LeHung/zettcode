@@ -47,8 +47,8 @@ from .harnesses import ExternalBackend, external_backends, sanitize_commands
 from .types import SessionInfo
 
 ForegroundApproval = Callable[[ApprovalRequest, ApprovalCapability], Awaitable[ApprovalDecision]]
-_APPROVAL_TIMEOUT = 60.0
-_QUESTION_TIMEOUT = 60.0
+_APPROVAL_TIMEOUT = 300.0
+_QUESTION_TIMEOUT = 300.0
 
 
 class _UnsetType:

@@ -3991,9 +3991,7 @@ async def test_foreground_picker_binds_only_on_first_text_and_new_resets(monkeyp
     assert app.model == original
     assert "opus (draft)" in app._header_right().text
     assert app.submit("/compact") is False
-    app.composer.attach_image(b"picture", "image/png")
-    assert app.submit(app.composer.value) is False
-    app.composer.clear()
+    assert app.submit("   ") is False
     assert not created
     assert app.submit("first")
     assert app.submit("duplicate") is False

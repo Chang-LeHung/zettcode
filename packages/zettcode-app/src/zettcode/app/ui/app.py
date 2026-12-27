@@ -2277,7 +2277,6 @@ class ZettCodeApp(
             else:
                 self._primary_transcript.relayed_message(relayed)
             self._primary_transcript.wait_for_model(choice.title, tips=False)
-            self._tell_plugins(self.agent.plugin_turn_start_handlers)
             session = self._foreground_session
             if session is None:
                 session = ForegroundSession.create(
@@ -2344,8 +2343,6 @@ class ZettCodeApp(
                     stop=stop,
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
-                    approval_timeout=None,
-                    question_timeout=None,
                     is_current=messaging_current if relayed is not None else is_current,
                     tools=tools,
                     relayed=relayed,
@@ -2359,8 +2356,6 @@ class ZettCodeApp(
                     on_event=on_event,
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
-                    approval_timeout=None,
-                    question_timeout=None,
                     stop=stop,
                     on_preview=present_preview,
                     on_ready=ready if fresh_codex_write else None,
@@ -2372,8 +2367,6 @@ class ZettCodeApp(
                     on_event=on_event,
                     on_approval=approve,
                     on_question=ask,
-                    approval_timeout=None,
-                    question_timeout=None,
                     on_preview=present_preview,
                     on_commands=on_commands,
                 )
@@ -2437,7 +2430,6 @@ class ZettCodeApp(
                 messenger.answering = None
             self._close_run()
             self._settle_wait(outcome, turn=turn_summary)
-            self._tell_plugins(self.agent.plugin_turn_end_handlers, turn_summary is not None)
             self._clear_primary_pending()
             self._finish_foreground()
 
