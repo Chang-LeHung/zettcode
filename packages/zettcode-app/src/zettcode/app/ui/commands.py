@@ -167,6 +167,19 @@ class ShellCommands(CommandProvider):
                 when_busy="now",
                 subcommands=self.keybind_words,
             ),
+            Command(
+                "/broker",
+                "inspect or restart the session broker: /broker [status | restart | start | stop]",
+                "app",
+                self.broker,
+                when_busy="now",
+                subcommands=lambda: (
+                    Subcommand("status", "show broker connection and process status"),
+                    Subcommand("restart", "restart the session broker and reconnect"),
+                    Subcommand("start", "start the session broker if it is not running"),
+                    Subcommand("stop", "stop the running session broker"),
+                ),
+            ),
         )
 
     def codex_words(self) -> tuple[Subcommand, ...]:
@@ -417,3 +430,67 @@ class ShellCommands(CommandProvider):
         extra = tuple(Part(item.name, item.summary) for item in shell.agent.turn_segments if item.name not in NAMES)
         page = StatuslinePage(shell.agent.statusline_hidden, extra, on_apply=apply, on_cancel=shell.close_page)
         return CommandResult(widget=bottom_panel(page, rows=statusline_rows(shell.app.height)))
+
+    async def broker(self, context: CommandContext) -> CommandResult:
+        """Inspect, start, stop, or restart the session broker without leaving the TUI."""
+        import asyncio
+        import io
+
+        from zettcode.broker import cli as broker_cli
+        from zettcode.broker.files import broker_dir, read_note
+        from zettcode.daemon.companions import DaemonCompanions
+
+        shell = self.shell
+        raw = context.argument.strip()
+        action = raw.split()[0].lower() if raw else "status"
+        if action not in ("status", "restart", "start", "stop"):
+            return CommandResult(message="Usage: /broker [status | restart | start | stop]")
+
+        directory = broker_dir()
+        if action == "status":
+            is_up, note = await asyncio.to_thread(lambda: (broker_cli.running(directory), read_note(directory)))
+            messenger = shell.messenger
+            connected = bool(messenger is not None and messenger.connected)
+            handle = f" as @{messenger.handle}" if messenger is not None and messenger.handle else ""
+            if is_up and note is not None:
+                state = f"connected{handle}" if connected else "disconnected (reconnecting)"
+                return CommandResult(
+                    message=f"Broker running (pid {note.pid}, port {note.port}); this session is {state}."
+                )
+            return CommandResult(
+                message="Session broker is not running. Run /broker restart (or /broker start) to start it."
+            )
+
+        lock = getattr(self, "_broker_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._broker_lock = lock
+        if lock.locked():
+            return CommandResult(message="A /broker operation is already running.")
+
+        def _run() -> tuple[int, str]:
+            buf = io.StringIO()
+            if action == "start":
+                code = broker_cli.start(directory, out=buf, err=buf)
+            elif action == "stop":
+                code = broker_cli.stop(directory, out=buf, err=buf)
+            else:
+                code = broker_cli.restart(
+                    directory,
+                    DaemonCompanions(),
+                    assume_yes=True,
+                    out=buf,
+                    err=buf,
+                )
+            out = " · ".join(line.strip() for line in buf.getvalue().splitlines() if line.strip())
+            return code, out
+
+        async with lock:
+            code, out = await asyncio.to_thread(_run)
+        if action in ("start", "restart") and code == broker_cli.EXIT_OK:
+            shell._sync_messaging()
+        if out:
+            return CommandResult(message=f"broker {action}: {out}")
+        return CommandResult(
+            message=f"broker {action}: {'ok' if code == broker_cli.EXIT_OK else 'failed (check broker log)'}"
+        )

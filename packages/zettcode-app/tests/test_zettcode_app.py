@@ -12277,6 +12277,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
 
     assert now == [
         "/bash",
+        "/broker",
         "/btw",
         "/context",
         "/effort",

@@ -17,6 +17,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
+from typing import TextIO
 
 from zettcode.filelock import is_held
 
@@ -141,28 +142,36 @@ def running(directory: Path) -> bool:
     return is_held(lock_path(directory))
 
 
-def start(directory: Path) -> int:
+def start(directory: Path, *, out: TextIO | None = None, err: TextIO | None = None) -> int:
     """Start a broker unless one is running, and say where it listens."""
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
     if running(directory):
         note = read_note(directory)
         where = f" (pid {note.pid}, port {note.port})" if note is not None else ""
-        print(f"the broker is already running{where}")
+        print(f"the broker is already running{where}", file=stdout)
         return EXIT_OK
     before = read_note(directory)
     try:
         spawn_broker(directory)
     except OSError as error:
-        print(f"the broker could not be started: {error}", file=sys.stderr)
+        print(f"the broker could not be started: {error}", file=stderr)
         return EXIT_FAILED
     note = _wait_for_note(directory, before)
     if note is None:
-        print(f"the broker did not start; the log is {log_path(directory)}", file=sys.stderr)
+        print(f"the broker did not start; the log is {log_path(directory)}", file=stderr)
         return EXIT_FAILED
-    print(f"broker {note.pid} listening on port {note.port}")
+    print(f"broker {note.pid} listening on port {note.port}", file=stdout)
     return EXIT_OK
 
 
-def stop(directory: Path, expect: int | None = None) -> int:
+def stop(
+    directory: Path,
+    expect: int | None = None,
+    *,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
     """Stop the broker that is running, and say what happened.
 
     A note whose broker has gone is removed rather than reported: it is what the next session would read, and a
@@ -176,21 +185,23 @@ def stop(directory: Path, expect: int | None = None) -> int:
     not name (another start of zettcode replaced the one that was meant) is left running. That is a compare and a stop
     in one step, which a check made before calling this cannot be.
     """
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
     note = read_note(directory)
     if expect is not None and (note is None or note.pid != expect):
         return EXIT_OK
     if not running(directory):
         if note is not None:
             remove_note(directory, note.token)
-        print("the broker is not running")
+        print("the broker is not running", file=stdout)
         return EXIT_OK
     if note is None:
-        print("a broker holds the lock but left no note, so it cannot be identified", file=sys.stderr)
+        print("a broker holds the lock but left no note, so it cannot be identified", file=stderr)
         return EXIT_FAILED
     if process.end(note.pid, MODULE, released=lambda: not running(directory)):
-        print(f"stopped broker {note.pid}")
+        print(f"stopped broker {note.pid}", file=stdout)
         return EXIT_OK
-    print(f"broker {note.pid} did not stop; it was not recognised as one, or it took too long", file=sys.stderr)
+    print(f"broker {note.pid} did not stop; it was not recognised as one, or it took too long", file=stderr)
     return EXIT_FAILED
 
 
@@ -201,6 +212,8 @@ def restart(
     assume_yes: bool = False,
     ask: Callable[[str], str] = input,
     interactive: Callable[[], bool] = lambda: sys.stdin.isatty(),
+    out: TextIO | None = None,
+    err: TextIO | None = None,
 ) -> int:
     """Stop the broker if one is running, then start one; with ``companions`` running, only once the person agrees.
 
@@ -215,59 +228,83 @@ def restart(
         ask: Reads the answer, injectable for tests.
         interactive: Whether anybody can be asked.
     """
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
     running_now = companions.listing() if companions is not None else []
-    if companions is not None and running_now and not _agreed(running_now, assume_yes, ask, interactive):
+    if (
+        companions is not None
+        and running_now
+        and not _agreed(running_now, assume_yes, ask, interactive, out=stdout, err=stderr)
+    ):
         return EXIT_FAILED
     if companions is not None and running_now:
         try:
             for line in companions.stop():
-                print(line)
+                print(line, file=stdout)
         except CompanionStopFailed as error:
-            print(f"not restarting the broker: {error}", file=sys.stderr)
-            return _bring_back(companions, running_now, EXIT_FAILED)
-    if running(directory) and stop(directory) != EXIT_OK:
+            print(f"not restarting the broker: {error}", file=stderr)
+            return _bring_back(companions, running_now, EXIT_FAILED, out=stdout, err=stderr)
+    if running(directory) and stop(directory, out=stdout, err=stderr) != EXIT_OK:
         # The broker is still the old one, so what was stopped for it is brought back rather than left off.
-        return _bring_back(companions, running_now, EXIT_FAILED)
-    status = start(directory)
+        return _bring_back(companions, running_now, EXIT_FAILED, out=stdout, err=stderr)
+    status = start(directory, out=stdout, err=stderr)
     if status != EXIT_OK:
-        return _bring_back(companions, running_now, status)
-    return _bring_back(companions, running_now, EXIT_OK)
+        return _bring_back(companions, running_now, status, out=stdout, err=stderr)
+    return _bring_back(companions, running_now, EXIT_OK, out=stdout, err=stderr)
 
 
 def _agreed(
-    running_now: list[str], assume_yes: bool, ask: Callable[[str], str], interactive: Callable[[], bool]
+    running_now: list[str],
+    assume_yes: bool,
+    ask: Callable[[str], str],
+    interactive: Callable[[], bool],
+    *,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
 ) -> bool:
     """Show what a restart will stop, and return whether the person agreed to it."""
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
     count = len(running_now)
-    print(f"{count} background agent{'s are' if count != 1 else ' is'} running on the broker:")
+    print(f"{count} background agent{'s are' if count != 1 else ' is'} running on the broker:", file=stdout)
     for line in running_now:
-        print(f"  {line}")
+        print(f"  {line}", file=stdout)
     print(
-        "They are stopped, and started again from their own sessions after the broker is: nothing they wrote is lost."
+        "They are stopped, and started again from their own sessions after the broker is: nothing they wrote is lost.",
+        file=stdout,
     )
     if assume_yes:
         return True
     if not interactive():
-        print("not restarting: nobody can be asked here. Run it in a terminal, or add --yes.", file=sys.stderr)
+        print("not restarting: nobody can be asked here. Run it in a terminal, or add --yes.", file=stderr)
         return False
     try:
         answer = ask("Stop them and restart the broker? [y/N] ")
     except (EOFError, KeyboardInterrupt):
-        print()
+        print(file=stdout)
         return False
     if answer.strip().lower() in ("y", "yes"):
         return True
-    print("not restarting; nothing was changed.")
+    print("not restarting; nothing was changed.", file=stdout)
     return False
 
 
-def _bring_back(companions: Companions | None, running_now: list[str], status: int) -> int:
+def _bring_back(
+    companions: Companions | None,
+    running_now: list[str],
+    status: int,
+    *,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
     """Start again what a restart stopped and report each; the status is the broker's unless one of them failed."""
     if companions is None or not running_now:
         return status
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
     failed = False
     for worked, line in companions.start():
-        print(line, file=sys.stdout if worked else sys.stderr)
+        print(line, file=stdout if worked else stderr)
         failed = failed or not worked
     return EXIT_FAILED if failed else status
 

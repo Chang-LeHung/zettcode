@@ -811,12 +811,21 @@ def test_expanded_tool_scrolls_in_place_on_wheel_and_bubbles_at_edges():
 
     body_y = next(i for i, line in enumerate(snap.lines) if "out-line-05" in line)
     harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
-    assert tool.scroll_offset == 3
-    assert "out-line-03" in harness.render().text
+    assert tool.scroll_offset == 1
+    assert "out-line-01" in harness.render().text
 
-    # Scroll to the very bottom of the tool's output so the final line is visible.
-    for _ in range(30):
+    # A 20-tick single-frame burst clamps travel so middle lines are never skipped in one frame.
+    before = tool.scroll_offset
+    for _ in range(20):
         harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    assert tool.scroll_offset - before <= 6
+    harness.render()
+
+    # Scrolling across frames reaches the very bottom of the tool's output cleanly.
+    for _ in range(15):
+        for _ in range(6):
+            harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+        harness.render()
     bottom_snap = harness.render()
     assert "out-line-79" in bottom_snap.text
     assert "At bottom" in bottom_snap.text
@@ -877,13 +886,16 @@ def test_expanded_tool_edge_highlight_detent_and_intentional_passthrough():
     # Reversing direction scrolls inside the tool and immediately clears the top edge highlight.
     now[0] += 0.05
     harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
-    assert tool.scroll_offset == 3
+    assert tool.scroll_offset == 1
     assert tool.scroll_edge is None
+    harness.render()
 
-    # Scrolling down to the bottom highlights "At bottom" and holds momentum ticks.
-    for _ in range(15):
-        now[0] += 0.02
-        harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+    # Scrolling down across frames to the bottom highlights "At bottom" and holds momentum ticks.
+    for _ in range(5):
+        for _ in range(5):
+            now[0] += 0.02
+            harness.dispatch(MouseEvent(x=10, y=body_y, action=MouseAction.SCROLL_DOWN, button=0))
+        harness.render()
     bottom_snap = harness.render()
     assert tool.scroll_edge == "bottom"
     assert view.top == initial_outer_top

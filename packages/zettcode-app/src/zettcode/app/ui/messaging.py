@@ -231,7 +231,9 @@ class MessagingMixin(ShellState):
         """Say that the broker cannot be reached, once it has been a while, and again when it can."""
         if message:
             self._messaging_trouble = True
-            self.transcript.notice(f"messages: {message}; trying again")
+            self.transcript.notice(
+                f"messages: {message}; trying again — run /broker restart (or `zettcode broker restart`) to recover"
+            )
         elif self._messaging_trouble:
             self._messaging_trouble = False
             self.transcript.notice("messages: connected to the session broker again")

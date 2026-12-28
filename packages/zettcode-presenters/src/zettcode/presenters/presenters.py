@@ -565,9 +565,14 @@ _RUNNING_BODY_CACHE_LIMIT = 128
 #: Running tool bodies, keyed by everything that changes their rows except clocks.
 _RUNNING_BODY_CACHE: dict[tuple[object, ...], list[TextLine]] = {}
 
-#: Entry fields that do not change a running tool's body: identity, the block cache
-#: slots, and the timing fields that update on every animation frame while running.
-_BODY_KEY_EXCLUDED = frozenset({"id", "block", "block_key", "started_at", "duration"})
+#: Settled tool raw body lines cached across in-place viewport scrolls so wheel ticks
+#: slice in O(1) without recomputing syntax highlighting or diff formatting.
+_SETTLED_BODY_CACHE_LIMIT = 64
+_SETTLED_BODY_CACHE: dict[tuple[object, ...], list[TextLine]] = {}
+
+#: Entry fields that do not change a tool's raw body rows: identity, block cache slots,
+#: live timing fields, and in-place scroll state (applied after raw body construction).
+_BODY_KEY_EXCLUDED = frozenset({"id", "block", "block_key", "started_at", "duration", "scroll_offset", "scroll_edge"})
 
 _BODY_KEY_FIELDS: dict[type, tuple[str, ...]] = {}
 
@@ -764,12 +769,49 @@ class ToolPresenter(Presenter[T]):
             )
         return framed
 
+    def _settled_raw_body_lines(
+        self,
+        entry: T,
+        width: int,
+        theme: Theme,
+        muted: Style,
+        compact: bool,
+    ) -> list[TextLine]:
+        """Return settled raw body lines, reusing cached rows while scrolling in place."""
+        # Picture previews depend on terminal height and graphics protocol state (and are never
+        # viewport-scrolled), so never cache them here.
+        if getattr(entry, "picture", False):
+            return self._compute_body_lines(entry, width, theme, muted, compact, False, 0)
+        try:
+            key = (
+                type(self),
+                type(entry),
+                entry.id,
+                width,
+                theme,
+                muted,
+                compact,
+                tuple(getattr(entry, name) for name in _body_key_fields(type(entry))),
+            )
+            cached = _SETTLED_BODY_CACHE.get(key)
+        except TypeError:
+            return self._compute_body_lines(entry, width, theme, muted, compact, False, 0)
+        if cached is not None:
+            return cached
+        raw = self._compute_body_lines(entry, width, theme, muted, compact, False, 0)
+        if _has_picture_preview(raw):
+            return raw
+        if len(_SETTLED_BODY_CACHE) >= _SETTLED_BODY_CACHE_LIMIT:
+            _SETTLED_BODY_CACHE.clear()
+        _SETTLED_BODY_CACHE[key] = raw
+        return raw
+
     def expanded_body_total(self, entry: T, width: int, theme: Theme) -> int:
         """Return total expanded body rows for ``entry`` before in-place viewport slicing."""
         if not entry.expanded or entry.running:
             return 0
         muted = Style(foreground=theme.muted)
-        raw = self._compute_body_lines(entry, width, theme, muted, compact=False, running=False, frame=0)
+        raw = self._settled_raw_body_lines(entry, width, theme, muted, compact=False)
         if _has_picture_preview(raw):
             return 0
         return len(raw)
@@ -792,7 +834,11 @@ class ToolPresenter(Presenter[T]):
         clock fields, already fitted to the width they are drawn in.
         """
         if not running:
-            raw = self._compute_body_lines(entry, width, theme, muted, compact, running, frame)
+            raw = (
+                self._settled_raw_body_lines(entry, width, theme, muted, compact)
+                if entry.expanded
+                else self._compute_body_lines(entry, width, theme, muted, compact, running, frame)
+            )
             if entry.expanded and not _has_picture_preview(raw) and len(raw) > TOOL_EXPANDED_VIEWPORT:
                 return self._fit_body_rows(
                     self._viewport_window(raw, entry.scroll_offset, width, theme, muted, edge=entry.scroll_edge),

@@ -1016,6 +1016,8 @@ class TranscriptView(ScrollView):
         self._last_scrolled_up = False
         self._tool_edge_detent: _ToolEdgeDetent | None = None
         self._tool_edge_timer: asyncio.TimerHandle | None = None
+        self._tool_frame_start: dict[int, int] = {}
+        self._tool_wheel_owed: tuple[int, Literal["up", "down"], float] | None = None
         self._last_outer_scroll: tuple[float, Literal["up", "down"]] | None = None
         self._clock: Callable[[], float] = monotonic
 
@@ -1077,7 +1079,7 @@ class TranscriptView(ScrollView):
         self._clear_tool_edge(invalidate=True)
 
     def _handle_tool_wheel(self, target: ToolEntry, action: MouseAction, host: Host) -> bool:
-        """Scroll an expanded tool viewport in place, with a brief boundary highlight and detent at top/bottom."""
+        """Scroll an expanded tool viewport in place, with per-frame clamping and boundary detent."""
         presenter = self.transcript.presenters.for_entry(target)
         total_fn = getattr(presenter, "expanded_body_total", None)
         if not callable(total_fn):
@@ -1088,10 +1090,38 @@ class TranscriptView(ScrollView):
             return False
         direction: Literal["up", "down"] = "up" if action is MouseAction.SCROLL_UP else "down"
         edge: Literal["top", "bottom"] = "top" if direction == "up" else "bottom"
-        step = -3 if direction == "up" else 3
         now = self._clock()
         current = max(0, min(max_scroll, target.scroll_offset))
-        next_offset = max(0, min(max_scroll, current + step))
+
+        # Respect wheel_speed with fractional accumulation (matching outer ScrollView) so trackpads
+        # advance smoothly instead of leaping past lines.
+        prev_owed = self._tool_wheel_owed
+        owed = (
+            prev_owed[2] if prev_owed is not None and prev_owed[0] == target.id and prev_owed[1] == direction else 0.0
+        )
+        owed += max(0.25, float(self.wheel_speed))
+        rows = int(owed)
+        self._tool_wheel_owed = (target.id, direction, owed - rows)
+        if rows <= 0:
+            return True
+
+        step = -rows if direction == "up" else rows
+        desired = max(0, min(max_scroll, current + step))
+
+        # Clamp single-frame travel so batched trackpad bursts never jump past middle content
+        # without painting it (strictly below 1/3 of TOOL_EXPANDED_VIEWPORT).
+        frame_limit = max(1, min(6, TOOL_EXPANDED_VIEWPORT // 4))
+        frame_start = self._tool_frame_start.setdefault(target.id, current)
+        if direction == "down":
+            next_offset = min(desired, frame_start + frame_limit)
+        else:
+            next_offset = max(desired, frame_start - frame_limit)
+
+        # If we still have room to scroll in this direction but hit the per-frame travel cap,
+        # absorb excess queued ticks in this frame without triggering edge detent or bubbling.
+        if next_offset == current and desired != current:
+            self._last_outer_scroll = None
+            return True
 
         if next_offset != current:
             landed_edge: Literal["top", "bottom"] | None = (
@@ -1234,6 +1264,7 @@ class TranscriptView(ScrollView):
                 self._schedule_reflow()
             elif not presenting:
                 self._cancel_reflow()
+        self._tool_frame_start.clear()
         super().render(canvas)
         self._render_scrollbar(canvas)
         self._render_badge(canvas)
