@@ -137,21 +137,29 @@ class SubprocessStdioTransport(StdioTransport):
         stderr_task, self._stderr_task = self._stderr_task, None
         if process is None:
             return
-        if process.stdin is not None and not process.stdin.is_closing():
-            process.stdin.close()
         try:
-            await asyncio.wait_for(process.wait(), timeout=2.0)
-        except asyncio.TimeoutError:
-            process.terminate()
+            if process.stdin is not None and not process.stdin.is_closing():
+                process.stdin.close()
             try:
-                await asyncio.wait_for(process.wait(), timeout=2.0)
+                await asyncio.wait_for(process.wait(), timeout=0.25)
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-        if stderr_task is not None:
-            if not stderr_task.done():
-                stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(process.wait(), timeout=0.25)
+        finally:
+            # Ensure even an outer CancelledError / shutdown timeout never leaks an orphaned worker subprocess.
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    process.kill()
+            if stderr_task is not None:
+                if not stderr_task.done():
+                    stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.gather(stderr_task, return_exceptions=True)
 
 
 TransportFactory = Callable[[Path, Path | None], StdioTransport]
@@ -783,6 +791,6 @@ class WorkspaceWorkerPool:
         self._starting.clear()
         workers = list(self._workers.values())
         self._workers.clear()
-        for target in (*starting, *workers):
-            with contextlib.suppress(Exception):
-                await target.aclose()
+        targets = (*starting, *workers)
+        if targets:
+            await asyncio.gather(*(target.aclose() for target in targets), return_exceptions=True)

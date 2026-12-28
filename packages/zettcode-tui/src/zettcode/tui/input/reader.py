@@ -83,7 +83,7 @@ class AsyncInput:
             self.loop.remove_reader(self.terminal.input_fd)
         if self._thread is not None:
             self._stopping.set()
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=0.15)
             self._thread = None
         if self._resize_handle is not None:
             self._resize_handle.cancel()
@@ -106,6 +106,11 @@ class AsyncInput:
         try:
             data = self.terminal.console.read()
         except OSError:
+            return
+        if not data:
+            # EOF on stdin (e.g. closed terminal or pipe): detach reader to avoid a 100% CPU busy-spin.
+            if self.loop is not None and self.terminal.console.watches_descriptor:
+                self.loop.remove_reader(self.terminal.input_fd)
             return
         self._feed(data)
 

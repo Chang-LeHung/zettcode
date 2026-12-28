@@ -1143,41 +1143,63 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
 
     async def _stop_workbench(self) -> None:
         self._workbench_stopped = True
-        self._flush_resize_save()
+        # Cancel any pending debounced resize save timer without writing twice; _save_workbench() writes once below.
+        resize_timer = getattr(self, "_resize_save_timer", None)
+        if resize_timer is not None:
+            resize_timer.cancel()
+            self._resize_save_timer = None
         cleanups, self._workbench_cleanups = self._workbench_cleanups, []
         for cleanup in cleanups:
             with contextlib.suppress(Exception):
                 cleanup()
-        async_cleanups, self._workbench_async_cleanups = self._workbench_async_cleanups, []
-        for async_cleanup in async_cleanups:
-            with contextlib.suppress(Exception):
-                await async_cleanup()
         self._teardown_right_panel(clear_override=True)
         task, self._workbench_discovery_task = self._workbench_discovery_task, None
         if task is not None and not task.done():
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        host_tasks = list(self._bot_host_tasks.values())
+
+        host_tasks = [t for t in self._bot_host_tasks.values() if not t.done()]
         self._bot_host_tasks.clear()
         for host_task in host_tasks:
-            if not host_task.done():
-                host_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                    await asyncio.wait_for(host_task, timeout=1.5)
+            host_task.cancel()
+
+        session_tasks: list[asyncio.Task[Any]] = []
+        driver_closes: list[Any] = []
         try:
             if self._workbench is not None:
                 self._save_workbench()
                 for session in list(self._workbench.sessions.values()):
-                    for pending_task in (session.side_task, session.command_task, session.run_task, session.title_task):
+                    for pending_task in (
+                        session.load_task,
+                        session.external_history_task,
+                        session.side_task,
+                        session.command_task,
+                        session.run_task,
+                        session.title_task,
+                    ):
                         if pending_task is not None and not pending_task.done():
                             pending_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                                await asyncio.wait_for(pending_task, timeout=1.5)
+                            session_tasks.append(pending_task)
                     if session.driver is not None:
-                        with contextlib.suppress(Exception):
-                            await asyncio.wait_for(session.driver.close(), timeout=2.0)
+                        close_fn = getattr(session.driver, "close", None)
+                        if callable(close_fn):
+                            with contextlib.suppress(Exception):
+                                driver_closes.append(close_fn())
+
+            async_cleanups, self._workbench_async_cleanups = self._workbench_async_cleanups, []
+            wait_coros: list[Any] = []
+            for cleanup in async_cleanups:
+                with contextlib.suppress(Exception):
+                    wait_coros.append(cleanup())
+            if task is not None:
+                wait_coros.append(task)
+            wait_coros.extend(host_tasks)
+            wait_coros.extend(session_tasks)
+            wait_coros.extend(driver_closes)
+            if wait_coros:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.gather(*wait_coros, return_exceptions=True), timeout=0.35)
         finally:
             if self._worker_pool is not None:
-                await self._worker_pool.close_all()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._worker_pool.close_all(), timeout=0.85)
                 self._worker_pool = None

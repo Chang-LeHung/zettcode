@@ -996,55 +996,113 @@ class ZettCodeApp(
         A shell whose background work never began (a tree driven directly, in a test) has no first frame to warm
         behind, so it waits for its first turn like any other caller.
         """
-        if not self._background_started or self._warm is not None or self.model is None:
+        if not self._background_started or getattr(self, "_stopping", False):
             return
-        self._warm = asyncio.ensure_future(self.agent.runtime.start())
-        # Once the SDKs are loaded and the client is built, that heap is permanent: the collector has
-        # no reason to walk it again. A warm-up that failed freezes what it did load, which is as true.
-        self._warm.add_done_callback(lambda _: freeze_long_lived())
+        if self._warm is None and self.model is not None:
+            self._warm = asyncio.ensure_future(self.agent.runtime.start())
+
+            def _after_warm(fut: asyncio.Future[Any]) -> None:
+                if getattr(self, "_stopping", False) or fut.cancelled():
+                    return
+                freeze_long_lived()
+                self._warm_command_modules()
+
+            # Once the SDKs are loaded and the client is built, that heap is permanent: the collector has
+            # no reason to walk it again. A warm-up that failed freezes what it did load, which is as true.
+            self._warm.add_done_callback(_after_warm)
+        elif self.model is None:
+            self._warm_command_modules()
+
+    def _warm_command_modules(self) -> None:
+        """Pre-import lazy SDK modules used by command panels on a daemon thread so panels open fast."""
+        if getattr(self, "_stopping", False) or getattr(self, "_ui_imports_stop", None) is not None:
+            return
+        import importlib
+        import threading
+
+        stop = threading.Event()
+        self._ui_imports_stop: threading.Event | None = stop
+        modules = (
+            "zettcode.sdk.daemons",
+            "zettcode.daemon.state",
+            "zettcode.sdk.saved_usage",
+            "zettcode.sdk.branch_cache",
+            "zettcode.sdk.external_session",
+            "zettcode.sdk.session_tree",
+        )
+
+        def _worker() -> None:
+            for name in modules:
+                if stop.is_set():
+                    break
+                try:
+                    importlib.import_module(name)
+                except Exception:  # noqa: BLE001 - optional/missing module is reported on actual command use
+                    pass
+
+        threading.Thread(target=_worker, name="zettcode-ui-imports", daemon=True).start()
 
     async def stop_background(self) -> None:
         """Release what :meth:`start_background` began, and end a request still in flight."""
         # Keep the broker socket alive to receive any outstanding approval acknowledgement,
         # but reject inbound chat from the moment shutdown starts.
+        self._stopping = True
         self._messaging_live = False
+        ui_imports_stop = getattr(self, "_ui_imports_stop", None)
+        if ui_imports_stop is not None:
+            ui_imports_stop.set()
+            self._ui_imports_stop = None
         side = self._clear_side_answer()
         self._foreground_harness.revoke_stop_on_shutdown()
-        await self._stop_operator_inbox()
-        history = self._cancel_foreground_history()
-        if history is not None:
-            await asyncio.gather(history, return_exceptions=True)
-        await self._stop_messaging()
         self._stop_lock_watch()
-        await self._stop_title_task()
-        await self._stop_update_task()
-        await self._foreground_harness.stop_background_tasks()
-        self.collector.close()
         self._cancel_flash_timer()
         self._effort_animation = None
         self.app.scheduler.animate(EFFORT_TOKEN, active=False)
+        history = self._cancel_foreground_history()
         measure, self._measure_task = self._measure_task, None
         if measure is not None:
             # A re-measure still in flight is a wait for the counter, which S8
             # says nothing on screen may pay for and nothing on the way out may
             # hold on to.
             measure.cancel()
-            await asyncio.gather(measure, return_exceptions=True)
-        await self._stop_turn()
-        await self._stop_workbench()
-        if side is not None:
-            await asyncio.gather(side, return_exceptions=True)
-        warm, self._warm = self._warm, None
-        if warm is not None:
-            # A warm-up still in flight is not worth waiting for: it is a launch
-            # that ends before its first turn, and the imports it is running
-            # belong to that turn. Cancelling reaches the runtime's own shutdown,
-            # which asks the import thread to give up at its next module.
-            warm = asyncio.ensure_future(warm)
-            warm.cancel()
-            # A start that failed is the first turn's error to report, not a
-            # reason to keep the process alive or to raise on the way out.
-            await asyncio.gather(warm, return_exceptions=True)
+
+        try:
+            # Run independent background shutdowns concurrently instead of serially.
+            independent: list[Any] = [
+                self._stop_operator_inbox(),
+                self._stop_title_task(),
+                self._stop_update_task(),
+                self._foreground_harness.stop_background_tasks(),
+            ]
+            if history is not None:
+                independent.append(history)
+            if measure is not None:
+                independent.append(measure)
+            await asyncio.gather(*independent, return_exceptions=True)
+
+            # Close broker after operator inbox had its brief window to send any approval reply,
+            # concurrently with active turn & workbench teardown.
+            await asyncio.gather(
+                self._stop_messaging(),
+                self._stop_turn(),
+                self._stop_workbench(),
+                return_exceptions=True,
+            )
+            if side is not None:
+                await asyncio.gather(side, return_exceptions=True)
+            warm, self._warm = self._warm, None
+            if warm is not None:
+                # A warm-up still in flight is not worth waiting for: it is a launch
+                # that ends before its first turn, and the imports it is running
+                # belong to that turn. Cancelling reaches the runtime's own shutdown,
+                # which asks the import thread to give up at its next module.
+                warm = asyncio.ensure_future(warm)
+                warm.cancel()
+                # A start that failed is the first turn's error to report, not a
+                # reason to keep the process alive or to raise on the way out.
+                await asyncio.gather(warm, return_exceptions=True)
+        finally:
+            self.collector.close()
 
     async def _stop_turn(self) -> None:
         """End the turn in flight, if there is one, without waiting for the answer.
