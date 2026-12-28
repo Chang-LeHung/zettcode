@@ -55,9 +55,9 @@ _HintSpec = tuple[str, str, str | None]  # (key, label, optional tone: "error" |
 
 
 def _permission_color(theme: Theme, permission: str) -> str:
-    if permission == "full":
+    if permission in ("full", "auto"):
         return theme.warning
-    if permission == "safe":
+    if permission in ("safe", "read-only"):
         return theme.addition
     if permission == "deny":
         return theme.error
@@ -75,9 +75,9 @@ def _status_color(theme: Theme, status: str) -> str:
 
 
 def _permission_tone(permission: str) -> str:
-    if permission == "full":
+    if permission in ("full", "auto"):
         return "warning"
-    if permission == "safe":
+    if permission in ("safe", "read-only"):
         return "addition"
     if permission == "deny":
         return "error"

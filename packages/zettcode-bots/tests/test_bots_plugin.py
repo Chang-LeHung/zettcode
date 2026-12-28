@@ -1224,6 +1224,166 @@ def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
     )
     assert custom_editor.submit() is True
     assert custom_saved[0].role == "my_plugin_role"
+    assert custom_saved[0].harness == "zettcode"
+
+
+def test_bot_editor_harness_selector_updates_permissions_and_preserves_uninstalled(tmp_path: Path, monkeypatch):
+    from zettcode.sdk.bots import BotRecord
+
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    monkeypatch.setattr(
+        "zettcode.bots.editor.daemon_permissions",
+        lambda h: {"codex": ("deny", "auto", "workspace-write"), "claude-code": ("deny", "auto")}.get(h, ()),
+    )
+    monkeypatch.setattr(
+        "zettcode.bots.editor.daemon_default_permission",
+        lambda h: {"codex": "workspace-write", "claude-code": "auto"}.get(h),
+    )
+    monkeypatch.setattr(
+        "zettcode.bots.editor.external_harness_title",
+        lambda h: {"codex": "Codex", "claude-code": "Claude Code"}.get(h, h),
+    )
+
+    submitted: list[BotEditorDraft] = []
+    editor = BotEditorPage(
+        default_workspace=repo,
+        roles=BUILTIN_BOT_ROLES,
+        harnesses=("zettcode", "codex", "claude-code"),
+        on_submit=submitted.append,
+        on_cancel=lambda: None,
+    )
+    h = Harness(editor, width=80, height=18)
+    editor._name.set_text("Codex Builder")
+
+    # Cycle Harness row (7) from zettcode -> codex; permission switches from 'full' to 'workspace-write'.
+    editor._active_row = 7
+    h.focus(editor)
+    assert "ZettCode" in h.text()
+    h.app.dispatch(KeyEvent(key="right"))
+    assert editor._current_harness() == "codex"
+    assert editor._current_permission() == "workspace-write"
+    assert "Codex (codex)" in h.text()
+
+    # Cycle Permission row (3) within codex's allowed modes.
+    editor._active_row = 3
+    h.app.dispatch(KeyEvent(key="right"))
+    assert editor._current_permission() == "deny"
+    h.app.dispatch(KeyEvent(key="right"))
+    assert editor._current_permission() == "auto"
+
+    # Switching to claude-code keeps 'auto' because it is valid for claude-code too.
+    editor._active_row = 7
+    h.app.dispatch(KeyEvent(key="right"))
+    assert editor._current_harness() == "claude-code"
+    assert editor._current_permission() == "auto"
+    assert editor.submit() is True
+    assert submitted[-1].harness == "claude-code"
+    assert submitted[-1].worker_permission == "auto"
+
+    # Editing a Bot whose harness is currently uninstalled preserves both harness and stored permission.
+    legacy = BotRecord(
+        bot_id="legacy",
+        name="Legacy",
+        workspace=repo,
+        role="orchestrator",
+        harness="custom-vendor",
+        worker_permission="read-only",
+    )
+    saved_legacy: list[BotEditorDraft] = []
+    legacy_editor = BotEditorPage(
+        default_workspace=repo,
+        roles=BUILTIN_BOT_ROLES,
+        harnesses=("zettcode", "codex"),
+        existing=legacy,
+        on_submit=saved_legacy.append,
+        on_cancel=lambda: None,
+    )
+    assert legacy_editor.submit() is True
+    assert saved_legacy[0].harness == "custom-vendor"
+    assert saved_legacy[0].worker_permission == "read-only"
+
+
+async def test_bot_commands_create_edit_list_and_dispatch_with_harness(tmp_path: Path, monkeypatch):
+    from zettcode.bots.plugin import BotsAgentPlugin, render_bots_markdown
+    from zettcode.bots.tui_plugin import BotsTuiPlugin
+    from zettcode.engine.plugins.commands import PlainCommandContext
+    from zettcode.plugin_api.commands import CommandContext
+
+    repo = (tmp_path / "repo").resolve()
+    _init_git_repo(repo)
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    set_bot_coordinator(coordinator)
+    monkeypatch.setattr("zettcode.sdk.bots.harness_ids", lambda: ("zettcode", "codex", "claude-code"))
+    monkeypatch.setattr(
+        "zettcode.sdk.bots.daemon_permissions",
+        lambda h: {"codex": ("deny", "auto", "workspace-write"), "claude-code": ("deny", "auto")}.get(h, ()),
+    )
+    monkeypatch.setattr(
+        "zettcode.sdk.bots.daemon_default_permission",
+        lambda h: {"codex": "workspace-write", "claude-code": "auto"}.get(h),
+    )
+
+    try:
+        # Headless `/bot new --harness codex` uses codex's default permission and appears in `/bot list`.
+        agent_plugin = BotsAgentPlugin()
+        agent_plugin._coordinator = coordinator
+        created_res = await agent_plugin._plain_bot_command(
+            PlainCommandContext(argument=f"new CodexBot --workspace {repo} --harness codex")
+        )
+        assert "harness `codex`" in (created_res.message or "")
+        assert "worker permission `workspace-write`" in (created_res.message or "")
+        bot = coordinator.get_bot("codexbot")
+        assert bot.harness == "codex"
+        assert bot.worker_permission == "workspace-write"
+        listed = render_bots_markdown(coordinator)
+        assert "harness `codex`" in listed
+
+        # TUI `/bot edit <id> --harness claude-code` updates harness and auto-adjusts permission to `auto`.
+        tui_plugin = BotsTuiPlugin(coordinator_provider=lambda: coordinator)
+        edit_res = await tui_plugin._handle_bot_command(
+            CommandContext(argument="edit codexbot --harness claude-code", ui=None, host=None)
+        )
+        assert "Updated Bot" in (edit_res.notification or "")
+        updated = coordinator.get_bot("codexbot")
+        assert updated.harness == "claude-code"
+        assert updated.worker_permission == "auto"
+
+        # `/bot dispatch --harness codex` forwards `harness` to `coordinator.dispatch_task` in Bot mode.
+        seen_dispatch: list[dict[str, object]] = []
+
+        async def _fake_dispatch(bot_id: str, title: str, prompt: str, **kwargs: object):
+            seen_dispatch.append({"bot_id": bot_id, "title": title, "prompt": prompt, **kwargs})
+            return SimpleNamespace(task_id="t-1", status="running", title=title)
+
+        monkeypatch.setattr(coordinator, "dispatch_task", _fake_dispatch)
+        bot_host = SimpleNamespace(
+            client=SimpleNamespace(workspace=repo, session=SimpleNamespace(mode=MODE_BOT, bot_id="codexbot")),
+            sync_bot_entries=lambda _entries: None,
+        )
+        disp_res = await tui_plugin._handle_bot_command(
+            CommandContext(
+                argument="dispatch --harness codex Fix CI :: run tests",
+                ui=None,
+                host=bot_host,  # type: ignore[arg-type]
+            )
+        )
+        assert "Dispatched t-1" in (disp_res.notification or "")
+        assert seen_dispatch and seen_dispatch[0]["harness"] == "codex"
+        assert seen_dispatch[0]["bot_id"] == "codexbot"
+
+        plain_disp = await agent_plugin._plain_bot_command(
+            PlainCommandContext(
+                argument="dispatch --harness claude-code Audit :: check diff",
+                mode=MODE_BOT,
+                bot_id="codexbot",
+            )
+        )
+        assert "Dispatched `t-1`" in (plain_disp.message or "")
+        assert seen_dispatch[-1]["harness"] == "claude-code"
+    finally:
+        reset_bot_coordinator()
+        await coordinator.aclose()
 
 
 def test_bot_editor_error_wakes_the_app_to_repaint(tmp_path: Path):

@@ -573,4 +573,4 @@ def test_bot_editor_cjk_workspace_tail_and_tall_prompt_fill(tmp_path: Path):
     # Tall 120x22 modal expands Prompt beyond the old 6-row cap instead of leaving empty bottom rows.
     tall_h = Harness(editor, width=120, height=22)
     tall_h.render()
-    assert editor._prompt.rect.height >= 10
+    assert editor._prompt.rect.height >= 9

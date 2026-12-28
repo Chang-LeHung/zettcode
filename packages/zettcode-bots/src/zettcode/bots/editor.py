@@ -7,7 +7,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from zettcode.sdk.bots import BotRecord
+from zettcode.sdk.bots import DEFAULT_BOT_HARNESS, BotRecord
+from zettcode.sdk.harnesses import (
+    daemon_default_permission,
+    daemon_permissions,
+    external_backends,
+    external_harness_title,
+)
 from zettcode.session_mode import BotRole
 from zettcode.tui import (
     ELLIPSIS,
@@ -40,7 +46,42 @@ _PERMISSION_DESCRIPTIONS: dict[str, str] = {
     "safe": "Read-only & safe commands; no destructive writes",
     "ask": "Prompt for approval before running shell commands",
     "deny": "Disable shell execution in worker sessions",
+    "auto": "Autonomous worker execution without approval prompts",
+    "workspace-write": "Workspace-scoped writes in worker sessions",
+    "read-only": "Read-only workspace access in worker sessions",
 }
+
+
+def _available_harnesses(existing_harness: str | None = None) -> tuple[str, ...]:
+    choices: list[str] = [DEFAULT_BOT_HARNESS]
+    for hid in external_backends():
+        if daemon_permissions(hid):
+            choices.append(hid)
+    if existing_harness and existing_harness not in choices:
+        choices.append(existing_harness)
+    return tuple(choices)
+
+
+def _harness_label(harness: str) -> str:
+    if harness == DEFAULT_BOT_HARNESS:
+        return "ZettCode"
+    title = external_harness_title(harness)
+    if title and title != harness:
+        return f"{title} ({harness})"
+    return harness
+
+
+def _permissions_for_harness(harness: str, *, fallback_permission: str | None = None) -> tuple[str, ...]:
+    if harness == DEFAULT_BOT_HARNESS:
+        return _PERMISSIONS
+    modes = daemon_permissions(harness)
+    if modes:
+        return modes
+    if fallback_permission:
+        return (fallback_permission,)
+    return ("auto",)
+
+
 _ROLE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _CUSTOM_PRESET = BotRole(
     name=CUSTOM_ROLE_NAME,
@@ -62,6 +103,7 @@ class BotEditorDraft:
     worker_permission: str
     max_concurrency: int
     custom_prompt: str
+    harness: str = DEFAULT_BOT_HARNESS
 
 
 class BotEditorPage(Widget):
@@ -72,6 +114,7 @@ class BotEditorPage(Widget):
         *,
         default_workspace: Path,
         roles: Sequence[BotRole] = BUILTIN_BOT_ROLES,
+        harnesses: Sequence[str] | None = None,
         existing: BotRecord | None = None,
         on_submit: Callable[[BotEditorDraft], None],
         on_cancel: Callable[[], None],
@@ -80,6 +123,16 @@ class BotEditorPage(Widget):
         self._existing = existing
         base_roles = tuple(r for r in (roles or BUILTIN_BOT_ROLES) if r.name != CUSTOM_ROLE_NAME) or BUILTIN_BOT_ROLES
         self._roles: tuple[BotRole, ...] = (*base_roles, _CUSTOM_PRESET)
+        existing_harness = existing.harness if existing is not None else None
+        if harnesses is not None:
+            deduped = list(dict.fromkeys(h.strip().lower() for h in harnesses if h and h.strip()))
+            if not deduped:
+                deduped = [DEFAULT_BOT_HARNESS]
+            if existing_harness and existing_harness not in deduped:
+                deduped.append(existing_harness)
+            self._harnesses: tuple[str, ...] = tuple(deduped)
+        else:
+            self._harnesses = _available_harnesses(existing_harness)
         self._on_submit = on_submit
         self._on_cancel = on_cancel
         self._error: str = ""
@@ -112,9 +165,9 @@ class BotEditorPage(Widget):
                 # Unknown or custom role: select Custom preset and populate the editable role slug field.
                 self._role_idx = len(self._roles) - 1
                 self._custom_role.set_text(existing.role)
-            self._perm_idx = (
-                _PERMISSIONS.index(existing.worker_permission) if existing.worker_permission in _PERMISSIONS else 0
-            )
+            self._harness_idx = self._harnesses.index(existing.harness) if existing.harness in self._harnesses else 0
+            perms = self._permissions()
+            self._perm_idx = perms.index(existing.worker_permission) if existing.worker_permission in perms else 0
         else:
             self._name.set_text("")
             self._workspace.set_text(str(default_workspace))
@@ -122,8 +175,10 @@ class BotEditorPage(Widget):
             self._concurrency.set_text(str(self._roles[0].default_max_concurrency))
             self._prompt.set_text("")
             self._role_idx = 0
-            default_perm = self._roles[0].default_worker_permission
-            self._perm_idx = _PERMISSIONS.index(default_perm) if default_perm in _PERMISSIONS else 0
+            self._harness_idx = 0
+            perms = self._permissions()
+            default_perm = self._default_permission_for(self._current_harness())
+            self._perm_idx = perms.index(default_perm) if default_perm in perms else 0
 
         self._fields: tuple[TextArea, ...] = (
             self._name,
@@ -133,7 +188,7 @@ class BotEditorPage(Widget):
             self._prompt,
         )
         # 0=name, 1=workspace, 2=role preset, 6=custom role slug (when Custom selected),
-        # 3=permission, 4=concurrency, 5=prompt
+        # 7=worker harness, 3=permission, 4=concurrency, 5=prompt
         self._active_row = 0
         self._row_rects: dict[int, Rect] = {}
         self._label_w = 14
@@ -141,14 +196,37 @@ class BotEditorPage(Widget):
         self._role_desc_lines: tuple[str, ...] = ()
         self._role_desc_inline = False
 
+    def _current_harness(self) -> str:
+        return self._harnesses[self._harness_idx]
+
+    def _permissions(self) -> tuple[str, ...]:
+        fallback = self._existing.worker_permission if self._existing is not None else None
+        return _permissions_for_harness(self._current_harness(), fallback_permission=fallback)
+
+    def _current_permission(self) -> str:
+        perms = self._permissions()
+        return perms[self._perm_idx % len(perms)]
+
+    def _default_permission_for(self, harness: str) -> str:
+        if harness == DEFAULT_BOT_HARNESS:
+            role = self._roles[self._role_idx]
+            if role.name != CUSTOM_ROLE_NAME and role.default_worker_permission in _PERMISSIONS:
+                return role.default_worker_permission
+            return "full"
+        default = daemon_default_permission(harness)
+        if default is not None:
+            return default
+        perms = _permissions_for_harness(harness)
+        return perms[0]
+
     @property
     def _is_custom_role(self) -> bool:
         return self._roles[self._role_idx].name == CUSTOM_ROLE_NAME
 
     def _row_order(self) -> tuple[int, ...]:
         if self._is_custom_role:
-            return (0, 1, 2, 6, 3, 4, 5)
-        return (0, 1, 2, 3, 4, 5)
+            return (0, 1, 2, 6, 7, 3, 4, 5)
+        return (0, 1, 2, 7, 3, 4, 5)
 
     @property
     def focusable(self) -> bool:
@@ -211,8 +289,9 @@ class BotEditorPage(Widget):
         content_bottom = max(y + 1, rect.bottom - footer_reserve)
         avail_h = max(1, content_bottom - y)
 
-        # Base minimum rows needed for the 6 fields: Name(1), Workspace(1), Role(1), Perm(1), Concurrency(1), Prompt(1).
-        extra_h = max(0, avail_h - 6)
+        # Base minimum rows needed for the 7 fields:
+        # Name(1), Workspace(1), Role(1), Harness(1), Perm(1), Concurrency(1), Prompt(1).
+        extra_h = max(0, avail_h - 7)
 
         # Allocate wrapped Role description lines right under Role when it does not fit inline.
         role = self._roles[self._role_idx]
@@ -244,11 +323,12 @@ class BotEditorPage(Widget):
         gap_before_prompt = 1 if extra_h >= 1 else 0
         extra_h -= gap_before_prompt
 
-        # Place Name, Workspace, Role (+ optional description), Permission, Concurrency.
+        # Place Name, Workspace, Role (+ optional description), Harness, Permission, Concurrency.
         field_specs: tuple[tuple[int, TextArea | None, int], ...] = (
             (0, self._name, name_h),
             (1, self._workspace, ws_h),
             (2, None, 1),
+            (7, None, 1),
             (3, None, 1),
             (4, self._concurrency, 1),
         )
@@ -343,12 +423,13 @@ class BotEditorPage(Widget):
             0: "Name",
             1: "Workspace",
             2: "Role",
+            7: "Harness",
             3: "Permission",
             4: "Concurrency",
             5: "Prompt",
         }
         label_w = self._label_w
-        for row_id in (0, 1, 2, 3, 4, 5):
+        for row_id in (0, 1, 2, 7, 3, 4, 5):
             row_rect = self._row_rects.get(row_id)
             if row_rect is None:
                 continue
@@ -404,8 +485,30 @@ class BotEditorPage(Widget):
                             )
                         )
                     canvas.draw_spans(val_x, row_rect.y, tuple(val_spans), max_width=val_w)
+            elif row_id == 7:
+                harness = self._current_harness()
+                harness_label = _harness_label(harness)
+                val = f"‹ {harness_label} ›"
+                val_bg = theme.selection if active else theme.surface_alt
+                harness_spans: list[Span] = [
+                    Span(
+                        truncate(val, val_w, ellipsis=ELLIPSIS),
+                        Style(foreground=theme.accent_bright, background=val_bg, bold=True),
+                    )
+                ]
+                harness_hint = "default worker daemon engine"
+                used = display_width(val)
+                if used + 4 < val_w:
+                    harness_spans.append(Span("  ", Style(background=theme.surface)))
+                    harness_spans.append(
+                        Span(
+                            truncate(harness_hint, val_w - used - 2, ellipsis=ELLIPSIS),
+                            Style(foreground=theme.muted, background=theme.surface),
+                        )
+                    )
+                canvas.draw_spans(val_x, row_rect.y, tuple(harness_spans), max_width=val_w)
             elif row_id == 3:
-                perm = _PERMISSIONS[self._perm_idx]
+                perm = self._current_permission()
                 perm_fg = _permission_color(theme, perm)
                 val = f"‹ {perm} ›"
                 val_bg = theme.selection if active else blend(theme.surface_alt, perm_fg, 0.14)
@@ -567,9 +670,10 @@ class BotEditorPage(Widget):
             name=name,
             workspace=ws,
             role=role_slug,
-            worker_permission=_PERMISSIONS[self._perm_idx],
+            worker_permission=self._current_permission(),
             max_concurrency=conc,
             custom_prompt=self._prompt.text.strip(),
+            harness=self._current_harness(),
         )
         self._on_submit(draft)
         return True
@@ -585,15 +689,28 @@ class BotEditorPage(Widget):
             self._role_idx = (self._role_idx + delta) % len(self._roles)
             role = self._roles[self._role_idx]
             if self._existing is None and role.name != CUSTOM_ROLE_NAME:
-                if role.default_worker_permission in _PERMISSIONS:
-                    self._perm_idx = _PERMISSIONS.index(role.default_worker_permission)
+                perms = self._permissions()
+                if self._current_harness() == DEFAULT_BOT_HARNESS and role.default_worker_permission in perms:
+                    self._perm_idx = perms.index(role.default_worker_permission)
                 self._concurrency.set_text(str(role.default_max_concurrency))
             if not self.rect.empty:
                 self.layout(self.rect)
             host.invalidate()
             return True
+        if self._active_row == 7:
+            prev_perm = self._current_permission()
+            self._harness_idx = (self._harness_idx + delta) % len(self._harnesses)
+            perms = self._permissions()
+            if prev_perm in perms:
+                self._perm_idx = perms.index(prev_perm)
+            else:
+                default_perm = self._default_permission_for(self._current_harness())
+                self._perm_idx = perms.index(default_perm) if default_perm in perms else 0
+            host.invalidate()
+            return True
         if self._active_row == 3:
-            self._perm_idx = (self._perm_idx + delta) % len(_PERMISSIONS)
+            perms = self._permissions()
+            self._perm_idx = (self._perm_idx + delta) % len(perms)
             host.invalidate()
             return True
         return False
@@ -609,11 +726,11 @@ class BotEditorPage(Widget):
                 self._active_row = 6
                 host.invalidate()
                 return False
-            for row_id in (0, 1, 2, 3, 4, 5):
+            for row_id in (0, 1, 2, 7, 3, 4, 5):
                 row_rect = self._row_rects.get(row_id)
                 if row_rect is not None and row_rect.contains(event.x, event.y):
                     self._active_row = row_id
-                    if row_id in (2, 3):
+                    if row_id in (2, 7, 3):
                         self._cycle_option(1, host)
                         self._focus_active(host)
                         return True
@@ -641,7 +758,7 @@ class BotEditorPage(Widget):
             if key == "enter" and not (isinstance(event, KeyEvent) and event.alt):
                 self.submit()
                 return True
-            if self._active_row in (2, 3):
+            if self._active_row in (2, 7, 3):
                 if key in ("left", "h"):
                     return self._cycle_option(-1, host)
                 if key in ("right", "l", "space"):
@@ -658,11 +775,11 @@ class BotEditorPage(Widget):
                 self._active_row = 6
                 self._focus_active(host)
                 return True
-            for row_id in (0, 1, 2, 3, 4, 5):
+            for row_id in (0, 1, 2, 7, 3, 4, 5):
                 row_rect = self._row_rects.get(row_id)
                 if row_rect is not None and row_rect.contains(event.x, event.y):
                     self._active_row = row_id
-                    if row_id in (2, 3):
+                    if row_id in (2, 7, 3):
                         self._cycle_option(1, host)
                     self._focus_active(host)
                     return True
@@ -681,7 +798,7 @@ class BotEditorPage(Widget):
                 self._active_row = 6
                 self._focus_active(host)
                 return True
-            for row_id in (0, 1, 2, 3, 4, 5):
+            for row_id in (0, 1, 2, 7, 3, 4, 5):
                 row_rect = self._row_rects.get(row_id)
                 if row_rect is not None and row_rect.contains(event.x, event.y):
                     self._active_row = row_id
