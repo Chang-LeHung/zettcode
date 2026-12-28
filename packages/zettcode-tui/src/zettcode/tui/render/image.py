@@ -285,21 +285,21 @@ def fit_image_box(
         height = terminal_height
 
     if usable < 44:
-        max_cols = usable
-        base_rows = 14 if expanded else 9
+        max_cols = min(usable, 36 if expanded else 28)
+        base_rows = 12 if expanded else 7
     elif usable < 88:
-        max_cols = min(usable, 68 if expanded else 52)
-        base_rows = 22 if expanded else 14
+        max_cols = min(usable, 52 if expanded else 38)
+        base_rows = 16 if expanded else 10
     elif usable < 130:
-        max_cols = min(usable, 88 if expanded else 64)
-        base_rows = 26 if expanded else 16
+        max_cols = min(usable, 64 if expanded else 46)
+        base_rows = 20 if expanded else 12
     else:
-        max_cols = min(usable, 104 if expanded else 72)
-        base_rows = 30 if expanded else 18
+        max_cols = min(usable, 76 if expanded else 54)
+        base_rows = 22 if expanded else 14
 
-    # Respect terminal height too: cap at ~65% when expanded and ~42% when compact preview so
-    # an expanded photo always fits proportionally on screen without viewport slicing.
-    height_cap = max(6, int(max(12, height) * (0.65 if expanded else 0.42)))
+    # Respect terminal height too: cap at ~50% when expanded and ~30% for the default inline
+    # preview so read images resize cleanly and never swallow the transcript viewport.
+    height_cap = max(6, int(max(12, height) * (0.50 if expanded else 0.30)))
     max_rows = min(base_rows, height_cap)
     return max_cols, max_rows
 
