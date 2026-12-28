@@ -608,12 +608,13 @@ class ExternalPublisher:
         except Exception as error:  # noqa: BLE001 - httpx's exception hierarchy is wide; map the useful ones
             import httpx
 
+            is_message = path in ("/messages", "/messages/exact")
             if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
                 raise SendError("offline", "no broker answered") from None
             if isinstance(error, httpx.TimeoutException):
-                suffix = "; the message may have arrived" if path == "/messages" else ""
+                suffix = "; the message may have arrived" if is_message else ""
                 raise SendError("timeout", f"the broker did not answer in time{suffix}") from None
-            suffix = "; delivery was not confirmed" if path == "/messages" else ""
+            suffix = "; delivery was not confirmed" if is_message else ""
             raise SendError("lost", f"the connection to the broker failed ({type(error).__name__}){suffix}") from None
         try:
             body = response.json()
