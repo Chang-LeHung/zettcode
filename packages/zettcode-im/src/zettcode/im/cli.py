@@ -1,4 +1,4 @@
-"""``zettcode-im`` command line: manage the independent ``im-hub`` daemon and pairing approvals."""
+"""``zettcode hub`` / ``zettcode-im`` command line: manage the independent ``im-hub`` daemon and pairing approvals."""
 
 from __future__ import annotations
 
@@ -15,28 +15,22 @@ from zettcode.version import __version__
 
 from .adapter import PLATFORM_META
 from .bindings import DEFAULT_IM_DIR, BindingsStore
-from .hub import DEFAULT_TURN_TIMEOUT, ImHub, ensure_hub_running, stop_hub
+from .hub import DEFAULT_TURN_TIMEOUT, ImHub, ensure_hub_running, restart_hub, stop_hub
 from .worker import Worker
 
+_HUB_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("start", "start the background IM hub daemon"),
+    ("stop", "stop the background IM hub daemon"),
+    ("restart", "restart the background IM hub daemon"),
+    ("status", "show hub status and all Bot channel bindings"),
+    ("run", "run the IM hub in the foreground"),
+    ("logs", "print the tail of the IM hub log"),
+)
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="zettcode-im",
-        description="Independent multi-platform IM hub (WeChat, Telegram, Slack, Discord) for ZettCode Bots.",
-    )
-    parser.add_argument("--version", action="version", version=f"zettcode-im {__version__}")
-    sub = parser.add_subparsers(dest="group")
 
-    hub = sub.add_parser("hub", help="manage the independent background IM hub daemon")
-    hub_sub = hub.add_subparsers(dest="action")
-    for action, desc in (
-        ("start", "start the background IM hub daemon"),
-        ("stop", "stop the background IM hub daemon"),
-        ("status", "show hub status and all Bot channel bindings"),
-        ("run", "run the IM hub in the foreground"),
-        ("logs", "print the tail of the IM hub log"),
-    ):
-        item = hub_sub.add_parser(action, help=desc, description=desc)
+def _add_hub_actions(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    for action, desc in _HUB_ACTIONS:
+        item = subparsers.add_parser(action, help=desc, description=desc)
         item.add_argument("--root", type=Path, default=DEFAULT_IM_DIR, help=f"IM state directory ({DEFAULT_IM_DIR})")
         if action == "run":
             item.add_argument(
@@ -48,8 +42,10 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "logs":
             item.add_argument("-n", "--lines", type=int, default=40, help="number of lines to print")
 
-    pair = sub.add_parser("pair", help="list, approve, or reject IM pairing codes")
-    pair_sub = pair.add_subparsers(dest="action")
+
+def _add_pair_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    pair = subparsers.add_parser("pair", help="list, approve, or reject IM pairing codes")
+    pair_sub = pair.add_subparsers(dest="pair_action")
     p_list = pair_sub.add_parser("list", help="list active pending pairing codes")
     p_list.add_argument("--root", type=Path, default=DEFAULT_IM_DIR)
     p_list.add_argument("--bot", default=None, help="filter by bot_id")
@@ -64,10 +60,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_rej.add_argument("--root", type=Path, default=DEFAULT_IM_DIR)
     p_rej.add_argument("--bot", default=None)
 
+
+def build_hub_parser(prog: str = "zettcode hub") -> argparse.ArgumentParser:
+    """Return the parser for ``zettcode hub [start|stop|restart|status|logs|run|pair]``."""
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Manage the independent multi-platform IM hub "
+            "(WeChat, WeCom, Feishu/Lark, Telegram, Slack, Discord) for ZettCode Bots."
+        ),
+    )
+    sub = parser.add_subparsers(dest="action")
+    _add_hub_actions(sub)
+    _add_pair_parser(sub)
     return parser
 
 
+def build_parser() -> argparse.ArgumentParser:
+    """Return the parser for the standalone ``zettcode-im`` console script."""
+    parser = argparse.ArgumentParser(
+        prog="zettcode-im",
+        description=(
+            "Independent multi-platform IM hub "
+            "(WeChat, WeCom, Feishu/Lark, Telegram, Slack, Discord) for ZettCode Bots."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"zettcode-im {__version__}")
+    sub = parser.add_subparsers(dest="group")
+
+    hub = sub.add_parser("hub", help="manage the independent background IM hub daemon")
+    hub_sub = hub.add_subparsers(dest="action")
+    _add_hub_actions(hub_sub)
+    _add_pair_parser(sub)
+    return parser
+
+
+def hub_program(argv: list[str] | None = None) -> int:
+    """Entry point for ``zettcode hub ...``."""
+    parser = build_hub_parser()
+    args = parser.parse_args(argv)
+    action = getattr(args, "action", None)
+    if action == "pair":
+        return _pair_command(args)
+    return _hub_command(args)
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Entry point for the standalone ``zettcode-im`` script."""
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.group is None:
@@ -94,7 +133,16 @@ def _hub_command(args: argparse.Namespace) -> int:
         print(f"im-hub running (pid {pid})")
         return 0
     if action == "stop":
-        print(stop_hub(store))
+        outcome = stop_hub(store)
+        print(outcome)
+        return 3 if Worker(store.hub_dir).running() else 0
+    if action == "restart":
+        try:
+            pid = restart_hub(store)
+        except RuntimeError as error:
+            print(f"could not restart im-hub: {error}")
+            return 3
+        print(f"im-hub restarted (pid {pid})")
         return 0
     if action == "logs":
         text = Worker(store.hub_dir).tail(getattr(args, "lines", 40))
@@ -146,14 +194,16 @@ async def _run_hub(store: BindingsStore, *, turn_timeout: float) -> int:
         await hub.run()
         return 0
     finally:
+        with contextlib.suppress(OSError):
+            worker.pid_file.unlink()
         lock.release()
 
 
 def _pair_command(args: argparse.Namespace) -> int:
-    action = getattr(args, "action", None) or "list"
+    action = getattr(args, "pair_action", None) or "list"
     store = BindingsStore(getattr(args, "root", DEFAULT_IM_DIR))
     if action == "list":
-        bindings = store.list_for_bot(args.bot) if args.bot else store.list_all()
+        bindings = store.list_for_bot(args.bot) if getattr(args, "bot", None) else store.list_all()
         found = False
         for binding in bindings:
             for pair in binding.active_pending_pairs():
@@ -181,7 +231,7 @@ def _pair_command(args: argparse.Namespace) -> int:
     return 2
 
 
-__all__ = ["build_parser", "main"]
+__all__ = ["build_hub_parser", "build_parser", "hub_program", "main"]
 
 
 if __name__ == "__main__":

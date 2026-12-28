@@ -105,7 +105,7 @@ line, depending only on `zettcode-plugin-api`), so no distribution has a top-lev
 | `update` | app | The release check and its page are one feature; the program's `zettcode update` command imports it. |
 | `cli`, `plugin_cli`, `oneshot` | program | The console scripts. |
 | `acp_agent` | program | The ACP stdio adapter that drives `zettcode.sdk` without starting the terminal. |
-| `services` | program | `zettcode start\|stop\|restart [broker\|gateway\|all]`. |
+| `services` | program | `zettcode start\|stop\|restart [broker\|gateway\|hub\|all]`. |
 
 ## What leaves the engine
 

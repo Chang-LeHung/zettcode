@@ -1031,6 +1031,17 @@ def stop_hub(store: BindingsStore | None = None) -> str:
     return Worker(target.hub_dir).stop()
 
 
+def restart_hub(store: BindingsStore | None = None, *, timeout: float = 20.0) -> int:
+    """Stop any running ``im-hub`` daemon, start a fresh one, and return its PID."""
+    target = store or BindingsStore()
+    worker = Worker(target.hub_dir)
+    if worker.running():
+        outcome = worker.stop()
+        if worker.running():
+            raise RuntimeError(f"existing im-hub did not stop: {outcome}")
+    return ensure_hub_running(target, timeout=timeout)
+
+
 def hub_running(store: BindingsStore | None = None) -> bool:
     """Return whether the independent ``im-hub`` daemon is currently alive."""
     target = store or BindingsStore()
@@ -1048,5 +1059,6 @@ __all__ = [
     "hub_command",
     "hub_running",
     "parse_proactive_target",
+    "restart_hub",
     "stop_hub",
 ]

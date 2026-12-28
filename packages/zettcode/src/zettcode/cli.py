@@ -197,6 +197,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_daemon(commands)
     _add_broker(commands)
     _add_gateway(commands)
+    _add_hub(commands)
     _add_services(commands)
     _add_plugin(commands)
     _add_harness(commands)
@@ -351,17 +352,36 @@ PLUGIN_COMMANDS = (PLUGIN_COMMAND, "plugins")
 #: The command that keeps harnesses by name (see :mod:`zettcode.harness_cli`).
 HARNESS_COMMAND = "harness"
 
+#: The command that manages the independent multi-platform Bot IM hub (see :mod:`zettcode.im.cli`).
+HUB_COMMAND = "hub"
+
 #: The words that start, stop or restart the background processes (see :mod:`zettcode.services`).
 SERVICE_COMMANDS = ("start", "stop", "restart")
 
 
+def _add_hub(commands: Subcommands) -> None:
+    """Add ``hub``: start, stop, restart, inspect, or approve pairings on the independent IM hub.
+
+    Only the name is declared here, so that ``zettcode --help`` lists it; its actions are parsed and run by
+    :mod:`zettcode.im.cli`, which a terminal start never imports.
+    """
+    commands.add_parser(
+        HUB_COMMAND,
+        help="manage the Bot IM hub: hub start | stop | restart | status | logs | pair",
+        description=(
+            "Start, stop, restart, or inspect the independent background IM hub that links external channels "
+            "(WeChat, WeCom, Feishu/Lark, Telegram, Slack, Discord) to ZettCode Bots."
+        ),
+    )
+
+
 def _add_services(commands: Subcommands) -> None:
-    """Add ``start``, ``stop`` and ``restart``: the broker, the gateway, or both (``all``)."""
+    """Add ``start``, ``stop`` and ``restart``: the broker, the gateway, the IM hub, or ``all`` (broker + gateway)."""
     for word in SERVICE_COMMANDS:
         commands.add_parser(
             word,
-            help=f"{word} the broker, the gateway or all of them: {word} [broker|gateway|all]",
-            description=f"{word.capitalize()} the session broker, the web gateway, or both (the default).",
+            help=f"{word} the broker, gateway, IM hub, or all: {word} [broker|gateway|hub|all]",
+            description=f"{word.capitalize()} the session broker, the web gateway, the IM hub, or broker + gateway (all).",
         )
 
 
@@ -1030,8 +1050,13 @@ def main() -> None:
 
         gateway_main(argv[1:])
         return
+    if argv[:1] == [HUB_COMMAND]:
+        # `hub start|stop|restart|status|logs|run|pair`: parsed by the IM hub CLI, never imported on session start.
+        from zettcode.im.cli import hub_program
+
+        raise SystemExit(hub_program(argv[1:]))
     if argv[:1] and argv[0] in SERVICE_COMMANDS:
-        # `start`, `stop` and `restart` with broker, gateway or all: their own words, parsed by the command that runs them.
+        # `start`, `stop` and `restart` with broker, gateway, hub or all: their own words, parsed by services_program.
         from zettcode.services import services_program
 
         raise SystemExit(services_program(argv[0], argv[1:]))
@@ -1070,11 +1095,13 @@ def main() -> None:
         from zettcode.harness_cli import harness_program
 
         raise SystemExit(harness_program([]))
+    if options.command == HUB_COMMAND:
+        raise SystemExit("zettcode hub: put the word first, as `zettcode hub [start|stop|restart|status|logs|pair]`")
     if options.command in SERVICE_COMMANDS:
         # Only reached when an option came before the word (`zettcode -w DIR start`), which the dispatch above does not
         # see: these are not session options, and a session must not be opened in their place.
         raise SystemExit(
-            f"zettcode {options.command}: put the word first, as `zettcode {options.command} [broker|gateway|all]`"
+            f"zettcode {options.command}: put the word first, as `zettcode {options.command} [broker|gateway|hub|all]`"
         )
     if options.command == PLUGIN_COMMAND:
         # Only reached when another option came before the word (`zettcode -w DIR plugin`), which the dispatch above

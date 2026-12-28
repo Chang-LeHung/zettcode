@@ -137,6 +137,8 @@ class Worker:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if not self.running():
+                with contextlib.suppress(OSError):
+                    self.pid_file.unlink()
                 return f"stopped the bridge (pid {pid})"
             time.sleep(POLL)
         try:
@@ -145,6 +147,8 @@ class Worker:
             return f"the bridge (pid {pid}) did not stop and could not be killed"
         for _ in range(int(5 / POLL)):
             if not self.running():
+                with contextlib.suppress(OSError):
+                    self.pid_file.unlink()
                 break
             time.sleep(POLL)
         return f"the bridge (pid {pid}) did not stop in {int(timeout)} seconds; it was killed"
