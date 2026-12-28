@@ -17,7 +17,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic
 
 __all__ = [
@@ -522,8 +522,31 @@ class GitStatusCache:
 
         async def _run() -> None:
             current = asyncio.current_task()
+            future: asyncio.Future[tuple[bool, GitStatus | None]] = loop.create_future()
+
+            def _set_result(res: tuple[bool, GitStatus | None]) -> None:
+                if not future.done():
+                    future.set_result(res)
+
+            def _set_error(err: BaseException) -> None:
+                if not future.done():
+                    future.set_exception(err)
+
+            def _worker() -> None:
+                try:
+                    result = self._refresh_sync(workspace, generation)
+                except BaseException as error:  # noqa: BLE001 - forward failure to the loop
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_set_error, error)
+                    return
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_result, result)
+
+            # Daemon thread: an in-flight `git status` subprocess must never hold
+            # `asyncio.run()`'s default executor open when the user exits the TUI.
+            Thread(target=_worker, name="zettcode-git-status", daemon=True).start()
             try:
-                changed, _ = await asyncio.to_thread(self._refresh_sync, workspace, generation)
+                changed, _ = await future
             except asyncio.CancelledError:
                 return
             except Exception:  # noqa: BLE001 - background refresh must never crash the loop

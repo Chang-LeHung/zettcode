@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from zettcode.broker.choices import HARNESS_APPROVAL_OPTIONS, Choice, ChoiceAnswer
-from zettcode.broker.client import REQUEST_TIMEOUT
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.daemons import list_daemons
@@ -417,15 +417,20 @@ class OperatorInboxMixin(ShellState):
         await asyncio.gather(*tasks, return_exceptions=True)
         self._operator_inbox_watch = self._receipt_read = None
         if (send := self._choice_send) is not None:
-            # Let the broker's correlated reply reach the sender before draining its receipt write.
-            _, unfinished = await asyncio.wait((send,), timeout=REQUEST_TIMEOUT)
+            # Let the broker's correlated reply reach the sender briefly before cancelling at shutdown.
+            _, unfinished = await asyncio.wait((send,), timeout=0.35)
             for task in unfinished:
                 task.cancel()
-            await asyncio.gather(send, return_exceptions=True)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.gather(send, return_exceptions=True), timeout=0.15)
+        writes: list[Any] = []
         if (write := self._operator_inbox_write) is not None:
-            await write
+            writes.append(write)
         if self._receipt_writes:
-            await asyncio.gather(*self._receipt_writes)
+            writes.extend(self._receipt_writes)
+        if writes:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.gather(*writes, return_exceptions=True), timeout=0.35)
 
     def _receive_choices(self, items: tuple[Choice, ...]) -> None:
         self._choices = items if self._choice_client is not None else ()
@@ -495,12 +500,46 @@ class OperatorInboxMixin(ShellState):
                 self._refresh_inbox_sources()
             else:
                 try:
-                    pending = await asyncio.to_thread(self._operator_inbox.pending_count)
-                except (OSError, sqlite3.Error):
+                    pending = await self._poll_pending_count()
+                except (OSError, sqlite3.Error, asyncio.TimeoutError):
                     pass  # Report read errors on the inbox page, not in the conversation.
                 else:
-                    self._show_inbox_count(pending)
+                    if pending is not None:
+                        self._show_inbox_count(pending)
             await asyncio.sleep(2)
+
+    async def _poll_pending_count(self) -> int | None:
+        """Read pending inbox count on a single-flight daemon thread so exit never stalls on SQLite locks."""
+        if getattr(self, "_pending_poll_inflight", False):
+            return None
+        import threading
+
+        self._pending_poll_inflight = True
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[int] = loop.create_future()
+
+        def _set_pending(value: int) -> None:
+            self._pending_poll_inflight = False
+            if not future.done():
+                future.set_result(value)
+
+        def _set_error(err: BaseException) -> None:
+            self._pending_poll_inflight = False
+            if not future.done():
+                future.set_exception(err)
+
+        def _worker() -> None:
+            try:
+                count = self._operator_inbox.pending_count()
+            except BaseException as err:  # noqa: BLE001
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_error, err)
+                return
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_set_pending, count)
+
+        threading.Thread(target=_worker, name="zettcode-inbox-poll", daemon=True).start()
+        return await asyncio.wait_for(future, timeout=2.0)
 
     async def _read_inbox_notes(self, pages: tuple[_InboxPage, ...]) -> None:
         try:

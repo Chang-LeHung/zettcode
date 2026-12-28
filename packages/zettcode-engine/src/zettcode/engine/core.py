@@ -88,7 +88,7 @@ from .extensions.harness_switch import HarnessSwitch
 from .extensions.usage import UsageExtension
 from .permission import Permission, ShellPolicy, parse_permission
 from .permission.sandbox import ShellSandbox
-from .pipeline import ImportPipeline
+from .pipeline import DaemonCall, ImportPipeline
 from .provided import entries, merged
 from .session_metadata import SessionMetadataBag
 from .storage import NoLocks, SessionGuard, SessionLocked, SessionLocks, SessionStore
@@ -414,7 +414,7 @@ class ZettCodeEngine:
     _closed: bool = field(default=False, repr=False)
     _counter: asyncio.Task[None] | None = field(default=None, repr=False)
     #: The sweep for empty session folders a killed process left behind, run once at the start on a thread.
-    _tidying: asyncio.Task[int] | None = field(default=None, repr=False)
+    _tidying: asyncio.Task[int | None] | None = field(default=None, repr=False)
     #: Requests running now, counted by the agent's ``stream``; an external event steers only while this is above zero.
     _runs: int = field(default=0, repr=False)
     #: What waits for the last request to end: a follow-up queue draining itself, see :meth:`on_idle`.
@@ -634,8 +634,10 @@ class ZettCodeEngine:
             self._starting = asyncio.ensure_future(self._build())
             self._counter = asyncio.ensure_future(self.tokenizer.prepare())
             # Folders that held no conversation and that no process has open: what a launch that was killed
-            # leaves. A thread, because it is a listing and a lock probe per folder and nothing waits for it.
-            self._tidying = asyncio.ensure_future(asyncio.to_thread(self.persistence.prune_empty))
+            # leaves. Run on a daemon thread (not the default executor) so exiting early never stalls waiting for it.
+            tidy_call = DaemonCall(self.persistence.prune_empty)
+            tidy_call.start()
+            self._tidying = asyncio.ensure_future(tidy_call.wait(5.0))
         return self._starting
 
     def trigger_statuses(self) -> tuple[TriggerStatus, ...]:
@@ -680,8 +682,18 @@ class ZettCodeEngine:
             """Release the build, from whichever thread the pipeline reports on."""
             loop.call_soon_threadsafe(self._imports_done)
 
-        self._imports = ImportPipeline(self.warm_modules())
+        self._imports = ImportPipeline(self.warm_modules(), secondary=self.secondary_warm_modules())
         self._imports.start(on_finish=finished)
+
+    def secondary_warm_modules(self) -> tuple[str, ...]:
+        """Return command/storage modules warmed after primary turn imports finish."""
+        return (
+            "zettcode.engine.agent.context",
+            "zettcode.engine.storage.records",
+            "zettcode.engine.storage.session_core",
+            "zettcode.engine.storage.metadata",
+            "zettcode.engine.plugins.switches",
+        )
 
     def _imports_done(self) -> None:
         """Release whoever waits on the imports; runs on the event loop."""
@@ -1419,6 +1431,7 @@ class ZettCodeEngine:
             await asyncio.gather(counter, return_exceptions=True)
         tidying, self._tidying = self._tidying, None
         if tidying is not None:
+            tidying.cancel()
             await asyncio.gather(tidying, return_exceptions=True)
         for model in self._models.values():
             await model.aclose()

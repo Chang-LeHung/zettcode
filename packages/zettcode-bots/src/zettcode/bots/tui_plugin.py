@@ -343,10 +343,12 @@ class BotsTuiPlugin(TuiPlugin):
             if host_binds:
                 coordinator.bind_host()
             if host_tasks:
-                _, pending = await asyncio.wait(tuple(host_tasks), timeout=5.0)
+                _, pending = await asyncio.wait(tuple(host_tasks), timeout=0.25)
                 for task in pending:
                     task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
+                if pending:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=0.25)
 
         host.add_workbench_async_cleanup(_async_teardown)
 

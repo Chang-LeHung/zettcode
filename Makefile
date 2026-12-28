@@ -73,7 +73,7 @@ GATEWAY_DEPS = clients/gateway/node_modules/.package-lock.json
 DESKTOP_DEPS = clients/desktop/node_modules/.package-lock.json
 MOBILE_DEPS = clients/mobile/node_modules/.package-lock.json
 
-.PHONY: help install lint typecheck test order python client gateway-deps gateway-page gateway-ui vscode vscode-package install-vscode desktop desktop-package mobile mobile-apk package build smoke check check-all hooks docs docs-build docs-preview demo demo-all demos demo-thinking palettes themes perf perf-scaling perf-store perf-profile perf-startup perf-imports FORCE
+.PHONY: help install lint typecheck test order python client gateway-deps gateway-page gateway-ui vscode vscode-package install-vscode desktop desktop-package mobile mobile-apk package build smoke check check-all hooks docs docs-build docs-preview demo demo-all demos demo-thinking palettes themes perf perf-commands perf-scaling perf-store perf-profile perf-startup perf-exit perf-imports FORCE
 
 DEMOS := text status_bar spinner progress_bar list table diff markdown textarea completion dialog collapsible toast tasks scroll layout
 
@@ -337,6 +337,9 @@ demo-%: FORCE
 # Performance probes; see packages/zettcode/perf/README.md for flags and methodology.
 perf:
 	cd packages/zettcode && $(UV) run --no-sync python -m perf.frame_stages
+
+perf-commands:
+	cd packages/zettcode && $(UV) run --no-sync python -m perf.commands
 
 perf-scaling:
 	cd packages/zettcode && $(UV) run --no-sync python -m perf.scaling

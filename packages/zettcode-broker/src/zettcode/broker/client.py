@@ -432,21 +432,23 @@ class BrokerClient:
     async def close(self) -> None:
         """Disconnect and stop trying. Quick, idempotent, and never raises."""
         self._closing = True
-        for task in (self._pusher, self._supervisor, self._asker):
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        self._pusher = self._supervisor = self._asker = None
+        tasks = [task for task in (self._pusher, self._supervisor, self._asker, self._streamer) if task is not None]
+        self._pusher = self._supervisor = self._asker = self._streamer = None
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=0.25)
         ws, http = self._ws, self._http
         self._drop()
         if http is not None:
             with contextlib.suppress(Exception):
-                await http.aclose()
+                await asyncio.wait_for(http.aclose(), timeout=0.15)
         if ws is not None:
             # Closing is waited for, briefly: it is what makes the broker see the connection end now and not
             # whenever the loop next turns, which at exit is never.
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(ws.close(), 0.5)
+                await asyncio.wait_for(ws.close(), timeout=0.15)
 
     # -- sending ----------------------------------------------------------------------------------
     async def send(
@@ -766,9 +768,9 @@ class BrokerClient:
         finally:
             if http is not None:
                 with contextlib.suppress(Exception):
-                    await http.aclose()
+                    await asyncio.wait_for(http.aclose(), timeout=0.15)
             with contextlib.suppress(Exception):
-                await ws.close()
+                await asyncio.wait_for(ws.close(), timeout=0.15)
         return greeted
 
     async def _greeting(self, ws: Any, pid: int) -> dict[str, Any]:

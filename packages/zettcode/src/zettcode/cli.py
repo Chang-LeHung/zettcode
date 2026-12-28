@@ -970,10 +970,16 @@ async def launch(options: Options) -> None:
             logger.exception("cli.failed", extra={"session": session_id()})
         raise
     finally:
-        if app is not None:
-            await app.stop_background()
+        # Restore the user's terminal immediately before background teardown runs so
+        # even abnormal exits (Ctrl+C, exceptions) never leave raw mode or alternate
+        # screen stuck while cleanup completes.
         tui.exit()
         await asyncio.gather(running, return_exceptions=True)
+        if app is not None:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(app.stop_background(), timeout=1.0)
+            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(app.agent.aclose(), timeout=0.5)
         logger.info("cli.stop", extra={"session": session_id()})
     _report_app_resume(app)
 

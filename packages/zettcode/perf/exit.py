@@ -121,15 +121,86 @@ def death_latency(mode: str, modules: tuple[str, ...] = HEAVY, *, runs: int) -> 
     return statistics.median(samples)
 
 
+_LOADED_CHILD = textwrap.dedent(
+    """
+    import asyncio, gc, sys, tempfile, threading, time
+    from pathlib import Path
+    from zettcode.app.agent.agent import TerminalAgent
+    from zettcode.app.ui import ZettCodeApp
+    from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.files.mentions import FileMentions
+    from zettcode.git_status.status import GitStatusCache
+
+    stamp_path = Path(sys.argv[1])
+
+    async def main() -> None:
+        with tempfile.TemporaryDirectory(prefix="zettcode-exit-loaded-") as raw:
+            workspace = Path(raw)
+            cfg = ZettCodeConfig(
+                workspace=workspace,
+                store=workspace / "sessions",
+                models=(ModelConfig(model="perf-model", token="perf-token"),),
+                plugins_enabled=False,
+                skills_enabled=False,
+                mcp_enabled=False,
+            )
+            app = ZettCodeApp(TerminalAgent.preview(cfg))
+            app.app.resize(120, 40)
+            app.app.mount()
+            app.start_background()
+
+            # Simulate an active slow git refresh and slow file-mentions walk in flight when user quits.
+            git_cache = GitStatusCache()
+            git_cache._refresh_sync = lambda ws, gen: (time.sleep(1.5) or (False, None))
+            git_cache._schedule_refresh(asyncio.get_running_loop(), workspace, lambda: None)
+
+            mentions = FileMentions(workspace)
+            mentions._scan = lambda: (time.sleep(1.5) or ())
+            mentions.warm()
+
+            await asyncio.sleep(0.05)
+            stamp_path.write_text(str(time.perf_counter()), encoding="utf-8")
+            await app.stop_background()
+            await app.agent.aclose()
+            git_cache.close()
+
+    asyncio.run(main())
+    gc.freeze()
+    """
+)
+
+
+def loaded_exit_latency(*, runs: int) -> float:
+    """Return median exit latency while slow git-status, file-mentions, and warm imports are in flight."""
+    samples: list[float] = []
+    for _ in range(runs):
+        with tempfile.TemporaryDirectory(prefix="zettcode-exit-loaded-child-") as raw:
+            stamp = Path(raw) / "stamp"
+            child = subprocess.Popen(
+                [sys.executable, "-c", _LOADED_CHILD, str(stamp)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.perf_counter() + 60.0
+            while not stamp.exists() and time.perf_counter() < deadline:
+                time.sleep(0.0005)
+            decided = time.perf_counter()
+            child.wait(timeout=60)
+            samples.append((time.perf_counter() - decided) * 1000)
+    return statistics.median(samples)
+
+
 def teardown_rows(*, runs: int) -> list[list[str]]:
-    """Return what each kind of exit costs, from a bare process up to a frozen one."""
+    """Return what each kind of exit costs, from a bare process up to a loaded app."""
     cases = (
         ("a process that imported nothing", "none", ()),
         ("the modules a launch warms", "none", HEAVY),
         ("the same, heap frozen before leaving", "freeze", HEAVY),
         ("the same, collector switched off", "disable", HEAVY),
     )
-    return [[label, f"{death_latency(mode, modules, runs=runs):7.1f} ms"] for label, mode, modules in cases]
+    rows = [[label, f"{death_latency(mode, modules, runs=runs):7.1f} ms"] for label, mode, modules in cases]
+    rows.append(["loaded app (active 1.5s git/mentions + warm)", f"{loaded_exit_latency(runs=runs):7.1f} ms"])
+    return rows
 
 
 def _drain(master: int, timeout: float) -> bool:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from collections.abc import Callable, Sequence
 from heapq import nsmallest
 from pathlib import Path
+from threading import Thread
 from time import monotonic
 from typing import TypeAlias
 
@@ -113,8 +115,30 @@ class FileMentions(MentionProvider):
             return
 
         async def _run() -> None:
+            future: asyncio.Future[tuple[ListedFile, ...]] = loop.create_future()
+
+            def _set_result(res: tuple[ListedFile, ...]) -> None:
+                if not future.done():
+                    future.set_result(res)
+
+            def _set_error(err: BaseException) -> None:
+                if not future.done():
+                    future.set_exception(err)
+
+            def _worker() -> None:
+                try:
+                    scanned = self._scan()
+                except BaseException as error:  # noqa: BLE001
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_set_error, error)
+                    return
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_result, scanned)
+
+            # Daemon thread so an in-flight workspace walk never stalls process exit.
+            Thread(target=_worker, name="zettcode-file-mentions", daemon=True).start()
             try:
-                files = await asyncio.to_thread(self._scan)
+                files = await future
             except Exception:  # noqa: BLE001 - background refresh must never leave an unretrieved exception
                 return
             finally:
