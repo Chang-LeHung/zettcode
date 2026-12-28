@@ -31,7 +31,7 @@ from .bindings import (
     PendingPair,
     make_binding_id,
 )
-from .hub import ImHub, ensure_hub_running, hub_running, stop_hub
+from .hub import ImHub, ensure_hub_running, hub_running, restart_hub, stop_hub
 
 __all__ = [
     "AllowedSender",
@@ -62,5 +62,6 @@ __all__ = [
     "ensure_hub_running",
     "hub_running",
     "make_binding_id",
+    "restart_hub",
     "stop_hub",
 ]

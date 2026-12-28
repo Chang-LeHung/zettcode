@@ -1,8 +1,9 @@
-"""``zettcode start|stop|restart [broker|gateway|all]``: the background processes as one set.
+"""``zettcode start|stop|restart [broker|gateway|hub|all]``: the background processes as one set.
 
-``zettcode broker`` and ``zettcode gateway`` each manage their own process and keep their own flags. These three words
-are the short way to the same actions, and add ``all``, which is both in the order that works: the gateway is a client
-of the broker, so it stops first and starts last.
+``zettcode broker``, ``zettcode gateway``, and ``zettcode hub`` each manage their own process and keep their own flags.
+These three words are the short way to the same actions, and add ``all`` (broker + gateway in the order that works: the
+gateway is a client of the broker, so it stops first and starts last; ``hub`` stays explicit so users without IM
+bindings do not start it unexpectedly).
 
 * ``start all``: the broker, then the gateway (with the settings it last ran with, or the defaults).
 * ``stop all``: the gateway, then the broker.
@@ -28,14 +29,14 @@ from zettcode.gateway.settings import Settings, default_directory
 #: One thing to do to one process; it is told whether a restart may skip its question.
 Step = Callable[[bool], int]
 
-TARGETS = ("broker", "gateway", "all")
+TARGETS = ("broker", "gateway", "hub", "all")
 
 
 def build_parser(action: str) -> argparse.ArgumentParser:
     """Return the parser for one action: which process, and whether to skip the question a restart may ask."""
     parser = argparse.ArgumentParser(
         prog=f"zettcode {action}",
-        description=f"{action.capitalize()} the session broker, the web gateway, or both (the default).",
+        description=f"{action.capitalize()} the session broker, the web gateway, the IM hub, or broker + gateway (all).",
     )
     parser.add_argument("target", nargs="?", choices=TARGETS, default="all", help="what to act on (default: all)")
     if action == "restart":
@@ -68,10 +69,13 @@ def plan(action: str, target: str) -> list[Step]:
     """Return the steps, in order, that ``action`` on ``target`` takes; each is called with ``assume_yes``."""
     broker = {"start": _broker_start, "stop": _broker_stop, "restart": _broker_restart}[action]
     gateway = {"start": _gateway_start, "stop": _gateway_stop, "restart": _gateway_restart}[action]
+    hub = {"start": _hub_start, "stop": _hub_stop, "restart": _hub_restart}[action]
     if target == "broker":
         return [broker]
     if target == "gateway":
         return [gateway]
+    if target == "hub":
+        return [hub]
     if action == "start":
         return [broker, gateway]
     if action == "stop":
@@ -109,6 +113,28 @@ def _gateway_stop(assume_yes: bool) -> int:
 
 def _gateway_restart(assume_yes: bool) -> int:
     return gateway_cli.restart(gateway_cli.settings_from([], base=_recorded()))
+
+
+# -- the IM hub ---------------------------------------------------------------------------------------------------
+def _hub_start(assume_yes: bool) -> int:
+    from zettcode.im.cli import hub_program
+
+    del assume_yes
+    return hub_program(["start"])
+
+
+def _hub_stop(assume_yes: bool) -> int:
+    from zettcode.im.cli import hub_program
+
+    del assume_yes
+    return hub_program(["stop"])
+
+
+def _hub_restart(assume_yes: bool) -> int:
+    from zettcode.im.cli import hub_program
+
+    del assume_yes
+    return hub_program(["restart"])
 
 
 def _restart_all(assume_yes: bool) -> int:

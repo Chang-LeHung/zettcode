@@ -26,8 +26,9 @@ from zettcode.im.bindings import (
     ChannelBinding,
     make_binding_id,
 )
+from zettcode.im.cli import hub_program
 from zettcode.im.cli import main as im_cli_main
-from zettcode.im.hub import HubBrokerLink, ImHub, parse_proactive_target
+from zettcode.im.hub import HubBrokerLink, ImHub, parse_proactive_target, restart_hub
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.bots import BotRecord
 
@@ -270,6 +271,68 @@ def test_im_cli_status_and_pairing_commands(tmp_path: Path, capsys: pytest.Captu
     assert "approved" in capsys.readouterr().out
     updated = store.get(bid)
     assert updated is not None and updated.permits("u1")
+
+
+def test_zettcode_hub_cli_start_stop_restart_status_and_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zettcode.im.cli as im_cli_mod
+    import zettcode.im.hub as im_hub_mod
+
+    root = tmp_path / "im"
+    store = BindingsStore(root)
+    bid = make_binding_id("rel", PLATFORM_TELEGRAM)
+    store.upsert(ChannelBinding(binding_id=bid, bot_id="rel", platform=PLATFORM_TELEGRAM))
+    pair = store.issue_pairing_code(bid, user_id="u2", user_name="@bob", chat_id="c2")
+    assert pair is not None
+
+    calls: list[str] = []
+    monkeypatch.setattr(im_cli_mod, "ensure_hub_running", lambda _s: calls.append("start") or 1111)
+    monkeypatch.setattr(im_cli_mod, "stop_hub", lambda _s: (calls.append("stop"), "stopped the bridge (pid 1111)")[1])
+    monkeypatch.setattr(im_cli_mod, "restart_hub", lambda _s: calls.append("restart") or 2222)
+
+    assert hub_program(["start", "--root", str(root)]) == 0
+    assert "pid 1111" in capsys.readouterr().out
+    assert hub_program(["restart", "--root", str(root)]) == 0
+    assert "restarted (pid 2222)" in capsys.readouterr().out
+    assert hub_program(["stop", "--root", str(root)]) == 0
+    assert "stopped" in capsys.readouterr().out
+    assert hub_program(["status", "--root", str(root)]) == 0
+    assert "rel -> Telegram" in capsys.readouterr().out
+    assert hub_program(["pair", "list", "--root", str(root)]) == 0
+    assert pair.code in capsys.readouterr().out
+    assert hub_program(["pair", "approve", pair.code, "--root", str(root)]) == 0
+    assert "approved" in capsys.readouterr().out
+    assert calls == ["start", "restart", "stop"]
+
+    # ``zettcode-im hub restart`` also works.
+    assert im_cli_main(["hub", "restart", "--root", str(root)]) == 0
+    assert "restarted (pid 2222)" in capsys.readouterr().out
+
+    # ``restart`` and ``stop`` both return exit code 3 on failure.
+    def _boom(_s: BindingsStore) -> int:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(im_cli_mod, "restart_hub", _boom)
+    assert hub_program(["restart", "--root", str(root)]) == 3
+    assert "could not restart im-hub: boom" in capsys.readouterr().out
+
+    # ``restart_hub`` fails loudly if the existing worker refuses to stop.
+    class _StuckWorker:
+        def __init__(self, _dir: Path) -> None:
+            pass
+
+        def running(self) -> bool:
+            return True
+
+        def stop(self) -> str:
+            return "could not signal"
+
+    monkeypatch.setattr(im_hub_mod, "Worker", _StuckWorker)
+    monkeypatch.setattr(im_cli_mod, "Worker", _StuckWorker)
+    assert hub_program(["stop", "--root", str(root)]) == 3
+    with pytest.raises(RuntimeError, match="did not stop"):
+        restart_hub(store)
 
 
 async def test_hub_choice_notification_group_silence_and_mid_turn_offline(tmp_path: Path) -> None:

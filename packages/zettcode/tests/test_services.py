@@ -23,6 +23,9 @@ def test_restart_all_takes_the_gateway_down_first_and_brings_it_up_last():
 def test_one_target_runs_only_its_own_step():
     assert names("restart", "broker") == ["_broker_restart"]
     assert names("stop", "gateway") == ["_gateway_stop"]
+    assert names("start", "hub") == ["_hub_start"]
+    assert names("stop", "hub") == ["_hub_stop"]
+    assert names("restart", "hub") == ["_hub_restart"]
 
 
 def test_the_target_defaults_to_all_and_must_be_known():
@@ -92,3 +95,29 @@ def test_a_service_word_after_a_global_option_is_refused_not_turned_into_a_sessi
     with pytest.raises(SystemExit) as refused:
         cli.main()
     assert "put the word first" in str(refused.value)
+
+
+def test_zettcode_hub_command_dispatches_and_refuses_leading_session_options(monkeypatch):
+    import zettcode.im.cli as im_cli
+    from zettcode import cli
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr("zettcode.broker.reload.check_in_background", lambda: None)
+    monkeypatch.setattr(im_cli, "hub_program", lambda argv: seen.append(list(argv)) or 0)
+
+    monkeypatch.setattr("sys.argv", ["zettcode", "hub", "restart"])
+    with pytest.raises(SystemExit) as ok:
+        cli.main()
+    assert ok.value.code == 0
+    assert seen == [["restart"]]
+
+    monkeypatch.setattr("sys.argv", ["zettcode", "-w", ".", "hub"])
+    with pytest.raises(SystemExit) as refused:
+        cli.main()
+    assert "put the word first" in str(refused.value)
+
+    seen.clear()
+    assert services.services_program("start", ["hub"]) == 0
+    assert services.services_program("restart", ["hub"]) == 0
+    assert services.services_program("stop", ["hub"]) == 0
+    assert seen == [["start"], ["restart"], ["stop"]]
