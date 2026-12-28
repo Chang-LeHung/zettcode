@@ -23,7 +23,7 @@ from zettcode.plugin_api import (
 )
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult, Subcommand
 from zettcode.sdk.bot_runner import BotCoordinator
-from zettcode.sdk.bots import BotRecord
+from zettcode.sdk.bots import DEFAULT_BOT_HARNESS, BotRecord
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import MODE_GENERAL
 
@@ -50,7 +50,7 @@ __all__ = ["BotsSidebarSectionProvider", "BotsTuiPlugin"]
 _SUBCOMMANDS = (
     Subcommand("list", "list registered Bots and their task summaries"),
     Subcommand("new", "create a new Bot and open its orchestrator session", needs_more=False),
-    Subcommand("edit", "edit an existing Bot's role, permission, or advisory concurrency"),
+    Subcommand("edit", "edit an existing Bot's role, harness, permission, or advisory concurrency"),
     Subcommand("open", "switch to a Bot's persistent orchestrator session", needs_more=True),
     *BOT_TASK_SUBCOMMANDS,
     Subcommand("delete", "stop workers and delete a Bot: /bot delete <bot_id>", needs_more=True),
@@ -444,6 +444,7 @@ class BotsTuiPlugin(TuiPlugin):
                         draft.name,
                         draft.workspace,
                         role=draft.role,
+                        harness=draft.harness,
                         worker_permission=draft.worker_permission,
                         max_concurrency=draft.max_concurrency,
                         custom_prompt=draft.custom_prompt,
@@ -457,6 +458,7 @@ class BotsTuiPlugin(TuiPlugin):
                         name=draft.name,
                         workspace=draft.workspace,
                         role=draft.role,
+                        harness=draft.harness,
                         worker_permission=draft.worker_permission,
                         max_concurrency=draft.max_concurrency,
                         custom_prompt=draft.custom_prompt,
@@ -652,7 +654,10 @@ class BotsTuiPlugin(TuiPlugin):
                 if not name:
                     if host is None:
                         return CommandResult(
-                            notification="Usage: /bot new <name> [--role orchestrator] [--permission full] [--concurrency 5]"
+                            notification=(
+                                "Usage: /bot new <name> [--role orchestrator] [--harness zettcode] "
+                                "[--permission full] [--concurrency 5]"
+                            )
                         )
                     editor = self._build_editor_widget(host, existing=None)
                     return CommandResult(widget=bottom_panel(editor, rows=self._editor_panel_rows(host)))
@@ -664,7 +669,8 @@ class BotsTuiPlugin(TuiPlugin):
                     ws,
                     bot_id=opts.get("id") or opts.get("bot_id"),
                     role=opts.get("role", "orchestrator"),
-                    worker_permission=opts.get("permission", "full"),
+                    harness=opts.get("harness", DEFAULT_BOT_HARNESS),
+                    worker_permission=opts.get("permission"),
                     max_concurrency=conc,
                     custom_prompt=opts.get("prompt", ""),
                     base_branch=opts.get("base_branch"),
@@ -677,11 +683,12 @@ class BotsTuiPlugin(TuiPlugin):
                     if opened
                     else f"Created Bot '{created.name}' ({created.bot_id})"
                 )
+                harness_bit = f", harness `{created.harness}`" if created.harness != DEFAULT_BOT_HARNESS else ""
                 return CommandResult(
                     notification=note,
                     message=(
                         f"Created Bot **{created.name}** (`{created.bot_id}`) targeting `{created.workspace}` "
-                        f"(role `{created.role}`, worker permission `{created.worker_permission}`, "
+                        f"(role `{created.role}`{harness_bit}, worker permission `{created.worker_permission}`, "
                         f"max concurrency `{created.max_concurrency}`)."
                     ),
                 )
@@ -690,12 +697,17 @@ class BotsTuiPlugin(TuiPlugin):
                 bot_id = pos[0] if pos else (opts.get("bot_id") or _active_bot_id(host) or "")
                 if not bot_id:
                     return CommandResult(
-                        notification="Usage: /bot edit <bot_id> [--name ...] [--role ...] [--permission ...] [--concurrency ...]"
+                        notification=(
+                            "Usage: /bot edit <bot_id> [--name ...] [--role ...] [--harness ...] "
+                            "[--permission ...] [--concurrency ...]"
+                        )
                     )
                 existing = await asyncio.to_thread(coordinator.get_bot, bot_id)
                 if not opts:
                     if host is None:
-                        return CommandResult(notification="Pass options such as --role, --permission, or --concurrency")
+                        return CommandResult(
+                            notification="Pass options such as --role, --harness, --permission, or --concurrency"
+                        )
                     editor = self._build_editor_widget(host, existing=existing)
                     return CommandResult(widget=bottom_panel(editor, rows=self._editor_panel_rows(host)))
                 updates: dict[str, Any] = {}
@@ -705,6 +717,8 @@ class BotsTuiPlugin(TuiPlugin):
                     updates["workspace"] = Path(opts["workspace"]).expanduser()
                 if "role" in opts:
                     updates["role"] = opts["role"]
+                if "harness" in opts:
+                    updates["harness"] = opts["harness"]
                 if "permission" in opts:
                     updates["worker_permission"] = opts["permission"]
                 if "concurrency" in opts:
@@ -794,6 +808,7 @@ class BotsTuiPlugin(TuiPlugin):
                     permission=opts.get("permission"),
                     model=opts.get("model"),
                     effort=opts.get("effort"),
+                    harness=opts.get("harness"),
                 )
                 if host is not None:
                     await _sync_host_bots(host, coordinator)

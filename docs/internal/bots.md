@@ -184,8 +184,10 @@ when it is omitted; `note=""` clears the note.
   control.
 - **Commands.** `/bot [list | new | tasks | dispatch | cancel | delete]` on any host, with the terminal's interactive
   `/bot` adding `edit` and `open`; `/tasks`, `/dispatch`, and `/cancel` are the mode-gated shortcuts for bot sessions
-  (the TUI registers all three; a headless host registers `/tasks` and `/cancel`). The sidebar's `BOTS` section
-  creates and edits Bot records.
+  (the TUI registers all three; a headless host registers `/tasks` and `/cancel`). `/bot new`, `/bot edit`, `/bot
+  dispatch`, and the interactive `BotEditorPage` modal expose the Bot's default worker `harness` (adapting the offered
+  worker permission choices to that harness's supported daemon permissions). The sidebar's `BOTS` section creates and
+  edits Bot records.
 
 ## Server API
 

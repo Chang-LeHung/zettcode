@@ -19,6 +19,7 @@ from zettcode.im.bindings import BindingsStore
 from zettcode.im.hub import hub_running
 from zettcode.plugin_api.subcommand import Subcommand
 from zettcode.sdk.bot_runner import BotCoordinator
+from zettcode.sdk.bots import DEFAULT_BOT_HARNESS
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import MODE_BOT, BotRole
 
@@ -77,9 +78,10 @@ def render_bots_markdown(coordinator: BotCoordinator) -> str:
         summary = ", ".join(f"{counts[status]} {status}" for status in _BOT_TASK_STATUSES if counts[status])
         summary_text = f" — {summary}" if summary else ""
         pin = "★ " if bot.pinned else ""
+        harness_bit = f"harness `{bot.harness}`, " if bot.harness != DEFAULT_BOT_HARNESS else ""
         lines.append(
             f"- {pin}**{bot.name}** (`{bot.bot_id}`) — role `{bot.role}`, workspace `{bot.workspace}`, "
-            f"perm `{bot.worker_permission}`, concurrency `{bot.max_concurrency}` (advisory){summary_text}"
+            f"{harness_bit}perm `{bot.worker_permission}`, concurrency `{bot.max_concurrency}` (advisory){summary_text}"
         )
     return "\n".join(lines)
 
@@ -343,7 +345,10 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 name = opts.get("name") or " ".join(pos).strip()
                 if not name:
                     return TextCommandResult(
-                        notification="Usage: /bot new <name> [--role orchestrator] [--permission full] [--concurrency 5]"
+                        notification=(
+                            "Usage: /bot new <name> [--role orchestrator] [--harness zettcode] "
+                            "[--permission full] [--concurrency 5]"
+                        )
                     )
                 ws = Path(opts["workspace"]).expanduser() if "workspace" in opts else workspace
                 conc = int(opts["concurrency"]) if "concurrency" in opts else 5
@@ -353,14 +358,16 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                     ws,
                     bot_id=opts.get("id") or opts.get("bot_id"),
                     role=opts.get("role", "orchestrator"),
-                    worker_permission=opts.get("permission", "full"),
+                    harness=opts.get("harness", DEFAULT_BOT_HARNESS),
+                    worker_permission=opts.get("permission"),
                     max_concurrency=conc,
                     custom_prompt=opts.get("prompt", ""),
                     base_branch=opts.get("base_branch"),
                 )
+                harness_bit = f", harness `{created.harness}`" if created.harness != DEFAULT_BOT_HARNESS else ""
                 return TextCommandResult(
                     message=f"Created Bot **{created.name}** (`{created.bot_id}`) on `{created.workspace}` "
-                    f"(role `{created.role}`, worker permission `{created.worker_permission}`, "
+                    f"(role `{created.role}`{harness_bit}, worker permission `{created.worker_permission}`, "
                     f"max concurrency `{created.max_concurrency}`)."
                 )
             if sub == "tasks":
@@ -399,6 +406,7 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                     permission=opts.get("permission"),
                     model=opts.get("model"),
                     effort=opts.get("effort"),
+                    harness=opts.get("harness"),
                 )
                 return TextCommandResult(message=f"Dispatched `{task.task_id}` [{task.status}]: {task.title}")
             if sub == "cancel":
