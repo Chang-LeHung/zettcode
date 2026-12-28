@@ -556,7 +556,9 @@ class FeishuAdapter(ChannelAdapter):
         else:
             import websockets
 
-            ws = await websockets.connect(url, ping_interval=None, max_size=8 * 1024 * 1024)
+            from zettcode.engine.tls import ws_ssl_kwargs
+
+            ws = await websockets.connect(url, ping_interval=None, max_size=8 * 1024 * 1024, **ws_ssl_kwargs(url))
         self._ws = ws
         self._awaiting_pong = False
         self._missed_pongs = 0

@@ -169,7 +169,9 @@ class DiscordAdapter(ChannelAdapter):
             else:
                 import websockets
 
-                ws = await websockets.connect(url, max_size=8 * 1024 * 1024)
+                from zettcode.engine.tls import ws_ssl_kwargs
+
+                ws = await websockets.connect(url, max_size=8 * 1024 * 1024, **ws_ssl_kwargs(url))
         except BaseException:
             if used_resume:
                 self._session_id = ""
