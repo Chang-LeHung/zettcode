@@ -147,7 +147,7 @@ class SessionCommands(TuiPlugin):
         if native_ids:
             stats_task: asyncio.Task[object] = asyncio.create_task(host.client.session_stats(native_ids))
             stats_task.add_done_callback(_consume_exception)
-            done, _ = await asyncio.wait({stats_task}, timeout=0.015)
+            done, _ = await asyncio.wait({stats_task}, timeout=0.06)
             if stats_task in done:
                 try:
                     found = stats_task.result()

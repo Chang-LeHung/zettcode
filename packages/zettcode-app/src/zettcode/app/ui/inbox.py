@@ -389,6 +389,7 @@ class OperatorInboxMixin(ShellState):
         self._operator_pending = 0
         self._operator_note_count = 0
         self._operator_inbox_watch: asyncio.Task[None] | None = None
+        self._operator_inbox_stopping = False
         self._operator_inbox_write: asyncio.Task[None] | None = None
         self._choice_client: BrokerClient | None = None
         self._choice_send: asyncio.Task[None] | None = None
@@ -401,6 +402,7 @@ class OperatorInboxMixin(ShellState):
         self._choice_status = ""
 
     def _start_operator_inbox_watch(self) -> None:
+        self._operator_inbox_stopping = False
         if self._operator_inbox_watch is None:
             self._operator_inbox_watch = asyncio.create_task(self._watch_operator_inbox())
         if self.app.presenting and self.messenger is not None:
@@ -408,6 +410,7 @@ class OperatorInboxMixin(ShellState):
             self._choice_client.subscribe_choices(self._receive_choices)
 
     async def _stop_operator_inbox(self) -> None:
+        self._operator_inbox_stopping = True
         self._choice_client = None
         self._receive_choices(())
         watches = (self._operator_inbox_watch, self._receipt_read)
@@ -491,7 +494,7 @@ class OperatorInboxMixin(ShellState):
         # The History tab reads committed receipts, including writes by other terminals.
 
     async def _watch_operator_inbox(self) -> None:
-        while True:
+        while not getattr(self, "_operator_inbox_stopping", False):
             pages = tuple(s.widget for s in self.app.screens if isinstance(s.widget, _InboxPage))
             if pages:
                 self._refresh_approval_history()
@@ -506,6 +509,8 @@ class OperatorInboxMixin(ShellState):
                 else:
                     if pending is not None:
                         self._show_inbox_count(pending)
+            if getattr(self, "_operator_inbox_stopping", False):
+                break
             await asyncio.sleep(2)
 
     async def _poll_pending_count(self) -> int | None:
@@ -538,8 +543,18 @@ class OperatorInboxMixin(ShellState):
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(_set_pending, count)
 
+        def _on_timeout() -> None:
+            if not future.done():
+                future.set_exception(asyncio.TimeoutError())
+
         threading.Thread(target=_worker, name="zettcode-inbox-poll", daemon=True).start()
-        return await asyncio.wait_for(future, timeout=2.0)
+        timer = loop.call_later(2.0, _on_timeout)
+        try:
+            return await future
+        finally:
+            timer.cancel()
+            if not future.done():
+                future.cancel()
 
     async def _read_inbox_notes(self, pages: tuple[_InboxPage, ...]) -> None:
         try:

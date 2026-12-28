@@ -2910,7 +2910,7 @@ class HubCommand(TuiPlugin):
         read_task: asyncio.Task[HubData] = asyncio.create_task(self._read(client))
         read_task.add_done_callback(_consume_exception)
         pending_read: asyncio.Task[HubData] | None = None
-        done, _ = await asyncio.wait({read_task}, timeout=0.015)
+        done, _ = await asyncio.wait({read_task}, timeout=0.06)
         if read_task in done:
             data = read_task.result()
             self._last_data = data

@@ -124,7 +124,7 @@ class ContextPagePlugin(TuiPlugin):
             load_task: asyncio.Task[ContextReport | None] = asyncio.create_task(_load_report())
             load_task.add_done_callback(_consume_exception)
             pending_task: asyncio.Task[ContextReport | None] | None = None
-            done, _ = await asyncio.wait({load_task}, timeout=0.015)
+            done, _ = await asyncio.wait({load_task}, timeout=0.06)
             if load_task in done:
                 report = load_task.result()
             else:

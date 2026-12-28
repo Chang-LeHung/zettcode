@@ -12,11 +12,12 @@ is present), ``create_default_context()`` loads zero CA certificates and every
 ``client_ssl_context()`` resolves CA roots in priority order:
 
 1. Explicit ``SSL_CERT_FILE`` / ``SSL_CERT_DIR`` environment overrides.
-2. Native OS trust store via ``truststore`` on macOS and Windows (so corporate
-   and enterprise proxy roots installed in the OS keychain/cert store work).
-3. OpenSSL's default verification paths, falling back to well-known Linux system
-   CA bundle paths (including ``/etc/ssl/certs/ca-bundle.crt``) and ``certifi``
-   when OpenSSL loads no CA certificates.
+2. System trust store via ``truststore`` when available (native Keychain /
+   CryptoAPI on macOS and Windows; OpenSSL system store on Linux, augmented
+   with well-known Linux CA bundle paths such as ``/etc/ssl/certs/ca-bundle.crt``
+   and ``certifi`` when OpenSSL's compiled-in defaults load no CA certificates).
+3. Fallback to ``ssl.create_default_context()`` with the same Linux system CA
+   bundle + ``certifi`` probes when ``truststore`` is not installed.
 """
 
 from __future__ import annotations
@@ -72,6 +73,19 @@ def _certifi_bundle() -> str | None:
     return where if isinstance(where, str) and where else None
 
 
+def _fallback_ca_bundles(probe: ssl.SSLContext) -> list[str]:
+    """Return usable Linux system CA bundle and ``certifi`` paths when ``probe`` has no CAs."""
+    bundles: list[str] = []
+    for candidate in _SYSTEM_CA_BUNDLES:
+        if _try_load_cafile(probe, candidate) and _ca_count(probe) > 0:
+            bundles.append(candidate)
+            break
+    certifi_path = _certifi_bundle()
+    if certifi_path and _try_load_cafile(probe, certifi_path):
+        bundles.append(certifi_path)
+    return bundles
+
+
 def client_ssl_context() -> ssl.SSLContext:
     """Return an ``SSLContext`` for outbound TLS clients with reliable CA roots."""
     env_file = os.environ.get("SSL_CERT_FILE", "").strip()
@@ -84,30 +98,26 @@ def client_ssl_context() -> ssl.SSLContext:
         if _ca_count(ctx) > 0 or has_cert_dir:
             return ctx
 
-    # On macOS and Windows, truststore delegates verification to the native OS
-    # trust store (Keychain / CryptoAPI), honoring enterprise proxy roots.
-    if sys.platform in ("darwin", "win32"):
-        try:
-            import truststore
-        except ImportError:
-            pass
-        else:
-            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        import truststore
+    except ImportError:
+        truststore_mod = None
+    else:
+        truststore_mod = truststore
+
+    # On macOS and Windows, truststore delegates verification directly to the
+    # native OS trust store (Keychain / CryptoAPI), honoring enterprise roots.
+    if truststore_mod is not None and sys.platform in ("darwin", "win32"):
+        return truststore_mod.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
     ctx = ssl.create_default_context()
-    if _ca_count(ctx) > 0:
-        return ctx
+    bundles = [] if _ca_count(ctx) > 0 else _fallback_ca_bundles(ctx)
 
-    # OpenSSL's compiled-in CA paths loaded nothing: probe common Linux system
-    # bundles first (preserving local/corporate CAs), then ensure certifi roots
-    # are also available.
-    for candidate in _SYSTEM_CA_BUNDLES:
-        if _try_load_cafile(ctx, candidate) and _ca_count(ctx) > 0:
-            break
-
-    certifi_path = _certifi_bundle()
-    if certifi_path:
-        _try_load_cafile(ctx, certifi_path)
+    if truststore_mod is not None:
+        ts_ctx = truststore_mod.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        for bundle in bundles:
+            _try_load_cafile(ts_ctx, bundle)
+        return ts_ctx
 
     return ctx
 

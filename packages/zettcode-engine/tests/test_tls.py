@@ -22,9 +22,57 @@ def test_client_ssl_context_falls_back_to_system_bundle_and_certifi_on_empty_lin
     monkeypatch,
     tmp_path: Path,
 ):
+    import truststore
+
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
     monkeypatch.setattr(tls.sys, "platform", "linux")
+
+    probe_loaded: list[str] = []
+    ts_loaded: list[str] = []
+
+    class FakeContext(ssl.SSLContext):
+        def __new__(cls):
+            return super().__new__(cls, ssl.PROTOCOL_TLS_CLIENT)
+
+        def cert_store_stats(self):  # type: ignore[override]
+            return {"x509_ca": len(probe_loaded)}
+
+        def load_verify_locations(self, cafile=None, capath=None, cadata=None):  # type: ignore[override]
+            if cafile is not None:
+                probe_loaded.append(str(cafile))
+
+    class FakeTruststoreContext(truststore.SSLContext):
+        def load_verify_locations(self, cafile=None, capath=None, cadata=None):  # type: ignore[override]
+            if cafile is not None:
+                ts_loaded.append(str(cafile))
+
+    fake_bundle = tmp_path / "ca-bundle.crt"
+    fake_bundle.write_text("dummy", encoding="utf-8")
+
+    with (
+        patch.object(tls.ssl, "create_default_context", return_value=FakeContext()),
+        patch.object(truststore, "SSLContext", FakeTruststoreContext),
+        patch.object(tls, "_SYSTEM_CA_BUNDLES", (str(fake_bundle),)),
+    ):
+        ctx = tls.client_ssl_context()
+
+    assert isinstance(ctx, ssl.SSLContext)
+    assert isinstance(ctx, truststore.SSLContext)
+    assert probe_loaded == [str(fake_bundle), certifi.where()]
+    assert ts_loaded == [str(fake_bundle), certifi.where()]
+
+
+def test_client_ssl_context_falls_back_without_truststore_on_empty_linux_store(
+    monkeypatch,
+    tmp_path: Path,
+):
+    import sys
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(tls.sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "truststore", None)
 
     loaded: list[str] = []
 
