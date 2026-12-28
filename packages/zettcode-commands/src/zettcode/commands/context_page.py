@@ -89,6 +89,8 @@ class ContextPage(Widget):
     written until Enter, and Escape leaves the model as it was.
     """
 
+    opaque = True
+
     def __init__(
         self,
         report: ContextReport,
@@ -142,6 +144,12 @@ class ContextPage(Widget):
         self.on_cancel = on_cancel
         self.offset = 0
         self._body_rows = 0
+        self._lines_cache_key: tuple[object, ...] | None = None
+        self._lines_cache: list[charts.Line] = []
+        self._style_cache_key: tuple[object, ...] | None = None
+        self._style_cache: dict[str, Style] = {}
+        self._rail_cache_key: tuple[object, ...] | None = None
+        self._rail_styles: tuple[tuple[Style, Style], ...] = ()
 
     @property
     def focusable(self) -> bool:
@@ -161,9 +169,20 @@ class ContextPage(Widget):
         return not self.report.shares and self.report.from_provider and not self.report.partial
 
     def lines(self, width: int) -> list[charts.Line]:
-        """Return the responsive body at ``width`` columns, scaling gauges, bars, and tables to the full page."""
+        """Return the responsive body at ``width`` columns, cached across scroll and unchanged frames."""
+        key = (
+            width,
+            self.report,
+            self._trigger(),
+            self.cache_hit_rate,
+            self.cache_read_tokens,
+        )
+        if self._lines_cache_key == key:
+            return self._lines_cache
         body = self._window_lines(width)
         body.extend(([], *self._makeup_lines(width), [], *self._note_lines(width)))
+        self._lines_cache_key = key
+        self._lines_cache = body
         return body
 
     @staticmethod
@@ -604,14 +623,13 @@ class ContextPage(Widget):
         self.offset = min(max(0, self.offset + rows), furthest)
 
     # -- painting -----------------------------------------------------------
-    def style_of(self, role: str) -> Style:
-        """Return how a role is painted in the active theme.
-
-        Each source receives a distinct, vibrant, surface-adapted colour so the stacked bar and
-        breakdown table read clearly on both dark and light palettes.
-        """
+    def _style_table(self) -> dict[str, Style]:
+        """Return the cached role-to-Style map for the active theme and page surface."""
         theme = self.theme
         page = theme.surface_alt
+        key = (theme, page)
+        if self._style_cache_key == key:
+            return self._style_cache
         lum = relative_luminance(page)
         dark = lum is None or lum < 0.5
         palette = (
@@ -639,9 +657,22 @@ class ContextPage(Widget):
             "source5": palette[5],
             "source6": palette[6],
         }
-        if role.endswith("_share") and role[:-6] in colours:
-            return Style(foreground=colours[role[:-6]], background=page)
-        return Style(foreground=colours.get(role, theme.text), background=page, bold=role in ("heading", "value"))
+        table: dict[str, Style] = {}
+        for role, fg in colours.items():
+            table[role] = Style(foreground=fg, background=page, bold=role in ("heading", "value"))
+            table[f"{role}_share"] = Style(foreground=fg, background=page)
+        self._style_cache_key = key
+        self._style_cache = table
+        return table
+
+    def style_of(self, role: str) -> Style:
+        """Return how a role is painted in the active theme."""
+        table = self._style_table()
+        style = table.get(role)
+        if style is not None:
+            return style
+        theme = self.theme
+        return Style(foreground=theme.text, background=theme.surface_alt, bold=role in ("heading", "value"))
 
     def render(self, canvas) -> None:
         """Fill the page, then draw the title, paths, rule, body, control slider, and key footer."""
@@ -809,17 +840,28 @@ class ContextPage(Widget):
         left = x + LABEL_WIDTH
         self._rail = (left, y, width)
         last = width - 1
-        # One knob on one cell, and nothing trailing it: the rail is wide enough that five percent is several cells,
-        # and the colour of the knob and of the number follows the position exactly, so the glide reads as one move.
+        # One knob on one cell, and nothing trailing it: cache per-cell lit/groove styles by (width, theme, surface)
+        # so 60 FPS knob animation skips 160 heat_colour + blend + Style allocations per frame.
         knob = round(shown / 100 * last)
         glow = blend(hue, theme.text, 0.35)
-        for cell in range(width):
-            base = heat_colour(theme, cell / last)
+        rail_key = (width, theme, surface)
+        if self._rail_cache_key != rail_key:
+            self._rail_styles = tuple(
+                (
+                    Style(foreground=(base := heat_colour(theme, cell / last)), background=surface),
+                    Style(foreground=blend(base, surface, 0.5), background=surface),
+                )
+                for cell in range(width)
+            )
+            self._rail_cache_key = rail_key
+        knob_style = Style(foreground=glow, background=surface, bold=True)
+        for cell, (lit_style, groove_style) in enumerate(self._rail_styles):
             if cell == knob:
-                canvas.draw_text(left + cell, y, KNOB, Style(foreground=glow, background=surface, bold=True))
-                continue
-            colour, glyph = (base, LIT) if cell < knob else (blend(base, surface, 0.5), GROOVE)
-            canvas.draw_text(left + cell, y, glyph, Style(foreground=colour, background=surface))
+                canvas.draw_text(left + cell, y, KNOB, knob_style)
+            elif cell < knob:
+                canvas.draw_text(left + cell, y, LIT, lit_style)
+            else:
+                canvas.draw_text(left + cell, y, GROOVE, groove_style)
         began = round(self.start_percent / 100 * last)
         if self.changed and began != knob:
             canvas.draw_text(left + began, y, ORIGIN, Style(foreground=theme.muted, background=surface, bold=True))

@@ -198,16 +198,17 @@ class MonitorExtension(AgentExtension):
         self.root = root if root is not None else default_root()
         self._state: dict[str, dict[str, bool]] = {}
         self._counts: dict[str, int] = {}
-        self._calls_sig: dict[str, tuple[int, int] | None] = {}
+        self._calls_sig: dict[str, tuple[int, int, int] | None] = {}
+        self._calls_offset: dict[str, int] = {}
         self._stamps: dict[str, float] = {}
 
     @staticmethod
-    def _file_sig(path: Path) -> tuple[int, int] | None:
+    def _file_sig(path: Path) -> tuple[int, int, int] | None:
         try:
             st = path.stat()
         except OSError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     def folder(self, session_id: str) -> Path:
         return self.root / session_id
@@ -269,13 +270,76 @@ class MonitorExtension(AgentExtension):
                 records.append(record)
         return records
 
+    @staticmethod
+    def _count_json_lines(chunk: bytes) -> int:
+        count = 0
+        for raw in chunk.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                count += 1
+        return count
+
     def count(self, session_id: str) -> int:
-        """Return how many calls are recorded, refreshing if another process appended to ``calls.jsonl``."""
+        """Return how many calls are recorded, reading only newly appended complete lines when the file grew."""
         path = self.folder(session_id) / CALLS_FILE
         sig = self._file_sig(path)
-        if session_id not in self._counts or self._calls_sig.get(session_id) != sig:
-            self._counts[session_id] = len(self.calls(session_id))
+        if sig is None:
+            self._counts[session_id] = 0
+            self._calls_sig[session_id] = None
+            self._calls_offset[session_id] = 0
+            return 0
+        prev_sig = self._calls_sig.get(session_id)
+        if session_id in self._counts and prev_sig == sig:
+            return self._counts[session_id]
+        ino, _mtime, size = sig
+        prev_offset = self._calls_offset.get(session_id, 0)
+        if session_id in self._counts and prev_sig is not None and prev_sig[0] == ino and 0 < prev_offset <= size:
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(prev_offset)
+                    tail = handle.read()
+                last_nl = tail.rfind(b"\n")
+                if last_nl >= 0:
+                    complete = tail[: last_nl + 1]
+                    self._counts[session_id] += self._count_json_lines(complete)
+                    self._calls_offset[session_id] = prev_offset + len(complete)
+                    # Only cache sig when there is no trailing incomplete line waiting to be completed.
+                    self._calls_sig[session_id] = sig if last_nl + 1 == len(tail) else None
+                else:
+                    self._calls_sig[session_id] = None
+                return self._counts[session_id]
+            except OSError:
+                pass
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            self._counts[session_id] = 0
+            self._calls_offset[session_id] = 0
             self._calls_sig[session_id] = sig
+            return 0
+        last_nl = raw.rfind(b"\n")
+        if last_nl >= 0:
+            complete = raw[: last_nl + 1]
+            self._counts[session_id] = self._count_json_lines(complete)
+            self._calls_offset[session_id] = len(complete)
+            if last_nl + 1 == len(raw):
+                self._calls_sig[session_id] = sig
+            else:
+                # A trailing line without newline may still be mid-write; count it if already valid JSON,
+                # but leave offset before it so a later write completes it cleanly without double counting.
+                trailing = self._count_json_lines(raw[last_nl + 1 :])
+                self._calls_sig[session_id] = None
+                return self._counts[session_id] + trailing
+        else:
+            self._counts[session_id] = 0
+            self._calls_offset[session_id] = 0
+            self._calls_sig[session_id] = None
+            return self._count_json_lines(raw)
         return self._counts[session_id]
 
     def _read_state(self, session_id: str) -> dict[str, bool]:
@@ -295,7 +359,10 @@ class MonitorExtension(AgentExtension):
         record = {"number": self._counts[session_id], **record}
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-        self._calls_sig[session_id] = self._file_sig(path)
+        sig = self._file_sig(path)
+        self._calls_sig[session_id] = sig
+        if sig is not None:
+            self._calls_offset[session_id] = sig[2]
 
     async def before_model(self, context: AgentRunContext, request: ModelRequest) -> None:
         """Stamp the clock where the terminal's own token-rate measurement starts, so the two agree."""

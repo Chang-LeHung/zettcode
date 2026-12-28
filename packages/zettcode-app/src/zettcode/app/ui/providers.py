@@ -144,11 +144,18 @@ class ConfigMixin(ShellState):
 
     # -- the first page ------------------------------------------------------------------
     def _current_file_config(self) -> ZettCodeConfig:
-        """Read the current file-backed settings, falling back to the running runtime config."""
+        """Read the current file-backed settings, caching by ``(path, mtime_ns, size)``."""
         cfg = self.agent.runtime.config
         try:
-            if self.client.config_file.is_file():
-                return load_config(self.client.workspace, path=self.client.config_file, require_models=False)
+            config_file = self.client.config_file
+            st = config_file.stat()
+            stamp = (str(config_file), str(self.client.workspace), st.st_mtime_ns, st.st_size)
+            cached = getattr(self, "_cached_file_config", None)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            loaded = load_config(self.client.workspace, path=config_file, require_models=False)
+            self._cached_file_config = (stamp, loaded)
+            return loaded
         except (OSError, ValueError):
             pass
         return cfg

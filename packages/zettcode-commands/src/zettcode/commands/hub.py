@@ -389,6 +389,7 @@ class _TableView:
     room: int
     widths: tuple[int, ...]
     items: Sequence[ListItem]
+    has_overflow: bool = False
 
 
 #: The nodes, links and routed size a laid-out picture belongs to.
@@ -1193,6 +1194,8 @@ def _row_details_page(tab: str, fields: Mapping[str, str]) -> DetailPage:
 class HubPage(ListPage):
     """Keep the mark and action keys for each tab."""
 
+    opaque = True
+
     def __init__(
         self,
         data: HubData,
@@ -1256,6 +1259,9 @@ class HubPage(ListPage):
         #: The table of the tab in front: its titles are drawn over the list, its widths line them up with the cells.
         self.table = _TABLES[GRAPH](data)
         self._table_view: _TableView | None = None
+        self._selected_overflow_cache: tuple[_TableView, int, list[tuple[str, str]]] | None = None
+        self._tab_items_cache: tuple[HubData, tuple[TabItem, ...]] | None = None
+        self._prebuilt_tick: tuple[HubData, int, Table, Table] | None = None
         self._reading_at = (bool(data.read_at), data.read_at or data.now)
         #: How many rows the tab in front has before a search keeps some of them, for "3 of 59".
         self.total = 0
@@ -1281,23 +1287,30 @@ class HubPage(ListPage):
                 return
             fresh = dataclasses.replace(self.data, now=time.time())
             self._hold_mark()
-            if self._tick_changed(fresh):
-                self.data = fresh
+            rebuilt = self._tick_table(fresh)
+            self.data = fresh
+            if rebuilt is not None:
+                whole, table = rebuilt
+                self._prebuilt_tick = (fresh, self.tab, whole, table)
                 self._show(self.tab)
-            else:
-                self.data = fresh
             self._timer = loop.call_later(1, tick)
 
         self._timer = loop.call_later(1, tick)
 
-    def _tick_changed(self, fresh: HubData) -> bool:
-        """Return whether moving the clock to ``fresh.now`` would change what the tab in front shows."""
+    def _tick_table(self, fresh: HubData) -> tuple[Table, Table] | None:
+        """Build the refreshed table once for a 1s clock tick; return ``None`` if nothing visible changed."""
         if self.tab == GRAPH:
-            return False
+            return None
         whole = _TABLES[self.tab](fresh)
         room = max(0, self.list.rect.width - self.list.MARKER_WIDTH)
         table = whole.filtered(self.queries[self.tab], name_width=whole.name_layout(room)[0] if room else None)
-        return table.cells != self.table.cells or table.widths != self.table.widths or table.states != self.table.states
+        if table.cells != self.table.cells or table.widths != self.table.widths or table.states != self.table.states:
+            return whole, table
+        return None
+
+    def _tick_changed(self, fresh: HubData) -> bool:
+        """Return whether moving the clock to ``fresh.now`` would change what the tab in front shows."""
+        return self._tick_table(fresh) is not None
 
     def on_unmount(self) -> None:
         """Stop the page's clock when it leaves the screen."""
@@ -1351,14 +1364,19 @@ class HubPage(ListPage):
         return (self.list,)
 
     def _tab_items(self) -> tuple[TabItem, ...]:
+        cached = self._tab_items_cache
+        if cached is not None and cached[0] is self.data:
+            return cached[1]
         children = sum(1 for d in self.data.daemons if self.data.me_id and d.parent_session_id == self.data.me_id)
-        return (
+        items = (
             TabItem("Graph"),
             TabItem("Sessions", len(self.data.peers)),
             TabItem("Daemons", len(self.data.daemons)),
             TabItem("Subdaemons", children),
             TabItem("History", len(self.data.stored)),
         )
+        self._tab_items_cache = (self.data, items)
+        return items
 
     def _working_badge(self, theme: Theme) -> tuple[Span, ...]:
         working = sum(1 for peer in self.data.peers if peer.status == "working")
@@ -1651,7 +1669,9 @@ class HubPage(ListPage):
             )
             items = self._project_rows(first, last, name, detail, _short_ids(table.fallback_ids, name), widths)
         view = _TableView(table, width, offset, first, last, name, detail, widths, items)
+        view = dataclasses.replace(view, has_overflow=self._compute_view_has_overflow(view))
         self._table_view = view
+        self._selected_overflow_cache = None
         return view
 
     def _move_columns(self, direction: int) -> None:
@@ -1676,16 +1696,24 @@ class HubPage(ListPage):
                 continue
             pieces = self._column_pieces(cells, first, last, room, widths) if room > 3 else ()
 
+            cached_theme: list[Theme | None] = [None]
+            cached_painted: list[tuple[tuple[str, str | None], ...]] = [()]
+
             def parts(
                 theme: Theme,
                 pieces: tuple[str, ...] = pieces,
                 state: str = state,
                 titles: tuple[str, ...] = visible_titles,
-            ) -> list[tuple[str, str | None]]:
+                _ct: list[Theme | None] = cached_theme,
+                _cp: list[tuple[tuple[str, str | None], ...]] = cached_painted,
+            ) -> tuple[tuple[str, str | None], ...]:
+                if _ct[0] is theme:
+                    return _cp[0]
                 painted: list[tuple[str, str | None]] = []
+                state_colours = hub_graph.colours(theme)
                 for piece, col_title in zip(pieces, titles, strict=True):
                     if col_title == "STATE":
-                        painted.append((piece, hub_graph.colours(theme)[state]))
+                        painted.append((piece, state_colours[state]))
                     elif col_title == "CTX":
                         if "\u2192" in piece or _COMPACTION_HINT in piece:
                             usage, mark, limit = _context_parts(piece)
@@ -1709,7 +1737,10 @@ class HubPage(ListPage):
                         painted.append((piece, theme.text))
                     else:
                         painted.append((piece, theme.subtle if piece.strip() != NEVER else theme.muted))
-                return painted
+                frozen = tuple(painted)
+                _ct[0] = theme
+                _cp[0] = frozen
+                return frozen
 
             projected.append(dataclasses.replace(item, label=label, description="".join(pieces), parts=parts))
         return projected
@@ -1805,8 +1836,8 @@ class HubPage(ListPage):
             return bool(mark and limit not in fitted) or display_width(fitted) > budget
         return display_width(raw) > budget
 
-    def _view_has_overflow(self, view: _TableView) -> bool:
-        """Return whether any column is scrolled off-screen or any visible cell exceeds its column width."""
+    def _compute_view_has_overflow(self, view: _TableView) -> bool:
+        """Compute once per table/width whether any column is scrolled off-screen or any cell overflows."""
         table = view.table
         if not table.widths or not view.items:
             return False
@@ -1831,6 +1862,10 @@ class HubPage(ListPage):
                     return True
         return False
 
+    def _view_has_overflow(self, view: _TableView) -> bool:
+        """Return cached overflow state for ``view`` (computed once per layout change)."""
+        return view.has_overflow
+
     _MIN_INSPECTOR_WIDTH = 8
 
     def _sync_list_height(self, view: _TableView) -> int:
@@ -1854,6 +1889,9 @@ class HubPage(ListPage):
     def _selected_overflow_fields(self, view: _TableView) -> list[tuple[str, str]]:
         """Return ``(label, full_value)`` pairs for hidden or truncated fields of the currently marked row."""
         idx = self.list.selected
+        cached = self._selected_overflow_cache
+        if cached is not None and cached[0] is view and cached[1] == idx:
+            return cached[2]
         if not (0 <= idx < len(self.table.items)) or self.table.items[idx].disabled:
             return []
         if idx >= len(self.table.cells) or not self.table.cells[idx]:
@@ -1906,6 +1944,7 @@ class HubPage(ListPage):
                 result.append(("Title", title_val))
             if ws_val := by_title.get("WORKSPACE"):
                 result.append(("Path", ws_val))
+        self._selected_overflow_cache = (view, idx, result)
         return result
 
     def _render_inspector(
@@ -2274,6 +2313,19 @@ class HubPage(ListPage):
         if self.app is not None and not self.closed:
             self.app.invalidate()
 
+    def _apply_table(self, tab: int, whole: Table, table: Table) -> None:
+        """Install a prebuilt ``(whole, filtered)`` table for ``tab`` without rebuilding it."""
+        self.total = sum(1 for item in whole.items if not item.disabled)
+        self.table = table
+        rows = self.table.items
+        self.list.set_items(rows)
+        wanted = self._place_of(self.marked[tab], rows) if rows else -1
+        while wanted > 0 and rows[wanted].disabled:
+            wanted -= 1
+        self.list.selected = wanted if rows and 0 <= wanted < len(rows) and not rows[wanted].disabled else -1
+        self.footer = self._footer()
+        self._repaint()
+
     def _show(self, tab: int) -> None:
         """Put one tab in front, with the mark it had and the search it holds.
 
@@ -2286,23 +2338,14 @@ class HubPage(ListPage):
             self.history_requested = True
             if self.on_history is not None:
                 self.on_history()
-        whole = _TABLES[tab](self.data)
-        self.total = sum(1 for item in whole.items if not item.disabled)
-        room = max(0, self.list.rect.width - self.list.MARKER_WIDTH)
-        self.table = whole.filtered(self.queries[tab], name_width=whole.name_layout(room)[0] if room else None)
-        rows = self.table.items
-        self.list.set_items(rows)
-        # The mark the tab had, kept on the row the reader chose. The rows are ordered by when each last changed, so
-        # that row can be somewhere else now: it is found by the id it carries, and its old place is only what is
-        # left when the row itself is gone. Either way the mark is kept off a row nothing can act on: the one that
-        # says older sessions were left out can take an index when a refresh leaves fewer rows, so the nearest row
-        # before it that can be marked is used, and none is marked when that row is all there is.
-        wanted = self._place_of(self.marked[tab], rows) if rows else -1
-        while wanted > 0 and rows[wanted].disabled:
-            wanted -= 1
-        self.list.selected = wanted if rows and 0 <= wanted < len(rows) and not rows[wanted].disabled else -1
-        self.footer = self._footer()
-        self._repaint()
+        prebuilt, self._prebuilt_tick = self._prebuilt_tick, None
+        if prebuilt is not None and prebuilt[0] is self.data and prebuilt[1] == tab:
+            whole, table = prebuilt[2], prebuilt[3]
+        else:
+            whole = _TABLES[tab](self.data)
+            room = max(0, self.list.rect.width - self.list.MARKER_WIDTH)
+            table = whole.filtered(self.queries[tab], name_width=whole.name_layout(room)[0] if room else None)
+        self._apply_table(tab, whole, table)
 
     def _place_of(self, mark: str | tuple[str, str, str] | None, rows: Sequence[ListItem]) -> int:
         """Return the exact marked source's index, or the remembered place if it has gone."""
@@ -3230,6 +3273,48 @@ class HubCommand(TuiPlugin):
             for peer in client.peers()  # type: ignore[attr-defined]
         )
         lap("peers")
+        note = ""
+        try:
+            me = client.session.id  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - a client with no session still has a roster to show
+            me = ""
+
+        # Run independent I/O stages (daemon scan, stored session listing, and broker graph) concurrently.
+        async def _load_daemons() -> tuple[tuple[Any, ...], int]:
+            t0 = time.perf_counter()
+            infos = tuple(await asyncio.to_thread(list_daemons))
+            return infos, round((time.perf_counter() - t0) * 1000)
+
+        async def _load_sessions() -> tuple[Sequence[Any], int]:
+            t0 = time.perf_counter()
+            try:
+                rows: Sequence[Any] = await client.sessions.list(limit=OFFLINE_LIMIT + 1, repair=False)  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - a store that cannot be read costs only the names of sessions that are gone
+                rows = ()
+            return rows, round((time.perf_counter() - t0) * 1000)
+
+        async def _load_graph() -> tuple[dict[str, Any], set[str] | None, int | None, bool, str, int]:
+            t0 = time.perf_counter()
+            try:
+                g, o, s = await _recent_graph(client, me)
+                return g, o, s, True, "", round((time.perf_counter() - t0) * 1000)
+            except Exception as error:  # noqa: BLE001 - without a broker the picture is empty, the lists still work
+                return (
+                    {},
+                    None,
+                    None,
+                    False,
+                    f"the message graph cannot be read: {error}",
+                    round((time.perf_counter() - t0) * 1000),
+                )
+
+        (
+            (daemon_infos, daemons_ms),
+            (listed, sessions_ms),
+            (graph, only, seen, graph_ok, graph_note, graph_ms),
+        ) = await asyncio.gather(_load_daemons(), _load_sessions(), _load_graph())
+        if graph_note:
+            note = note or graph_note
         daemons = tuple(
             Daemon(
                 session_id=info.session_id,
@@ -3263,38 +3348,18 @@ class HubCommand(TuiPlugin):
                 requested_effort=getattr(info, "requested_effort", None) or "",
                 requested_error=getattr(info, "requested_error", None) or "",
             )
-            for info in await asyncio.to_thread(list_daemons)
+            for info in daemon_infos
         )
-        lap("daemons")
-        note = ""
-        try:
-            me = client.session.id  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001 - a client with no session still has a roster to show
-            me = ""
-        try:
-            # One more than is shown, so the table can say when older sessions were left out.
-            listed = await client.sessions.list(limit=OFFLINE_LIMIT + 1, repair=False)  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001 - a store that cannot be read costs only the names of sessions that are gone
-            listed = ()
+        steps.append(("daemons", daemons_ms))
         cut = len(listed) > OFFLINE_LIMIT
         legacy_limited = getattr(listed, "legacy_limited", False)
-        # When each stored session of this workspace last changed, by id: its conversation's newest write. Taken from
-        # the whole listing, before the table's own cut, because the limit is about how many offline rows are shown
-        # and not about what a roster or a daemon row may be dated by: a session older than the newest two hundred
-        # still has a conversation, and would otherwise look as stale as its broker traffic alone.
         moments = {info.id: info.updated_at.timestamp() for info in listed}
         listed = listed[:OFFLINE_LIMIT]
+        t_usage = time.perf_counter()
         daemons = await _with_saved_usage(client, daemons)
-        lap("sessions")
-        graph_ok = True
-        only: set[str] | None = None
-        seen: int | None = None
-        try:
-            graph, only, seen = await _recent_graph(client, me)
-        except Exception as error:  # noqa: BLE001 - without a broker the picture is empty, the lists still work
-            graph, graph_ok = {}, False
-            note = note or f"the message graph cannot be read: {error}"
-        lap("graph")
+        steps.append(("sessions", sessions_ms + round((time.perf_counter() - t_usage) * 1000)))
+        steps.append(("graph", graph_ms))
+        last = time.perf_counter()
         # The reader's own name and title, for the top left: the roster knows both once the session is registered; the
         # client's handle and the stored title stand in before that.
         mine: dict[str, Any] = (
