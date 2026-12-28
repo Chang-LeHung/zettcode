@@ -101,7 +101,7 @@ class RewindPage(ListPage):
         prompts = [node for node in nodes if is_rewind_prompt(node)]
         show_stamp = self.list_width >= 60
         ages = [NONE if node.created_at is None else format_ago(node.created_at, now=self._now) for node in prompts]
-        age_w = max((display_width(a) for a in ages), default=4)
+        age_w = max(4, max((display_width(a) for a in ages), default=4))
         items = []
         preview_cap = max(320, self.list_width * 2)
         for node, age in zip(prompts, ages, strict=True):
@@ -145,9 +145,25 @@ class RewindPage(ListPage):
             [("Enter", "edit"), ("Esc", "cancel")],
         ]
 
-    def _preview_lines(self, room: int) -> list[str]:
-        """Return wrapped full-prompt preview lines when the selected prompt overflows its list row."""
-        if room < 20 or self.rect.height < 11 or not 0 <= self.list.selected < len(self._nodes):
+    def _preview_slot(self, rect: Rect) -> int:
+        """Return a fixed preview band height derived solely from panel geometry.
+
+        Keeping the preview band height independent of which prompt is selected
+        prevents ``self.list.rect.height`` from bouncing between rows as the user
+        moves between short and long prompts (eliminating vertical list jitter).
+        """
+        room = max(0, rect.width - 4)
+        if room < 20 or rect.height < 11:
+            return 0
+        if rect.height >= 17:
+            return 3
+        if rect.height >= 13:
+            return 2
+        return 1
+
+    def _preview_lines(self, room: int, max_lines: int) -> list[str]:
+        """Return wrapped full-prompt preview lines fitting inside the fixed preview band."""
+        if max_lines <= 0 or room < 20 or not 0 <= self.list.selected < len(self._nodes):
             return []
         node = self._nodes[self.list.selected]
         if node.message is None:
@@ -160,24 +176,21 @@ class RewindPage(ListPage):
             return []
         stamp = node.created_at.astimezone().strftime("%Y-%m-%d %H:%M") + "  " if node.created_at else ""
         text = f"{stamp}{full_text}"
-        spare_rows = max(0, self.rect.height - 6 - len(self._nodes))
-        max_lines = min(4, 2 + spare_rows) if self.rect.height >= 13 else 1
         wrapped = wrap_words(text, room)
         if len(wrapped) > max_lines:
             return [*wrapped[: max_lines - 1], truncate(" ".join(wrapped[max_lines - 1 :]), room)]
         return wrapped
 
-    def _list_geometry(self, rect: Rect) -> tuple[int, list[str], bool]:
-        """Return ``(list_rows, preview_lines, has_bottom_rule)`` consistently for both layout and render."""
-        room = max(0, rect.width - 4)
+    def _list_geometry(self, rect: Rect) -> tuple[int, int, bool]:
+        """Return ``(list_rows, preview_slot, has_bottom_rule)`` consistently for layout and render."""
         footer_y = rect.bottom - 1
         has_bottom_rule = rect.height >= 7 and footer_y - 1 > rect.y + 3
-        preview_lines = self._preview_lines(room)
         list_avail = (footer_y - (1 if has_bottom_rule else 0)) - (rect.y + 4)
-        if preview_lines and list_avail <= len(preview_lines) + 1:
-            preview_lines = []
-        list_rows = max(0, list_avail - len(preview_lines))
-        return list_rows, preview_lines, has_bottom_rule
+        preview_slot = self._preview_slot(rect)
+        if preview_slot and list_avail <= preview_slot + 1:
+            preview_slot = 0
+        list_rows = max(0, list_avail - preview_slot)
+        return list_rows, preview_slot, has_bottom_rule
 
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
@@ -199,15 +212,19 @@ class RewindPage(ListPage):
         if rect.height > 3 and self.subtitle:
             canvas.draw_text(x, rect.y + 2, truncate(self.subtitle, room), sub_style, max_width=room)
         footer_y = rect.bottom - 1
-        list_rows, preview_lines, has_bottom_rule = self._list_geometry(rect)
+        list_rows, preview_slot, has_bottom_rule = self._list_geometry(rect)
         if list_rows > 0:
             draw_rule(canvas, theme, x, rect.y + 3, room, background=surface)
-            self.list.layout(Rect(x, rect.y + 4, room, list_rows))
+            expected_rect = Rect(x, rect.y + 4, room, list_rows)
+            if self.list.rect != expected_rect:
+                self.list.layout(expected_rect)
             self.list.render(canvas)
-        if preview_lines:
-            preview_y = footer_y - (1 if has_bottom_rule else 0) - len(preview_lines)
-            for idx, line in enumerate(preview_lines):
-                canvas.draw_text(x, preview_y + idx, truncate(line, room), sub_style, max_width=room)
+        if preview_slot > 0:
+            preview_lines = self._preview_lines(room, preview_slot)
+            if preview_lines:
+                preview_y = footer_y - (1 if has_bottom_rule else 0) - preview_slot
+                for idx, line in enumerate(preview_lines):
+                    canvas.draw_text(x, preview_y + idx, truncate(line, room), sub_style, max_width=room)
         if has_bottom_rule:
             draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
             if len(self.list.items) > list_rows > 0:
@@ -253,7 +270,7 @@ class RewindPage(ListPage):
                 if self._cursor is not None and self._loader is not None and self._load_task is None:
                     self._load_task = asyncio.create_task(self._earlier(self._cursor))
             else:
-                self.list.scroll_by(-3 if event.action is MouseAction.SCROLL_UP else 3)
+                self.list.scroll_by(-1 if event.action is MouseAction.SCROLL_UP else 1)
             self.invalidate()
             return True
         return super().capture_event(event, host)
@@ -270,13 +287,20 @@ class RewindPage(ListPage):
             nodes = [node for node in page.nodes if is_rewind_prompt(node)]
             if self._latest_id is None:
                 self._latest_id = next((node.id for node in reversed(nodes)), None)
+            prev_count = len(self._nodes)
             self._nodes[0:0] = nodes
             selected, top = self.list.selected, self.list.top
             self.list.set_items(self._items(self._nodes))
             self.list.selected = selected + len(nodes) if selected >= 0 else len(self._nodes) - 1
-            self.list.top = top + len(nodes)
+            visible = max(1, self.list.rect.height)
             if selected < 0 and self.list.selected >= 0:
-                self.list.top = max(0, self.list.selected - max(1, self.list.rect.height) + 1)
+                self.list.top = max(0, self.list.selected - visible + 1)
+            elif top == 0 and prev_count < visible:
+                # During initial demand-fill when fewer items than the viewport were shown,
+                # anchor the bottom without overshooting top past max_top and snapping back.
+                self.list.top = max(0, min(len(self._nodes) - visible, top + len(nodes)))
+            else:
+                self.list.top = top + len(nodes)
             self._cursor = page.cursor
             self._load_error = None
             self.footer = self._hint()

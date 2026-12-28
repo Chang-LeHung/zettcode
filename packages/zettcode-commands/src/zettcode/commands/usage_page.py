@@ -1268,6 +1268,8 @@ class UsagePage(Widget):
     share chart and detail bars.
     """
 
+    opaque = True
+
     def __init__(
         self,
         ledger: WorkspaceUsage,

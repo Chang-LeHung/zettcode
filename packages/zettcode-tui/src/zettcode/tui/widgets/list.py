@@ -22,6 +22,12 @@ Part = tuple[str, str | None]
 Parts = Callable[[Theme], Sequence[Part]]
 
 
+#: Bounded cache of truncated ``Span`` tuples for ``draw_parts`` so list scrolling
+#: skips per-part ``Style`` allocation and ``display_width``/``truncate_spans`` work.
+_PARTS_SPAN_CACHE_LIMIT = 512
+_PARTS_SPAN_CACHE: dict[tuple[tuple[Part, ...], Style, int], tuple[Span, ...]] = {}
+
+
 def draw_parts(canvas: Canvas, x: int, y: int, parts: Sequence[Part], style: Style, *, max_width: int) -> int:
     """Draw coloured pieces one after another and return the columns used.
 
@@ -35,17 +41,33 @@ def draw_parts(canvas: Canvas, x: int, y: int, parts: Sequence[Part], style: Sty
     """
     if max_width <= 0 or not parts:
         return 0
-    spans = tuple(
-        Span(
-            text,
-            style if colour is None else Style(foreground=colour, background=style.background, bold=style.bold),
+    parts_key = parts if isinstance(parts, tuple) else tuple(parts)
+    key = (parts_key, style, max_width)
+    cache_key: tuple[tuple[Part, ...], Style, int] | None = key
+    cached: tuple[Span, ...] | None = None
+    try:
+        cached = _PARTS_SPAN_CACHE.get(key)
+    except TypeError:
+        cache_key = None
+    if cached is None:
+        bg = style.background
+        bold = style.bold
+        spans = tuple(
+            Span(
+                text,
+                style if colour is None else Style(foreground=colour, background=bg, bold=bold),
+            )
+            for text, colour in parts_key
+            if text
         )
-        for text, colour in parts
-        if text
-    )
-    if not spans:
+        cached = tuple(truncate_spans(spans, max_width)) if spans else ()
+        if cache_key is not None:
+            if len(_PARTS_SPAN_CACHE) >= _PARTS_SPAN_CACHE_LIMIT:
+                _PARTS_SPAN_CACHE.clear()
+            _PARTS_SPAN_CACHE[cache_key] = cached
+    if not cached:
         return 0
-    return canvas.draw_spans(x, y, truncate_spans(spans, max_width), max_width=max_width)
+    return canvas.draw_spans(x, y, cached, max_width=max_width)
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +282,18 @@ class ListView(Widget):
         self._ensure_visible()
         theme = self.theme
         aligned, use_aligned = self._description_column(items, column, balance=balance)
+        base_bg = theme.surface_alt if self.band else None
+        sel_bg = theme.selection
+        style_disabled = Style(foreground=theme.muted, dim=True)
+        style_normal = Style(foreground=theme.text, background=base_bg)
+        style_current = Style(foreground=theme.accent, background=base_bg)
+        style_danger = Style(foreground=theme.error, background=base_bg)
+        style_sel = Style(foreground=theme.text, background=sel_bg, bold=True)
+        style_sel_current = Style(foreground=theme.accent_bright, background=sel_bg, bold=True)
+        style_sel_danger = Style(foreground=theme.error, background=sel_bg, bold=True)
+        parts_base_normal = Style(background=base_bg, bold=False)
+        parts_base_sel = Style(background=sel_bg, bold=False)
+        selected_quiet_fg: str | None = None
         for row in range(self.rect.height):
             index = self.top + row
             if index >= len(items):
@@ -268,23 +302,15 @@ class ListView(Widget):
             selected = index == self.selected
             marker = self.MARKERS[0] if selected else self.MARKERS[1]
             if item.disabled:
-                style = Style(foreground=theme.muted, dim=True)
+                style = style_disabled
             elif item.danger:
-                style = Style(
-                    foreground=theme.error,
-                    background=theme.selection if selected else theme.surface_alt if self.band else None,
-                    bold=selected,
-                )
+                style = style_sel_danger if selected else style_danger
             elif selected:
-                style = Style(
-                    foreground=theme.accent_bright if item.current else theme.text,
-                    background=theme.selection,
-                    bold=True,
-                )
+                style = style_sel_current if item.current else style_sel
             elif item.current:
-                style = Style(foreground=theme.accent, background=theme.surface_alt if self.band else None)
+                style = style_current
             else:
-                style = Style(foreground=theme.text, background=theme.surface_alt if self.band else None)
+                style = style_normal
             if selected and self.band:
                 canvas.fill(self.rect.x, self.rect.y + row, self.rect.width, 1, style)
             # Without room for a second column, the description falls back to
@@ -316,22 +342,23 @@ class ListView(Widget):
                 # description left by one column per wide glyph.
                 room = self.rect.width - start
                 if room > 3:
-                    selected_quiet = blend(theme.subtle, theme.text, 0.5)
-                    quiet = Style(
-                        foreground=(
-                            theme.error
-                            if item.danger
-                            else theme.accent_bright
-                            if item.current and selected
-                            else theme.accent
-                            if item.current
-                            else selected_quiet
-                            if selected
-                            else theme.muted
-                        ),
-                        background=style.background,
-                    )
                     if item.parts is None or item.disabled:
+                        if selected and not item.danger and not item.current and selected_quiet_fg is None:
+                            selected_quiet_fg = blend(theme.subtle, theme.text, 0.5)
+                        quiet = Style(
+                            foreground=(
+                                theme.error
+                                if item.danger
+                                else theme.accent_bright
+                                if item.current and selected
+                                else theme.accent
+                                if item.current
+                                else selected_quiet_fg
+                                if selected
+                                else theme.muted
+                            ),
+                            background=style.background,
+                        )
                         canvas.draw_text(
                             self.rect.x + start,
                             self.rect.y + row,
@@ -345,7 +372,7 @@ class ListView(Widget):
                             self.rect.x + start,
                             self.rect.y + row,
                             item.parts(theme),
-                            Style(background=style.background, bold=False),
+                            parts_base_sel if selected else parts_base_normal,
                             max_width=room,
                         )
 

@@ -352,6 +352,8 @@ class _TreeDocument(DocumentPage):
 class SessionTreePage(ListPage):
     """Keep expansion, search, sorting, and cursor identity independent of which session is current."""
 
+    opaque = True
+
     def __init__(
         self,
         tree: SessionTree,

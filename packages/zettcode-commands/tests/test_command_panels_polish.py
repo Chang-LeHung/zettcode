@@ -254,6 +254,7 @@ def test_rewind_page_shows_long_prompts_and_cjk_preview_without_overflow(width: 
         TreeNode("n1", None, Message("user", "earlier short prompt"), True, True, NOW - timedelta(hours=2)),
         TreeNode("n2", "n1", Message("user", long_prompt), True, True, NOW - timedelta(minutes=5)),
     ]
+
     page = RewindPage(nodes, on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
     snap = Harness(page, width=width, height=18, theme=DARK).render()
     for line in snap.text.splitlines():
@@ -366,6 +367,7 @@ def test_rewind_page_layout_matches_render_and_shows_scroll_position_tag() -> No
         )
         for i in range(15)
     ]
+
     page = RewindPage(nodes, on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
     page.layout(Rect(0, 0, 80, 14))
     pre_height = page.list.rect.height
@@ -373,6 +375,39 @@ def test_rewind_page_layout_matches_render_and_shows_scroll_position_tag() -> No
     snap = Harness(page, width=80, height=14, theme=DARK).render()
     assert page.list.rect.height == pre_height
     assert "/15" in snap.text
+
+
+def test_rewind_page_list_height_stays_constant_across_short_and_long_prompts() -> None:
+    nodes = [
+        TreeNode(
+            f"n{i}",
+            f"n{i - 1}" if i else None,
+            Message(
+                "user",
+                f"Short {i}"
+                if i % 2 == 0
+                else (
+                    f"Very long wrapping prompt {i} that spans multiple lines inside the preview area "
+                    "so stepping between short and long prompts must never resize the list."
+                ),
+            ),
+            True,
+            True,
+            NOW - timedelta(minutes=20 - i),
+        )
+        for i in range(12)
+    ]
+    from zettcode.tui import KeyEvent
+
+    page = RewindPage(nodes, on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
+    harness = Harness(page, width=80, height=14, theme=DARK)
+    harness.render()
+    initial_height = page.list.rect.height
+    assert initial_height > 0
+    for _ in range(10):
+        harness.dispatch(KeyEvent(key="up"))
+        harness.render()
+        assert page.list.rect.height == initial_height
 
 
 def test_help_text_formats_key_groups_as_markdown_bullets() -> None:
