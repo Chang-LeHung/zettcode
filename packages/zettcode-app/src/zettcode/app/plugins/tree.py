@@ -40,9 +40,10 @@ class TreePlugin(TuiPlugin):
         if ctx.tui is None:
             return
         link = ctx.find(HOST_LINK, HostLink)
+        cached_tree: dict[str | None, object] = {}
 
         async def tree(context: CommandContext) -> CommandResult:
-            from zettcode.sdk.session_tree import TreeSession, TreeTelemetry, read_session_tree
+            from zettcode.sdk.session_tree import SessionTree, TreeSession, TreeTelemetry, read_session_tree
 
             from ..ui.widgets.session_tree import SessionTreePage
 
@@ -135,15 +136,50 @@ class TreePlugin(TuiPlugin):
                 )
             else:
                 current_id = None  # An external draft does not yet have its own session ID.
-            snapshot = await asyncio.to_thread(
-                read_session_tree, store=config.store, current_id=current_id, local=local
+
+            def _consume_exception(task: asyncio.Task[object]) -> None:
+                if not task.cancelled():
+                    task.exception()
+
+            load_task: asyncio.Task[SessionTree] = asyncio.create_task(
+                asyncio.to_thread(read_session_tree, store=config.store, current_id=current_id, local=local)
             )
+            load_task.add_done_callback(_consume_exception)
+            pending_task: asyncio.Task[SessionTree] | None = None
+            done, _ = await asyncio.wait({load_task}, timeout=0.015)
+            if load_task in done:
+                snapshot: SessionTree = load_task.result()
+                cached_tree[current_id] = snapshot
+            else:
+                prior = cached_tree.get(current_id)
+                if isinstance(prior, SessionTree):
+                    snapshot = prior
+                else:
+                    snapshot = SessionTree(active=(), all=(), broker_error="Loading sessions\u2026")
+                pending_task = load_task
             # An approval or question may have arrived while the snapshot was being read. Do not cover it.
             screens = shell.app.screens
             if next(screen for screen in reversed(screens) if screen.interactive) is not screens.base:
+                if pending_task is not None:
+                    pending_task.cancel()
                 shell.flash("Session tree not opened: another panel is open", level="info")
                 return CommandResult()
-            return CommandResult(widget=SessionTreePage(snapshot, on_cancel=shell.close_page))
+            page = SessionTreePage(snapshot, on_cancel=shell.close_page)
+            if pending_task is not None:
+
+                async def _apply_tree() -> None:
+                    try:
+                        fresh = await pending_task
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as error:  # noqa: BLE001
+                        page.set_tree(SessionTree(active=(), all=(), broker_error=f"Could not read sessions: {error}"))
+                        return
+                    cached_tree[current_id] = fresh
+                    page.set_tree(fresh)
+
+                page.attach_loader(asyncio.create_task(_apply_tree()), pending_task)
+            return CommandResult(widget=page)
 
         ctx.tui.register_command(
             "tree",

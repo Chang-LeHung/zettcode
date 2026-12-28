@@ -524,8 +524,15 @@ class BotsTuiPlugin(TuiPlugin):
             return min(24, max(18, height - 6))
         return 18
 
-    def _build_connections_widget(self, host: CommandHost, bot: BotRecord) -> BotConnectionsPage:
-        host.ensure_bot_hosted(bot.bot_id)
+    def _build_connections_widget(
+        self,
+        host: CommandHost,
+        bot: BotRecord,
+        *,
+        ensure_hosted: bool = True,
+    ) -> BotConnectionsPage:
+        if ensure_hosted:
+            host.ensure_bot_hosted(bot.bot_id)
         store = self._bindings_store_provider()
 
         def _is_bot_online() -> bool:
@@ -552,7 +559,9 @@ class BotsTuiPlugin(TuiPlugin):
                 await _sync_host_bots(host, coordinator)
                 host.flash(f"Bot '{bot_id}' no longer exists", level="info")
                 return
-            page = self._build_connections_widget(host, bot)
+            # Ensure hosted on the loop thread, then hydrate BotConnectionsPage snapshot off-loop.
+            host.ensure_bot_hosted(bot.bot_id)
+            page = await asyncio.to_thread(self._build_connections_widget, host, bot, ensure_hosted=False)
             host.push_modal(bottom_panel(page, rows=self._connections_panel_rows(host)))
 
         self._spawn_bg(_open(), bucket=self._bucket_for(host))
@@ -797,7 +806,8 @@ class BotsTuiPlugin(TuiPlugin):
                             render_connections_markdown, coordinator, bot.bot_id, store=store
                         )
                     )
-                page = self._build_connections_widget(host, bot)
+                host.ensure_bot_hosted(bot.bot_id)
+                page = await asyncio.to_thread(self._build_connections_widget, host, bot, ensure_hosted=False)
                 return CommandResult(widget=bottom_panel(page, rows=self._connections_panel_rows(host)))
 
             if sub == "dispatch":

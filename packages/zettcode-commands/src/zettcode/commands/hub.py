@@ -2836,6 +2836,56 @@ class HubCommand(TuiPlugin):
         self._starting = set()
         self._forced = set()
         self._opening_edit = False
+        self._last_data: HubData | None = None
+
+    def _initial_data(self, client: object) -> HubData:
+        """Build an instant (<1 ms) initial snapshot from memory or the last reading."""
+        try:
+            me = str(client.session.id)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            me = ""
+        cached = self._last_data
+        if cached is not None and me and cached.me_id == me:
+            return dataclasses.replace(cached, note="Refreshing\u2026")
+        try:
+            handle = str(client.handle)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            handle = ""
+        try:
+            raw_peers = client.peers()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            raw_peers = ()
+        peers = tuple(
+            Peer(
+                handle=peer.handle,
+                title=peer.title,
+                status=peer.status,
+                workspace=peer.workspace,
+                kind=peer.kind,
+                session_id=peer.session_id,
+                work_started_at=getattr(peer, "work_started_at", None),
+                started_at=getattr(peer, "started_at", None),
+                harness=getattr(peer, "harness", HARNESS_ZETTCODE),
+                model=getattr(peer, "model", None),
+                context_tokens=getattr(peer, "context_tokens", None),
+                context_window=getattr(peer, "context_window", None),
+                branch_cache=getattr(peer, "branch_cache", None),
+                session_cache=getattr(peer, "session_cache", None),
+                input_tokens=getattr(peer, "input_tokens", None),
+                output_tokens=getattr(peer, "output_tokens", None),
+                output_rate=getattr(peer, "output_rate", None),
+                requests=getattr(peer, "requests", None),
+            )
+            for peer in raw_peers
+        )
+        return HubData(
+            peers=peers,
+            me_name=handle,
+            me_id=me,
+            note="Loading\u2026",
+            now=time.time(),
+            read_at=0.0,
+        )
 
     def activate(self, ctx: PluginContext) -> None:
         """Register ``/hub``; it only reads, so it opens over a running request rather than turning the reader away."""
@@ -2849,10 +2899,24 @@ class HubCommand(TuiPlugin):
         )
 
     async def hub(self, context: CommandContext) -> CommandResult:
-        """Open the page, and wire its keys to the SDK's daemon actions."""
+        """Open the page immediately (<15 ms), streaming live data in if the reading is still in flight."""
         host = context.require_host()
         client = host.client
-        data = await self._read(client)
+
+        def _consume_exception(task: asyncio.Task[object]) -> None:
+            if not task.cancelled():
+                task.exception()
+
+        read_task: asyncio.Task[HubData] = asyncio.create_task(self._read(client))
+        read_task.add_done_callback(_consume_exception)
+        pending_read: asyncio.Task[HubData] | None = None
+        done, _ = await asyncio.wait({read_task}, timeout=0.015)
+        if read_task in done:
+            data = read_task.result()
+            self._last_data = data
+        else:
+            data = self._initial_data(client)
+            pending_read = read_task
 
         async def read_history(source: HistorySource, before: int | None) -> HistoryRead:
             return await client.sessions.read_history(source, before=before)
@@ -2874,8 +2938,28 @@ class HubCommand(TuiPlugin):
             create_history_viewer=host.create_history_viewer,
         )
         self._page = page
+        if pending_read is not None:
+            self._start(self._apply_initial_read(pending_read, page, client), page)
         self._start(self._follow(page, client), page)
         return CommandResult(widget=page)
+
+    async def _apply_initial_read(self, read_task: asyncio.Task[HubData], page: HubPage, client: object) -> None:
+        """Swap the first live reading into an already-open HubPage once ready."""
+        try:
+            fresh = await read_task
+        except asyncio.CancelledError:
+            read_task.cancel()
+            raise
+        except Exception as error:  # noqa: BLE001
+            if not page.closed:
+                page.note(f"refresh failed: {error}")
+            return
+        if self._last_data is None or fresh.read_at >= self._last_data.read_at:
+            self._last_data = fresh
+        if not page.closed:
+            applied = page.set_data(fresh)
+            if applied and page.tab == HISTORY and page.history_requested and not fresh.history_cached:
+                self._start(self._history(page, client), page)
 
     async def _reading(self, page: HubPage, client: object) -> HubData:
         """Read the page again; History's branch counters and ledger stats are read while its tab is in front."""
@@ -2897,6 +2981,7 @@ class HubCommand(TuiPlugin):
                     stored=stored,
                     history_cached=bool(history is not None or data.history_cached),
                 )
+        self._last_data = data
         return data
 
     async def _history(self, page: HubPage, client: object) -> None:

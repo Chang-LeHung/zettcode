@@ -198,6 +198,8 @@ class SessionsPage(ListPage):
         self._now = now
         self._built_for = DEFAULT_WIDTH
         self._head: tuple[int, Sequence[_Column]] = (0, ())
+        self._stats_tasks: tuple[object, ...] = ()
+        self._closed = False
         items = self.arrange(DEFAULT_WIDTH)
         super().__init__(
             items,
@@ -206,6 +208,35 @@ class SessionsPage(ListPage):
             on_select=lambda item: on_select(str(item.value)),
             on_cancel=on_cancel,
         )
+
+    def set_stats(self, stats: Mapping[str, SessionStatsInfo] | None) -> None:
+        """Populate or update session token statistics in place without losing search or highlight."""
+        if self._closed:
+            return
+        self._stats = None if stats is None else dict(stats)
+        selected = self.list.selected
+        top = self.list.top
+        items = self.arrange(self._built_for)
+        self.list.set_items(items)
+        if 0 <= selected < len(items):
+            self.list.selected = selected
+        self.list.top = max(0, min(top, max(0, len(items) - max(1, self.list.rect.height))))
+        self.invalidate()
+        if self.app is not None:
+            self.app.invalidate()
+
+    def attach_stats_loader(self, *tasks: object) -> None:
+        """Bind background stats-loading tasks so closing the panel cancels all of them."""
+        self._stats_tasks = tuple(task for task in tasks if task is not None)
+
+    def on_unmount(self) -> None:
+        self._closed = True
+        tasks, self._stats_tasks = self._stats_tasks, ()
+        for task in tasks:
+            cancel = getattr(task, "cancel", None)
+            if callable(cancel):
+                cancel()
+        super().on_unmount()
 
     @property
     def query(self) -> str:

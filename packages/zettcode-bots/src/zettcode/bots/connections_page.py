@@ -231,7 +231,9 @@ class BotConnectionsPage(Widget):
             self._wx_verify,
             self._add_sender,
         )
+        self._hydrated = False
         self._reload_snapshot(force=True)
+        self._hydrated = True
 
     # -- lifecycle ------------------------------------------------------------------------------------
     @property
@@ -277,7 +279,9 @@ class BotConnectionsPage(Widget):
         target.invalidate()
 
     def on_mount(self) -> None:
-        self._reload_snapshot(force=True)
+        if not self._hydrated:
+            self._reload_snapshot(force=True)
+            self._hydrated = True
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -286,6 +290,7 @@ class BotConnectionsPage(Widget):
 
     def on_unmount(self) -> None:
         self._unmounted = True
+        self._hydrated = False
         if self._watch_task is not None:
             self._watch_task.cancel()
             self._watch_task = None

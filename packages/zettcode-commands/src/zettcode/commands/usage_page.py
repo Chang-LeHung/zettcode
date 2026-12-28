@@ -1342,9 +1342,41 @@ class UsagePage(Widget):
         self._sessions_detail_meta: tuple[tuple[SessionTotals, ...], int, bool, bool, bool] | None = None
         self._closed = False
         self._load_task: asyncio.Task[None] | None = None
+        self._extra_tasks: list[asyncio.Task[object]] = []
         self._load_error: str | None = None
         if self._needs_global():
             self._ensure_global_loaded()
+
+    def set_ledger(self, ledger: WorkspaceUsage, *, session_ledger: WorkspaceUsage | None = None) -> None:
+        """Swap in a freshly read workspace ledger in place."""
+        if self._closed:
+            return
+        self.ledger = ledger
+        if session_ledger is not None:
+            self.session_ledger = session_ledger
+            self._has_session = True
+        self._ws_slice_cache = None
+        if self.app is not None:
+            self.app.invalidate()
+
+    def set_global_ledger(self, global_ledger: GlobalUsage) -> None:
+        """Swap in a freshly read global ledger in place, refreshing any open workspace drill-down."""
+        if self._closed:
+            return
+        self.global_ledger = global_ledger
+        self._load_error = None
+        self._global_slice_cache = None
+        if self.inspected_workspace is not None:
+            refreshed = workspace_usage_for(global_ledger, self.inspected_workspace)
+            if refreshed is not None:
+                self._inspected_ledger = refreshed
+                self._ws_slice_cache = None
+        if self.app is not None:
+            self.app.invalidate()
+
+    def attach_bg_tasks(self, *tasks: asyncio.Task[object]) -> None:
+        """Bind background refresh tasks so closing the page cancels all of them cleanly."""
+        self._extra_tasks.extend(tasks)
 
     @property
     def focusable(self) -> bool:
@@ -1570,6 +1602,10 @@ class UsagePage(Widget):
         if self._load_task is not None:
             self._load_task.cancel()
             self._load_task = None
+        if self._extra_tasks:
+            for task in self._extra_tasks:
+                task.cancel()
+            self._extra_tasks.clear()
 
     def on_unmount(self) -> None:
         """Cancel any in-flight global load if the screen stack unmounts the page directly."""
