@@ -366,3 +366,36 @@ async def test_external_publisher_exact_send_rejects_404_older_broker():
     with pytest.raises(SendError) as error:
         await pub.send("sid-1", "done", exact=True)
     assert error.value.reason == "protocol"
+
+
+async def test_external_publisher_exact_send_keeps_uncertainty_warnings_on_timeout_and_loss():
+    import httpx
+
+    class _TimeoutHttp:
+        async def post(self, path: str, json: dict[str, object]) -> object:
+            assert path == "/messages/exact"
+            raise httpx.ReadTimeout("timed out")
+
+        async def aclose(self) -> None:
+            pass
+
+    class _LostHttp:
+        async def post(self, path: str, json: dict[str, object]) -> object:
+            assert path == "/messages/exact"
+            raise httpx.RemoteProtocolError("dropped")
+
+        async def aclose(self) -> None:
+            pass
+
+    pub = ExternalPublisher("ZettCode CLI")
+    pub._http = _TimeoutHttp()
+    with pytest.raises(SendError) as timeout_err:
+        await pub.send("sid-1", "done", exact=True)
+    assert timeout_err.value.reason == "timeout"
+    assert "may have arrived" in str(timeout_err.value)
+
+    pub._http = _LostHttp()
+    with pytest.raises(SendError) as lost_err:
+        await pub.send("sid-1", "done", exact=True)
+    assert lost_err.value.reason == "lost"
+    assert "delivery was not confirmed" in str(lost_err.value)

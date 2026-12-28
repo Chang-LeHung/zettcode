@@ -200,7 +200,11 @@ class BotEditorPage(Widget):
         return self._harnesses[self._harness_idx]
 
     def _permissions(self) -> tuple[str, ...]:
-        fallback = self._existing.worker_permission if self._existing is not None else None
+        fallback = (
+            self._existing.worker_permission
+            if self._existing is not None and self._current_harness() == self._existing.harness
+            else None
+        )
         return _permissions_for_harness(self._current_harness(), fallback_permission=fallback)
 
     def _current_permission(self) -> str:

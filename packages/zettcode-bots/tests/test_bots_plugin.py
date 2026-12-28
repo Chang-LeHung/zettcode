@@ -1303,6 +1303,72 @@ def test_bot_editor_harness_selector_updates_permissions_and_preserves_uninstall
     assert saved_legacy[0].harness == "custom-vendor"
     assert saved_legacy[0].worker_permission == "read-only"
 
+    # Switching to a different unsupported harness never leaks the existing Bot's permission as fallback.
+    leaked_editor = BotEditorPage(
+        default_workspace=repo,
+        roles=BUILTIN_BOT_ROLES,
+        harnesses=("zettcode", "other-vendor"),
+        existing=BotRecord(
+            bot_id="native", name="Native", workspace=repo, role="orchestrator", worker_permission="full"
+        ),
+        on_submit=lambda _d: None,
+        on_cancel=lambda: None,
+    )
+    leaked_h = Harness(leaked_editor, width=80, height=18)
+    leaked_editor._active_row = 7
+    leaked_h.focus(leaked_editor)
+    leaked_h.app.dispatch(KeyEvent(key="right"))
+    assert leaked_editor._current_harness() == "other-vendor"
+    assert leaked_editor._current_permission() == "auto"
+
+
+async def test_bot_editor_modal_edits_unrelated_fields_with_uninstalled_harness(tmp_path: Path):
+    """Saving an unrelated field via BotsTuiPlugin modal succeeds when existing.harness is uninstalled."""
+    from zettcode.bots.tui_plugin import BotsTuiPlugin
+    from zettcode.sdk.bots import BotRecord
+
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    # Persist a Bot whose harness is not installed (simulating an uninstalled plugin or unsupported platform).
+    bots_file = coordinator.registry.path
+    bots_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy = BotRecord(
+        bot_id="legacy-bot",
+        name="Legacy Bot",
+        workspace=repo,
+        role="orchestrator",
+        harness="uninstalled-vendor",
+        worker_permission="read-only",
+    )
+    bots_file.write_text(json.dumps({"version": 1, "bots": [legacy.to_dict()]}), encoding="utf-8")
+
+    closed: list[object] = []
+    fake_host = SimpleNamespace(
+        client=SimpleNamespace(workspace=repo),
+        bot_roles=BUILTIN_BOT_ROLES,
+        session_store_root=None,
+        top_modal="modal-token",
+        close_modal=closed.append,
+        close_page=lambda: None,
+    )
+    tui_plugin = BotsTuiPlugin(coordinator_provider=lambda: coordinator)
+    page = tui_plugin._build_editor_widget(fake_host, existing=coordinator.get_bot("legacy-bot"))  # type: ignore[arg-type]
+    page._name.set_text("Legacy Bot Renamed")
+    assert page.submit() is True
+    # Wait for the background _submit task to finish.
+    bucket = tui_plugin._bucket_for(fake_host)  # type: ignore[arg-type]
+    if bucket:
+        await asyncio.gather(*list(bucket))
+
+    assert page._error == ""
+    assert closed == ["modal-token"]
+    saved = coordinator.get_bot("legacy-bot")
+    assert saved.name == "Legacy Bot Renamed"
+    assert saved.harness == "uninstalled-vendor"
+    assert saved.worker_permission == "read-only"
+    await coordinator.aclose()
+
 
 async def test_bot_commands_create_edit_list_and_dispatch_with_harness(tmp_path: Path, monkeypatch):
     from zettcode.bots.plugin import BotsAgentPlugin, render_bots_markdown

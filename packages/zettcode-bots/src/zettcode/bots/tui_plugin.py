@@ -452,17 +452,23 @@ class BotsTuiPlugin(TuiPlugin):
                     host.close_modal(modal_token)
                     self._schedule_open_bot(host, created.bot_id)
                 else:
+                    updates: dict[str, Any] = {
+                        "name": draft.name,
+                        "workspace": draft.workspace,
+                        "role": draft.role,
+                        "max_concurrency": draft.max_concurrency,
+                        "custom_prompt": draft.custom_prompt,
+                    }
+                    if draft.harness != existing.harness:
+                        updates["harness"] = draft.harness
+                        updates["worker_permission"] = draft.worker_permission
+                    elif draft.worker_permission != existing.worker_permission:
+                        updates["worker_permission"] = draft.worker_permission
                     await asyncio.to_thread(
                         coordinator.update_bot,
                         existing.bot_id,
-                        name=draft.name,
-                        workspace=draft.workspace,
-                        role=draft.role,
-                        harness=draft.harness,
-                        worker_permission=draft.worker_permission,
-                        max_concurrency=draft.max_concurrency,
-                        custom_prompt=draft.custom_prompt,
                         store_root=_host_store_root(host, existing.workspace),
+                        **updates,
                     )
                     host.close_modal(modal_token)
             except (ZettCodeError, OSError, ValueError) as error:
