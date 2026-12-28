@@ -27,6 +27,7 @@ class Screen:
     name: str = ""
     modal: bool = False
     interactive: bool = True
+    opaque: bool = False
     remembered_focus: Widget | None = field(default=None)
 
 

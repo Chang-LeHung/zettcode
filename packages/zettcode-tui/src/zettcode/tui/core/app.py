@@ -479,6 +479,26 @@ class TuiApp(Host):
                 screen.widget.layout(rect)
         self._layout_dirty = False
 
+    def _visible_screens(self) -> tuple[Screen, ...]:
+        """Return screens from the topmost full-viewport opaque screen upward.
+
+        When a full-screen page (``ContextPage``, ``HubPage``, ``UsagePage``, etc.)
+        fills the entire canvas with an opaque surface, painting layers completely
+        hidden behind it is pure wasted work.
+        """
+        screens = tuple(self.screens)
+        for index in range(len(screens) - 1, -1, -1):
+            screen = screens[index]
+            widget = screen.widget
+            if (screen.opaque or getattr(widget, "opaque", False)) and (
+                widget.rect.x <= 0
+                and widget.rect.y <= 0
+                and widget.rect.width >= self.width
+                and widget.rect.height >= self.height
+            ):
+                return screens[index:]
+        return screens
+
     def render(self) -> Canvas:
         """Paint every screen in order into one fresh canvas.
 
@@ -499,7 +519,7 @@ class TuiApp(Host):
                 self.layout()
             canvas = self._acquire_canvas()
             with use_icons(self._icons):
-                for screen in self.screens:
+                for screen in self._visible_screens():
                     screen.widget.render(canvas)
             if len(self.screens) > 1 and any(
                 screen.interactive for screen in self.screens if screen is not self.screens.base
