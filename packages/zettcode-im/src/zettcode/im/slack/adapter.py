@@ -208,7 +208,9 @@ class SlackAdapter(ChannelAdapter):
             return await self._ws_connect(url)
         import websockets
 
-        return await websockets.connect(url, ping_interval=20, ping_timeout=20)
+        from zettcode.engine.tls import ws_ssl_kwargs
+
+        return await websockets.connect(url, ping_interval=20, ping_timeout=20, **ws_ssl_kwargs(url))
 
     async def _ensure_socket(self) -> Any:
         if self._ws is None:

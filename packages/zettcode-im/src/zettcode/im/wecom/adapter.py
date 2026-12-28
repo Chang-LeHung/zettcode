@@ -126,8 +126,10 @@ async def verify_wecom_credentials(
         else:
             import websockets
 
+            from zettcode.engine.tls import ws_ssl_kwargs
+
             ws = await asyncio.wait_for(
-                websockets.connect(ws_url, ping_interval=None, max_size=8 * 1024 * 1024),
+                websockets.connect(ws_url, ping_interval=None, max_size=8 * 1024 * 1024, **ws_ssl_kwargs(ws_url)),
                 timeout=12.0,
             )
         if ws is None:
@@ -228,8 +230,15 @@ class WeComAdapter(ChannelAdapter):
                 else:
                     import websockets
 
+                    from zettcode.engine.tls import ws_ssl_kwargs
+
                     ws = await asyncio.wait_for(
-                        websockets.connect(self._ws_url, ping_interval=None, max_size=8 * 1024 * 1024),
+                        websockets.connect(
+                            self._ws_url,
+                            ping_interval=None,
+                            max_size=8 * 1024 * 1024,
+                            **ws_ssl_kwargs(self._ws_url),
+                        ),
                         timeout=15.0,
                     )
                 req_id = _new_req_id("aibot_sub")

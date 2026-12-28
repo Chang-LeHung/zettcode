@@ -253,18 +253,14 @@ def fetch_latest(url: str = JSON_API_URL, *, timeout: float = TIMEOUT) -> str:
 def ssl_context() -> ssl.SSLContext:
     """Return the trust store to verify the index against.
 
-    The platform's own, through ``truststore``, rather than the roots bundled
-    with Python: a machine behind a corporate proxy — which is what an internal
-    gateway usually means — cannot verify anything against the bundled set, and
-    the system store is what every other program on it already trusts. The
-    import is local because the check runs in a worker thread, and a client that
-    never asks about updates should not pay for it at import time.
+    Delegates to :func:`zettcode.engine.tls.client_ssl_context`, which uses
+    ``SSL_CERT_FILE``/``SSL_CERT_DIR`` when set, the OS store through
+    ``truststore`` on macOS/Windows, and OpenSSL's defaults with Linux system
+    bundle + ``certifi`` fallbacks when the default store is empty.
     """
-    try:
-        import truststore
-    except ImportError:  # pragma: no cover - truststore ships with the runtime deps
-        return ssl.create_default_context()
-    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    from zettcode.engine.tls import client_ssl_context
+
+    return client_ssl_context()
 
 
 async def check_for_update(
