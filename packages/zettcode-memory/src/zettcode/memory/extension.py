@@ -169,6 +169,9 @@ It prints a session id. `{python} -m zettcode daemon list` lists daemons and the
 `send_message(to="<session-id>", ...)`; answers arrive later. A daemon has nobody to ask: `spawn` defaults to
 `--permission full`, so pass `safe` for a sandbox. Use it for work that should outlive this turn; keep work this turn
 needs here. Tell the reader what you started.
+
+To notify this session when a background shell job finishes, append
+`{python} -m zettcode message send --to self --text "<summary>"`.
 """
 
 

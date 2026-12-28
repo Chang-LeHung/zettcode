@@ -569,8 +569,10 @@ class ExternalPublisher:
         if http is not None:
             await http.aclose()
 
-    async def send(self, to: str, text: str, *, mode: str = MODE_FOLLOWUP) -> Delivered:
+    async def send(self, to: str, text: str, *, mode: str = MODE_FOLLOWUP, exact: bool = False) -> Delivered:
         """Put one message into the broker as an external source.
+
+        With ``exact=True``, ``to`` must be the exact registered session ID (never a handle, prefix or title).
 
         Raises:
             ExternalNotConnected: :meth:`connect` has not run.
@@ -579,7 +581,8 @@ class ExternalPublisher:
         """
         if mode not in (MODE_STEER, MODE_FOLLOWUP):
             raise ValueError("mode is 'steer' or 'followup'")
-        body = await self._post("/messages", {"to": to, "text": text, "from": {"name": self.name}, "mode": mode})
+        path = "/messages/exact" if exact else "/messages"
+        body = await self._post(path, {"to": to, "text": text, "from": {"name": self.name}, "mode": mode})
         return BrokerClient._delivered(body)
 
     def require_current_protocol(self) -> None:
@@ -616,6 +619,8 @@ class ExternalPublisher:
             body = response.json()
         except ValueError:
             body = None
+        if response.status_code == 404 and path == "/messages/exact" and not isinstance(body, dict):
+            raise SendError("protocol", "this broker does not support exact-ID sends; no message was sent")
         if response.status_code != 200 or not isinstance(body, dict):
             refusal = body.get("error") if isinstance(body, dict) else None
             if isinstance(refusal, dict) and isinstance(refusal.get("reason"), str):

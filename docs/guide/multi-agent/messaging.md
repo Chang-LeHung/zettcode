@@ -66,10 +66,12 @@ When a local broker is running, send messages without starting an agent:
 
 ```bash
 zettcode message send --to @fix-the-parser --text 'The build failed.'
+zettcode message send --to self --text 'Background build finished.'
 zettcode message send --group '#release' --text 'The build is green.' --mode followup
 ```
 
 - Sender identity is **ZettCode CLI** (external source; no `--from` flag).
+- `--to self` targets the current ZettCode session using `ZETTCODE_SESSION_ID` (injected into shell tool subprocesses) via exact session-ID delivery, so a background shell command can notify the session when it finishes.
 - Default mode is `followup`; pass `--mode steer` to redirect a busy agent.
 - Group sends temporarily join the existing group with a CLI identity, post once, and leave. They do not create groups.
 - Output is a single JSON receipt. Exit `0` means at least one recipient accepted the message (group receipts separate `delivered` and `failed`). Exit `1` includes `error` and `reason`. If membership cleanup fails after delivery, the receipt includes `cleanup_warning`—do not resend.
