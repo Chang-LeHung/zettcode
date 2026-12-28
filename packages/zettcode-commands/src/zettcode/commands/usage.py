@@ -108,7 +108,7 @@ class UsageCommand(TuiPlugin):
             local_task.add_done_callback(_consume_exception)
             pending_local: asyncio.Task[WorkspaceUsage] | None = None
             if active_path in cached_local:
-                done_local, _ = await asyncio.wait({local_task}, timeout=0.015)
+                done_local, _ = await asyncio.wait({local_task}, timeout=0.06)
                 if local_task in done_local:
                     usage = local_task.result()
                     cached_local[active_path] = usage
@@ -173,7 +173,7 @@ class UsageCommand(TuiPlugin):
                         tab = "Workspaces"
                     inflight_global = asyncio.create_task(load_page_global_cached(host, global_key))
                     inflight_global.add_done_callback(_consume_exception)
-                    done_global, _ = await asyncio.wait({inflight_global}, timeout=0.015)
+                    done_global, _ = await asyncio.wait({inflight_global}, timeout=0.06)
                     if inflight_global in done_global:
                         preloaded_global = inflight_global.result()
                         inflight_global = None

@@ -230,6 +230,7 @@ def restart(
     """
     stdout = sys.stdout if out is None else out
     stderr = sys.stderr if err is None else err
+    custom_streams = out is not None or err is not None
     running_now = companions.listing() if companions is not None else []
     if (
         companions is not None
@@ -244,10 +245,12 @@ def restart(
         except CompanionStopFailed as error:
             print(f"not restarting the broker: {error}", file=stderr)
             return _bring_back(companions, running_now, EXIT_FAILED, out=stdout, err=stderr)
-    if running(directory) and stop(directory, out=stdout, err=stderr) != EXIT_OK:
-        # The broker is still the old one, so what was stopped for it is brought back rather than left off.
-        return _bring_back(companions, running_now, EXIT_FAILED, out=stdout, err=stderr)
-    status = start(directory, out=stdout, err=stderr)
+    if running(directory):
+        stopped = stop(directory, out=stdout, err=stderr) if custom_streams else stop(directory)
+        if stopped != EXIT_OK:
+            # The broker is still the old one, so what was stopped for it is brought back rather than left off.
+            return _bring_back(companions, running_now, EXIT_FAILED, out=stdout, err=stderr)
+    status = start(directory, out=stdout, err=stderr) if custom_streams else start(directory)
     if status != EXIT_OK:
         return _bring_back(companions, running_now, status, out=stdout, err=stderr)
     return _bring_back(companions, running_now, EXIT_OK, out=stdout, err=stderr)

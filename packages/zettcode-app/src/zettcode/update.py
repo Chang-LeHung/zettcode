@@ -254,9 +254,9 @@ def ssl_context() -> ssl.SSLContext:
     """Return the trust store to verify the index against.
 
     Delegates to :func:`zettcode.engine.tls.client_ssl_context`, which uses
-    ``SSL_CERT_FILE``/``SSL_CERT_DIR`` when set, the OS store through
-    ``truststore`` on macOS/Windows, and OpenSSL's defaults with Linux system
-    bundle + ``certifi`` fallbacks when the default store is empty.
+    ``SSL_CERT_FILE``/``SSL_CERT_DIR`` when set, the system trust store through
+    ``truststore`` when available, and Linux system CA bundle + ``certifi``
+    fallbacks when OpenSSL's compiled-in defaults load no CA certificates.
     """
     from zettcode.engine.tls import client_ssl_context
 

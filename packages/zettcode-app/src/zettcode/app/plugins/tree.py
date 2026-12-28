@@ -146,17 +146,22 @@ class TreePlugin(TuiPlugin):
             )
             load_task.add_done_callback(_consume_exception)
             pending_task: asyncio.Task[SessionTree] | None = None
-            done, _ = await asyncio.wait({load_task}, timeout=0.015)
-            if load_task in done:
-                snapshot: SessionTree = load_task.result()
+            turn_active = shell.task is not None and not shell.task.done()
+            if turn_active and current_id not in cached_tree:
+                snapshot: SessionTree = await load_task
                 cached_tree[current_id] = snapshot
             else:
-                prior = cached_tree.get(current_id)
-                if isinstance(prior, SessionTree):
-                    snapshot = prior
+                done, _ = await asyncio.wait({load_task}, timeout=0.06)
+                if load_task in done:
+                    snapshot = load_task.result()
+                    cached_tree[current_id] = snapshot
                 else:
-                    snapshot = SessionTree(active=(), all=(), broker_error="Loading sessions\u2026")
-                pending_task = load_task
+                    prior = cached_tree.get(current_id)
+                    if isinstance(prior, SessionTree):
+                        snapshot = prior
+                    else:
+                        snapshot = SessionTree(active=(), all=(), broker_error="Loading sessions\u2026")
+                    pending_task = load_task
             # An approval or question may have arrived while the snapshot was being read. Do not cover it.
             screens = shell.app.screens
             if next(screen for screen in reversed(screens) if screen.interactive) is not screens.base:
