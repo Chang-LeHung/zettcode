@@ -23,7 +23,11 @@ def add_message_arguments(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="action", required=True)
     send = commands.add_parser("send", help="send a text message as the local CLI", allow_abbrev=False)
     target = send.add_mutually_exclusive_group(required=True)
-    target.add_argument("--to", metavar="SESSION", help="recipient's handle or session ID")
+    target.add_argument(
+        "--to",
+        metavar="SESSION",
+        help="recipient's handle, session ID, or 'self' for the current ZettCode session",
+    )
     target.add_argument("--group", metavar="NAME", help="temporarily join an existing group as the local broker owner")
     send.add_argument("--text", required=True, help="message text")
     send.add_argument("--mode", choices=MODES, default=MODE_FOLLOWUP, help="busy-recipient mode (default: followup)")
@@ -64,17 +68,34 @@ async def _run(args: argparse.Namespace) -> tuple[int, dict[str, object]]:
                 signal.signal(signum, handler)
 
 
+def _resolve_target(target: str) -> tuple[str, bool]:
+    """Resolve literal ``self`` strictly from ``ZETTCODE_SESSION_ID``; return ``(target, exact)``."""
+    if target != "self":
+        return target, False
+    from zettcode.broker.models import SendError
+    from zettcode.broker.protocol import SESSION_ID
+    from zettcode.engine.plugins.environment import SESSION_ENV
+
+    candidate = os.environ.get(SESSION_ENV)
+    if candidate is None:
+        raise SendError("invalid", "--to self needs a session ID from a ZettCode shell")
+    if candidate == "self" or not SESSION_ID.fullmatch(candidate):
+        raise SendError("invalid", "--to self got an invalid session ID from its shell")
+    return candidate, True
+
+
 async def _send(args: argparse.Namespace, receipt: dict[str, object]) -> tuple[int, dict[str, object]]:
     from zettcode.broker.external import ExternalError, ExternalPublisher
     from zettcode.broker.models import SendError
     from zettcode.broker.protocol import ACK_TIMEOUT
 
     try:
+        resolved_to, exact = _resolve_target(args.to) if args.group is None else ("", False)
         async with ExternalPublisher(_TITLE, timeout=ACK_TIMEOUT + 5) as publisher:
             if args.group is not None:
                 await _send_group(publisher, args.group, args.text, args.mode, receipt)
             else:
-                result = await publisher.send(args.to, args.text, mode=args.mode)
+                result = await publisher.send(resolved_to, args.text, mode=args.mode, exact=exact)
                 receipt.update(to=result.to.to_wire(), disposition=result.disposition)
     except (ExternalError, SendError) as error:
         reason = error.reason if isinstance(error, SendError) else "offline"

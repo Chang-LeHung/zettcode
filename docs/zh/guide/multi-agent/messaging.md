@@ -66,10 +66,12 @@
 
 ```bash
 zettcode message send --to @fix-the-parser --text '构建失败了。'
+zettcode message send --to self --text '后台构建已完成。'
 zettcode message send --group '#release' --text '构建已通过。' --mode followup
 ```
 
 - 发送者标识为外部来源 **ZettCode CLI**（无 `--from` 选项）。
+- `--to self` 会从 shell 子进程继承的 `ZETTCODE_SESSION_ID` 精确投递到当前 ZettCode 会话，方便后台命令跑完后主动通知当前会话。
 - 默认模式为 `followup`；传 `--mode steer` 可打断或引导忙碌中的 agent。
 - 群发会以临时 CLI 身份加入已有群、发一条消息后退出，不会新建群。
 - 输出单条 JSON 回执。退出码 `0` 表示至少一位接收者已接单（群回执分列 `delivered` 与 `failed`）；退出码 `1` 附带 `error` 和 `reason`。若发送成功但清理临时成员失败，回执含 `cleanup_warning`，切勿为此重发。

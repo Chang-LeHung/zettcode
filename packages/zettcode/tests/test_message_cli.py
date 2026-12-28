@@ -259,3 +259,110 @@ async def test_cli_cleans_group_on_cancellation_and_disconnect_and_preserves_suc
         if failure != "cleanup-failed":
             assert broker.hub.store.group("review")["members"] == [peer.session_id]
         assert peer.inbox.empty()
+
+
+@pytest.mark.parametrize("raw_env", [None, "", "self", "bad session id", "../escape"])
+def test_cli_to_self_requires_valid_session_env_without_touching_broker(tmp_path, monkeypatch, capsys, raw_env):
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    if raw_env is None:
+        monkeypatch.delenv("ZETTCODE_SESSION_ID", raising=False)
+    else:
+        monkeypatch.setenv("ZETTCODE_SESSION_ID", raw_env)
+    assert message_program(["send", "--to", "self", "--text", "job done"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is False
+    assert data["error"]["reason"] == "invalid"
+    assert not (tmp_path / "broker").exists()
+
+
+async def test_cli_to_self_sends_exact_to_current_session_and_keeps_at_self_handle(broker, tmp_path):
+    async def run_cli(*args: str, env_override: dict[str, str] | None = None) -> tuple[int, dict[str, object]]:
+        env = dict(os.environ)
+        env.pop("ZETTCODE_SESSION_ID", None)
+        if env_override:
+            env.update(env_override)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "zettcode",
+            "message",
+            "send",
+            *args,
+            cwd=tmp_path,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), 30)
+        assert not stderr or proc.returncode != 0, stderr
+        return proc.returncode or 0, json.loads(stdout)
+
+    async with (
+        ExternalSession("current-session-1234", "Current", kind="zettcode") as current,
+        ExternalSession("handle-self-peer", "self", kind="zettcode") as named_self,
+    ):
+        # `--to self` targets ZETTCODE_SESSION_ID via exact ID, never the session whose handle is `@self`.
+        code, receipt = await run_cli(
+            "--to",
+            "self",
+            "--text",
+            "build finished",
+            env_override={"ZETTCODE_SESSION_ID": current.session_id},
+        )
+        assert code == 0 and receipt["ok"] is True
+        assert receipt["to"]["session_id"] == current.session_id
+        delivered = await asyncio.wait_for(current.receive(), 3)
+        assert (delivered.sender.session_id, delivered.text, delivered.via, delivered.mode) == (
+            "external:zettcode-cli",
+            "build finished",
+            "external",
+            "followup",
+        )
+        assert named_self.inbox.empty()
+
+        # `--to @self` still addresses the session with handle `@self`.
+        code_handle, receipt_handle = await run_cli(
+            "--to",
+            "@self",
+            "--text",
+            "hello handle",
+            env_override={"ZETTCODE_SESSION_ID": current.session_id},
+        )
+        assert code_handle == 0 and receipt_handle["to"]["session_id"] == named_self.session_id
+        handle_msg = await asyncio.wait_for(named_self.receive(), 3)
+        assert handle_msg.text == "hello handle"
+
+        # `--to self` uses /messages/exact: an unregistered ID returns `gone` instead of matching prefixes or handles.
+        code_gone, receipt_gone = await run_cli(
+            "--to",
+            "self",
+            "--text",
+            "too late",
+            env_override={"ZETTCODE_SESSION_ID": "current-session"},
+        )
+        assert code_gone == 1 and receipt_gone["ok"] is False
+        assert receipt_gone["error"]["reason"] == "gone"
+        assert current.inbox.empty()
+
+
+async def test_external_publisher_exact_send_rejects_404_older_broker():
+    class _FakeResponse:
+        status_code = 404
+
+        def json(self) -> object:
+            raise ValueError("not json")
+
+    class _FakeHttp:
+        async def post(self, path: str, json: dict[str, object]) -> _FakeResponse:
+            assert path == "/messages/exact"
+            assert json["to"] == "sid-1"
+            return _FakeResponse()
+
+        async def aclose(self) -> None:
+            pass
+
+    pub = ExternalPublisher("ZettCode CLI")
+    pub._http = _FakeHttp()
+    with pytest.raises(SendError) as error:
+        await pub.send("sid-1", "done", exact=True)
+    assert error.value.reason == "protocol"

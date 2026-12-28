@@ -138,5 +138,6 @@ class CodingBundle(FileTools):
         return (
             f"{super()._environment(directory)}\n"
             "Shell commands run from this directory. Their environment carries this session's exact ID as "
-            "`ZETTCODE_SESSION_ID`, so `daemon spawn --parent-session-id self` can link to it."
+            "`ZETTCODE_SESSION_ID`, so `daemon spawn --parent-session-id self` and "
+            "`message send --to self` target this session."
         )
