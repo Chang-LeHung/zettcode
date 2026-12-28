@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from zettcode.plugin_api.commands import CommandContext, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin, require_tui
 from zettcode.sdk.translation import context_report_from
+from zettcode.sdk.types import ContextReport
 from zettcode.tui.widgets.chrome import whole_if_whole
 
 from .context_page import ContextPage
@@ -33,8 +35,6 @@ class ContextPagePlugin(TuiPlugin):
             host = context.require_host()
             external_snapshot = getattr(host, "external_context_snapshot", None)
             if callable(external_snapshot) and (snap := external_snapshot()) is not None:
-                from zettcode.sdk.types import ContextReport
-
                 harness_title, model_label, ext_workspace, journal_path, ext_usage = snap
                 if ext_usage.context is not None:
                     ext_report = ContextReport(
@@ -100,38 +100,62 @@ class ContextPagePlugin(TuiPlugin):
                 return CommandResult(message=message)
             remote = getattr(host, "is_remote", False)
             service = None if remote else ctx.agent.context_report_service()
-            report = None
-            if service is not None:
-                report = context_report_from(await service.report(host.agent.session_id))
-            if report is None and not remote:
-                context_of = getattr(getattr(host.client, "sessions", None), "context_of", None)
-                if callable(context_of):
-                    try:
-                        report = await context_of(host.agent.session_id)
-                    except Exception:  # noqa: BLE001 - an optional fast read falls back to the full report below
-                        report = None
-            if report is None:
-                report = await host.client.session.context()
-            if report is None:
+            session_id = host.agent.session_id
+
+            async def _load_report() -> ContextReport | None:
+                found = None
+                if service is not None:
+                    found = context_report_from(await service.report(session_id))
+                if found is None and not remote:
+                    context_of = getattr(getattr(host.client, "sessions", None), "context_of", None)
+                    if callable(context_of):
+                        try:
+                            found = await context_of(session_id)
+                        except Exception:  # noqa: BLE001 - optional fast read falls back below
+                            found = None
+                if found is None:
+                    found = await host.client.session.context()
+                return found
+
+            def _consume_exception(task: asyncio.Task[object]) -> None:
+                if not task.cancelled():
+                    task.exception()
+
+            load_task: asyncio.Task[ContextReport | None] = asyncio.create_task(_load_report())
+            load_task.add_done_callback(_consume_exception)
+            pending_task: asyncio.Task[ContextReport | None] | None = None
+            done, _ = await asyncio.wait({load_task}, timeout=0.015)
+            if load_task in done:
+                report = load_task.result()
+            else:
+                report = None
+                pending_task = load_task
+
+            if report is None and pending_task is None:
                 return CommandResult(
                     message="No request yet \u2014 send one (or resume a session), then `/context` shows the breakdown."
                 )
 
-            page_service = None if remote else ctx.agent.context_page_service()
-            active_workspace = host.client.workspace if remote else workspace
-            if page_service is None:
-                model = host.client.model
-                model_name, path = model.name, host.client.session.path
-                trigger, compact = model.compaction_max_tokens, model.compact_percent
-                window = model.context_window
-            else:
-                snapshot = await page_service.snapshot(host.agent.session_id)
-                model_name, path = snapshot.model_name, Path(snapshot.session_path)
-                trigger, compact, window = (
-                    snapshot.compaction_max_tokens,
-                    snapshot.compact_percent,
-                    snapshot.context_window,
-                )
+            try:
+                page_service = None if remote else ctx.agent.context_page_service()
+                active_workspace = host.client.workspace if remote else workspace
+                if page_service is None:
+                    model = host.client.model
+                    model_name, path = model.name, host.client.session.path
+                    trigger, compact = model.compaction_max_tokens, model.compact_percent
+                    window = model.context_window
+                else:
+                    snapshot = await page_service.snapshot(session_id)
+                    model_name, path = snapshot.model_name, Path(snapshot.session_path)
+                    trigger, compact, window = (
+                        snapshot.compaction_max_tokens,
+                        snapshot.compact_percent,
+                        snapshot.context_window,
+                    )
+            except BaseException:
+                if pending_task is not None:
+                    pending_task.cancel()
+                raise
 
             def apply(percent: float) -> None:
                 """Write the chosen compaction point and report what happened."""
@@ -154,20 +178,66 @@ class ContextPagePlugin(TuiPlugin):
                 host.request_layout()
 
             usage = getattr(host.client, "usage", None)
-            return CommandResult(
-                widget=ContextPage(
-                    report,
-                    path=path,
-                    workspace=active_workspace,
-                    model=model_name,
-                    trigger=trigger,
-                    compact_percent=compact,
-                    cache_hit_rate=getattr(usage, "cache_hit_rate", None),
-                    cache_read_tokens=int(getattr(usage, "cache_read_tokens", 0) or 0),
-                    on_apply=apply,
-                    on_cancel=host.close_page,
+            live_used = 0
+            if report is None:
+                live_used = int(getattr(host.client, "measured_context_tokens", 0) or 0)
+                if not live_used and usage is not None:
+                    live_used = int(getattr(usage, "context_tokens", 0) or 0)
+                report = ContextReport(
+                    window=window,
+                    used=live_used,
+                    measured_by="measuring\u2026",
+                    shares=(),
+                    partial=True,
+                    from_provider=bool(live_used),
                 )
+
+            page = ContextPage(
+                report,
+                path=path,
+                workspace=active_workspace,
+                model=model_name,
+                trigger=trigger,
+                compact_percent=compact,
+                cache_hit_rate=getattr(usage, "cache_hit_rate", None),
+                cache_read_tokens=int(getattr(usage, "cache_read_tokens", 0) or 0),
+                on_apply=apply,
+                on_cancel=host.close_page,
             )
+
+            if pending_task is not None:
+
+                async def _refine() -> None:
+                    try:
+                        exact = await pending_task
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as error:  # noqa: BLE001
+                        if not page._closed:
+                            page.set_report(
+                                ContextReport(
+                                    window=window,
+                                    used=live_used,
+                                    measured_by=f"unavailable ({error})",
+                                    shares=(),
+                                    partial=True,
+                                    from_provider=bool(live_used),
+                                )
+                            )
+                            host.transcript.notice(f"Context measurement unavailable: {error}")
+                        return
+                    if exact is None:
+                        if not page._closed and page.app is not None and page.app.screens.top.widget is page:
+                            host.close_page()
+                            host.transcript.notice(
+                                "No request yet \u2014 send one (or resume a session), then `/context` shows the breakdown."
+                            )
+                        return
+                    page.set_report(exact)
+
+                page.attach_loader(asyncio.create_task(_refine()), pending_task)
+
+            return CommandResult(widget=page)
 
         tui.register_command(
             "context", "what is filling the context window: /context opens a panel", show, when_busy="now"

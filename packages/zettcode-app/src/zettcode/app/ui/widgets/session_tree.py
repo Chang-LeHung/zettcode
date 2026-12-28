@@ -413,8 +413,72 @@ class SessionTreePage(ListPage):
         self._folded = 0
         self._tab_hitboxes: list[TabHitbox] = []
         self._sort_hitbox: tuple[int, int] | None = None
+        self._load_tasks: tuple[object, ...] = ()
+        self._closed = False
         super().__init__((), title="Session tree", on_cancel=on_cancel)
         self._rebuild()
+
+    def set_tree(self, tree: SessionTree) -> None:
+        """Swap in a freshly read ``SessionTree`` while preserving filters, sort, selection, and scroll."""
+        if self._closed:
+            return
+        selection = self.list.current
+        selected = (
+            selection.value.session.session_id
+            if selection is not None and isinstance(selection.value, TreeRow)
+            else None
+        )
+        top = self._top_id()
+        self.tree = tree
+        self._now = time.time()
+        self._all_index = {row.session.session_id: i for i, row in enumerate(tree.all)}
+        self._descendants = {
+            True: _descendant_counts(tree.all),
+            False: _descendant_counts(tree.active),
+        }
+        self._max_depth = max((row.depth for row in tree.all), default=0)
+        self._fields = {
+            row.session.session_id: _fields(row, bool(tree.broker_error), now=self._now) for row in tree.all
+        }
+        self._row_session_body = {
+            history: tuple(
+                (
+                    row.session.session_id,
+                    row.depth,
+                    4 + display_width(self._fields[row.session.session_id].title) + (2 if row.current else 0),
+                    (
+                        display_width(f" (+{self._descendants[history].get(row.session.session_id, 0)})")
+                        if row.has_children and self._descendants[history].get(row.session.session_id, 0) > 0
+                        else 0
+                    ),
+                )
+                for row in rows
+            )
+            for history, rows in ((True, tree.all), (False, tree.active))
+        }
+        self._extra = {
+            history: tuple(
+                max((self._fields[row.session.session_id].extra_width(i) for row in rows), default=0)
+                for i in range(len(_EXTRA))
+            )
+            for history, rows in ((True, tree.all), (False, tree.active))
+        }
+        self._rebuild(selected, top=top)
+        if self.app is not None:
+            self.app.invalidate()
+
+    def attach_loader(self, *tasks: object) -> None:
+        """Bind background loader tasks so closing the page cancels all of them."""
+        self._load_tasks = tuple(task for task in tasks if task is not None)
+
+    def on_unmount(self) -> None:
+        self._closed = True
+        tasks, self._load_tasks = self._load_tasks, ()
+        for task in tasks:
+            cancel = getattr(task, "cancel", None)
+            if callable(cancel):
+                cancel()
+        super().on_unmount()
 
     def _top_id(self) -> str | None:
         return self._rows[self.list.top].session.session_id if self._rows else None

@@ -150,6 +150,21 @@ class ContextPage(Widget):
         self._style_cache: dict[str, Style] = {}
         self._rail_cache_key: tuple[object, ...] | None = None
         self._rail_styles: tuple[tuple[Style, Style], ...] = ()
+        self._load_tasks: tuple[object, ...] = ()
+        self._closed = False
+
+    def set_report(self, report: ContextReport) -> None:
+        """Replace the displayed report in place (used when progressive loading finishes)."""
+        if self._closed:
+            return
+        self.report = report
+        self._lines_cache_key = None
+        if self.app is not None:
+            self.app.invalidate()
+
+    def attach_loader(self, *tasks: object) -> None:
+        """Bind background loader tasks so all are cancelled if the page closes early."""
+        self._load_tasks = tuple(task for task in tasks if task is not None)
 
     @property
     def focusable(self) -> bool:
@@ -524,7 +539,13 @@ class ContextPage(Widget):
         return True
 
     def on_unmount(self) -> None:
-        """Release the frame loop, so a page put away mid-slide stops costing frames."""
+        """Release the frame loop and cancel any in-flight progressive context loads."""
+        self._closed = True
+        tasks, self._load_tasks = self._load_tasks, ()
+        for task in tasks:
+            cancel = getattr(task, "cancel", None)
+            if callable(cancel):
+                cancel()
         self._moving = False
         if self.app is not None:
             self.app.scheduler.animate(self._token, active=False)

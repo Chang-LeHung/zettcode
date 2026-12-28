@@ -68,95 +68,199 @@ class UsageCommand(TuiPlugin):
                     return await remote()
             return await load_global()
 
+        cached_local: dict[Path, WorkspaceUsage] = {}
+        cached_global: dict[tuple[bool, str], GlobalUsage] = {}
+
+        def _consume_exception(task: asyncio.Task[object]) -> None:
+            if not task.cancelled():
+                task.exception()
+
+        async def load_page_global_cached(host: object, key: tuple[bool, str]) -> GlobalUsage:
+            loaded = await load_page_global(host)
+            cached_global[key] = loaded
+            return loaded
+
         async def show(context: CommandContext) -> CommandResult:
-            """Open the usage page for the active workspace, with global and workspace views on demand."""
+            """Open the usage page immediately, streaming slow local/global ledger reads asynchronously."""
             host = context.host
-            if host is not None and getattr(host, "is_remote", False):
+            is_remote = bool(host is not None and getattr(host, "is_remote", False))
+            if is_remote:
+                assert host is not None
                 active_workspace = host.client.workspace
                 local_folder = find_workspace(config.store, active_workspace)
-                if local_folder.is_dir():
-                    usage = await read_local(local_folder)
-                else:
-                    usage = await host.client.usage_ledger()
+
+                async def _read_ws() -> WorkspaceUsage:
+                    if local_folder.is_dir():
+                        return await read_local(local_folder)
+                    return await host.client.usage_ledger()
             else:
-                service = ctx.agent.usage_ledger_service()
-                if service is not None:
-                    usage = ledger_from(await service.ledger())
-                else:
-                    usage = await read_local(find_workspace(config.store, config.workspace))
                 active_workspace = config.workspace
 
+                async def _read_ws() -> WorkspaceUsage:
+                    service = ctx.agent.usage_ledger_service()
+                    if service is not None:
+                        return ledger_from(await service.ledger())
+                    return await read_local(find_workspace(config.store, config.workspace))
+
             active_path = Path(active_workspace).expanduser().resolve()
-            if host is not None:
-                snapshot_fn = getattr(host, "session_usage_snapshot", None)
-                if callable(snapshot_fn):
-                    session_id, session_title, model_name, live_usage = snapshot_fn()
+            global_key = (is_remote, str(active_path) if is_remote else str(config.store))
+            local_task: asyncio.Task[WorkspaceUsage] = asyncio.create_task(_read_ws())
+            local_task.add_done_callback(_consume_exception)
+            pending_local: asyncio.Task[WorkspaceUsage] | None = None
+            if active_path in cached_local:
+                done_local, _ = await asyncio.wait({local_task}, timeout=0.015)
+                if local_task in done_local:
+                    usage = local_task.result()
+                    cached_local[active_path] = usage
                 else:
-                    session_obj = getattr(host.client, "session", None)
-                    session_id = getattr(session_obj, "id", None)
-                    session_title = getattr(session_obj, "title", None) or ""
-                    live_usage = getattr(host, "usage", None)
-                    if live_usage is None:
-                        live_usage = getattr(host.client, "usage", None)
-                    active_model = getattr(host.client, "model", None)
-                    model_name = getattr(active_model, "name", "") if active_model is not None else ""
+                    usage = cached_local[active_path]
+                    pending_local = local_task
             else:
-                session_id, session_title, model_name, live_usage = None, "", "", None
-            current_session_usage = (
-                session_usage_for(
-                    usage,
-                    session_id,
-                    fallback_usage=live_usage,
-                    model_name=model_name,
-                    title=session_title,
-                )
-                if session_id
-                else None
-            )
-            session_label = session_title or (session_id[:8] if isinstance(session_id, str) and session_id else "")
+                usage = await local_task
+                cached_local[active_path] = usage
 
-            arg = context.argument.strip().lower()
-            scope = "workspace"
-            tab = "Models"
-            window = "all"
-            preloaded_global: GlobalUsage | None = None
-            if arg in ("", "models"):
-                tab = "Models"
-            elif arg in ("session", "current"):
-                scope = "session"
-                tab = "Models"
-            elif arg == "sessions":
-                tab = "Sessions"
-            elif arg == "calendar":
-                tab = "Calendar"
-            elif arg in ("today", "7d", "30d"):
-                window = arg
-            elif arg in ("all", "global", "all-models"):
-                scope = "global"
-                tab = "All Models"
-                preloaded_global = await load_page_global(host)
-            elif arg in ("workspaces", "ws"):
-                tab = "Workspaces"
-                preloaded_global = await load_page_global(host)
-            else:
-                return CommandResult(
-                    message="Usage: /usage [session|models|sessions|calendar|all|workspaces|today|7d|30d]"
+            inflight_global: asyncio.Task[GlobalUsage] | None = None
+            try:
+                if host is not None:
+                    snapshot_fn = getattr(host, "session_usage_snapshot", None)
+                    if callable(snapshot_fn):
+                        session_id, session_title, model_name, live_usage = snapshot_fn()
+                    else:
+                        session_obj = getattr(host.client, "session", None)
+                        session_id = getattr(session_obj, "id", None)
+                        session_title = getattr(session_obj, "title", None) or ""
+                        live_usage = getattr(host, "usage", None)
+                        if live_usage is None:
+                            live_usage = getattr(host.client, "usage", None)
+                        active_model = getattr(host.client, "model", None)
+                        model_name = getattr(active_model, "name", "") if active_model is not None else ""
+                else:
+                    session_id, session_title, model_name, live_usage = None, "", "", None
+                current_session_usage = (
+                    session_usage_for(
+                        usage,
+                        session_id,
+                        fallback_usage=live_usage,
+                        model_name=model_name,
+                        title=session_title,
+                    )
+                    if session_id
+                    else None
                 )
+                session_label = session_title or (session_id[:8] if isinstance(session_id, str) and session_id else "")
 
-            return CommandResult(
-                widget=UsagePage(
-                    usage,
-                    workspace=labels.compact_path(active_path, limit=None),
-                    workspace_path=str(active_path),
-                    session_ledger=current_session_usage,
-                    session_label=session_label,
-                    global_ledger=preloaded_global,
-                    load_global=lambda: load_page_global(host),
-                    scope=scope,
-                    window=window,
-                    tab=tab,
-                )
+                arg = context.argument.strip().lower()
+                scope = "workspace"
+                tab = "Models"
+                window = "all"
+                preloaded_global: GlobalUsage | None = None
+                if arg in ("", "models"):
+                    tab = "Models"
+                elif arg in ("session", "current"):
+                    scope = "session"
+                    tab = "Models"
+                elif arg == "sessions":
+                    tab = "Sessions"
+                elif arg == "calendar":
+                    tab = "Calendar"
+                elif arg in ("today", "7d", "30d"):
+                    window = arg
+                elif arg in ("all", "global", "all-models", "workspaces", "ws"):
+                    if arg in ("all", "global", "all-models"):
+                        scope = "global"
+                        tab = "All Models"
+                    else:
+                        tab = "Workspaces"
+                    inflight_global = asyncio.create_task(load_page_global_cached(host, global_key))
+                    inflight_global.add_done_callback(_consume_exception)
+                    done_global, _ = await asyncio.wait({inflight_global}, timeout=0.015)
+                    if inflight_global in done_global:
+                        preloaded_global = inflight_global.result()
+                        inflight_global = None
+                    else:
+                        preloaded_global = cached_global.get(global_key)
+                else:
+                    if pending_local is not None:
+                        pending_local.cancel()
+                    return CommandResult(
+                        message="Usage: /usage [session|models|sessions|calendar|all|workspaces|today|7d|30d]"
+                    )
+            except BaseException:
+                if pending_local is not None:
+                    pending_local.cancel()
+                if inflight_global is not None:
+                    inflight_global.cancel()
+                raise
+
+            # If preloaded_global is None, UsagePage's own loader consumes inflight_global on mount.
+            # If preloaded_global came from cache while inflight_global is still running, attach a
+            # background refresh task so the open page upgrades seamlessly when fresh data lands.
+            page_global_task = inflight_global if preloaded_global is None else None
+            refresh_global_task = inflight_global if preloaded_global is not None else None
+
+            async def _load_global_for_page() -> GlobalUsage:
+                nonlocal page_global_task
+                if page_global_task is not None:
+                    task, page_global_task = page_global_task, None
+                    return await task
+                return await load_page_global_cached(host, global_key)
+
+            page = UsagePage(
+                usage,
+                workspace=labels.compact_path(active_path, limit=None),
+                workspace_path=str(active_path),
+                session_ledger=current_session_usage,
+                session_label=session_label,
+                global_ledger=preloaded_global,
+                load_global=_load_global_for_page,
+                scope=scope,
+                window=window,
+                tab=tab,
             )
+            bg_tasks: list[asyncio.Task[object]] = []
+            if page_global_task is not None:
+                bg_tasks.append(page_global_task)
+            if pending_local is not None:
+
+                async def _apply_local() -> None:
+                    try:
+                        fresh = await pending_local
+                    except asyncio.CancelledError:
+                        return
+                    except Exception:  # noqa: BLE001
+                        return
+                    cached_local[active_path] = fresh
+                    fresh_session = (
+                        session_usage_for(
+                            fresh,
+                            session_id,
+                            fallback_usage=live_usage,
+                            model_name=model_name,
+                            title=session_title,
+                        )
+                        if session_id
+                        else None
+                    )
+                    page.set_ledger(fresh, session_ledger=fresh_session)
+
+                bg_tasks.append(asyncio.create_task(_apply_local()))
+                bg_tasks.append(pending_local)
+            if refresh_global_task is not None:
+
+                async def _apply_global() -> None:
+                    try:
+                        fresh_global = await refresh_global_task
+                    except asyncio.CancelledError:
+                        return
+                    except Exception:  # noqa: BLE001
+                        return
+                    page.set_global_ledger(fresh_global)
+
+                bg_tasks.append(asyncio.create_task(_apply_global()))
+                bg_tasks.append(refresh_global_task)
+            if bg_tasks:
+                page.attach_bg_tasks(*bg_tasks)
+            return CommandResult(widget=page)
 
         tui.register_command(
             "usage",

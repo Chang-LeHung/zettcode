@@ -136,19 +136,48 @@ class SessionCommands(TuiPlugin):
         sessions = sorted([*native, *external], key=lambda session: session.updated_at, reverse=True)[:RESUME_LIMIT]
         if not sessions:
             return CommandResult(message="No persisted sessions.")
+
+        def _consume_exception(task: asyncio.Task[object]) -> None:
+            if not task.cancelled():
+                task.exception()
+
         native_ids = [session.id for session in sessions if not isinstance(session, ForegroundSessionInfo)]
-        try:
-            found = await host.client.session_stats(native_ids) if native_ids else []
-            stats = {item.id: item for item in found}
-        except Exception as error:  # noqa: BLE001 - the figures are a courtesy; a list without them is still a list
-            context.ui.notice(f"Session totals unavailable: {error}")
-            stats = None
+        stats: dict[str, object] | None = {} if not native_ids else None
+        pending_stats: asyncio.Task[object] | None = None
+        if native_ids:
+            stats_task: asyncio.Task[object] = asyncio.create_task(host.client.session_stats(native_ids))
+            stats_task.add_done_callback(_consume_exception)
+            done, _ = await asyncio.wait({stats_task}, timeout=0.015)
+            if stats_task in done:
+                try:
+                    found = stats_task.result()
+                    stats = {item.id: item for item in found}  # type: ignore[attr-defined]
+                except Exception as error:  # noqa: BLE001 - the figures are a courtesy; a list without them is still a list
+                    context.ui.notice(f"Session totals unavailable: {error}")
+                    stats = None
+            else:
+                stats = None
+                pending_stats = stats_task
         page = SessionsPage(
             sessions,
-            stats=stats,
+            stats=stats,  # type: ignore[arg-type]
             on_select=lambda session_id: host.select_session(session_id, allow_foreground=True),
             on_cancel=host.close_page,
         )
+        if pending_stats is not None:
+
+            async def _fill_stats() -> None:
+                try:
+                    found_later = await pending_stats
+                except asyncio.CancelledError:
+                    return
+                except Exception as error:  # noqa: BLE001
+                    if not page._closed:
+                        context.ui.notice(f"Session totals unavailable: {error}")
+                    return
+                page.set_stats({item.id: item for item in found_later})  # type: ignore[attr-defined]
+
+            page.attach_stats_loader(asyncio.create_task(_fill_stats()), pending_stats)
         return CommandResult(widget=_panel(page, rows=RESUME_ROWS))
 
     async def continue_(self, context: CommandContext) -> CommandResult:
