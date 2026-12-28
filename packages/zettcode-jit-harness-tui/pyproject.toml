@@ -18,13 +18,13 @@ classifiers = [
 ]
 dependencies = [
   # The runtime context, configuration and legacy session metadata helpers.
-  "zettcode-engine>=0.7.0,<0.8",
+  "zettcode-engine>=0.7.1,<0.8",
   # The headless JIT harness runtime, storage, selection state, and shared command actions.
-  "zettcode-jit-harness>=0.7.0,<0.8",
+  "zettcode-jit-harness>=0.7.1,<0.8",
   # The plugin contract the command is written against.
-  "zettcode-plugin-api>=0.7.0,<0.8",
+  "zettcode-plugin-api>=0.7.1,<0.8",
   # The widget framework the `/harness` page is drawn with.
-  "zettcode-tui>=0.7.0,<0.8",
+  "zettcode-tui>=0.7.1,<0.8",
   # Repository inspection for the Harnesses and Tools tabs.
   "zett-agent>=0.3.8,<0.4",
 ]

@@ -18,8 +18,8 @@ classifiers = [
 ]
 dependencies = [
   # The plugin base classes, the switch the runtime provides, the shell policy and the notice the transcript knows.
-  "zettcode-wire>=0.7.0,<0.8",
-  "zettcode-engine>=0.7.0,<0.8",
+  "zettcode-wire>=0.7.1,<0.8",
+  "zettcode-engine>=0.7.1,<0.8",
   # The harness this subclasses.
   "zett-agent>=0.3.8,<0.4",
 ]

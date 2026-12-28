@@ -3,6 +3,6 @@
 from __future__ import annotations
 
 #: The one place this plugin's version is written.
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 __all__ = ["__version__"]

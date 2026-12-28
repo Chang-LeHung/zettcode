@@ -21,8 +21,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "zettcode-broker>=0.7.0,<0.8",
-  "zettcode-gateway>=0.7.0,<0.8",
+  "zettcode-broker>=0.7.1,<0.8",
+  "zettcode-gateway>=0.7.1,<0.8",
   "google-genai>=2.31,<3",
 ]
 

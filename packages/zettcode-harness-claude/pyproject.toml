@@ -17,7 +17,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "zettcode-harness>=0.7.0,<0.8",
+  "zettcode-harness>=0.7.1,<0.8",
   "claude-agent-sdk>=0.2.190,<0.3",
 ]
 
