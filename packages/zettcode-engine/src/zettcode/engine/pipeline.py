@@ -41,9 +41,10 @@ class ImportPipeline:
         that needs them.
     """
 
-    def __init__(self, names: Sequence[str]) -> None:
-        """Hold the list; nothing starts until :meth:`start`."""
+    def __init__(self, names: Sequence[str], *, secondary: Sequence[str] = ()) -> None:
+        """Hold the primary and post-ready module lists; nothing starts until :meth:`start`."""
         self._names = tuple(names)
+        self._secondary = tuple(secondary)
         self._finished = threading.Event()
         self._stopped = threading.Event()
         self._on_finish: Callable[[], None] | None = None
@@ -92,20 +93,28 @@ class ImportPipeline:
         self._finished.set()
         self._notify()
 
+    def _import_all(self, names: Sequence[str]) -> None:
+        for name in names:
+            if self._stopped.is_set():
+                break
+            try:
+                importlib.import_module(name)
+            except Exception as error:
+                # A failure here has no reader: the module is reported by
+                # whatever needed it, which can say what it was doing.
+                self.failures[name] = error
+
     def _run(self) -> None:
         try:
-            for name in self._names:
-                if self._stopped.is_set():
-                    break
-                try:
-                    importlib.import_module(name)
-                except Exception as error:
-                    # A failure here has no reader: the module is reported by
-                    # whatever needed it, which can say what it was doing.
-                    self.failures[name] = error
+            self._import_all(self._names)
         finally:
             self._finished.set()
             self._notify()
+        # Phase-2 modules (slash-command panels, context/storage readers) warm on the
+        # same daemon thread strictly AFTER primary waiters are released so first-turn
+        # startup pays zero extra wait while commands open instantaneously.
+        if self._secondary and not self._stopped.is_set():
+            self._import_all(self._secondary)
 
     def _notify(self) -> None:
         """Tell the caller the list is over, from the pipeline's own thread."""

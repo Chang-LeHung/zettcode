@@ -72,6 +72,12 @@ PLUGIN_ENTRY_POINT_GROUP = "zettcode.plugin"
 TERMINAL_ENTRY_POINT_GROUP = "zettcode.tui"
 
 
+#: Process-local cache of installed entry points, keyed by ``(terminal, sys.path)`` and
+#: storing a strong reference to ``entry_points`` so monkeypatched callables in tests can
+#: never collide on recycled ``id()`` addresses.
+_ENTRY_POINTS_CACHE: dict[tuple[bool, tuple[str, ...]], tuple[object, tuple[EntryPoint, ...]]] = {}
+
+
 def installed_entry_points(*, terminal: bool = False) -> tuple[EntryPoint, ...]:
     """Return the plugin entry points installed in this environment, sorted by name and then by distribution.
 
@@ -80,10 +86,18 @@ def installed_entry_points(*, terminal: bool = False) -> tuple[EntryPoint, ...]:
     """
     from importlib.metadata import entry_points
 
+    key = (terminal, tuple(sys.path))
+    cached = _ENTRY_POINTS_CACHE.get(key)
+    if cached is not None and cached[0] is entry_points:
+        return cached[1]
     found = list(entry_points(group=PLUGIN_ENTRY_POINT_GROUP))
     if terminal:
         found.extend(entry_points(group=TERMINAL_ENTRY_POINT_GROUP))
-    return tuple(sorted(found, key=lambda point: (point.name, _distribution(point) or "")))
+    result = tuple(sorted(found, key=lambda point: (point.name, _distribution(point) or "")))
+    if len(_ENTRY_POINTS_CACHE) >= 8:
+        _ENTRY_POINTS_CACHE.clear()
+    _ENTRY_POINTS_CACHE[key] = (entry_points, result)
+    return result
 
 
 def screen_entry_points() -> tuple[EntryPoint, ...]:
@@ -442,11 +456,23 @@ def run(
     return loader.bundle()
 
 
+_DIST_NAME_CACHE: dict[str, str | None] = {}
+
+
 def _distribution(point: EntryPoint) -> str | None:
     """Return the name of the distribution an entry point came from, or ``None`` when it does not say."""
     dist = getattr(point, "dist", None)
+    if dist is None:
+        return None
+    dist_path = getattr(dist, "_path", None)
+    cache_key = str(dist_path) if dist_path else None
+    if cache_key is not None and cache_key in _DIST_NAME_CACHE:
+        return _DIST_NAME_CACHE[cache_key]
     name = getattr(dist, "name", None)
-    return re.sub(r"[-_.]+", "-", str(name)).lower() if name else None
+    result = re.sub(r"[-_.]+", "-", str(name)).lower() if name else None
+    if cache_key is not None:
+        _DIST_NAME_CACHE[cache_key] = result
+    return result
 
 
 def _described(point: EntryPoint) -> str:

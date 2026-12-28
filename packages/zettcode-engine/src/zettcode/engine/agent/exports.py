@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -35,24 +36,28 @@ class ExportsMixin(SessionsMixin, SettingsMixin, ContextMixin):
             ValueError: When the session has no stored header, so there is
                 nothing to export yet.
         """
-        session = self.runtime.persistence.read(self.session_id)
+        session = await asyncio.to_thread(self.runtime.persistence.read, self.session_id)
         if session.header is None:
             raise ValueError("Nothing to export: this session has not been stored yet")
         report = await self.context_report()
-        messages, tools = self._context_request(session)
-        trace = build_trace(
-            session,
-            title=self.session_name,
-            subtitle=f"Session {self.session_id} · {self.workspace}",
-            meta=self._export_meta(session),
-            tags=(self._export_model(), self.effort),
-            context_messages=messages,
-            tools=tuple(tool.name for tool in tools),
-            report=report,
-        )
-        trace = replace(trace, exported_at=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"))
-        target = path if path is not None else self.workspace / f"zettcode-{self.session_id[:8]}.html"
-        return write_export(target, render_html(trace))
+
+        def _render_and_write() -> Path:
+            messages, tools = self._context_request(session)
+            trace = build_trace(
+                session,
+                title=self.session_name,
+                subtitle=f"Session {self.session_id} · {self.workspace}",
+                meta=self._export_meta(session),
+                tags=(self._export_model(), self.effort),
+                context_messages=messages,
+                tools=tuple(tool.name for tool in tools),
+                report=report,
+            )
+            trace = replace(trace, exported_at=datetime.now().astimezone().strftime("%Y-%m-%d %H:%M"))
+            target = path if path is not None else self.workspace / f"zettcode-{self.session_id[:8]}.html"
+            return write_export(target, render_html(trace))
+
+        return await asyncio.to_thread(_render_and_write)
 
     def _export_model(self) -> str:
         """Return the name a page is tagged with; a machine with no model says so rather than naming one."""

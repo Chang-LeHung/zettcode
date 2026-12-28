@@ -255,6 +255,11 @@ def _row(
     )
 
 
+#: Process-local cache of distribution summaries keyed by ``dist._path`` so repeat
+#: ``/plugins`` opens avoid re-reading and email-parsing ``.dist-info/METADATA`` files.
+_DIST_SUMMARY_CACHE: dict[str, str] = {}
+
+
 def _summary(point: EntryPoint) -> str:
     """Return the one-line summary the distribution behind an entry point declares, or ``""`` when it declares none.
 
@@ -269,11 +274,21 @@ def _summary(point: EntryPoint) -> str:
         # `getattr` for the same reason the loader asks a point for its distribution that way: a stand-in that has
         # none is a point with nothing to say, not a page that cannot open.
         dist = getattr(point, "dist", None)
+        if dist is None:
+            return ""
+        # Key by ``_path`` without reading ``dist.name`` (``dist.name`` parses METADATA on every access).
+        dist_path = getattr(dist, "_path", None)
+        cache_key = str(dist_path) if dist_path else None
+        if cache_key is not None and cache_key in _DIST_SUMMARY_CACHE:
+            return _DIST_SUMMARY_CACHE[cache_key]
         metadata = getattr(dist, "metadata", None)
         summary = metadata["Summary"] if metadata is not None else ""
     except (OSError, TypeError, ValueError):
         return ""
-    return " ".join(str(summary or "").split())
+    cleaned = " ".join(str(summary or "").split())
+    if cache_key is not None:
+        _DIST_SUMMARY_CACHE[cache_key] = cleaned
+    return cleaned
 
 
 def _config_disabled(path: Path) -> list[str]:

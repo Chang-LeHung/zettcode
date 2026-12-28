@@ -21,7 +21,7 @@ import asyncio
 from pathlib import Path
 
 from zettcode.config import ZettCodeConfig
-from zettcode.engine.plugins import applied, catalog
+from zettcode.engine.plugins import PluginEntry, applied, catalog
 from zettcode.engine.plugins import set_many as switch_plugins
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.paths import DEFAULT_COMMAND_HISTORY
@@ -129,8 +129,10 @@ class SessionCommands(TuiPlugin):
                 external_backends()  # Warm the label catalog off the UI loop, without opening an adapter.
             return rows
 
-        native = await host.client.sessions.list(limit=RESUME_LIMIT)
-        external = await asyncio.to_thread(read_external)
+        native, external = await asyncio.gather(
+            host.client.sessions.list(limit=RESUME_LIMIT),
+            asyncio.to_thread(read_external),
+        )
         sessions = sorted([*native, *external], key=lambda session: session.updated_at, reverse=True)[:RESUME_LIMIT]
         if not sessions:
             return CommandResult(message="No persisted sessions.")
@@ -497,7 +499,8 @@ class PluginCommand(TuiPlugin):
         config = context.require_host().agent.runtime.config
         argument = context.argument.strip()
         if not argument:
-            return CommandResult(widget=self._page(context, config))
+            entries = await asyncio.to_thread(catalog, config, context.require_host().agent.runtime.plugins)
+            return CommandResult(widget=self._page(context, config, entries=entries))
 
         verb, _, name = argument.partition(" ")
         name = name.strip()
@@ -512,11 +515,17 @@ class PluginCommand(TuiPlugin):
             message=f"`{name}` is {state} for the next start; this session keeps the plugins it loaded.",
         )
 
-    def _page(self, context: CommandContext, config: ZettCodeConfig) -> Widget:
+    def _page(
+        self,
+        context: CommandContext,
+        config: ZettCodeConfig,
+        *,
+        entries: tuple[PluginEntry, ...] | None = None,
+    ) -> Widget:
         """Return the page of switches, which writes what it can and closes itself when Enter is pressed."""
         from .plugins_page import PluginRow, PluginsPage
 
-        entries = catalog(config, context.require_host().agent.runtime.plugins)
+        resolved = entries if entries is not None else catalog(config, context.require_host().agent.runtime.plugins)
 
         def apply(changes: dict[str, bool]) -> None:
             host = context.require_host()
@@ -547,7 +556,7 @@ class PluginCommand(TuiPlugin):
                     entry.note,
                     entry.description,
                 )
-                for entry in entries
+                for entry in resolved
             ],
             on_apply=apply,
             on_cancel=context.require_host().close_page,

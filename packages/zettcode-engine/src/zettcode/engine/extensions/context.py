@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, MutableMapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -230,14 +231,16 @@ class Tokenizer:
         delaying the page, and the load is left to finish on its own: a later
         report adopts its answer instead of estimating for the whole session.
         """
-        if self._resolved:
-            if self._encode is None and self._call is not None:
-                self._encode = self._call.peek()
+        if self._encode is not None:
             return
-        self._resolved = True
-        self._call = DaemonCall(lambda: self._loader(self.encoding))
-        self._call.start()
+        if self._call is None:
+            self._call = DaemonCall(lambda: self._loader(self.encoding))
+            self._call.start()
+        if self._resolved:
+            self._encode = self._call.peek()
+            return
         self._encode = await self._call.wait(self.deadline)
+        self._resolved = True
 
 
 def _tiktoken_encoder(encoding: str) -> Callable[[str], Sequence[int]]:
@@ -316,21 +319,36 @@ def tool_text(tool: ToolDefinition) -> str:
 def count_message(message: AnyMessage, tokenizer: Tokenizer, counts: Counts | None) -> int:
     """Return the tokens one message costs, reusing an earlier count of it.
 
-    Its text is measured; each image is not, because a provider bills an image by
-    its dimensions and detail rather than by the bytes a paste carries.
+    Checks the cache before serializing tool-call arguments or counting images so
+    repeat ``/context`` opens avoid redundant JSON dumps and string joins.
 
     Args:
         message: The message to count.
         tokenizer: Counter for the text.
         counts: Earlier counts, updated in place; ``None`` counts everything.
     """
-    return count_one(
-        message,
-        message_text(message),
-        tokenizer,
-        counts,
-        extra=IMAGE_TOKENS * image_count(message),
-    )
+    if counts is not None:
+        key = id(message)
+        entry = counts.get(key)
+        if entry is not None and entry.item is message:
+            return entry.tokens
+        tokens = tokenizer.count(message_text(message)) + IMAGE_TOKENS * image_count(message)
+        counts[key] = Counted(message, tokens)
+        return tokens
+    return tokenizer.count(message_text(message)) + IMAGE_TOKENS * image_count(message)
+
+
+def _count_tool(tool: ToolDefinition, tokenizer: Tokenizer, counts: Counts | None) -> int:
+    """Return the tokens in one tool schema, checking the cache before JSON-serializing it."""
+    if counts is not None:
+        key = id(tool)
+        entry = counts.get(key)
+        if entry is not None and entry.item is tool:
+            return entry.tokens
+        tokens = tokenizer.count(tool_text(tool))
+        counts[key] = Counted(tool, tokens)
+        return tokens
+    return tokenizer.count(tool_text(tool))
 
 
 def count_one(item: object, text: str, tokenizer: Tokenizer, counts: Counts | None, *, extra: int = 0) -> int:
@@ -403,7 +421,7 @@ def measure(
         totals[source] += count_message(message, tokenizer, counts)
         items[source] += 1
     if tools:
-        totals["Tool schemas"] = sum(count_one(tool, tool_text(tool), tokenizer, counts) for tool in tools)
+        totals["Tool schemas"] = sum(_count_tool(tool, tokenizer, counts) for tool in tools)
         items["Tool schemas"] = len(tools)
     shares = tuple(ContextShare(name, totals[name], items[name]) for name in SOURCES if totals[name] or items[name])
     return ContextReport(
@@ -465,9 +483,21 @@ class ContextExtension(AgentExtension):
         #: Per session, the last stored-session report and what it was measured from.
         #: The messages and tools are kept alive beside it: the count cache is keyed
         #: by object identity, and a freed message's id could otherwise be reused.
+        self._lock = threading.RLock()
         self._stored: dict[
             str,
             tuple[StoredKey, tuple[AnyMessage, ...], tuple[ToolDefinition, ...], ContextReport],
+        ] = {}
+        # Hold strong references to (messages, tools) alongside the cached report so
+        # Python cannot recycle object addresses after a request is replaced.
+        self._live_reports: dict[
+            str,
+            tuple[
+                tuple[AnyMessage, ...],
+                tuple[ToolDefinition, ...],
+                tuple[int, str, int | None],
+                ContextReport,
+            ],
         ] = {}
 
     priority = 112  # Observe the request after model-specific tool discovery.
@@ -488,9 +518,11 @@ class ContextExtension(AgentExtension):
             return
         # The runtime replaces an empty session_id before hooks run.
         session_id = cast(str, context.config.session_id)
-        self._requests[session_id] = (tuple(request.messages), tuple(request.tools))
-        self._pending.pop(session_id, None)
-        self._template = (tuple(request.messages), tuple(request.tools))
+        with self._lock:
+            self._requests[session_id] = (tuple(request.messages), tuple(request.tools))
+            self._pending.pop(session_id, None)
+            self._live_reports.pop(session_id, None)
+            self._template = (tuple(request.messages), tuple(request.tools))
 
     async def on_event(self, context: AgentRunContext, event: ExtensionEvent) -> None:
         """Replace the remembered request after a compaction with the compacted messages.
@@ -501,10 +533,12 @@ class ContextExtension(AgentExtension):
         if not isinstance(event, CompactionEvent) or is_ephemeral_side_run(context):
             return
         session_id = cast(str, context.config.session_id)
-        previous = self._requests.get(session_id)
-        tools = previous[1] if previous is not None else self.tools
-        self._pending.pop(session_id, None)
-        self._requests[session_id] = (tuple(context.state.messages), tools)
+        with self._lock:
+            previous = self._requests.get(session_id)
+            tools = previous[1] if previous is not None else self.tools
+            self._pending.pop(session_id, None)
+            self._live_reports.pop(session_id, None)
+            self._requests[session_id] = (tuple(context.state.messages), tools)
 
     @property
     def instructions(self) -> tuple[AnyMessage, ...]:
@@ -529,19 +563,64 @@ class ContextExtension(AgentExtension):
                 figure ever read it. It runs the first time one of them asks, and
                 a real request in the meantime replaces it without it ever running.
         """
-        self._requests.pop(session_id, None)
-        if callable(messages):
-            self._pending[session_id] = messages
-            return
-        self._pending.pop(session_id, None)
-        self._requests[session_id] = (tuple(messages), self.tools)
+        with self._lock:
+            self._requests.pop(session_id, None)
+            self._live_reports.pop(session_id, None)
+            if callable(messages):
+                self._pending[session_id] = messages
+                return
+            self._pending.pop(session_id, None)
+            self._requests[session_id] = (tuple(messages), self.tools)
 
     def assembled(self, session_id: str) -> tuple[tuple[AnyMessage, ...], tuple[ToolDefinition, ...]] | None:
         """Return the last assembled request, or None before the first call."""
-        build = self._pending.pop(session_id, None)
-        if build is not None:
-            self._requests[session_id] = (tuple(build()), self.tools)
-        return self._requests.get(session_id)
+        with self._lock:
+            build = self._pending.pop(session_id, None)
+            if build is None:
+                return self._requests.get(session_id)
+            tools = self.tools
+        # Run lazy decode outside the lock so concurrent model hooks are never blocked;
+        # avoid clobbering a live request that arrived while ``build()`` ran.
+        built = (tuple(build()), tools)
+        with self._lock:
+            existing = self._requests.get(session_id)
+            if existing is not None:
+                return existing
+            self._requests[session_id] = built
+            return built
+
+    def needs_measure(
+        self,
+        session_id: str,
+        *,
+        window: int,
+        tokenizer: Tokenizer,
+        reported: int | None = None,
+    ) -> bool:
+        """Return whether ``report()`` will perform non-trivial decode or tokenization work."""
+        with self._lock:
+            if session_id in self._pending:
+                return True
+            assembled = self._requests.get(session_id)
+            if assembled is None:
+                return False
+            messages, tools = assembled
+            meta_key = (window, tokenizer.label, reported)
+            cached_report = self._live_reports.get(session_id)
+            if (
+                cached_report is not None
+                and cached_report[0] is messages
+                and cached_report[1] is tools
+                and cached_report[2] == meta_key
+            ):
+                return False
+            cached = self._counts.get(session_id)
+            if cached is None or cached.measured_by != tokenizer.label:
+                return True
+            counts = cached.counts
+            return any(
+                (entry := counts.get(id(item))) is None or entry.item is not item for item in (*messages, *tools)
+            )
 
     def report(
         self,
@@ -568,8 +647,25 @@ class ContextExtension(AgentExtension):
         if assembled is None:
             return None
         messages, tools = assembled
-        counts = self._counts_for(session_id, tokenizer.label, messages, tools)
-        return measure(messages, tools, window=window, tokenizer=tokenizer, counts=counts, reported=reported)
+        meta_key = (window, tokenizer.label, reported)
+        with self._lock:
+            cached_report = self._live_reports.get(session_id)
+            if (
+                cached_report is not None
+                and cached_report[0] is messages
+                and cached_report[1] is tools
+                and cached_report[2] == meta_key
+            ):
+                return cached_report[3]
+            counts = dict(self._counts_for(session_id, tokenizer.label, messages, tools))
+        built = measure(messages, tools, window=window, tokenizer=tokenizer, counts=counts, reported=reported)
+        with self._lock:
+            stored_counts = self._counts_for(session_id, tokenizer.label, messages, tools)
+            stored_counts.update(counts)
+            current = self._requests.get(session_id)
+            if current is not None and current[0] is messages and current[1] is tools:
+                self._live_reports[session_id] = (messages, tools, meta_key, built)
+        return built
 
     def _counts_for(
         self,
@@ -607,7 +703,8 @@ class ContextExtension(AgentExtension):
         The caller asks this before parsing the stored lines: a hit costs no pydantic
         validation and no token counting.
         """
-        cached = self._stored.get(session_id)
+        with self._lock:
+            cached = self._stored.get(session_id)
         if cached is None:
             return None
         key = _stored_key(
@@ -642,12 +739,13 @@ class ContextExtension(AgentExtension):
         key = _stored_key(
             stamp=stamp, tools=tools, window=window, tokenizer=tokenizer, reported=reported, prompt=prompt
         )
-        cached = self._stored.get(session_id)
-        if cached is not None and cached[0] == key:
-            return cached[3]
         stored_messages = tuple(messages)
         stored_tools = tuple(tools)
-        counts = self._counts_for(session_id, tokenizer.label, stored_messages, stored_tools)
+        with self._lock:
+            cached = self._stored.get(session_id)
+            if cached is not None and cached[0] == key:
+                return cached[3]
+            counts = dict(self._counts_for(session_id, tokenizer.label, stored_messages, stored_tools))
         report = measure(
             stored_messages,
             stored_tools,
@@ -656,5 +754,8 @@ class ContextExtension(AgentExtension):
             counts=counts,
             reported=reported,
         )
-        self._stored[session_id] = (key, stored_messages, stored_tools, report)
+        with self._lock:
+            stored_counts = self._counts_for(session_id, tokenizer.label, stored_messages, stored_tools)
+            stored_counts.update(counts)
+            self._stored[session_id] = (key, stored_messages, stored_tools, report)
         return report

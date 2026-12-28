@@ -40,6 +40,14 @@ async def report_of(runtime: ZettCodeEngine, session_id: str) -> ContextReport |
     window = 0 if model is None else model.context_window
     counted = runtime.usage.snapshot(session_id).context_tokens
     reported = counted if 0 < counted < window else None
+    if runtime.context.needs_measure(session_id, window=window, tokenizer=tokenizer, reported=reported):
+        return await asyncio.to_thread(
+            runtime.context.report,
+            session_id,
+            window=window,
+            tokenizer=tokenizer,
+            reported=reported,
+        )
     return runtime.context.report(session_id, window=window, tokenizer=tokenizer, reported=reported)
 
 
@@ -82,28 +90,31 @@ async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> 
     """
     try:
         path = runtime.persistence.session_path(session_id)
-        before = path.stat()
-        stamp = (before.st_size, before.st_mtime_ns)
+
+        def _stat_and_load() -> tuple[tuple[int, int], tuple[bytes, int | None]] | None:
+            before = path.stat()
+            stamp = (before.st_size, before.st_mtime_ns)
+            loaded = load_session_context(path)
+            if loaded is None:
+                return None
+            return stamp, loaded
+
+        result = await asyncio.to_thread(_stat_and_load)
     except Exception:
         return None
-    try:
-        loaded = await asyncio.to_thread(load_session_context, path)
-    except Exception:
+    if result is None:
         return None
-    if loaded is None:
-        return None
-    context_bytes, context_tokens = loaded
+    stamp, (context_bytes, context_tokens) = result
     try:
-        metadata = read_session_metadata(
-            runtime.persistence.session_dir(session_id) / SESSION_METADATA_FILE, session_id
-        )
+        metadata_path = runtime.persistence.session_dir(session_id) / SESSION_METADATA_FILE
+        metadata = await asyncio.to_thread(read_session_metadata, metadata_path, session_id)
         model = runtime.find_model(metadata.model) if metadata is not None and metadata.model else None
         if model is None:
             model = runtime.active_model
         tokenizer = runtime.tokenizer
         await tokenizer.prepare()
         window = 0 if model is None else (model.context_window or 0)
-        reported = context_tokens if 0 < context_tokens < window else None
+        reported = context_tokens if context_tokens is not None and 0 < context_tokens < window else None
         extension = runtime.context
         tools = extension.tools
         prompt = build_system_prompt(runtime.config, model=model, role=runtime.system_prompt)
@@ -119,31 +130,35 @@ async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> 
         if cached is not None:
             # The native read and this stat may have seen different files if one was appended in
             # between; a stamp that moved means the cached report is no answer for this file.
-            after = path.stat()
+            after = await asyncio.to_thread(path.stat)
             if (after.st_size, after.st_mtime_ns) != stamp:
                 return None
             return cached
-        parsed = await asyncio.to_thread(_stored_context_lines, context_bytes)
-        if parsed is None:
-            return None
-        checkpoint, tail = parsed
-        messages: list[AnyMessage] = [SystemMessage(content=prompt)]
-        if checkpoint is not None and checkpoint.message:
-            messages.append(checkpoint.message[0])
-        messages.extend(message for message in tail if message.include_in_messages)
-        after = path.stat()
-        if (after.st_size, after.st_mtime_ns) != stamp:
-            return None
-        return extension.stored_report(
-            session_id,
-            stamp=stamp,
-            messages=messages,
-            tools=tools,
-            window=window,
-            tokenizer=tokenizer,
-            reported=reported,
-            prompt=prompt,
-        )
+
+        def _parse_and_measure() -> ContextReport | None:
+            parsed = _stored_context_lines(context_bytes)
+            if parsed is None:
+                return None
+            checkpoint, tail = parsed
+            messages: list[AnyMessage] = [SystemMessage(content=prompt)]
+            if checkpoint is not None and checkpoint.message:
+                messages.append(checkpoint.message[0])
+            messages.extend(message for message in tail if message.include_in_messages)
+            after = path.stat()
+            if (after.st_size, after.st_mtime_ns) != stamp:
+                return None
+            return extension.stored_report(
+                session_id,
+                stamp=stamp,
+                messages=messages,
+                tools=tools,
+                window=window,
+                tokenizer=tokenizer,
+                reported=reported,
+                prompt=prompt,
+            )
+
+        return await asyncio.to_thread(_parse_and_measure)
     except Exception:
         return None
 
