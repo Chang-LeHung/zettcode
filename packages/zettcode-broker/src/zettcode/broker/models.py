@@ -53,7 +53,8 @@ class Incoming:
         mode: What a busy recipient should do with it: ``"steer"`` (the default) hands it to the request that is
             running, and ``"followup"`` waits until that request ends. An idle recipient starts a turn either way.
         group: The group chat it was written in (without the ``#``), or an empty string for a one-to-one message.
-        images: The pictures it carries, already checked: only a ``direct`` message has any.
+        images: The pictures it carries, already checked: present on a ``direct`` message or on a reader-originated
+            (``via="user"``, non-external) message addressed to a session that accepts direct prompts.
     """
 
     sender: PeerInfo

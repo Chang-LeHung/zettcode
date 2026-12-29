@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from zett_agent.messages import UserMessage
+from zett_agent.messages import ImageBytesSource, ImageContent, TextContent, UserMessage
 
 from zettcode.engine.inbox import WaitingLike
 from zettcode.modes import MODE_STEER
@@ -59,7 +59,8 @@ class Relayed(WaitingLike):
             request so it changes course, and ``"followup"`` waits until that request ends. An idle session starts
             a turn either way.
         group: The group chat it was written in (without the ``#``), or an empty string for a one-to-one message.
-        images: The pictures it carries; only a ``direct`` message has any.
+        images: The pictures it carries, allowed on a ``direct`` message or a reader-originated (``via="user"``)
+            message addressed to a session that accepts direct prompts.
     """
 
     sender_id: str
@@ -196,14 +197,23 @@ class Relayed(WaitingLike):
             f"only does so."
         )
 
-    def message(self) -> UserMessage:
+    def message(self, *, note: str | None = None) -> UserMessage:
         """Return the message that is stored and sent to the model.
 
         The framed text is what the model reads; the text as sent rides along as the ``prompt``
         attribute, which is what a restored session shows, exactly as it does for a draft with ``@``
-        references.
+        references. An optional model-only ``note`` (for example, when images are omitted for a
+        non-multimodal model) is appended only to the framed content and never to ``prompt``.
         """
-        return UserMessage(content=self.framed(), attributes={"prompt": self.text, RELAY: self.mark()})
+        framed = self.framed()
+        if note:
+            framed = f"{framed}\n\n{note}"
+        if not self.images:
+            return UserMessage(content=framed, attributes={"prompt": self.text, RELAY: self.mark()})
+        content: list[TextContent | ImageContent] = [TextContent(framed)]
+        for picture in self.images:
+            content.append(ImageContent(source=ImageBytesSource(data=picture.data, media_type=picture.media_type)))
+        return UserMessage(content=content, attributes={"prompt": self.text, RELAY: self.mark()})
 
 
 def merge(items: Sequence[Relayed]) -> Relayed:
@@ -223,6 +233,7 @@ def merge(items: Sequence[Relayed]) -> Relayed:
         text="\n\n".join(f"{item.sender}: {item.text}" for item in items),
         via=VIA_AGENT if any(item.by_agent for item in items) else VIA_USER,
         hops=max(item.hops for item in items),
+        images=tuple(picture for item in items for picture in item.images),
         batch=tuple(items),
     )
 
@@ -236,13 +247,14 @@ MERGE_CHARS = 48_000
 def batch_size(waiting: Sequence[WaitingLike]) -> int:
     """Return how many messages at the front of an inbox go into the next turn together.
 
-    A chat window's message is answered by the turn it starts, so it is always a turn of its own, and nothing is
-    merged into it. Otherwise it is the messages up to the first window's, as many as :data:`MERGE_MESSAGES` and
+    A chat window's message (``direct``) is answered by the turn it starts, and a message carrying pictures
+    stays bounded to the broker's per-message 4-image / 8 MiB limit, so neither is merged with another message.
+    Otherwise it is the messages up to the first such item, as many as :data:`MERGE_MESSAGES` and
     :data:`MERGE_CHARS` allow (the first is always taken, however long). ``0`` for an empty inbox.
     """
     count, chars = 0, 0
     for item in waiting:
-        if item.direct:
+        if item.direct or bool(getattr(item, "images", None)):
             return count or 1
         chars += len(item.text)
         if count and (count >= MERGE_MESSAGES or chars > MERGE_CHARS):

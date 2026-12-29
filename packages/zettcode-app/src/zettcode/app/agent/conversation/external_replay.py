@@ -80,10 +80,11 @@ def replay_external(
                     Relayed(
                         sender_id if isinstance(sender_id, str) else "",
                         sender,
-                        base_text + ("\n[Image attachments]" if raw_imgs else ""),
+                        text,
                         via=via,
                         group=group if isinstance(group, str) else "",
-                    )
+                    ),
+                    images=tuple(decoded_images),
                 )
             else:
                 transcript.user_message(text, images=tuple(decoded_images))

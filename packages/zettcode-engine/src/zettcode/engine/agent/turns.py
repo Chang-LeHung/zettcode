@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 from logging import getLogger
@@ -70,6 +70,7 @@ class TurnsMixin(AgentBase):
         origin: str = READER,
         watched: bool | None = None,
         incoming: UserMessage | None = None,
+        attributes: Mapping[str, object] | None = None,
         cache: CacheMode | str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Run one turn, counting it as a running request for as long as its events are read.
@@ -81,7 +82,14 @@ class TurnsMixin(AgentBase):
         if side:
             async with aclosing(
                 self._stream(
-                    parts, hint=hint, side=True, origin=origin, watched=watched, incoming=incoming, cache=cache
+                    parts,
+                    hint=hint,
+                    side=True,
+                    origin=origin,
+                    watched=watched,
+                    incoming=incoming,
+                    attributes=attributes,
+                    cache=cache,
                 )
             ) as events:
                 async for event in events:
@@ -91,7 +99,14 @@ class TurnsMixin(AgentBase):
         try:
             async with aclosing(
                 self._stream(
-                    parts, hint=hint, side=False, origin=origin, watched=watched, incoming=incoming, cache=cache
+                    parts,
+                    hint=hint,
+                    side=False,
+                    origin=origin,
+                    watched=watched,
+                    incoming=incoming,
+                    attributes=attributes,
+                    cache=cache,
                 )
             ) as events:
                 async for event in events:
@@ -108,6 +123,7 @@ class TurnsMixin(AgentBase):
         origin: str = READER,
         watched: bool | None = None,
         incoming: UserMessage | None = None,
+        attributes: Mapping[str, object] | None = None,
         cache: CacheMode | str | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run one turn with the selected session, model, and reasoning effort.
@@ -153,7 +169,7 @@ class TurnsMixin(AgentBase):
                 cast(
                     "AsyncGenerator[AgentEvent]",
                     client.stream(
-                        self.request(parts, hint=hint, side=side, origin=origin, watched=watched)
+                        self.request(parts, hint=hint, side=side, origin=origin, watched=watched, attributes=attributes)
                         if incoming is None
                         else incoming,
                         config=AgentRunConfig(
@@ -317,6 +333,7 @@ class TurnsMixin(AgentBase):
         side: bool = False,
         origin: str = READER,
         watched: bool | None = None,
+        attributes: Mapping[str, object] | None = None,
     ) -> str | UserMessage:
         """Return the user turn those ordered parts make up.
 
@@ -339,6 +356,11 @@ class TurnsMixin(AgentBase):
                 reader's question is restored and a plugin's is not; it does not make a front end draw it now.
         """
         message = TurnsMixin.turn(parts, hint=hint)
+        if attributes:
+            if isinstance(message, UserMessage):
+                message = replace(message, attributes={**message.attributes, **attributes})
+            else:
+                message = UserMessage(content=message, attributes=dict(attributes))
         if not side:
             return message
         if isinstance(message, UserMessage):

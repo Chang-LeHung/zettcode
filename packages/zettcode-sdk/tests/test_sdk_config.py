@@ -349,3 +349,17 @@ def test_every_configuration_error_is_a_zettcode_error_and_a_value_error(workspa
         build(workspace, models=[])
 
     assert isinstance(caught.value, ValueError)
+
+
+def test_cpu_budget_above_default_boost_lifts_boost_automatically_unless_explicitly_lower(workspace, tmp_path):
+    cfg = build(workspace, models=[{"model": "m", "token": "t"}], cpu_budget=0.9)
+    assert cfg.cpu_budget == pytest.approx(0.9)
+    assert cfg.boost_cpu_budget == pytest.approx(0.9)
+
+    with pytest.raises(ConfigurationError, match="boost_cpu_budget"):
+        build(workspace, models=[{"model": "m", "token": "t"}], cpu_budget=0.9, boost_cpu_budget=0.5)
+
+    path = tmp_path / "im.toml"
+    path.write_text("[im]\nsend_back = true\n", encoding="utf-8")
+    loaded = build(workspace, path=path)
+    assert loaded.im_send_back is True

@@ -15,10 +15,10 @@ from zettcode.ssh.tools import descriptor
     "operation,arguments,expected",
     [
         ("bash", {}, 65),
-        ("bash", {"timeout_seconds": 600}, 605),
+        ("bash", {"timeout_seconds": 1800}, 1805),
         ("bash", {"timeout_seconds": 200.5}, 206),
         ("read", {}, 125),
-        ("bash", {"timeout_seconds": 601}, 125),
+        ("bash", {"timeout_seconds": 1801}, 125),
         ("bash", {"timeout_seconds": True}, 125),
         ("bash", {"timeout_seconds": float("inf")}, 125),
         ("bash", {"timeout_seconds": 10**1000}, 125),
@@ -54,7 +54,7 @@ async def test_bash_schema_accepts_local_tool_ceiling():
         return "done"
 
     tool = descriptor("bash", handler)
-    assert await tool.handler(command="true", timeout_seconds=600) == "done"
-    assert seen[0]["timeout_seconds"] == 600
+    assert await tool.handler(command="true", timeout_seconds=1800) == "done"
+    assert seen[0]["timeout_seconds"] == 1800
     with pytest.raises(ValueError):
-        await tool.handler(command="true", timeout_seconds=601)
+        await tool.handler(command="true", timeout_seconds=1801)

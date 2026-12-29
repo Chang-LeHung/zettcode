@@ -294,7 +294,7 @@ class TranscriptProjector(AgentEventDispatcher):
         if relayed is None:
             self.transcript.begin_turn(prompt, side=side, images=images)
         else:
-            self.transcript.begin_turn(prompt, side=side, relayed=relayed)
+            self.transcript.begin_turn(prompt, side=side, relayed=relayed, images=images)
         self._begun = True
         self._reported_side = False
 

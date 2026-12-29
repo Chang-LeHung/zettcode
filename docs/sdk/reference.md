@@ -175,7 +175,7 @@ The agent for one workspace. An async context manager. Every configuration field
 
 | Method | Returns | Does |
 | --- | --- | --- |
-| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache)` | `RunStream` | Sends a prompt on the current session. Await the result for a `RunResult`; iterate it for events. |
+| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache, relay)` | `RunStream` | Sends a prompt on the current session. Await the result for a `RunResult`; iterate it for events. Optional `relay` records incoming broker provenance beside a `direct` user message. |
 | `stream(...)` | `RunStream` | The same method as `prompt`. |
 | `run(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, keep_events, cache)` | `RunResult` (awaitable) | `await client.prompt(...)` as a call. Has no `raw`. |
 | `use_model(name)` | `ModelInfo` | Chooses the model; takes a name or a `ModelInfo`. A name is looked for as a display name first, then as a model id; each must name one model (`ConfigurationError` otherwise). |
@@ -322,7 +322,7 @@ session is locked or `ValueError` for an invalid value.
 
 | Method | Returns |
 | --- | --- |
-| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache)` | `RunStream` |
+| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache, relay)` | `RunStream` |
 | `stream(...)` | `RunStream` (same method) |
 | `await run(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, keep_events)` | `RunResult` |
 | `await ask(question, *, on_event=None, timeout=None, cache="read", origin="reader", watched=None)` | `str` |
@@ -532,7 +532,7 @@ Properties: `ok` (`stop is None`) and `failed_tools`.
 
 ### `Peer`, `SendLimits`, `StreamEvent`, `Relay`
 
-`Peer(session_id, handle, title, workspace, status, kind, direct, work_started_at, started_at)` is another registered session (`status` is `"idle"` or `"working"`; `kind` is `"zettcode"` or `"external"`; `direct` says it runs a direct message as its own prompt). `SendLimits(max_text, rate_limit, rate_window, max_hops)` is what the broker accepts. `StreamEvent(session_id, kind, text, call_id, name, brief, ok)` is one thing a watched turn said: `kind` is `"begin"`, `"text"` (more of the answer), `"thinking"`, `"tool"` (started; `name` and a one-line `brief`), `"tool_end"` (`ok`), or `"end"` (what the turn produced is in the stored conversation). `Relay(sender_id, sender, via, hops)` is `Message.relay`: who sent a stored user message that came from another session, `None` for what the reader typed.
+`Peer(session_id, handle, title, workspace, status, kind, direct, work_started_at, started_at)` is another registered session (`status` is `"idle"` or `"working"`; `kind` is `"zettcode"` or `"external"`; `direct` says it runs a direct message as its own prompt). `SendLimits(max_text, rate_limit, rate_window, max_hops)` is what the broker accepts. `StreamEvent(session_id, kind, text, call_id, name, brief, ok)` is one thing a watched turn said: `kind` is `"begin"`, `"text"` (more of the answer), `"thinking"`, `"tool"` (started; `name` and a one-line `brief`), `"tool_end"` (`ok`), or `"end"` (what the turn produced is in the stored conversation). `Relay(sender_id, sender, via, hops, group)` is `Message.relay`: who sent a stored user message that came from another session (and which group chat, if any), `None` for what the reader typed.
 
 `started_at` is the reporting client's start; `work_started_at` is the current turn's start. Both are epoch seconds or `None` when unknown; ending a turn clears only `work_started_at`. A daemon driver can call `Client.report_work(start)` around retries and naming, then `Client.report_work(None)` when the enclosing turn ends.
 

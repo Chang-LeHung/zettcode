@@ -451,6 +451,14 @@ class ZettCodeApp(
         # again by :meth:`adopt` for one that hands its tree to the boot frame's:
         # the copy is handled by whichever app ends up running. Installing it
         # twice is a no-op, because a handler is not chained onto itself.
+        cfg = agent.runtime.config
+        from zettcode.tui.core.scheduler import (
+            DEFAULT_ANIMATION_CPU_BUDGET,
+            DEFAULT_BOOST_CPU_BUDGET,
+            DEFAULT_CPU_BUDGET,
+            DEFAULT_MAX_FPS,
+        )
+
         self.app = terminal = TerminalApp(
             self.root,
             theme=theme,
@@ -458,6 +466,10 @@ class ZettCodeApp(
             reduced_motion=agent.reduced_motion,
             auto_theme=auto_theme,
             on_copy=self._copied,
+            max_fps=getattr(cfg, "max_fps", DEFAULT_MAX_FPS),
+            cpu_budget=getattr(cfg, "cpu_budget", DEFAULT_CPU_BUDGET),
+            boost_cpu_budget=getattr(cfg, "boost_cpu_budget", DEFAULT_BOOST_CPU_BUDGET),
+            animation_cpu_budget=getattr(cfg, "animation_cpu_budget", DEFAULT_ANIMATION_CPU_BUDGET),
         )
         terminal.inbox_badge = self._inbox_badge
         terminal.copy_flash = self._panel_copy_flash
@@ -761,9 +773,11 @@ class ZettCodeApp(
     def _end_effort_animation(self) -> None:
         """Drop any effort switch animation and release the frame-loop token it held."""
         self._effort_animation = None
+        self._effort_gauge_cache = None
+        self._effort_anim_step = None
         self.app.scheduler.animate(EFFORT_TOKEN, active=False)
         self.root.sync_ultra_breathe()
-        self.app.request_layout()
+        self.app.invalidate()
 
     def start_effort_animation(self, previous: str, current: str) -> None:
         """Animate the native model's effort slot for a few seconds, when the moment is right for it.
@@ -782,9 +796,14 @@ class ZettCodeApp(
             self._end_effort_animation()
             return
         self._effort_animation = (previous, current, monotonic())
+        self._effort_gauge_cache = None
+        self._effort_anim_step = None
         self.app.scheduler.animate(EFFORT_TOKEN, active=True)
         self.root.sync_ultra_breathe()
-        self.app.request_layout()
+        self.app.scheduler.request_repaint(urgent=True)
+
+    _effort_gauge_cache: tuple[int, tuple[str, str, float], EffortFrame | ShimmerFrame | None] | None = None
+    _effort_anim_step: int | None = None
 
     def _effort_gauge(self) -> EffortFrame | ShimmerFrame | None:
         """Return the gauge for this paint, or None when the switch is over.
@@ -804,25 +823,44 @@ class ZettCodeApp(
         model = self.model
         if model is None:
             return None
+        app = self.app
+        rendering = getattr(app, "_rendering", False)
+        epoch = getattr(app, "_render_epoch", -1)
+        if rendering:
+            cached = getattr(self, "_effort_gauge_cache", None)
+            if cached is not None and cached[0] == epoch and cached[1] == animation:
+                return cached[2]
         previous, current, started = animation
         if current in SHIMMER_LEVELS:
             lead = display_width(model.name) + len(f" {SEPARATOR} ")
             reach = max(self.app.width, shimmer_width(lead, len(self.client.efforts), current))
             progress = (monotonic() - started) / shimmer_seconds(current, reach)
-            return shimmer_frame(current, self.client.efforts, lead=lead, reach=reach, progress=progress)
-        progress = (monotonic() - started) / EFFORT_SECONDS
-        return effort_frame(previous, current, self.client.efforts, progress=progress)
+            result: EffortFrame | ShimmerFrame | None = shimmer_frame(
+                current, self.client.efforts, lead=lead, reach=reach, progress=progress
+            )
+        else:
+            progress = (monotonic() - started) / EFFORT_SECONDS
+            result = effort_frame(previous, current, self.client.efforts, progress=progress)
+        if rendering:
+            self._effort_gauge_cache = (epoch, animation, result)
+        return result
 
-    def settle_effort_animation(self) -> None:
-        """Repaint while the switch animates, and release the token when it ends."""
+    def settle_effort_animation(self) -> bool:
+        """Advance the effort switch animation on the frame loop and release its token when done."""
         if self._effort_animation is None:
-            return
+            return False
         if self._effort_gauge() is None:
             # Past the last frame: the header goes back to the segments a plugin
             # registered, and the token goes with the animation.
             self._end_effort_animation()
-            return
-        self.app.invalidate()
+            return True
+        # Pace the header gauge/shimmer cleanly at ~30 Hz via animation ticks instead of
+        # requesting forced 60 Hz full-screen repaints every tick.
+        step = int(monotonic() / 0.033)
+        if step != getattr(self, "_effort_anim_step", None):
+            self._effort_anim_step = step
+            return True
+        return False
 
     _flash_timer: asyncio.TimerHandle | None = None
 
@@ -1100,6 +1138,12 @@ class ZettCodeApp(
         tui.on_color_depth_upgrade = self._on_color_depth_upgraded
         tui.title = self._terminal_title
         tui.reduced_motion = placeholder.reduced_motion
+        tui.configure_scheduler(
+            max_fps=placeholder.scheduler.max_fps,
+            cpu_budget=placeholder.scheduler.cpu_budget,
+            boost_cpu_budget=placeholder.scheduler.boost_cpu_budget,
+            animation_cpu_budget=placeholder.scheduler.animation_cpu_budget,
+        )
         tui.icons = placeholder.icons
         tui.auto_theme = placeholder.auto_theme
         if not placeholder.auto_theme:
@@ -1397,6 +1441,8 @@ class ZettCodeApp(
         transcript.notice(info.description)
         started = monotonic()
         completed = False
+        stopped = False
+        failed = False
         tally = TurnTally(self.client.usage)
         self._turn_running = True
         self.app.invalidate()
@@ -1411,11 +1457,13 @@ class ZettCodeApp(
                     self._refresh_tasks()
                     self.app.invalidate()
         except asyncio.CancelledError:
+            stopped = True
             logger.info("continue.stopped", extra={"session": session})
             transcript.complete_thinking()
             transcript.notice("stopped")
             raise
         except Exception as error:
+            failed = True
             logger.exception("continue.failed", extra={"session": session})
             transcript.complete_thinking()
             transcript.error(failure_line(error))
@@ -1439,9 +1487,11 @@ class ZettCodeApp(
                 "continue.end",
                 extra={"session": session, "seconds": round(seconds, 3), "completed": completed},
             )
+            label = "Stopped" if stopped else "Failed" if failed else "Continued"
+            clock_now = clock_text()
             self._settle_wait(
-                f"Continued for {elapsed_text(seconds)} {SEPARATOR} {clock_text()}",
-                tally.context(self.client.usage, label="Continued", seconds=seconds, clock=clock_text()),
+                f"{label} for {elapsed_text(seconds)} {SEPARATOR} {clock_now}",
+                tally.context(self.client.usage, label=label, seconds=seconds, clock=clock_now),
             )
             self._drop_ask()
             self._turn_running = False
@@ -2017,6 +2067,7 @@ class ZettCodeApp(
         *,
         instructions: str | None = None,
         relayed: Relayed | None = None,
+        direct: bool = False,
         advance: bool = True,
         cache: str | None = None,
     ) -> None:
@@ -2043,7 +2094,8 @@ class ZettCodeApp(
         if relayed is None:
             self.projector.begin_turn(prompt, images=attached_images)
         else:
-            self.projector.begin_turn(prompt, relayed=relayed)
+            relayed_images = attached_images or tuple((p.data, p.media_type) for p in relayed.images)[:4]
+            self.projector.begin_turn(prompt, images=relayed_images, relayed=relayed)
         # Before the request goes out: a plugin that waits for the reader to stop asking cancels that wait here.
         self._tell_plugins(self.agent.plugin_turn_start_handlers)
         session = self.client.session.id
@@ -2057,6 +2109,8 @@ class ZettCodeApp(
         )
         started = monotonic()
         completed = False
+        stopped = False
+        failed = False
         tally = TurnTally(self.client.usage)
         self._turn_running = True
         self._set_busy(True)
@@ -2074,16 +2128,17 @@ class ZettCodeApp(
             await self._wait_for_client()
             # A turn is a message the reader wrote (text, pictures, and ``@`` references the SDK resolves with the same
             # registry the composer completes from), or one another session sent.
-            if relayed is not None:
+            if relayed is not None and not direct:
                 run = self.client.session.relay(incoming_of(relayed), **self._answers())
             else:
                 run = self.client.session.prompt(
                     prompt_pieces(parts or (prompt,)),
-                    mentions=True,
+                    mentions=relayed is None,
                     instructions=instructions,
                     # The word is checked by the engine, which raises ValueError for one it does not know; a command
                     # gets that as its error line rather than a turn that quietly caches the wrong way.
                     cache=cast("CacheMode | None", cache),
+                    relay=incoming_of(relayed) if relayed is not None else None,
                     **self._answers(),
                 )
             self._turn_answer = None
@@ -2103,9 +2158,11 @@ class ZettCodeApp(
                     self.app.invalidate()
             self._turn_answer = run.result.text if run.result is not None else None
         except asyncio.CancelledError:
+            stopped = True
             self._primary_transcript.complete_thinking()
             self._primary_transcript.notice("stopped")
         except Exception as error:
+            failed = True
             logger.exception("turn.failed", extra={"session": session})
             self._primary_transcript.complete_thinking()
             self._primary_transcript.error(failure_line(error))
@@ -2147,9 +2204,11 @@ class ZettCodeApp(
             # Which files this request changed, said once and only when there are any, above the
             # line that says how long it took.
             self._primary_transcript.summarize_changes(self.client.workspace)
+            label = "Stopped" if stopped else "Failed" if failed else "Processed"
+            clock_now = clock_text()
             self._settle_wait(
-                f"Processed for {took} {SEPARATOR} {clock_text()}",
-                tally.context(self.client.usage, label="Processed", seconds=seconds, clock=clock_text()),
+                f"{label} for {took} {SEPARATOR} {clock_now}",
+                tally.context(self.client.usage, label=label, seconds=seconds, clock=clock_now),
             )
             self._drop_ask()
             self._clear_primary_pending()

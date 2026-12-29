@@ -4230,6 +4230,7 @@ class WorkspaceSidebar(Widget):
         if key == "p":
             if row.kind == "bot" and row.session_key is not None:
                 self._invoke_toggle_pin_bot(row.session_key)
+                self._follow_selection = True
                 host.invalidate()
                 return True
             if row.kind == "plugin_item" and row.session_key is not None:
@@ -4237,14 +4238,21 @@ class WorkspaceSidebar(Widget):
                     sec_provider, sec_item = entry_pair
                     if sec_provider.can_pin:
                         sec_provider.on_toggle_pin(sec_item.id, self._section_context())
+                        self._follow_selection = True
                         host.invalidate()
                         return True
                 return False
             if row.kind == "session" and row.session_key is not None:
                 self._on_toggle_pin_session(row.session_key)
+                self._follow_selection = True
+                self._sync_freeze()
+                host.invalidate()
                 return True
             if row.kind in ("workspace", "more", "less") and row.workspace is not None:
                 self._on_toggle_pin_workspace(row.workspace)
+                self._follow_selection = True
+                self._sync_freeze()
+                host.invalidate()
                 return True
         if key == "e":
             if row.kind == "bot" and row.session_key is not None and self._invoke_edit_bot(row.session_key):

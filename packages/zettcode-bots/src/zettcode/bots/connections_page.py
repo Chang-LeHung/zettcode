@@ -8,6 +8,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from zettcode.im.adapter import (
@@ -123,10 +124,13 @@ class BotConnectionsPage(Widget):
         verify_telegram: Callable[..., Any] = verify_telegram_token,
         verify_slack: Callable[..., Any] = verify_slack_tokens,
         verify_discord: Callable[..., Any] = verify_discord_token,
+        config_file: Path | None = None,
     ) -> None:
         super().__init__()
         self._bot = bot
         self._store = store
+        self._config_file = config_file
+        self._global_send_back = False
         self._on_close = on_close
         self._on_changed = on_changed
         self._bot_online_checker = bot_online_checker
@@ -353,9 +357,12 @@ class BotConnectionsPage(Widget):
         self._runtime_by_id = runtime
 
     def _reload_snapshot(self, *, force: bool) -> bool:
+        from zettcode.im.bindings import default_im_send_back
+
         loaded = self._fetch_snapshot(self._last_stamps, self._hub_alive, force)
         if loaded is None:
             return False
+        self._global_send_back = default_im_send_back(self._config_file)
         self._apply_snapshot(*loaded)
         return True
 
@@ -1362,7 +1369,7 @@ class BotConnectionsPage(Widget):
         if key == "escape":
             self._enter_overview(host)
             return True
-        total_rows = 2 + len(binding.allow)
+        total_rows = 3 + len(binding.allow)
         if key in ("up", "k"):
             self._policy_row = (self._policy_row - 1) % max(1, total_rows)
             self._policy_follow_selection = True
@@ -1390,12 +1397,19 @@ class BotConnectionsPage(Widget):
             self._store.update_policy(binding.binding_id, group_mention_only=not binding.group_mention_only)
             self._notify_changed()
             return True
-        if self._policy_row >= 2 and key in ("d", "delete", "backspace"):
-            sender_idx = self._policy_row - 2
+        if self._policy_row == 2 and key in ("left", "right", "space", "enter"):
+            choices: tuple[bool | None, ...] = (None, True, False)
+            cur_idx = choices.index(binding.send_back) if binding.send_back in choices else 0
+            step = -1 if key == "left" else 1
+            self._store.update_policy(binding.binding_id, send_back=choices[(cur_idx + step) % len(choices)])
+            self._notify_changed()
+            return True
+        if self._policy_row >= 3 and key in ("d", "delete", "backspace"):
+            sender_idx = self._policy_row - 3
             if 0 <= sender_idx < len(binding.allow):
                 removed = binding.allow[sender_idx]
                 self._store.remove_allowed(binding.binding_id, removed.user_id)
-                self._policy_row = max(0, min(self._policy_row, 1 + max(0, len(binding.allow) - 1)))
+                self._policy_row = max(0, min(self._policy_row, 2 + max(0, len(binding.allow) - 1)))
                 self._set_notice(f"Removed sender {removed.user_id}", tone="info")
                 self._notify_changed()
                 return True
@@ -2016,8 +2030,9 @@ class BotConnectionsPage(Widget):
         limit_y = y + h - (4 if self._policy_adding_sender else (2 if self._notice else 1))
 
         row_dm = y + 2
-        row_grp = y + (3 if h <= 12 else 4)
-        row_hdr = y + (5 if h <= 12 else 6)
+        row_grp = y + (3 if h <= 13 else 4)
+        row_sb = y + (4 if h <= 13 else 5)
+        row_hdr = y + (6 if h <= 13 else 7)
         senders_y = row_hdr + 1
 
         pol_title, pol_desc = _POLICY_LABELS[binding.dm_policy]
@@ -2047,6 +2062,24 @@ class BotConnectionsPage(Widget):
                 "Require @mention" if binding.group_mention_only else "Respond to all",
                 active=self._policy_row == 1,
             )
+        if row_sb < limit_y:
+            if binding.send_back is None:
+                sb_label = f"Default ({'ON' if self._global_send_back else 'OFF'} via /config)"
+            elif binding.send_back:
+                sb_label = "ON (override: send back turn end)"
+            else:
+                sb_label = "OFF (override: use send_message)"
+            self._paint_toggle_row(
+                canvas,
+                inner_x,
+                row_sb,
+                label_w,
+                field_x,
+                field_w,
+                "Auto-reply",
+                sb_label,
+                active=self._policy_row == 2,
+            )
         if row_hdr < limit_y:
             canvas.draw_text(
                 inner_x,
@@ -2071,8 +2104,8 @@ class BotConnectionsPage(Widget):
                     max_width=max(1, inner_w - 2),
                 )
             else:
-                if self._policy_follow_selection and self._policy_row >= 2:
-                    sel_s = self._policy_row - 2
+                if self._policy_follow_selection and self._policy_row >= 3:
+                    sel_s = self._policy_row - 3
                     if sel_s < self._policy_scroll:
                         self._policy_scroll = sel_s
                     elif sel_s >= self._policy_scroll + avail_senders:
@@ -2083,7 +2116,7 @@ class BotConnectionsPage(Widget):
                 for offset, sender in enumerate(visible):
                     real_idx = self._policy_scroll + offset
                     cy = senders_y + offset
-                    selected = self._policy_row == real_idx + 2
+                    selected = self._policy_row == real_idx + 3
                     row_bg = blend(bg, theme.accent, 0.18) if selected else bg
                     canvas.fill(inner_x, cy, inner_w, 1, Style(background=row_bg))
                     who = f"{sender.user_name} ({sender.user_id})" if sender.user_name else sender.user_id

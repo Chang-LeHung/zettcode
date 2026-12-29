@@ -233,7 +233,9 @@ class Backend(ABC):
         waits for the session's current request to end (see the implementation for the mode it uses).
 
         With ``direct``, a session that can (``Peer.direct``) runs it as its reader's own prompt and sends its final
-        answer back here; for any other the flag is ignored. Only a ``direct`` message may carry ``images``.
+        answer back here; for any other the flag is ignored. Pictures (``images``) may accompany a ``direct`` message
+        or a reader-originated (``via="user"``, non-external) message to a session whose ``direct`` flag is set;
+        other targets are refused ``invalid``.
 
         Raises:
             zettcode.sdk.errors.SendError: Nobody was reached, and why.

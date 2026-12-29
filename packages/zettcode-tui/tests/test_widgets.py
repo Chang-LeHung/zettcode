@@ -938,3 +938,34 @@ def test_a_plain_text_area_pastes_literally():
 
     assert area.text == "x" * 5000
     assert area.value == area.text
+
+
+def test_overlay_scrim_dims_both_halves_of_half_block_pixel_sprites():
+    """Half-block sprites (like the companion pet) must dim fg and bg uniformly under a modal scrim."""
+    from zettcode.tui.core.widget import Widget
+    from zettcode.tui.render import Canvas, Style
+
+    class _PixelBox(Widget):
+        def render(self, canvas: Canvas) -> None:
+            canvas.set_cell(0, 0, "▀", Style(foreground="#5098e8", background="#5098e8"))
+            canvas.set_cell(1, 0, "▄", Style(foreground="#5098e8", background=None))
+
+    app = TuiApp(_PixelBox(), width=60, height=20)
+    app.mount()
+    dialog = ConfirmDialog(
+        "Cancel active runs and exit?",
+        title="Exit ZettCode",
+        actions=(ConfirmAction("Stay", lambda: None, tone="primary"),),
+    )
+    app.push_screen(Screen(centered(dialog, scrim=True), name="confirm", modal=True))
+    canvas = app.render()
+    pixel = canvas.cell_at(0, 0).style
+    # Same colour in top and bottom halves must remain identical after dimming, without SGR dim mismatch.
+    assert pixel.foreground is not None and pixel.background is not None
+    assert pixel.foreground == pixel.background
+    assert pixel.foreground != "#5098e8"
+    assert pixel.dim is False
+    # Single-half cell (no background) is also blended toward the backdrop rather than flattened to muted grey.
+    edge = canvas.cell_at(1, 0).style
+    assert edge.foreground is not None and edge.foreground != "#5098e8"
+    assert edge.dim is True

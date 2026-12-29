@@ -115,6 +115,19 @@ def test_the_readers_own_message_still_wraps_at_the_column_as_it_did():
     assert rows[2:8] == ["› abcd", "  efgh", "  ij k", "  lmno", "  pqrs", "  t"], "'klmnopqrst' is cut in the middle"
 
 
+def test_a_side_question_wraps_against_its_full_prefix_width_without_truncating_characters():
+    transcript = Transcript()
+    payload = "abcdefghij" * 6
+    transcript.user_message(payload, side=True)
+
+    rows = [row.rstrip() for row in _rows(transcript, 40)]
+    body_rows = [row for row in rows if row.strip()]
+    assert body_rows[0].startswith("btw › ")
+    assert all("…" not in row for row in body_rows)
+    reconstructed = body_rows[0][len("btw › ") :] + "".join(row[len("btw › ") :] for row in body_rows[1:])
+    assert reconstructed == payload
+
+
 def test_a_tools_output_still_wraps_at_the_column_because_a_space_in_it_is_a_character():
     transcript = Transcript()
     transcript.start_tool("t", "bash", {"command": "echo"})

@@ -34,6 +34,7 @@ from .schemas import (
     ModelOut,
     ModelTotalsOut,
     PermissionName,
+    RelayOut,
     ResultOut,
     SessionOut,
     SessionStatsOut,
@@ -413,6 +414,17 @@ def message_out(message: Message) -> MessageOut:
         ],
         usage=None if message.usage is None else usage_out(message.usage),
         seconds=message.seconds,
+        relay=(
+            None
+            if message.relay is None
+            else RelayOut(
+                sender_id=message.relay.sender_id,
+                sender=message.relay.sender,
+                via=message.relay.via,
+                hops=message.relay.hops,
+                group=message.relay.group,
+            )
+        ),
     )
 
 

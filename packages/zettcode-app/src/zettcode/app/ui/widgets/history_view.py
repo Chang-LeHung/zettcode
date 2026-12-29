@@ -33,15 +33,32 @@ if TYPE_CHECKING:
 
 
 def _native(transcript: Transcript, messages: Sequence[Message]) -> None:
+    from zettcode.app.agent.conversation.replay import legacy_im_relay
+
     for message in messages:
-        text = message.text + ("\n[Image attachments]" if message.images else "")
+        pictures = tuple((picture.data, picture.media_type) for picture in message.pictures if picture.data)[:4]
+        text = message.text + ("\n[Image attachments]" if message.images and not pictures else "")
         if message.role == "user":
             relay = message.relay
             if relay is None:
-                transcript.user_message(text)
+                legacy = legacy_im_relay(text)
+                if legacy is not None:
+                    transcript.relayed_message(legacy, images=pictures)
+                else:
+                    transcript.user_message(text, images=pictures)
             else:
                 transcript.relayed_message(
-                    relayed_of(IncomingMessage(relay.sender_id, relay.sender, text, relay.via, relay.hops))
+                    relayed_of(
+                        IncomingMessage(
+                            relay.sender_id,
+                            relay.sender,
+                            text,
+                            relay.via,
+                            relay.hops,
+                            group=relay.group,
+                        )
+                    ),
+                    images=pictures,
                 )
         elif message.role == "assistant":
             if text:

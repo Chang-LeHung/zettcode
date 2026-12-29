@@ -12,6 +12,7 @@ messages — the usage of each reply — which needs no message decoded at all.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,9 +34,10 @@ from zettcode.engine.dialogue.side import is_side_line, is_watched_side_line
 from zettcode.engine.extensions.usage import UsageSnapshot, session_usage
 from zettcode.engine.server_tools import ServerToolRun, answer_after_tools, describe_output, runs_in_blocks
 from zettcode.engine.storage import MessageLine, Session
-from zettcode.messaging.relayed import relay_of
+from zettcode.messaging.relayed import Relayed, relay_of
 from zettcode.plugin_api.entries import EntryStatus
 from zettcode.presenters.presenters import DEFAULT_PRESENTERS, Presenters
+from zettcode.wire import VIA_USER
 
 from .rendering import DEFAULT_RENDERERS, Renderers
 from .stops import stop_text
@@ -46,6 +48,22 @@ from .transcript import Transcript
 #: answer, and a result whose call is before the window adds nothing — so the window
 #: starts a little earlier than the count says it needs to.
 WINDOW_SLACK = 64
+
+#: Matches the envelope line ``im-hub`` prepends to external IM messages so legacy Bot transcripts
+#: stored before ``RELAY`` was persisted on direct turns still render with their external highlight.
+_IM_ENVELOPE_RE = re.compile(
+    r"^\[[^\[\]\r\n]+ from [^\r\n\]]+\|\s*route=(?:weixin|wecom|feishu|telegram|slack|discord):[^\r\n\]]+\]"
+)
+
+
+def legacy_im_relay(text: str) -> Relayed | None:
+    """Return a synthetic ``im-hub`` ``Relayed`` marker for legacy IM envelopes lacking stored ``RELAY`` metadata."""
+    if not text or not _IM_ENVELOPE_RE.match(text):
+        return None
+    return Relayed(sender_id="im-hub", sender="im-hub", text=text, via=VIA_USER, hops=1)
+
+
+_legacy_im_relay = legacy_im_relay
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,17 +233,17 @@ def replay_window(
                 # to the model's text, which carries that attached context.
                 original = message.attributes.get("prompt")
                 shown = original if isinstance(original, str) else message.text
+                attached = tuple(
+                    (part.source.data, part.source.media_type)
+                    for part in message.parts
+                    if isinstance(part, ImageContent) and isinstance(part.source, ImageBytesSource) and part.source.data
+                )[:4]
                 relayed = relay_of(message.attributes, shown)
+                if relayed is None and not side:
+                    relayed = _legacy_im_relay(shown)
                 if relayed is not None and not side:
-                    transcript.relayed_message(relayed)
+                    transcript.relayed_message(relayed, images=attached)
                 else:
-                    attached = tuple(
-                        (part.source.data, part.source.media_type)
-                        for part in message.parts
-                        if isinstance(part, ImageContent)
-                        and isinstance(part.source, ImageBytesSource)
-                        and part.source.data
-                    )[:4]
                     transcript.user_message(shown, side=side, images=attached)
             case AssistantMessage():
                 if message.reasoning:

@@ -263,10 +263,21 @@ def _encode_images(parts: Sequence[PromptPart]) -> list[dict[str, str]]:
 def _relay_from_steered(payload: dict[str, Any], text: str) -> Any:
     """Build a :class:`Relayed` object for a steered broker message, stripping internal prompt framing."""
     from zettcode.messaging.relayed import Relayed
-    from zettcode.wire import VIA_AGENT, VIA_EXTERNAL, VIA_USER
+    from zettcode.wire import VIA_AGENT, VIA_EXTERNAL, VIA_USER, ImageData
 
     raw_relay = payload.get("relay")
     if isinstance(raw_relay, dict):
+        raw_images = raw_relay.get("images")
+        wire_images: list[ImageData] = []
+        if isinstance(raw_images, list):
+            for item in raw_images[:4]:
+                if not isinstance(item, dict):
+                    continue
+                b64 = item.get("data")
+                mt = item.get("media_type")
+                if isinstance(b64, str) and isinstance(mt, str) and b64 and mt:
+                    with contextlib.suppress(ValueError):
+                        wire_images.append(ImageData(media_type=mt, data=base64.b64decode(b64)))
         return Relayed(
             sender_id=str(raw_relay.get("sender_id") or ""),
             sender=str(raw_relay.get("sender") or "peer"),
@@ -274,6 +285,7 @@ def _relay_from_steered(payload: dict[str, Any], text: str) -> Any:
             via=str(raw_relay.get("via") or VIA_AGENT),
             hops=int(raw_relay.get("hops", 1) or 1),
             group=str(raw_relay.get("group") or ""),
+            images=tuple(wire_images),
         )
     # Defensive fallback if an older/external emitter sent the framed inter-agent string directly.
     if text.startswith("[") and "]\n\n" in text:
@@ -423,6 +435,7 @@ class NativeServerDriver(SessionDriver):
         self._cancelled = False
         self._closing = False
         self._opened = False
+        self._last_session_usage = Usage()
 
     @property
     def session_id(self) -> str | None:
@@ -474,6 +487,7 @@ class NativeServerDriver(SessionDriver):
             self._session_id = created
             self._bound_worker = worker
             self._opened = True
+            self._last_session_usage = Usage()
             if self._cancelled or self._closing:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(worker.close_session(created), timeout=1.0)
@@ -496,7 +510,9 @@ class NativeServerDriver(SessionDriver):
                 await worker.set_session_mode(self._session_id, self.mode, bot_id=self.bot_id)
             raw_usage = opened.get("usage") if isinstance(opened, dict) else None
             if isinstance(raw_usage, dict):
-                self.sink.on_usage(self.session_key, _usage_from_dict(raw_usage))
+                snap = _usage_from_dict(raw_usage)
+                self._last_session_usage = snap
+                self.sink.on_usage(self.session_key, snap)
             if self._cancelled or self._closing:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(worker.close_session(self._session_id), timeout=1.0)
@@ -551,13 +567,24 @@ class NativeServerDriver(SessionDriver):
         via: str = "agent",
         hops: int = 1,
         group: str = "",
+        images: Sequence[tuple[bytes, str]] = (),
     ) -> None:
         """Execute an incoming broker message queued on this session's server slot."""
         from zettcode.messaging.relayed import Relayed
+        from zettcode.wire import ImageData
 
         self._cancelled = False
-        relayed = Relayed(sender_id=sender_id, sender=sender, text=text, via=via, hops=hops, group=group)
-        self.transcript.begin_turn(text, relayed=relayed)
+        wire_images = tuple(ImageData(media_type=mt, data=data) for data, mt in images[:4])
+        relayed = Relayed(
+            sender_id=sender_id,
+            sender=sender,
+            text=text,
+            via=via,
+            hops=hops,
+            group=group,
+            images=wire_images,
+        )
+        self.transcript.begin_turn(text, relayed=relayed, images=tuple(images[:4]))
         await self._execute_stream(
             lambda worker, sid: worker.answer_message(sid, message_id),
             record_turn_context=True,
@@ -587,15 +614,21 @@ class NativeServerDriver(SessionDriver):
         self.sink.on_changed(self.session_key)
         started = asyncio.get_running_loop().time()
         completed = False
+        failed = False
         outcome = "stopped"
         turn_usage = Usage()
+        has_turn_usage = False
+        baseline_usage: Usage = self._last_session_usage
+        latest_usage: Usage | None = None
         event_tools = 0
         event_failed = 0
         result_tools: int | None = None
         result_failed = 0
+        self._cancelled = False
         self._running = True
         try:
             worker, sid = await self._ensure_worker_and_session()
+            baseline_usage = self._last_session_usage
             payload_slot: list[dict[str, Any]] = [{}]
             projector = _build_server_projector(
                 self.session_key,
@@ -617,14 +650,20 @@ class NativeServerDriver(SessionDriver):
                         # The result's usage is this turn's alone, for the turn footer. The sink's usage is the
                         # session's running total, which the `usage_updated` events already carry.
                         turn_usage = _usage_from_dict(raw_usage)
+                        has_turn_usage = True
                     tools = payload.get("tools")
                     if isinstance(tools, list):
                         result_tools = len(tools)
                         result_failed = sum(1 for item in tools if isinstance(item, dict) and not item.get("ok", True))
                 elif event_name == "cancelled":
                     self._cancelled = True
+                    raw_usage = payload.get("usage")
+                    if isinstance(raw_usage, dict):
+                        turn_usage = _usage_from_dict(raw_usage)
+                        has_turn_usage = True
                     self.transcript.complete_thinking()
                 elif event_name == "error":
+                    failed = True
                     if not self._persisted and payload.get("error") == "not_found":
                         self._session_id = None
                         self._bound_worker = None
@@ -635,7 +674,13 @@ class NativeServerDriver(SessionDriver):
                     self._persisted = True
                     if event_name == "event":
                         kind = payload.get("type")
-                        if kind == "tool_started":
+                        if kind == "usage_updated" and isinstance(payload.get("usage"), dict):
+                            raw_sid = payload.get("session_id")
+                            if raw_sid is None or raw_sid == sid:
+                                snap = _usage_from_dict(payload["usage"])
+                                self._last_session_usage = snap
+                                latest_usage = snap
+                        elif kind == "tool_started":
                             event_tools += 1
                         elif kind == "tool_finished":
                             if not payload.get("ok", True) and not payload.get("skipped"):
@@ -666,6 +711,7 @@ class NativeServerDriver(SessionDriver):
             self.transcript.complete_thinking()
             raise
         except Exception as error:  # noqa: BLE001 - report worker error inside session transcript
+            failed = True
             logger.exception("native_driver.prompt_failed", extra={"session": self._session_id})
             self.transcript.complete_thinking()
             self.transcript.error(str(error))
@@ -678,6 +724,8 @@ class NativeServerDriver(SessionDriver):
             clock = clock_text()
             tool_calls = event_tools if result_tools is None else result_tools
             failed_tools = event_failed if result_tools is None else result_failed
+            if not has_turn_usage and latest_usage is not None:
+                turn_usage = latest_usage.since(baseline_usage)
             turn_ctx: TurnContext | None = None
             parts: tuple[str, ...] = ()
             if completed:
@@ -687,6 +735,18 @@ class NativeServerDriver(SessionDriver):
                 self.transcript.summarize_changes(self.workspace)
                 if record_turn_context:
                     turn_ctx = TurnContext("Processed", elapsed, clock, turn_usage, tool_calls, failed_tools)
+                    parts = self.sink.format_turn(self.session_key, turn_ctx)
+            elif self._cancelled and not self._closing:
+                outcome = f"Stopped for {elapsed_text(elapsed)} {DEFAULT_SEPARATOR} {clock}"
+                self.transcript.summarize_changes(self.workspace)
+                if record_turn_context:
+                    turn_ctx = TurnContext("Stopped", elapsed, clock, turn_usage, tool_calls, failed_tools)
+                    parts = self.sink.format_turn(self.session_key, turn_ctx)
+            elif failed:
+                outcome = f"Failed for {elapsed_text(elapsed)} {DEFAULT_SEPARATOR} {clock}"
+                self.transcript.summarize_changes(self.workspace)
+                if record_turn_context:
+                    turn_ctx = TurnContext("Failed", elapsed, clock, turn_usage, tool_calls, failed_tools)
                     parts = self.sink.format_turn(self.session_key, turn_ctx)
             if not self.transcript.settle_wait(outcome, parts):
                 self.transcript.notice(f" {DEFAULT_SEPARATOR} ".join(parts) or outcome)
@@ -959,6 +1019,7 @@ class ExternalSessionDriver(SessionDriver):
         streamed = False
         tool_calls = 0
         failed_tools = 0
+        interrupted = False
         turn_summary: TurnContext | None = None
         before_usage = (
             self.external_usage if isinstance(self.external_usage, ExternalUsage) else ExternalUsage(complete=True)
@@ -1107,9 +1168,52 @@ class ExternalSessionDriver(SessionDriver):
             self.sink.on_external_usage(
                 self.session_key, self.external_usage, model=reported_model, effort=reported_effort
             )
+
+            def _extract_ext_usage(telemetry: Any) -> Usage:
+                if telemetry is None:
+                    return Usage()
+                inp = tokens(telemetry.input_tokens)
+                out = tokens(telemetry.output_tokens)
+                cached = tokens(telemetry.cached_input_tokens)
+                if telemetry.thread_totals:
+                    baseline = before_usage.thread_baseline()
+                    if baseline is not None:
+                        inp = max(0, inp - baseline[0]) if inp is not None else None
+                        out = max(0, out - baseline[1]) if out is not None else None
+                        if before_usage.cache is None and baseline[0] > 0:
+                            cached = None
+                        elif cached is not None:
+                            prev_cached = before_usage.cache.read_tokens if before_usage.cache is not None else 0
+                            cached = max(0, cached - prev_cached)
+                    else:
+                        inp = out = cached = None
+                if inp is None and out is None:
+                    return Usage()
+                input_total = inp or 0
+                cache_ok = cached is not None and input_total > 0 and cached <= input_total
+                seconds = generation_seconds(telemetry.generation_seconds)
+                if seconds is None and not telemetry.thread_totals:
+                    seconds = before_usage.cumulative_window(generation_seconds(telemetry.generation_total_seconds))
+                calls = tokens(telemetry.requests)
+                requests = calls if calls is not None and calls > 0 and not telemetry.thread_totals else 1
+                return Usage(
+                    input_tokens=input_total,
+                    output_tokens=out or 0,
+                    cache_read_tokens=cached if cache_ok and cached is not None else 0,
+                    seconds=seconds or 0.0,
+                    requests=requests,
+                    cache_reported=cache_ok,
+                )
+
             if not end.interrupted:
                 if end.error:
+                    self.transcript.complete_thinking()
                     self.transcript.error(end.error)
+                    elapsed_done = max(0.0, asyncio.get_running_loop().time() - started)
+                    turn_usage = _extract_ext_usage(end.telemetry)
+                    turn_summary = TurnContext(
+                        "Failed", elapsed_done, clock_text(), turn_usage, tool_calls, failed_tools
+                    )
                 else:
                     completed = True
                     self.transcript.complete_thinking()
@@ -1119,53 +1223,28 @@ class ExternalSessionDriver(SessionDriver):
                         self.transcript.notice(f"{self.harness_id} returned no reply.")
                     self.transcript.summarize_changes(self.workspace)
                     elapsed_done = max(0.0, asyncio.get_running_loop().time() - started)
-                    telemetry = end.telemetry
-                    turn_usage = Usage()
-                    if telemetry is not None:
-                        inp = tokens(telemetry.input_tokens)
-                        out = tokens(telemetry.output_tokens)
-                        cached = tokens(telemetry.cached_input_tokens)
-                        if telemetry.thread_totals:
-                            baseline = before_usage.thread_baseline()
-                            if baseline is not None:
-                                inp = max(0, inp - baseline[0]) if inp is not None else None
-                                out = max(0, out - baseline[1]) if out is not None else None
-                                if before_usage.cache is None and baseline[0] > 0:
-                                    cached = None
-                                elif cached is not None:
-                                    prev_cached = (
-                                        before_usage.cache.read_tokens if before_usage.cache is not None else 0
-                                    )
-                                    cached = max(0, cached - prev_cached)
-                            else:
-                                inp = out = cached = None
-                        if inp is not None or out is not None:
-                            input_total = inp or 0
-                            cache_ok = cached is not None and input_total > 0 and cached <= input_total
-                            seconds = generation_seconds(telemetry.generation_seconds)
-                            if seconds is None and not telemetry.thread_totals:
-                                seconds = before_usage.cumulative_window(
-                                    generation_seconds(telemetry.generation_total_seconds)
-                                )
-                            calls = tokens(telemetry.requests)
-                            requests = calls if calls is not None and calls > 0 and not telemetry.thread_totals else 1
-                            turn_usage = Usage(
-                                input_tokens=input_total,
-                                output_tokens=out or 0,
-                                cache_read_tokens=cached if cache_ok and cached is not None else 0,
-                                seconds=seconds or 0.0,
-                                requests=requests,
-                                cache_reported=cache_ok,
-                            )
+                    turn_usage = _extract_ext_usage(end.telemetry)
                     turn_summary = TurnContext(
                         "Processed", elapsed_done, clock_text(), turn_usage, tool_calls, failed_tools
                     )
+            else:
+                interrupted = True
+                self.transcript.complete_thinking()
+                self.transcript.summarize_changes(self.workspace)
+                elapsed_done = max(0.0, asyncio.get_running_loop().time() - started)
+                turn_usage = _extract_ext_usage(end.telemetry)
+                turn_summary = TurnContext("Stopped", elapsed_done, clock_text(), turn_usage, tool_calls, failed_tools)
         except asyncio.CancelledError:
+            interrupted = True
             self._abort_pending_interactions()
+            elapsed_cancel = max(0.0, asyncio.get_running_loop().time() - started)
+            turn_summary = TurnContext("Stopped", elapsed_cancel, clock_text(), Usage(), tool_calls, failed_tools)
             raise
         except Exception as error:  # noqa: BLE001
             logger.exception("external_driver.prompt_failed", extra={"session": session.id if session else None})
             self.transcript.error(str(error))
+            elapsed_fail = max(0.0, asyncio.get_running_loop().time() - started)
+            turn_summary = TurnContext("Failed", elapsed_fail, clock_text(), Usage(), tool_calls, failed_tools)
         finally:
             if not observed and self.external_usage is not None:
                 if isinstance(self.external_usage, ExternalUsage):
@@ -1178,9 +1257,9 @@ class ExternalSessionDriver(SessionDriver):
             clear_thinking_preview()
             self.transcript.finish_running_rows("Result unavailable (request ended)")
             elapsed = max(0.0, asyncio.get_running_loop().time() - started)
-            outcome = (
-                f"Processed for {elapsed_text(elapsed)} {DEFAULT_SEPARATOR} {clock_text()}" if completed else "stopped"
-            )
+            clock = clock_text()
+            label = "Processed" if completed else ("Stopped" if interrupted else "Failed")
+            outcome = f"{label} for {elapsed_text(elapsed)} {DEFAULT_SEPARATOR} {clock}"
             turn_parts = self.sink.format_turn(self.session_key, turn_summary) if turn_summary is not None else ()
             if not self.transcript.settle_wait(outcome, turn_parts):
                 self.transcript.notice(f" {DEFAULT_SEPARATOR} ".join(turn_parts) or outcome)

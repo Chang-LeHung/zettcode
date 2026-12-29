@@ -265,10 +265,41 @@ class AnnouncementPresenter(Presenter[TextEntry]):
         return [TextLine(), line, TextLine()]
 
 
+def _append_inline_images(
+    lines: list[TextLine],
+    images: tuple[tuple[bytes, str], ...],
+    inner_width: int,
+    theme: Theme,
+) -> None:
+    """Append bounded inline image previews and captions without crossing ``inner_width``."""
+    img_bg = theme.background or theme.surface
+    img_cols, img_rows = fit_image_box(max(8, inner_width - CONTENT_INDENT * 2), expanded=False)
+    img_rows = min(img_rows, 14)
+    for idx, (raw_bytes, _media) in enumerate(images[:4], start=1):
+        rendered = render_image_bytes(raw_bytes, max_cols=img_cols, max_rows=img_rows, background=img_bg)
+        if rendered is None:
+            continue
+        cap = (
+            f"{' ' * CONTENT_INDENT}\u250c image #{idx} "
+            f"{SEPARATOR} {rendered.orig_width}\u00d7{rendered.orig_height} "
+            f"{SEPARATOR} {format_image_size(rendered.byte_size)}"
+        )
+        lines.append(TextLine((Span(truncate(cap, inner_width), Style(foreground=theme.tools.image)),)))
+        for row_idx, img_line in enumerate(rendered.lines):
+            img_lead = _hook(row_idx, len(rendered.lines), False)
+            meta = (
+                {"image_placement": (rendered.placement, row_idx, display_width(img_lead))}
+                if rendered.placement is not None
+                else {}
+            )
+            lines.append(TextLine((Span(img_lead, Style(foreground=theme.muted)), *img_line.spans), metadata=meta))
+
+
 class UserPresenter(Presenter[TextEntry]):
     """Paint a full-width message surface with its arrow flush left."""
 
     gutter = True
+    full_width = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the reader's message, and nothing else."""
@@ -291,9 +322,11 @@ class UserPresenter(Presenter[TextEntry]):
             style = Style(foreground=theme.subtle, background=theme.surface_side)
             arrow = style
             marker = f"btw {PROMPT}"
-        # Room kept free on the right, so no row runs into the edge of the surface.
-        margin = min(CONTENT_INDENT, max(0, width - 1))
-        prompt = self.text_lines(entry.text, max(1, width - margin), style)
+        # Keep the surface full-width edge-to-edge while preserving symmetric text breathing room
+        # based on the actual marker prefix width (2 for ``› ``, 6 for ``btw › ``).
+        prefix_width = min(display_width(marker) + 1, max(0, width - 1))
+        right_inset = min(CONTENT_INDENT, max(0, width - prefix_width - 1))
+        prompt = self.text_lines(entry.text, max(1, width - prefix_width - right_inset), style)
         background = TextLine((Span(" " * width, style),))
         lines = [TextLine(), background]
         pad = " " * display_width(marker)
@@ -309,29 +342,7 @@ class UserPresenter(Presenter[TextEntry]):
                 lines.append(TextLine((Span(body + padding, style),)))
         lines.append(background)
         if entry.images:
-            img_bg = theme.background or theme.surface
-            img_cols, img_rows = fit_image_box(max(8, width - CONTENT_INDENT * 2), expanded=False)
-            img_rows = min(img_rows, 14)
-            for idx, (raw_bytes, _media) in enumerate(entry.images[:4], start=1):
-                rendered = render_image_bytes(raw_bytes, max_cols=img_cols, max_rows=img_rows, background=img_bg)
-                if rendered is None:
-                    continue
-                cap = (
-                    f"{' ' * CONTENT_INDENT}\u250c image #{idx} "
-                    f"{SEPARATOR} {rendered.orig_width}\u00d7{rendered.orig_height} "
-                    f"{SEPARATOR} {format_image_size(rendered.byte_size)}"
-                )
-                lines.append(TextLine((Span(truncate(cap, width), Style(foreground=theme.tools.image)),)))
-                for row_idx, img_line in enumerate(rendered.lines):
-                    img_lead = _hook(row_idx, len(rendered.lines), False)
-                    meta = (
-                        {"image_placement": (rendered.placement, row_idx, display_width(img_lead))}
-                        if rendered.placement is not None
-                        else {}
-                    )
-                    lines.append(
-                        TextLine((Span(img_lead, Style(foreground=theme.muted)), *img_line.spans), metadata=meta)
-                    )
+            _append_inline_images(lines, entry.images, max(1, width - right_inset), theme)
         return lines
 
 
@@ -362,6 +373,7 @@ class RelayPresenter(Presenter[RelayEntry]):
     """
 
     gutter = True
+    full_width = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim a message between sessions, and nothing else."""
@@ -380,6 +392,7 @@ class RelayPresenter(Presenter[RelayEntry]):
         style = Style(foreground=theme.text, background=theme.surface_peer)
         head_style = Style(foreground=tone, background=theme.surface_peer, bold=True)
         margin = min(CONTENT_INDENT, max(0, width - 1))
+        right_inset = min(CONTENT_INDENT, max(0, width - margin - 1))
         pad = " " * display_width(PROMPT)
         peer = terminal_safe(entry.peer).replace("\n", " ")
         if entry.outgoing:
@@ -401,15 +414,18 @@ class RelayPresenter(Presenter[RelayEntry]):
             used = sum(display_width(span.text) for span in spans)
             return TextLine((*spans, Span(" " * max(0, width - used), style)))
 
-        head = truncate(f"{pad} {label}", width)
-        tail = truncate(detail, max(0, width - display_width(head)))
+        head_limit = max(1, width - right_inset)
+        head = truncate(f"{pad} {label}", head_limit)
+        tail = truncate(detail, max(0, head_limit - display_width(head)))
         header = row(
             Span(head, head_style),
             Span(tail, Style(foreground=relay_detail(theme), background=theme.surface_peer)),
         )
         blank = row()
         lines = [TextLine(), blank, header]
-        for index, text in enumerate(self.text_lines(terminal_safe(entry.text), max(1, width - margin), style)):
+        for index, text in enumerate(
+            self.text_lines(terminal_safe(entry.text), max(1, width - margin - right_inset), style)
+        ):
             prefix = f"{PROMPT} " if index == 0 else f"{pad} "
             body = truncate(f"{prefix}{text.text}", width)
             if index == 0 and body.startswith(PROMPT):
@@ -417,6 +433,8 @@ class RelayPresenter(Presenter[RelayEntry]):
             else:
                 lines.append(row(Span(body, style)))
         lines.append(blank)
+        if entry.images:
+            _append_inline_images(lines, entry.images, max(1, width - right_inset), theme)
         return lines
 
 

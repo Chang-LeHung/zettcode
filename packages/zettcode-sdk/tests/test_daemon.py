@@ -2571,7 +2571,7 @@ def _daemon_with(
             self.resumes += 1
             return self._next()
 
-        def prompt(self, text, images=(), *, on_approval=None):
+        def prompt(self, text, images=(), *, on_approval=None, relay=None):
             self.prompts += 1
             return self._next()
 
@@ -3209,8 +3209,9 @@ class _Session:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
-    def prompt(self, text, images=(), *, on_approval=None):
+    def prompt(self, text, images=(), *, on_approval=None, relay=None):
         self.calls.append(("prompt", text))
+        self.last_relay = relay
         return _Stream("final answer")
 
     def relay(self, incoming, *, on_approval=None):
@@ -3252,12 +3253,12 @@ async def test_a_direct_turn_that_fails_or_writes_nothing_is_still_answered_so_t
     client = _Client()
     daemon = Daemon(client, Options(workspace=home, token="t"))
 
-    def failing(text, images=(), *, on_approval=None):
+    def failing(text, images=(), *, on_approval=None, relay=None):
         raise RunError("the model stopped")
 
     client.session.prompt = failing  # type: ignore[method-assign]
     await daemon._turn(IncomingMessage("web", "web-gateway", "run it", via="user", direct=True))
-    client.session.prompt = lambda text, images=(), *, on_approval=None: _Stream("   ")  # type: ignore[method-assign]
+    client.session.prompt = lambda text, images=(), *, on_approval=None, relay=None: _Stream("   ")  # type: ignore[method-assign]
     await daemon._turn(IncomingMessage("web", "web-gateway", "again", via="user", direct=True))
     await daemon._turn(IncomingMessage("peer", "peer", "not direct"))
 
@@ -3347,19 +3348,21 @@ async def test_the_pictures_of_a_chat_message_go_into_the_prompt_with_its_text(h
     from zettcode.sdk.types import Image
 
     class Session(_Session):
-        def prompt(self, text, images=(), *, on_approval=None):
+        def prompt(self, text, images=(), *, on_approval=None, relay=None):
             self.calls.append(("prompt", text))
             self.images = tuple(images)
-            return super().prompt(text, images)
+            return super().prompt(text, images, on_approval=on_approval, relay=relay)
 
     client = _Client()
     client.session = Session()
     daemon = Daemon(client, Options(workspace=home, token="t"))
     picture = Image(b"GIF89a" + b"\x00" * 8, "image/gif")
+    incoming = IncomingMessage("web", "web-gateway", "", via="user", direct=True, images=(picture,))
 
-    await daemon._turn(IncomingMessage("web", "web-gateway", "", via="user", direct=True, images=(picture,)))
+    await daemon._turn(incoming)
 
     assert client.session.images == (picture,) and client.session.calls[0] == ("prompt", "")
+    assert client.session.last_relay is incoming
 
 
 def test_a_kept_stop_of_a_daemon_that_left_without_taking_its_own_heartbeat_takes_it_away(home, monkeypatch):

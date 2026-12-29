@@ -56,6 +56,7 @@ CONFIGURABLE = frozenset(
         "harness",
         "shell",
         "sessions",
+        "im",
         "compaction",
         "ui",
         "statusline",
@@ -129,8 +130,33 @@ SESSIONS_KEYS = frozenset({"enabled", "trusted_foreground_harnesses"})
 # Preserve the previously shipped AGY integration. No other external harness is trusted by default.
 DEFAULT_TRUSTED_FOREGROUND_HARNESSES = ("agy",)
 
+#: Keys the ``[im]`` table may set.
+IM_KEYS = frozenset({"send_back"})
+DEFAULT_IM_SEND_BACK = False
+
 #: Keys the ``[ui]`` table may set.
-UI_KEYS = frozenset({"theme", "pet", "pet_position", "icons", "inline_images"})
+UI_KEYS = frozenset(
+    {
+        "theme",
+        "pet",
+        "pet_position",
+        "icons",
+        "inline_images",
+        "max_fps",
+        "cpu_budget",
+        "boost_cpu_budget",
+        "animation_cpu_budget",
+    }
+)
+
+#: Default and upper frame-rate ceiling (frames per second) configured under ``[ui] max_fps``.
+DEFAULT_MAX_FPS = 60.0
+MAX_FPS = 240.0
+
+#: Default render CPU budgets configured under ``[ui]``.
+DEFAULT_CPU_BUDGET = 0.50
+DEFAULT_BOOST_CPU_BUDGET = 0.80
+DEFAULT_ANIMATION_CPU_BUDGET = 0.25
 
 #: Icon vocabularies accepted by ``[ui] icons``.
 ICON_SETS = frozenset({"nerd", "unicode"})
@@ -559,6 +585,10 @@ class ZettCodeConfig:
     pet_position: tuple[float, float] | None = None
     icons: str = DEFAULT_ICONS
     inline_images: bool = True
+    max_fps: float = DEFAULT_MAX_FPS
+    cpu_budget: float = DEFAULT_CPU_BUDGET
+    boost_cpu_budget: float = DEFAULT_BOOST_CPU_BUDGET
+    animation_cpu_budget: float = DEFAULT_ANIMATION_CPU_BUDGET
     reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
     shell_approval: ShellApprovalMode = ShellApprovalMode.REVIEW
     reduced_motion: bool = False
@@ -593,6 +623,7 @@ class ZettCodeConfig:
     jit_harness: bool = True
     shell_network: bool = False
     sessions_enabled: bool = True
+    im_send_back: bool = DEFAULT_IM_SEND_BACK
     update_enabled: bool = True
     update_file: Path = DEFAULT_UPDATE_FILE
     harness_dir: Path = DEFAULT_HARNESS_DIR
@@ -629,6 +660,16 @@ class ZettCodeConfig:
             raise ValueError("transcript_max_entries must be positive")
         if not 0 < self.mouse_scroll_speed <= MAX_MOUSE_SCROLL_SPEED:
             raise ValueError(f"mouse_scroll_speed must be greater than 0 and at most {MAX_MOUSE_SCROLL_SPEED:g}")
+        if not 0 < self.max_fps <= MAX_FPS:
+            raise ValueError(f"max_fps must be greater than 0 and at most {MAX_FPS:g}")
+        if not 0 < self.cpu_budget <= 1.0:
+            raise ValueError("cpu_budget must be greater than 0 and at most 1")
+        if not 0 < self.boost_cpu_budget <= 1.0:
+            raise ValueError("boost_cpu_budget must be greater than 0 and at most 1")
+        if self.boost_cpu_budget < self.cpu_budget:
+            object.__setattr__(self, "boost_cpu_budget", self.cpu_budget)
+        if not 0 < self.animation_cpu_budget <= 1.0:
+            raise ValueError("animation_cpu_budget must be greater than 0 and at most 1")
         if self.tool_display not in TOOL_DISPLAY_MODES:
             raise ValueError(f"tool_display must be one of {', '.join(sorted(TOOL_DISPLAY_MODES))}")
         if self.skills_scope not in SCOPES:
@@ -755,6 +796,16 @@ def _number(value: object, where: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{where} must be a number")
     return float(value)
+
+
+def _read_boost_cpu_budget(ui: dict[str, object], cpu_budget: float, source: Path) -> float:
+    """Return ``ui.boost_cpu_budget``, defaulting to ``max(DEFAULT_BOOST_CPU_BUDGET, cpu_budget)`` and rejecting lower explicit values."""
+    if "boost_cpu_budget" not in ui:
+        return max(DEFAULT_BOOST_CPU_BUDGET, cpu_budget)
+    boost = _number(ui["boost_cpu_budget"], f"Config key 'ui.boost_cpu_budget' in {source}")
+    if boost < cpu_budget:
+        raise ValueError("boost_cpu_budget must be greater than or equal to cpu_budget")
+    return boost
 
 
 def _resolve_root(root: str | Path, workspace: Path) -> Path:
@@ -1156,6 +1207,7 @@ def load_config(
     shell = _read_table(data.get("shell"), "shell", source, SHELL_KEYS)
     compaction = _read_table(data.get("compaction"), "compaction", source, COMPACTION_KEYS)
     sessions = _read_table(data.get("sessions"), "sessions", source, SESSIONS_KEYS)
+    im = _read_table(data.get("im"), "im", source, IM_KEYS)
     ui = _read_table(data.get("ui"), "ui", source, UI_KEYS)
     raw_statusline = data.get("statusline")
     # An item of the request line may be added by a plugin, which the config cannot know yet; its key is a switch
@@ -1187,6 +1239,17 @@ def load_config(
         pet_position=_read_pet_position(ui.get("pet_position"), source),
         icons=_read_icons(ui.get("icons"), source),
         inline_images=_typed(ui.get("inline_images", True), f"Config key 'ui.inline_images' in {source}", bool),
+        max_fps=_number(ui.get("max_fps", DEFAULT_MAX_FPS), f"Config key 'ui.max_fps' in {source}"),
+        cpu_budget=(
+            cpu_budget_val := _number(
+                ui.get("cpu_budget", DEFAULT_CPU_BUDGET), f"Config key 'ui.cpu_budget' in {source}"
+            )
+        ),
+        boost_cpu_budget=_read_boost_cpu_budget(ui, cpu_budget_val, source),
+        animation_cpu_budget=_number(
+            ui.get("animation_cpu_budget", DEFAULT_ANIMATION_CPU_BUDGET),
+            f"Config key 'ui.animation_cpu_budget' in {source}",
+        ),
         reduced_motion=reduced_motion_default,
         transcript_max_entries=_typed(
             transcript.get("max_entries", DEFAULT_TRANSCRIPT_MAX_ENTRIES),
@@ -1240,6 +1303,7 @@ def load_config(
         harness_use=str(_setting(harness, "use", str, "")).strip(),
         shell_network=bool(_setting(shell, "network", bool, False)),
         sessions_enabled=bool(_setting(sessions, "enabled", bool, True)),
+        im_send_back=bool(_setting(im, "send_back", bool, DEFAULT_IM_SEND_BACK)),
         trusted_foreground_harnesses=_read_names(
             sessions.get("trusted_foreground_harnesses", list(DEFAULT_TRUSTED_FOREGROUND_HARNESSES)),
             f"Config key 'sessions.trusted_foreground_harnesses' in {source}",

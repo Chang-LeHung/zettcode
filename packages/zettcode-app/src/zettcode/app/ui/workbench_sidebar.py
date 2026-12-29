@@ -443,6 +443,9 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
         workbench = self._ensure_workbench()
         if (entry := workbench.workspaces.get(workspace)) is not None:
             entry.pinned = not entry.pinned
+            # Release any active sort anchor so the toggled workspace reorders immediately instead of
+            # staying pinned to its previous visual index until sidebar focus leaves or the app restarts.
+            workbench.clear_sort_anchor()
             icon = "★" if entry.pinned else "☆"
             state = "Pinned" if entry.pinned else "Unpinned"
             self.flash(f"{icon} {state} workspace {entry.label}", level="success" if entry.pinned else "info")
@@ -457,6 +460,8 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
                 workbench.pinned_session_keys.add(session_key)
             else:
                 workbench.pinned_session_keys.discard(session_key)
+            # Release any active sort anchor so the toggled session jumps to its new sorted position at once.
+            workbench.clear_sort_anchor()
             icon = "★" if session.pinned else "☆"
             state = "Pinned" if session.pinned else "Unpinned"
             self.flash(f"{icon} {state} {session.title}", level="success" if session.pinned else "info")

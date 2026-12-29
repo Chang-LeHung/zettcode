@@ -33,6 +33,7 @@ from zettcode.messaging.relay import PREVIEW, Relay
 from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api import Inbox, Waiting
 from zettcode.sdk.harnesses import external_backends
+from zettcode.sdk.relay import incoming_of
 
 from ..agent.agent.foreground_delivery import ForegroundDelivery
 from .shell import ShellState
@@ -299,7 +300,7 @@ class MessagingMixin(ShellState):
         """
         if relayed.direct or self._steer_blocked() is not None:
             return None
-        key = self.client.session._steer_message(relayed.message())
+        key = self.client.session._steer_incoming(incoming_of(relayed))
         if key is None:
             return None
         self._steering_sent += 1
@@ -384,7 +385,7 @@ class MessagingMixin(ShellState):
         for picture in relayed.images:
             parts.append((picture.data, picture.media_type))
         try:
-            await self._run_prompt(relayed.text, tuple(parts) or (relayed.text,))
+            await self._run_prompt(relayed.text, tuple(parts) or (relayed.text,), relayed=relayed, direct=True)
         except Exception as error:  # noqa: BLE001 - ensure the caller receives a reply and busy state resets
             failure = str(error) or type(error).__name__
             self._set_busy(False)

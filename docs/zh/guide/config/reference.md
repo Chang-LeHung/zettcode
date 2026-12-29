@@ -115,12 +115,17 @@ jit = true                     # 启用即时 Python 工具框架（JIT harness�
 | `ui.theme` | 未设置 | 启动配色方案名称（见[主题与界面](/zh/guide/config/themes-and-ui)）。 |
 | `ui.pet` | 未设置（`"cat"`） | 当前启用的终端宠物名称。 |
 | `ui.pet_position` | 未设置 | 宠物坐标 `[x, y]`（`0.0`–`1.0`），拖动时自动写入。 |
+| `ui.max_fps` | `60` | 终端最大刷新率（帧/秒，`> 0` 至 `240`）。 |
+| `ui.cpu_budget` | `0.5` | 交互重绘的基础渲染 CPU 预算占比（`> 0` 至 `1.0`）。 |
+| `ui.boost_cpu_budget` | `0.8` | 近期帧出现延迟时自动提升的渲染 CPU 预算上限（`>= ui.cpu_budget`，最高 `1.0`）。 |
+| `ui.animation_cpu_budget` | `0.25` | 纯动画帧的渲染 CPU 预算占比（`> 0` 至 `1.0`）。 |
 | `statusline.<part>` | `true`（`pet`、`turn-calls`、`turn-tools` 默认 `false`） | 控制顶栏、状态行及回合结束行各显示项：`app`、`session`、`handle`、`workspace`、`model`、`effort`、`state`、`mode`、`self-compact`、`tokens`、`cache`、`speed`、`ctx`、`keys`、`turn-time`、`turn-clock`、`turn-tokens`、`turn-cache`、`turn-calls`、`turn-speed`、`turn-tools`、`pet`（以及插件注册的 `turn-*` 项）。未知项名会校验失败。 |
 | `plugins.enabled` | `true` | 加载已安装的第三方插件。 |
 | `plugins.disable` | `[]` | 要跳过的插件 entry-point 名称列表。 |
 | `plugins.enable` | `[]` | 要启用的默认关闭插件 entry-point 名称列表（如 `["memory"]`）。 |
 | `update.enabled` | `true` | 后台检查 PyPI 新版本（不会自动安装）。 |
 | `sessions.enabled` | `true` | 注册到本地会话代理以启用 `@name` 通信及 `list_sessions` / `send_message` 工具。见[会话通信](/zh/guide/multi-agent/messaging)。 |
+| `im.send_back` | `false` | 外部 IM 绑定的默认自动回传（`send_back`）开关；可在 `/connect` 各连接策略页单独覆盖。 |
 | `shell.network` | `false` | 允许 `safe` 沙箱中的命令访问网络（`full` 始终允许）。见[审批与权限](/zh/guide/terminal/approvals)。 |
 | `harness.subagent` | `true` | 提供 `task` 工具以委派子代理。 |
 | `harness.subagent_max_iterations` | `512` | 单个子代理完成一次任务最多允许的模型调用次数。 |

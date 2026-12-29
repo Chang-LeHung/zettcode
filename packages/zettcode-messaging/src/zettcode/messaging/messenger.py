@@ -335,7 +335,8 @@ class Messenger:
             direct: Ask a session that can to run it as its own reader's prompt and answer the sender.
             mode: What a busy recipient does with it: ``"steer"`` (the default) hands it to the running request,
                 ``"followup"`` waits until that request ends.
-            images: Pictures to send with a ``direct`` message.
+            images: Pictures to send with a ``direct`` message, or with a reader-originated (``via="user"``)
+                message to a session that accepts direct prompts.
             hops: How many sessions this answer has passed through. ``None`` reads the message the running turn
                 answers (see :attr:`answering`); a tool that knows the request it belongs to passes it explicitly.
                 Only an agent's message carries a count: a reader's starts again at none whatever this says.

@@ -443,3 +443,5 @@ class RelayEntry(Entry):
     note: str = ""
     #: The group chat it was written in (without the ``#``); empty for a one-to-one message.
     group: str = ""
+    #: Attached images ``(raw_bytes, media_type)`` displayed inline below a relayed/external message.
+    images: tuple[tuple[bytes, str], ...] = ()

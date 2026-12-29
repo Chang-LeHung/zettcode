@@ -1529,3 +1529,45 @@ def test_scan_session_entries_preserves_file_mtime_and_deterministic_tie_order(t
         assert sort_mtime == pytest.approx(1_700_000_500.0)
         assert file_mtime == pytest.approx(1_700_000_100.0)
         assert data_size == 3
+
+
+def test_pin_and_unpin_session_reorders_immediately_even_when_sort_anchored(tmp_path: Path) -> None:
+    """Clearing the sort anchor on pin/unpin ensures rows reorder immediately without restart."""
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    now = 1_700_000_000.0
+    wb = WorkbenchState(ws, now=now)
+    newer = TuiSessionState(
+        key="native:s1",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s1",
+        title="Newer",
+        last_activity_at=now - 10,
+    )
+    older = TuiSessionState(
+        key="native:s2",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s2",
+        title="Older",
+        last_activity_at=now - 100,
+    )
+    wb.add_session(newer)
+    wb.add_session(older)
+    assert [s.key for s in wb.visible_sessions(ws)[0]] == ["native:s1", "native:s2"]
+
+    # Anchor the older session at index 1 (as sidebar focus/hover does before pressing `p`).
+    wb.set_sort_anchor(ws, "native:s2")
+    older.pinned = True
+    wb.pinned_session_keys.add("native:s2")
+    # While the old anchor is held, it would stay stuck at index 1; clearing moves it immediately.
+    wb.clear_sort_anchor()
+    assert [s.key for s in wb.visible_sessions(ws)[0]] == ["native:s2", "native:s1"]
+
+    # Unpinning with an active anchor also reorders back immediately once cleared.
+    wb.set_sort_anchor(ws, "native:s2")
+    older.pinned = False
+    wb.pinned_session_keys.discard("native:s2")
+    wb.clear_sort_anchor()
+    assert [s.key for s in wb.visible_sessions(ws)[0]] == ["native:s1", "native:s2"]

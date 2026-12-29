@@ -7,6 +7,7 @@ a stream frame looks like, and that a second prompt while one runs is refused ra
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import tempfile
 import weakref
@@ -81,6 +82,7 @@ from .schemas import (
     HarnessUpdatePreviewIn,
     HealthOut,
     HistoryOut,
+    ImageIn,
     InboxMessageOut,
     InboxOut,
     MentionsOut,
@@ -1096,6 +1098,14 @@ def create_app(
                     hops=waiting.message.hops,
                     session_id=owner_id if include_session else None,
                     group=waiting.message.group or None,
+                    images=(
+                        [
+                            ImageIn(data=base64.b64encode(pic.data).decode("ascii"), media_type=pic.media_type)
+                            for pic in waiting.message.images[:4]
+                        ]
+                        if waiting.message.images
+                        else None
+                    ),
                 )
                 for owner_id, waiting in entries
             ]

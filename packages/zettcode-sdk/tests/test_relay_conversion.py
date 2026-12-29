@@ -41,3 +41,15 @@ def test_a_merged_message_round_trips_with_every_sender_and_field():
     assert back.batch[0].mode == "followup" and back.batch[0].direct
     assert back.batch[0].images[0].data == picture.data
     assert back.text == merged.text
+
+
+def test_incoming_message_merged_preserves_images():
+    from zettcode.sdk.types import Image, IncomingMessage
+
+    pic1 = Image(b"png1", "image/png")
+    pic2 = Image(b"jpg2", "image/jpeg")
+    m1 = IncomingMessage("id-a", "alice", "one", via="user", images=(pic1,))
+    m2 = IncomingMessage("id-b", "bob", "two", via="user", images=(pic2,))
+    merged = IncomingMessage.merged((m1, m2))
+    assert merged.images == (pic1, pic2)
+    assert relayed_of(merged).images == (ImageData("image/png", b"png1"), ImageData("image/jpeg", b"jpg2"))

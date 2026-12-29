@@ -93,7 +93,11 @@ class _RecordingSink(SessionSink):
 
 def _assert_one_stopped_row(transcript: Transcript) -> None:
     """The settled wait row is the only stopped line in the transcript."""
-    stopped = [entry for entry in transcript.entries if isinstance(entry, WaitEntry) and entry.text == "stopped"]
+    stopped = [
+        entry
+        for entry in transcript.entries
+        if isinstance(entry, WaitEntry) and (entry.text == "stopped" or entry.text.startswith("Stopped for "))
+    ]
     assert len(stopped) == 1
     assert stopped[0].status is EntryStatus.COMPLETED
     assert not any(
@@ -477,6 +481,19 @@ async def test_native_server_driver_ignores_subagent_usage_updates(tmp_path: Pat
                         "method": "event",
                         "params": {
                             "id": req_id,
+                            "event": "event",
+                            "data": {
+                                "type": "usage_updated",
+                                "session_id": "subagent-2",
+                                "usage": {"input_tokens": 777},
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "event",
+                        "params": {
+                            "id": req_id,
                             "event": "result",
                             "data": {"text": "done", "session_id": "main-1", "usage": {"input_tokens": 7}},
                         },
@@ -497,6 +514,7 @@ async def test_native_server_driver_ignores_subagent_usage_updates(tmp_path: Pat
     await driver.send_prompt("hello")
     # The result's per-turn usage feeds the footer only; it must not replace the session's running total.
     assert [u.input_tokens for u in seen_usage] == [42]
+    assert driver._last_session_usage.input_tokens == 42
     assert transcript.entries[-1].parts == ("Processed for 1s", "↑7")
     await pool.close_all()
 
@@ -1334,3 +1352,107 @@ async def test_driver_cancel_during_new_session_lets_a_later_prompt_create_a_fre
     assert created_ids == ["fresh-1", "fresh-2"]
     assert prompts == ["fresh-2"]
     await pool.close_all()
+
+
+async def test_native_driver_failed_error_frame_and_exception_settle_with_failed_turn_stats(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    """Worker error frames and transport exceptions settle the wait row as 'Failed for ...' with TurnContext stats."""
+    from zettcode.plugin_api.entries import WaitEntry
+
+    finished: list[tuple[str, bool, str, Any]] = []
+
+    class _TurnStatsSink(_RecordingSink):
+        def format_turn(self, session_key: str, turn: Any) -> tuple[str, ...]:
+            return (
+                f"{turn.label} for 1s",
+                f"↑{turn.usage.input_tokens}",
+                f"{turn.tools} tool calls",
+            )
+
+        def on_finished(self, session_key: str, completed: bool, outcome: str, turn: Any) -> None:
+            finished.append((session_key, completed, outcome, turn))
+
+    async def handle_error_frame(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        path = params["path"]
+        if path == "/sessions":
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 201, "body": {"id": "s-err"}}}]
+        if path == "/prompts":
+            return [
+                {
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "id": req_id,
+                        "event": "event",
+                        "data": {
+                            "type": "usage_updated",
+                            "session_id": "s-err",
+                            "usage": {"input_tokens": 42, "output_tokens": 5},
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "id": req_id,
+                        "event": "event",
+                        "data": {"type": "tool_started", "id": "t1", "name": "read"},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {"id": req_id, "event": "error", "data": {"message": "provider boom"}},
+                },
+                {"jsonrpc": "2.0", "id": req_id, "result": {"status": 200}},
+            ]
+        return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {}}}]
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle_error_frame))
+    transcript = Transcript()
+    driver = NativeServerDriver("s-err", tmp_path, transcript, pool, _TurnStatsSink())
+    await driver.send_prompt("run and fail")
+    await pool.close_all()
+
+    wait_rows = [e for e in transcript.entries if isinstance(e, WaitEntry)]
+    assert len(wait_rows) == 1
+    assert wait_rows[0].text.startswith("Failed for ")
+    assert wait_rows[0].parts == ("Failed for 1s", "↑42", "1 tool calls")
+    assert len(finished) == 1
+    assert finished[0][1] is False
+    assert finished[0][2].startswith("Failed for ")
+    assert finished[0][3] is not None and finished[0][3].label == "Failed"
+    assert finished[0][3].usage.input_tokens == 42
+    assert finished[0][3].tools == 1
+
+    # Transport/session exception (raising StdioServerError from _ensure_worker_and_session)
+    # exercises the `except Exception` branch and also settles as Failed with TurnContext.
+    async def handle_exception(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"status": 500, "body": {"error": "internal", "message": "worker crashed"}},
+            }
+        ]
+
+    finished.clear()
+    caplog.clear()
+    pool2 = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle_exception))
+    transcript2 = Transcript()
+    driver2 = NativeServerDriver("s-exc", tmp_path, transcript2, pool2, _TurnStatsSink())
+    await driver2.send_prompt("crash")
+    await pool2.close_all()
+
+    wait_rows2 = [e for e in transcript2.entries if isinstance(e, WaitEntry)]
+    assert len(wait_rows2) == 1
+    assert wait_rows2[0].text.startswith("Failed for ")
+    assert wait_rows2[0].parts == ("Failed for 1s", "↑0", "0 tool calls")
+    assert any("worker crashed" in getattr(e, "text", "") for e in transcript2.entries)
+    assert any(rec.message == "native_driver.prompt_failed" for rec in caplog.records)
+    assert len(finished) == 1
+    assert finished[0][1] is False
+    assert finished[0][2].startswith("Failed for ")
+    assert finished[0][3] is not None and finished[0][3].label == "Failed"

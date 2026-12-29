@@ -2490,3 +2490,79 @@ async def test_config_panel_plugin_save_disambiguates_same_key_across_plugin_set
     )
     parsed = tomllib.loads(fx.text)
     assert parsed["plugins"]["dual-enabled"]["enabled"] is True
+
+
+async def test_config_panel_display_budget_percentages_and_features_im_send_back(shell):
+    """Display CPU budget fields parse strictly as percentages without corrupting decimals, and Features toggles [im] send_back."""
+    from zettcode.app.ui.widgets import ConfigTabsPage
+
+    fx = shell(
+        '[[models]]\nmodel = "gpt-5"\ntoken = "k"\n\n'
+        "[ui]\ncpu_budget = 0.005\nboost_cpu_budget = 0.8\nanimation_cpu_budget = 0.25\n"
+    )
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.press("tab")
+    assert tabs.active_key == "display"
+
+    # Saving an unrelated Display setting must NOT corrupt sub-1% cpu_budget (0.005 -> 0.5%).
+    fx.edit("max_fps", "90")
+    fx.act("save")
+    assert fx.errors() == []
+    parsed = tomllib.loads(fx.text)
+    assert parsed["ui"]["max_fps"] == 90
+    assert parsed["ui"]["cpu_budget"] == pytest.approx(0.005)
+
+    # Explicit "1.0" means 1% (0.01), "50%" means 50% (0.5).
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.press("tab")
+    fx.edit("cpu_budget", "1.0")
+    fx.edit("boost_cpu_budget", "50%")
+    fx.act("save")
+    assert fx.errors() == []
+    parsed = tomllib.loads(fx.text)
+    assert parsed["ui"]["cpu_budget"] == pytest.approx(0.01)
+    assert parsed["ui"]["boost_cpu_budget"] == pytest.approx(0.5)
+
+    # Features tab toggles [im] send_back.
+    await fx.command("/config")
+    tabs = fx.page(ConfigTabsPage)
+    assert tabs is not None
+    fx.harness.write("4")
+    assert tabs.active_key == "features"
+    fx.go("im_send_back")
+    fx.harness.press("right")
+    fx.act("save")
+    assert fx.errors() == []
+    assert tomllib.loads(fx.text)["im"]["send_back"] is True
+
+    # High-precision and tiny (<1e-6) configured budgets survive saving an unrelated Display setting untouched.
+    fx2 = shell(
+        '[[models]]\nmodel = "gpt-5"\ntoken = "k"\n\n'
+        "[ui]\ncpu_budget = 1e-7\nboost_cpu_budget = 0.1234567\nanimation_cpu_budget = 0.25\n"
+    )
+    await fx2.command("/config")
+    tabs2 = fx2.page(ConfigTabsPage)
+    assert tabs2 is not None
+    fx2.harness.press("tab")
+    fx2.edit("max_fps", "75")
+    fx2.act("save")
+    assert fx2.errors() == []
+    parsed2 = tomllib.loads(fx2.text)
+    assert parsed2["ui"]["max_fps"] == 75
+    assert parsed2["ui"]["cpu_budget"] == pytest.approx(1e-7)
+    assert parsed2["ui"]["boost_cpu_budget"] == pytest.approx(0.1234567)
+
+    # An explicit tiny percentage that rounds to 0.0 must be rejected inline without corrupting config.toml.
+    await fx2.command("/config")
+    tabs3 = fx2.page(ConfigTabsPage)
+    assert tabs3 is not None
+    fx2.harness.press("tab")
+    fx2.edit("cpu_budget", "0.000000001")
+    fx2.act("save")
+    assert fx2.page(ConfigTabsPage) is not None
+    assert "greater than 0%" in (fx2.panel.refusal or "")
+    assert tomllib.loads(fx2.text)["ui"]["cpu_budget"] == pytest.approx(1e-7)

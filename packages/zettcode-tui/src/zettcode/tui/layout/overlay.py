@@ -10,6 +10,7 @@ from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
 from ..render import Canvas, Style
+from ..render.color import blend
 
 HORIZONTAL = ("start", "center", "end", "stretch")
 VERTICAL = ("start", "center", "end", "stretch")
@@ -170,13 +171,23 @@ class Overlay(Widget):
         """Paint the optional backdrop scrim and children in slot order."""
         if self.scrim and not self.rect.empty:
             dim_fg = self.theme.muted
+            backdrop = self.theme.background or self.theme.surface
             cache: dict[Style, Style] = {}
 
             def _dim(style: Style) -> Style:
                 cached = cache.get(style)
                 if cached is not None:
                     return cached
-                dimmed = replace(style, foreground=dim_fg, bold=False, dim=True)
+                if style.background is not None:
+                    # Blend both foreground and background equally toward the backdrop and omit SGR dim
+                    # (which terminals apply to foreground only) so half-block pixel art such as the
+                    # companion pet keeps consistent hues instead of splitting into bright/grey stripes.
+                    fg = blend(style.foreground, backdrop, 0.65) if style.foreground is not None else dim_fg
+                    bg = blend(style.background, backdrop, 0.65)
+                    dimmed = replace(style, foreground=fg, background=bg, bold=False, dim=False)
+                else:
+                    fg = blend(style.foreground, backdrop, 0.45) if style.foreground is not None else dim_fg
+                    dimmed = replace(style, foreground=fg, bold=False, dim=True)
                 cache[style] = dimmed
                 return dimmed
 

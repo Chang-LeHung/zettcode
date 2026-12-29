@@ -398,6 +398,7 @@ class BotsTuiPlugin(TuiPlugin):
             async def _pin() -> None:
                 with contextlib.suppress(ZettCodeError, OSError):
                     await asyncio.to_thread(coordinator.update_bot, bot_id, pinned=pinned)
+                    await _sync_host_bots(host, coordinator)
 
             self._spawn_bg(_pin(), bucket=host_tasks)
 

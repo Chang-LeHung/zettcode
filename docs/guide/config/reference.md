@@ -115,12 +115,17 @@ jit = true                     # enable just-in-time Python tool harness
 | `ui.theme` | unset | Startup palette name (see [Themes and UI](/guide/config/themes-and-ui)). |
 | `ui.pet` | unset (`"cat"`) | Active terminal pet name. |
 | `ui.pet_position` | unset | `[x, y]` coordinates (`0.0`–`1.0`) for the pet; written when dragged. |
+| `ui.max_fps` | `60` | Maximum terminal refresh rate in frames per second (`> 0` to `240`). |
+| `ui.cpu_budget` | `0.5` | Base render CPU share (`> 0` to `1.0`) for interactive frames before throttling. |
+| `ui.boost_cpu_budget` | `0.8` | Adaptive upper render CPU share (`>= ui.cpu_budget`, up to `1.0`) used when recent frames lag. |
+| `ui.animation_cpu_budget` | `0.25` | Render CPU share (`> 0` to `1.0`) for animation-only frames. |
 | `statusline.<part>` | `true` (except `pet`, `turn-calls`, `turn-tools`: `false`) | Show/hide header, status line, and turn-end parts: `app`, `session`, `handle`, `workspace`, `model`, `effort`, `state`, `mode`, `self-compact`, `tokens`, `cache`, `speed`, `ctx`, `keys`, `turn-time`, `turn-clock`, `turn-tokens`, `turn-cache`, `turn-calls`, `turn-speed`, `turn-tools`, `pet` (plus plugin `turn-*` parts). Unknown names fail validation. |
 | `plugins.enabled` | `true` | Load installed third-party plugins. |
 | `plugins.disable` | `[]` | Plugin entry-point names to skip. |
 | `plugins.enable` | `[]` | Default-off plugin entry-point names to enable (for example, `["memory"]`). |
 | `update.enabled` | `true` | Check PyPI in the background for newer releases (does not auto-install). |
 | `sessions.enabled` | `true` | Register with the local session broker for `@name` messaging and `list_sessions` / `send_message` tools. See [Messaging](/guide/multi-agent/messaging). |
+| `im.send_back` | `false` | Default automatic turn-end reply (`send_back`) for external IM bindings; per-connection `/connect` policy can override (`default` / `on` / `off`). |
 | `shell.network` | `false` | Allow network access for commands inside the `safe` sandbox (`full` always has network). See [Approvals](/guide/terminal/approvals). |
 | `harness.subagent` | `true` | Offer the `task` tool for child agents. |
 | `harness.subagent_max_iterations` | `512` | Maximum model calls a single child agent may make per task. |

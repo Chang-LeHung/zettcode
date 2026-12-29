@@ -728,3 +728,162 @@ def test_the_lists_colour_a_state_the_way_the_graph_does():
     ]
     page._show(SESSIONS + 1)
     assert [head(item) for item in page.list.items] == [states["offline"], states["working"]]
+
+
+def test_hub_reads_external_im_links_and_enriches_graph_with_platform_nodes_and_details(tmp_path):
+    import json
+
+    from zettcode.commands.hub import (
+        GRAPH,
+        HubData,
+        HubPage,
+        Peer,
+        _enrich_graph,
+        _read_external_links,
+    )
+    from zettcode.tui import KeyEvent, TuiApp
+
+    im_dir = tmp_path / "im"
+    im_dir.mkdir()
+    (im_dir / "bindings.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "bindings": [
+                    {
+                        "binding_id": "rel:telegram",
+                        "bot_id": "rel",
+                        "platform": "telegram",
+                        "enabled": True,
+                        "account_name": "@rel_bot",
+                        "dm_policy": "pairing",
+                        "send_back": False,
+                        "allow": [{"user_id": "u1"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bots_file = tmp_path / "bots.json"
+    bots_file.write_text(
+        json.dumps(
+            {
+                "bots": [
+                    {
+                        "bot_id": "rel",
+                        "name": "Release",
+                        "workspace": str(tmp_path),
+                        "role": "general",
+                        "session_id": "sess-rel-1",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    links = _read_external_links(im_root=im_dir, bots_path=bots_file)
+    assert len(links) == 1
+    assert links[0].platform_title == "Telegram"
+    assert links[0].bot_name == "Release"
+    assert links[0].send_back is False
+
+    peer = Peer(
+        handle="rel",
+        title="Release Bot",
+        status="idle",
+        workspace=str(tmp_path),
+        session_id="sess-rel-1",
+        model="gpt-5",
+        context_tokens=40_000,
+        context_window=200_000,
+    )
+    nodes, edges = _enrich_graph((), (), peers=(peer,), daemons=(), external_links=links, now=1000.0)
+    assert any(n.key == "im:rel:telegram" and "Telegram" in n.label for n in nodes)
+    assert any(n.key == "sess-rel-1" and n.meta == "20.0%" for n in nodes)
+    assert any(e.label == "telegram" for e in edges)
+
+    page = HubPage(
+        HubData(peers=(peer,), nodes=nodes, links=edges, external_links=links, now=1000.0),
+        on_close=lambda: None,
+    )
+    page._show(GRAPH)
+    app = TuiApp(page, width=100, height=24)
+    app.mount()
+    rendered = "\n".join("".join(c.character for c in row).rstrip() for row in app.render().cells)
+    assert "External (1):" in rendered
+    assert "Telegram" in rendered
+    assert "Release" in rendered
+
+    # Selecting the external IM node shows its detailed strip and opens a DetailPage on `i`
+    # without changing the routed graph dimensions or triggering a relayout.
+    key_before = page._picture_key
+    page.selected = "im:rel:telegram"
+    selected_rendered = "\n".join("".join(c.character for c in row).rstrip() for row in app.render().cells)
+    assert page._picture_key == key_before
+    assert "send_message" in selected_rendered
+    app.dispatch(KeyEvent(key="i"))
+    assert len(list(app.screens)) == 2
+
+    # Same invariant when no external links are configured: toggling selection never changes `_picture_key`.
+    plain_nodes = tuple(n for n in nodes if n.kind != "external")
+    plain_page = HubPage(HubData(peers=(peer,), nodes=plain_nodes, links=(), now=1000.0), on_close=lambda: None)
+    plain_page._show(GRAPH)
+    plain_app = TuiApp(plain_page, width=100, height=24)
+    plain_app.mount()
+    plain_app.render()
+    plain_key_before = plain_page._picture_key
+    plain_page.selected = "sess-rel-1"
+    plain_app.render()
+    assert plain_page._picture_key == plain_key_before
+
+    # Selecting a node in a dense 6-node graph at 80x24 must never overwrite any box's bottom border.
+    ring_nodes, ring_links = crowd(6)
+    ring_page = HubPage(HubData(nodes=tuple(ring_nodes), links=tuple(ring_links), now=1000.0), on_close=lambda: None)
+    ring_page._show(GRAPH)
+    ring_app = TuiApp(ring_page, width=80, height=24)
+    ring_app.mount()
+    before_rows = ["".join(c.character for c in row) for row in ring_app.render().cells]
+    bottom_corners_before = sum(r.count("╰") for r in before_rows)
+    ring_page.selected = ring_nodes[0].key
+    after_rows = ["".join(c.character for c in row) for row in ring_app.render().cells]
+    assert sum(r.count("╰") for r in after_rows) == bottom_corners_before
+
+
+def test_hub_external_links_inherit_global_im_send_back_from_config(tmp_path, monkeypatch):
+    import json
+
+    from zettcode.commands.hub import _read_external_links
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[im]\nsend_back = true\n", encoding="utf-8")
+    monkeypatch.setenv("ZETTCODE_CONFIG", str(cfg))
+
+    im_dir = tmp_path / "im"
+    im_dir.mkdir()
+    (im_dir / "bindings.json").write_text(
+        json.dumps(
+            {
+                "bindings": [
+                    {
+                        "binding_id": "rel:telegram",
+                        "bot_id": "rel",
+                        "platform": "telegram",
+                        "enabled": True,
+                        "send_back": None,
+                    },
+                    {
+                        "binding_id": "rel:slack",
+                        "bot_id": "rel",
+                        "platform": "slack",
+                        "enabled": True,
+                        "send_back": False,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    links = {link.platform: link for link in _read_external_links(im_root=im_dir, bots_path=tmp_path / "bots.json")}
+    assert links["telegram"].send_back is True
+    assert links["slack"].send_back is False

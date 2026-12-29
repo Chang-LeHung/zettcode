@@ -1258,6 +1258,73 @@ async def test_a_steering_message_can_carry_a_picture_and_is_reported_by_the_tex
     assert any(isinstance(part, ImageContent) for part in steered.parts)
 
 
+async def test_relay_and_steer_incoming_forward_pictures_on_multimodal_and_omit_with_model_note_on_text_only(
+    tmp_path, monkeypatch
+):
+    from zett_agent.messages import ImageContent
+
+    pic = zc.Image(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png")
+    incoming = IncomingMessage(sender_id="im-hub", sender="im-hub", text="inspect this", via="user", images=(pic,))
+
+    # 1. Multimodal model receives ImageContent via both Session.relay() and _steer_incoming().
+    mm_dir = tmp_path / "mm"
+    mm_dir.mkdir()
+    mm_gate = asyncio.Event()
+    mm_started = asyncio.Event()
+
+    async def mm_first(request):
+        mm_started.set()
+        await mm_gate.wait()
+        return asks_for(call("read_file", {"file_path": "x"}, call_id="r0"))
+
+    mm_model = wire(monkeypatch, ScriptedModel("saw relay", mm_first, "saw steer"))
+    async with make(mm_dir, models=models("eyes", multimodal=True)) as client:
+        async with client.session.relay(incoming) as run:
+            async for _ in run:
+                pass
+        mm_task = asyncio.create_task(client.run("start"))
+        await asyncio.wait_for(mm_started.wait(), 2.0)
+        assert client.session._steer_incoming(incoming) is not None
+        mm_gate.set()
+        await mm_task
+    for req_idx in (0, 2):
+        relayed_msg = mm_model.requests[req_idx].messages[-1]
+        assert any(isinstance(part, ImageContent) for part in relayed_msg.parts)
+
+    # 2. Text-only model omits ImageContent, adds a model-only note in framed text, and keeps display prompt clean.
+    txt_dir = tmp_path / "txt"
+    txt_dir.mkdir()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def first(request):
+        started.set()
+        await gate.wait()
+        return asks_for(call("read_file", {"file_path": "x"}, call_id="r"))
+
+    txt_model = wire(monkeypatch, ScriptedModel("relayed text-only", first, "steered text-only"))
+    async with make(txt_dir, models=models("plain", multimodal=False)) as client:
+        async with client.session.relay(incoming) as run:
+            async for _ in run:
+                pass
+        task = asyncio.create_task(client.run("start"))
+        await asyncio.wait_for(started.wait(), 2.0)
+        taken = client.session._steer_incoming(incoming)
+        gate.set()
+        await task
+        history = await client.session.history()
+
+    assert taken is not None
+    for req_idx in (0, 2):
+        sent_msg = txt_model.requests[req_idx].messages[-1]
+        assert not any(isinstance(part, ImageContent) for part in sent_msg.parts)
+        assert "1 picture(s) omitted" in sent_msg.text
+        assert sent_msg.attributes.get("prompt") == "inspect this"
+    user_texts = [m.text for m in history if m.role == "user"]
+    assert user_texts.count("inspect this") >= 1
+    assert all("picture(s) omitted" not in t for t in user_texts)
+
+
 async def test_steering_another_session_than_the_running_one_is_false(tmp_path, monkeypatch):
     gate = asyncio.Event()
 

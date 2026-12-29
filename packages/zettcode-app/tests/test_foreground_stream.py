@@ -193,3 +193,114 @@ async def test_ctrl_c_interrupts_a_claude_foreground_turn_and_keeps_the_conversa
     assert [event.kind for event in session.history().events] == ["user", "end"]
     assert session.history().events[-1].payload["interrupted"] is True
     assert app._foreground_choice is not None and app._foreground_choice.harness == descriptor.id
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_label", "expected_tokens"),
+    [
+        ("interrupted", "Stopped", 15),
+        ("error", "Failed", 21),
+        ("exception", "Failed", 0),
+        ("cancelled", "Stopped", 0),
+    ],
+)
+async def test_foreground_turn_stop_and_failure_paths_settle_with_turn_context(
+    tmp_path, monkeypatch, mode, expected_label, expected_tokens
+):
+    """Foreground interrupted, error, exception, and task-cancel turns settle with Stopped/Failed + TurnContext."""
+    from zettcode.harness import TurnEnd, TurnTelemetry
+    from zettcode.plugin_api.entries import WaitEntry
+
+    started_event = asyncio.Event()
+    release_event = asyncio.Event()
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.id = f"ext-{mode}"
+            self.model = "sonnet"
+            self.harness = "claude"
+
+        async def prompt(self, prompt, **kwargs):
+            del prompt, kwargs
+            if mode == "interrupted":
+                return TurnEnd(interrupted=True, telemetry=TurnTelemetry(input_tokens=15, output_tokens=3))
+            if mode == "error":
+                return TurnEnd(error="provider exploded", telemetry=TurnTelemetry(input_tokens=21, output_tokens=4))
+            if mode == "exception":
+                raise RuntimeError("transport broke")
+            started_event.set()
+            await release_event.wait()
+            return TurnEnd()
+
+    class _FakeBackend:
+        descriptor = harness_claude.CLAUDE_CODE
+
+    monkeypatch.setattr(external_session, "external_backends", lambda: {"claude": _FakeBackend()})
+
+    app = build_app()
+    app.agent.runtime.config.workspace = tmp_path
+    app._foreground_choice = ForegroundChoice("claude", "Claude Code", "sonnet", "Sonnet")
+    app._foreground_session = _FakeSession()  # type: ignore[assignment]
+
+    captured: list[tuple[str, object]] = []
+    real_settle = app._settle_wait
+
+    def _spy_settle(text: str, turn=None) -> None:
+        captured.append((text, turn))
+        real_settle(text, turn=turn)
+
+    monkeypatch.setattr(app, "_settle_wait", _spy_settle)
+
+    assert app.submit("run turn")
+    assert app.task is not None
+    if mode == "cancelled":
+        await asyncio.wait_for(started_event.wait(), 2)
+        app.task.cancel()
+    await asyncio.wait_for(app.task, 2)
+
+    assert len(captured) == 1
+    outcome, turn_ctx = captured[0]
+    assert outcome.startswith(f"{expected_label} for ")
+    assert turn_ctx is not None
+    assert turn_ctx.label == expected_label
+    assert turn_ctx.usage.input_tokens == expected_tokens
+    wait_rows = [e for e in app.transcript.entries if isinstance(e, WaitEntry)]
+    assert len(wait_rows) == 1 and wait_rows[0].text == outcome
+
+
+async def test_foreground_done_pre_start_cancellation_settles_with_stopped_turn_context(tmp_path, monkeypatch):
+    """Cancelling a foreground task before its coroutine begins settles as 'Stopped for 0s · HH:MM' + TurnContext."""
+    from zettcode.plugin_api.entries import EntryKind, TextEntry
+
+    class _FakeBackend:
+        descriptor = harness_claude.CLAUDE_CODE
+
+    monkeypatch.setattr(external_session, "external_backends", lambda: {"claude": _FakeBackend()})
+    app = build_app()
+    app.agent.runtime.config.workspace = tmp_path
+    app._foreground_choice = ForegroundChoice("claude", "Claude Code", "sonnet", "Sonnet")
+
+    captured: list[tuple[str, object]] = []
+    real_settle = app._settle_wait
+
+    def _spy_settle(text: str, turn=None) -> None:
+        captured.append((text, turn))
+        real_settle(text, turn=turn)
+
+    monkeypatch.setattr(app, "_settle_wait", _spy_settle)
+
+    assert app.submit("cancel before start")
+    task = app.task
+    assert task is not None
+    # Cancel before yielding to the event loop so the coroutine never starts and foreground_done runs.
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(captured) == 1
+    outcome, turn_ctx = captured[0]
+    assert outcome.startswith("Stopped for 0s")
+    assert turn_ctx is not None and turn_ctx.label == "Stopped"
+    # Because the coroutine never opened a WaitEntry, R10 falls back to a notice entry carrying the outcome line.
+    notices = [e for e in app.transcript.entries if isinstance(e, TextEntry) and e.kind is EntryKind.NOTICE]
+    assert any(n.text.startswith("Stopped for 0s") for n in notices)

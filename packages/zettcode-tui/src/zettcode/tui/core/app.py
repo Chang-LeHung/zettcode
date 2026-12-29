@@ -14,7 +14,12 @@ from .focus import FocusManager, walk
 from .geometry import Point, Rect
 from .host import Host
 from .keymap import CommandRegistry, Keymap
-from .scheduler import Scheduler
+from .scheduler import (
+    DEFAULT_ANIMATION_CPU_BUDGET,
+    DEFAULT_CPU_BUDGET,
+    DEFAULT_MAX_FPS,
+    Scheduler,
+)
 from .screen import Screen, ScreenStack
 from .theme import DARK, Theme
 from .widget import Widget
@@ -58,7 +63,10 @@ class TuiApp(Host):
         title: str | Callable[[], str] = "",
         auto_theme: bool = False,
         clock: Callable[[], float] = monotonic,
-        max_fps: float = 60.0,
+        max_fps: float = DEFAULT_MAX_FPS,
+        cpu_budget: float = DEFAULT_CPU_BUDGET,
+        boost_cpu_budget: float | None = None,
+        animation_cpu_budget: float = DEFAULT_ANIMATION_CPU_BUDGET,
         keymap: Keymap | None = None,
         commands: CommandRegistry | None = None,
         on_copy: Callable[[str], None] | None = None,
@@ -102,7 +110,13 @@ class TuiApp(Host):
         self.keymap = keymap or Keymap()
         self.commands = commands or CommandRegistry()
         self.focus_manager = FocusManager()
-        self.scheduler = Scheduler(max_fps=max_fps, clock=clock)
+        self.scheduler = Scheduler(
+            max_fps=max_fps,
+            cpu_budget=cpu_budget,
+            boost_cpu_budget=boost_cpu_budget,
+            animation_cpu_budget=animation_cpu_budget,
+            clock=clock,
+        )
         self._main = Screen(root, name="main")
         self.screens = ScreenStack(self._main)
         self.clipboard = ""
@@ -144,6 +158,23 @@ class TuiApp(Host):
         #: Watchers of every event that arrives, before any widget sees it. A resize or a focus report has no widget
         #: target of its own, so this is where an application learns about it.
         self._listeners: list[Callable[[AnyEvent], None]] = []
+
+    def configure_scheduler(
+        self,
+        *,
+        max_fps: float | None = None,
+        cpu_budget: float | None = None,
+        boost_cpu_budget: float | None = None,
+        animation_cpu_budget: float | None = None,
+    ) -> None:
+        """Update the scheduler's frame ceiling and CPU budget settings live."""
+        self.scheduler.configure(
+            max_fps=max_fps,
+            cpu_budget=cpu_budget,
+            boost_cpu_budget=boost_cpu_budget,
+            animation_cpu_budget=animation_cpu_budget,
+        )
+        self.max_fps = self.scheduler.max_fps
 
     @property
     def theme(self) -> Theme:

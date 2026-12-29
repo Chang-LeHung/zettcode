@@ -174,7 +174,7 @@ class Client:
 
 | 方法 | 返回 | 作用 |
 | --- | --- | --- |
-| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache)` | `RunStream` | 在当前会话上发送 prompt。await 它得到 `RunResult`；迭代它得到事件。 |
+| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache, relay)` | `RunStream` | 在当前会话上发送 prompt。await 它得到 `RunResult`；迭代它得到事件。可选 `relay` 用于在 `direct` 用户消息旁记录来源元数据。 |
 | `stream(...)` | `RunStream` | 与 `prompt` 是同一个方法。 |
 | `run(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, keep_events)` | `RunResult`（可 await） | 把 `await client.prompt(...)` 写成调用。没有 `raw`。 |
 | `use_model(name)` | `ModelInfo` | 选择模型；接受名字或 `ModelInfo`。名字先当显示名找，找不到再当模型 id 找；两者都必须只指向一个模型（否则抛 `ConfigurationError`）。 |
@@ -302,7 +302,7 @@ def remove_model(name, *, path=None) -> tuple[ModelInfo, ...]: ...
 
 | 方法 | 返回 |
 | --- | --- |
-| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache)` | `RunStream` |
+| `prompt(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, raw, keep_events, defer_answers, cache, relay)` | `RunStream` |
 | `stream(...)` | `RunStream`（同一个方法） |
 | `await run(prompt, *, images, mentions, instructions, on_approval, on_question, on_event, timeout, keep_events, cache)` | `RunResult` |
 | `await ask(question, *, on_event=None, timeout=None, cache="read", origin="reader", watched=None)` | `str` |
@@ -507,7 +507,7 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 
 ### `Peer`、`SendLimits`、`StreamEvent`、`Relay`
 
-`Peer(session_id, handle, title, workspace, status, kind, direct, work_started_at, started_at)` 是另一个已注册的会话(`status` 为 `"idle"` 或 `"working"`；`kind` 为 `"zettcode"` 或 `"external"`；`direct` 表示它会把直接消息当作自己的 prompt 运行)。`SendLimits(max_text, rate_limit, rate_window, max_hops)` 是 broker 接受的上限。`StreamEvent(session_id, kind, text, call_id, name, brief, ok)` 是被观看的回合说的一件事:`kind` 为 `"begin"`、`"text"`(回答的更多内容)、`"thinking"`、`"tool"`(开始；带 `name` 和一行 `brief`)、`"tool_end"`(`ok`)或 `"end"`(回合的产物在存储的对话里)。`Relay(sender_id, sender, via, hops)` 是 `Message.relay`:一条存下来的、来自其他会话的用户消息是谁发的；读者自己输入的为 `None`。
+`Peer(session_id, handle, title, workspace, status, kind, direct, work_started_at, started_at)` 是另一个已注册的会话(`status` 为 `"idle"` 或 `"working"`；`kind` 为 `"zettcode"` 或 `"external"`；`direct` 表示它会把直接消息当作自己的 prompt 运行)。`SendLimits(max_text, rate_limit, rate_window, max_hops)` 是 broker 接受的上限。`StreamEvent(session_id, kind, text, call_id, name, brief, ok)` 是被观看的回合说的一件事:`kind` 为 `"begin"`、`"text"`(回答的更多内容)、`"thinking"`、`"tool"`(开始；带 `name` 和一行 `brief`)、`"tool_end"`(`ok`)或 `"end"`(回合的产物在存储的对话里)。`Relay(sender_id, sender, via, hops, group)` 是 `Message.relay`:一条存下来的、来自其他会话的用户消息是谁发的（以及所属群聊名，若有）；读者自己输入的为 `None`。
 
 `started_at` 是报告会话的客户端启动时间，`work_started_at` 是当前回合开始时间；都是 epoch 秒数，未知时为 `None`。回合结束只清除 `work_started_at`。daemon 驱动可用 `Client.report_work(start)` 包住重试和命名，整轮结束后调用 `Client.report_work(None)`。
 

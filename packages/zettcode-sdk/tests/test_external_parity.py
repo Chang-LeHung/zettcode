@@ -452,6 +452,84 @@ async def test_external_daemon_batches_queued_followups_and_isolates_direct_and_
     ]
 
 
+async def test_external_daemon_isolates_image_carrying_followups_into_separate_turns(tmp_path, monkeypatch):
+    from zettcode.broker.protocol import ImageData
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    workspace = (tmp_path / "work").resolve()
+    workspace.mkdir()
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    seen: list[Prompt] = []
+
+    async def responder(prompt: Prompt):
+        seen.append(prompt)
+        if len(seen) == 1:
+            first_started.set()
+            await release_first.wait()
+        yield AssistantText(f"ok #{len(seen)}")
+        yield TurnEnd(text=f"ok #{len(seen)}")
+
+    harness = _ScriptedHarness(responder=responder)
+    options = Options(workspace, "tok", model="model-a", permission="auto", harness=harness.id)
+    sid = str(uuid4())
+    daemon = external.ExternalDaemon(options, sid, harness)
+    daemon.history.initialize(sid, harness.id, "model-a", handle="vendor:h1")
+    daemon.mark("starting", starting=True)
+    daemon.accepting = True
+    daemon.reply_tool_registered = True
+
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "set_status", AsyncMock())
+
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    img_a = ImageData("image/png", png)
+    img_b = ImageData("image/png", png + b"\x01")
+    conv = _ScriptedConversation("vendor:h1", responder)
+    worker = asyncio.create_task(daemon.work(conv))
+    try:
+        direct_1 = _incoming("first", sender_id="user-1", handle="user", direct=True, via=VIA_USER)
+        assert daemon.take(direct_1).disposition == "started"
+        await asyncio.wait_for(first_started.wait(), 2)
+
+        pic_1 = Incoming(
+            PeerInfo(session_id="im-hub", handle="im-hub", title="im-hub", workspace="", status="idle"),
+            "photo one",
+            1,
+            VIA_USER,
+            direct=False,
+            mode=MODE_FOLLOWUP,
+            images=(img_a,),
+        )
+        pic_2 = Incoming(
+            PeerInfo(session_id="im-hub", handle="im-hub", title="im-hub", workspace="", status="idle"),
+            "photo two",
+            1,
+            VIA_USER,
+            direct=False,
+            mode=MODE_FOLLOWUP,
+            images=(img_b,),
+        )
+        assert daemon.take(pic_1).disposition == "queued"
+        assert daemon.take(pic_2).disposition == "queued"
+
+        release_first.set()
+        deadline = time.monotonic() + 3.0
+        while len(seen) < 3 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
+    finally:
+        daemon.stopping.set()
+        daemon.ready.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    assert len(seen) == 3
+    assert len(seen[1].images) == 1 and "photo one" in seen[1].text
+    assert len(seen[2].images) == 1 and "photo two" in seen[2].text
+
+
 async def test_external_daemon_batched_failure_notifies_all_senders(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
     workspace = (tmp_path / "work").resolve()

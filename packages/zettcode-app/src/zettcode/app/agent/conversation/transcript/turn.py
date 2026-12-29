@@ -73,8 +73,9 @@ class TurnMixin(EntryLog):
         """
         self._add(TextEntry(id=self._next_id, kind=EntryKind.USER, text=text, side=side, images=images))
 
-    def relayed_message(self, relayed: Relayed) -> None:
+    def relayed_message(self, relayed: Relayed, *, images: tuple[tuple[bytes, str], ...] = ()) -> None:
         """Append a message another session sent, without opening a wait row."""
+        attached = images or tuple((pic.data, pic.media_type) for pic in relayed.images)[:4]
         self._add(
             RelayEntry(
                 id=self._next_id,
@@ -84,6 +85,7 @@ class TurnMixin(EntryLog):
                 by_agent=relayed.by_agent,
                 external=relayed.via == VIA_EXTERNAL,
                 group=relayed.group,
+                images=attached,
             )
         )
 
@@ -116,7 +118,7 @@ class TurnMixin(EntryLog):
             images: Attached image payloads ``(bytes, media_type)`` to preview inline.
         """
         if relayed is not None:
-            self.relayed_message(relayed)
+            self.relayed_message(relayed, images=images)
         else:
             self.user_message(prompt, side=side, images=images)
         self.wait_for_model()

@@ -34,7 +34,7 @@ from zettcode.broker.protocol import (
     VIA_USER,
     ImageData,
 )
-from zettcode.modes import MODE_STEER
+from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.bots import BotRecord, BotRegistry
 
 from .adapter import (
@@ -57,6 +57,8 @@ from .bindings import (
     BindingsStore,
     ChannelBinding,
     HubStatusSnapshot,
+    default_im_send_back,
+    resolve_send_back,
 )
 from .discord.adapter import DiscordAdapter
 from .feishu.adapter import DOMAIN_FEISHU, FeishuAdapter
@@ -190,12 +192,49 @@ class HubBrokerLink:
             self._locks[session_id] = lock
         return lock
 
+    async def send_to_session(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        images: Sequence[ImageData] = (),
+        mode: str = MODE_STEER,
+    ) -> None:
+        """Deliver ``text`` (and optional ``images``) to an online Bot session without automatic ``send_back``.
+
+        Defaults to ``mode="steer"`` so external IM messages interrupt/steer a busy Bot instead of
+        waiting behind a queued followup, and leaves replying up to the Bot's ``send_message`` tool.
+        """
+        client = self._client
+        if client is None or not self.connected:
+            raise BotOfflineError("session broker is not connected")
+        if not self.session_online(session_id):
+            raise BotOfflineError("bot session is not registered on the broker")
+        try:
+            await client.send(
+                session_id,
+                self._shorten(text, client),
+                direct=False,
+                exact=True,
+                mode=mode,
+                via=VIA_USER,
+                images=images,
+            )
+        except SendError as error:
+            reason = getattr(error, "reason", "") or ""
+            if reason in {"unknown", "gone", "offline"}:
+                raise BotOfflineError(str(error)) from error
+            raise HubDeliveryError(str(error)) from error
+        except Exception as error:  # noqa: BLE001
+            raise HubDeliveryError(f"failed to reach bot session: {error}") from error
+
     async def ask_session(
         self,
         session_id: str,
         text: str,
         *,
         images: Sequence[ImageData] = (),
+        mode: str = MODE_FOLLOWUP,
         on_choice: Callable[[str], None] | None = None,
     ) -> str:
         """Send ``text`` to an already-online Bot session via the broker and wait for ``send_back``."""
@@ -217,7 +256,7 @@ class HubBrokerLink:
                     self._shorten(text, client),
                     direct=True,
                     exact=True,
-                    mode="followup",
+                    mode=mode,
                     via=VIA_USER,
                     images=list(images),
                 )
@@ -458,6 +497,7 @@ class _ChannelRunner:
         bot_lookup: Callable[[str], BotRecord | None],
         adapter_factory: Callable[[ChannelBinding], ChannelAdapter],
         on_status: Callable[[BindingRuntimeStatus], None],
+        default_send_back: Callable[[], bool] | None = None,
     ) -> None:
         self.binding_id = binding.binding_id
         self.fingerprint = _adapter_fingerprint(binding)
@@ -467,6 +507,7 @@ class _ChannelRunner:
         self._bot_lookup = bot_lookup
         self._adapter_factory = adapter_factory
         self._on_status = on_status
+        self._default_send_back = default_send_back or (lambda: False)
         self._adapter: ChannelAdapter | None = None
         self._queue: asyncio.Queue[tuple[IncomingMessage, str]] = asyncio.Queue(maxsize=MAX_INBOUND_QUEUE)
         self._stopped = asyncio.Event()
@@ -645,13 +686,20 @@ class _ChannelRunner:
             self._binding = updated
 
         pictures, notes = await _collect_images(message, self._adapter)
+        send_back = resolve_send_back(binding, default=self._default_send_back())
         meta = PLATFORM_META.get(binding.platform)
         platform_label = meta.title if meta is not None else binding.platform
         hub_handle = self._link.broker_handle
-        header = (
-            f"[{platform_label} from {sender_label} | route={binding.platform}:{message.chat_id} | "
-            f"async notify: send_message to '{hub_handle}' with prefix '[{binding.platform}:{message.chat_id}]']"
-        )
+        if send_back:
+            header = (
+                f"[{platform_label} from {sender_label} | route={binding.platform}:{message.chat_id} | "
+                f"async notify: send_message to '{hub_handle}' with prefix '[{binding.platform}:{message.chat_id}]']"
+            )
+        else:
+            header = (
+                f"[{platform_label} from {sender_label} | route={binding.platform}:{message.chat_id} | "
+                f"reply via: send_message to '{hub_handle}' with prefix '[{binding.platform}:{message.chat_id}]']"
+            )
         parts = [header]
         if message.text.strip():
             parts.append(message.text.strip())
@@ -670,6 +718,20 @@ class _ChannelRunner:
             self._done(identity, cursor, message)
             return
 
+        if not send_back:
+            try:
+                await self._link.send_to_session(bot.session_id, prompt, images=pictures, mode=MODE_STEER)
+            except BotOfflineError:
+                self._log(f"bot {binding.bot_id} went offline during delivery")
+                await self._say(message, _offline_reply(bot, binding.bot_id))
+            except HubDeliveryError as error:
+                self._log(f"delivery failed for {message.event_id}: {error}")
+                await self._say(message, f"Could not deliver message to Bot '{bot.name}': {error}")
+            else:
+                self._log(f"delivered {message.event_id} to {binding.bot_id} (steer, send_back=off)")
+            self._done(identity, cursor, message)
+            return
+
         loop = asyncio.get_running_loop()
         typing_task = asyncio.create_task(self._pulse_typing(message))
 
@@ -685,6 +747,7 @@ class _ChannelRunner:
                 bot.session_id,
                 prompt,
                 images=pictures,
+                mode=MODE_FOLLOWUP,
                 on_choice=_notify_choice,
             )
         except BotOfflineError:
@@ -799,9 +862,11 @@ class ImHub:
         adapter_factory: Callable[[ChannelBinding], ChannelAdapter] = build_adapter,
         bot_lookup: Callable[[str], BotRecord | None] | None = None,
         link: HubBrokerLink | None = None,
+        config_file: Path | None = None,
     ) -> None:
         self.store = store or BindingsStore()
         self._bots_path = bots_path
+        self._config_file = config_file
         self._adapter_factory = adapter_factory
         self._sync_interval = max(0.1, sync_interval)
         self._bot_lookup = bot_lookup or self._default_bot_lookup
@@ -972,6 +1037,7 @@ class ImHub:
                     bot_lookup=self._bot_lookup,
                     adapter_factory=self._adapter_factory,
                     on_status=self._update_binding_status,
+                    default_send_back=lambda: default_im_send_back(self._config_file),
                 )
                 self._runners[bid] = runner
                 runner.start()

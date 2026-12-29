@@ -48,6 +48,10 @@ except zc.ConfigurationError as error:
 | `themes_dir` | `str`、`Path` | 读者自己的调色板放在哪。 |
 | `pet` | `str`、`None` | 对话上方的小宠物，`None` 表示不要。 |
 | `pet_position` | `tuple[float, float]`、`None` | 它站的位置。 |
+| `max_fps` | `float` | 终端最大刷新率（帧/秒，`> 0` 至 `240`，默认 `60`）。 |
+| `cpu_budget` | `float` | 交互重绘的基础渲染 CPU 预算占比（`> 0` 至 `1.0`，默认 `0.5`）。 |
+| `boost_cpu_budget` | `float` | 近期帧延迟时自动提升的渲染 CPU 预算上限（`>= cpu_budget`，最高 `1.0`，默认 `0.8`）。 |
+| `animation_cpu_budget` | `float` | 纯动画帧的渲染 CPU 预算占比（`> 0` 至 `1.0`，默认 `0.25`）。 |
 | `reasoning_effort` | `ReasoningEffort`、`str` | 新会话起始的推理级别。 |
 | `shell_approval` | `ShellApprovalMode`、`str` | `deny`、`ask`、`safe` 或 `full`。 |
 | `reduced_motion` | `bool` | 不要动画（读者要求减少动态时）。 |
@@ -76,6 +80,7 @@ except zc.ConfigurationError as error:
 | `jit_harness` | `bool` | 允许模型写并运行自己的工具。 |
 | `shell_network` | `bool` | 沙箱里的命令能不能联网。 |
 | `sessions_enabled` | `bool` | 加入 broker，让别的会话能找到它。默认关，终端会打开。 |
+| `im_send_back` | `bool` | 外部 IM 绑定的默认自动回传（`send_back`）开关（默认 `False`）。 |
 | `update_enabled` | `bool` | 后台检查 PyPI 新版本。默认关。 |
 | `update_file` | `str`、`Path` | 那次检查留下什么。 |
 | `harness_dir` | `str`、`Path` | 模型写的工具存放在哪。 |

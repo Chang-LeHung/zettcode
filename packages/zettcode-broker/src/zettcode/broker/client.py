@@ -472,8 +472,9 @@ class BrokerClient:
             direct: Ask a session that can to run it as its own reader's prompt and answer the sender.
             mode: What a busy recipient does with it: ``"steer"`` (the default) hands it to the running request,
                 ``"followup"`` waits until that request ends.
-            images: Pictures to send with it. Only a ``direct`` message from a reader may carry them, and the broker
-                refuses them for any other.
+            images: Pictures to send with it. Allowed on a ``direct`` message or on a reader-originated
+                (``via="user"``, non-external) message to a session that accepts direct prompts; a group, an agent's
+                message, an external sender or a non-direct target is refused ``invalid``.
             raw: Hand the text over untouched as the recipient's own prompt, answered by its final message. Only
                 a registered session may ask, and only of a recipient that takes direct prompts; otherwise the
                 message arrives the ordinary way and the returned ``direct`` is ``False``.
@@ -859,8 +860,9 @@ class BrokerClient:
             mode = MODE_FOLLOWUP  # one this version does not know: the safe half, not the disruptive one
         # ``raw`` is a registered session's own prompt for the recipient, which the hub already checked.
         direct = line.get("direct") is True and (via == VIA_USER or line.get("raw") is True)
+        takes_user_pictures = via == VIA_USER and self._session is not None and self._session.direct
         try:
-            pictures = parse_images(line.get("images")) if direct else ()
+            pictures = parse_images(line.get("images")) if (direct or takes_user_pictures) else ()
         except Refused:
             return _ack(Receipt(False, "the message's pictures were malformed"))
         incoming = Incoming(
