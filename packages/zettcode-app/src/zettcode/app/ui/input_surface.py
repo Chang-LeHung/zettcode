@@ -28,6 +28,7 @@ HOST_SHELL_COMMANDS = frozenset(
         "/hub",
         "/inbox",
         "/keybinds",
+        "/permission",
         "/pet",
         "/plugins",
         "/quit",

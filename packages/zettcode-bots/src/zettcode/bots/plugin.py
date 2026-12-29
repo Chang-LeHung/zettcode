@@ -41,7 +41,7 @@ BOT_TASK_SUBCOMMANDS = (
     Subcommand("tasks", "show Running / Completed / Failed / Cancelled tasks", modes=(MODE_BOT,)),
     Subcommand(
         "connect",
-        "manage external IM connections (WeChat, WeCom, Feishu, Telegram, Slack, Discord) for this Bot",
+        "manage external IM connections (WeChat, WeCom, Feishu, DingTalk, Telegram, Slack, Discord) for this Bot",
         modes=(MODE_BOT,),
     ),
     Subcommand(
@@ -115,7 +115,7 @@ def render_connections_markdown(
     ]
     if not bindings:
         lines.append(
-            "_No external channels linked yet. Run `/connect` in the terminal to bind WeChat, WeCom, Feishu, Telegram, Slack, or Discord._"
+            "_No external channels linked yet. Run `/connect` in the terminal to bind WeChat, WeCom, Feishu, DingTalk, Telegram, Slack, or Discord._"
         )
         return "\n".join(lines)
     for item in bindings:

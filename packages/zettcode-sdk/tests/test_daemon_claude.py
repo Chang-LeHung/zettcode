@@ -591,7 +591,7 @@ async def test_resume_refuses_missing_vendor_transcript_but_keeps_local_history(
     assert any(event.payload.get("text") == "saved prompt" for event in daemon.history.events())
 
 
-@pytest.mark.parametrize("permission", ["ask", "safe", "full"])
+@pytest.mark.parametrize("permission", ["workspace-write", "read-only", "bogus"])
 async def test_serve_refuses_non_claude_permissions_before_constructing_a_daemon(
     options, monkeypatch, capsys, permission
 ):

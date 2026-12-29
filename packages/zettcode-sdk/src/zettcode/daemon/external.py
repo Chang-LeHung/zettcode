@@ -171,7 +171,12 @@ class ExternalDaemon:
 
     @property
     def _deferred_interactions(self) -> bool:
-        return self.options.permission == "workspace-write" or self.options.collaboration_mode == "plan"
+        from zettcode.sdk.harnesses import translate_external_permission
+
+        vendor_mode, _ = translate_external_permission(
+            self.options.permission, harness=self.harness.id, capabilities=self.harness.capabilities
+        )
+        return vendor_mode == "workspace-write" or self.options.collaboration_mode == "plan"
 
     def begin_interaction(self) -> None:
         with self._interaction_guard:
@@ -192,9 +197,27 @@ class ExternalDaemon:
         return self.active
 
     async def approve_tool(self, request: ApprovalRequest) -> ApprovalDecision:
+        from zettcode.sdk.harnesses import translate_external_permission
+
         active = self._interaction_turn()
+        vendor_mode, auto_approve = translate_external_permission(
+            self.options.permission, harness=self.harness.id, capabilities=self.harness.capabilities
+        )
+        if auto_approve:
+            if (
+                active is None
+                or request.session_id != self.initial.session_id
+                or self.stopping.is_set()
+                or self.choice_revoked.is_set()
+            ):
+                return ApprovalDecision.DENY
+            return (
+                ApprovalDecision.FULL
+                if self.harness.capabilities.foreground_approval is ApprovalCapability.FULL
+                else ApprovalDecision.ALLOW_ONCE
+            )
         if (
-            self.options.permission not in ("auto", "workspace-write")
+            vendor_mode not in ("auto", "workspace-write")
             or active is None
             or request.session_id != self.initial.session_id
             or self.stopping.is_set()
@@ -1179,8 +1202,14 @@ async def serve_external(options: Options, harness: Harness) -> int:
         )
     except SpawnFailed as error:
         return _failed(str(error))
-    auto = options.permission == "auto"
-    workspace_write = options.permission == "workspace-write"
+    from zettcode.sdk.harnesses import translate_external_permission
+
+    vendor_mode, _auto_approve = translate_external_permission(
+        options.permission, harness=harness.id, capabilities=capabilities
+    )
+    auto = vendor_mode == "auto"
+    workspace_write = vendor_mode == "workspace-write"
+    read_only_mode = vendor_mode == "read-only"
     questions = capabilities.user_questions and (
         options.collaboration_mode == "plan" or not (capabilities.daemon_read_only or capabilities.daemon_plan)
     )
@@ -1281,7 +1310,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             request_approval=daemon.approve_tool if auto or workspace_write else None,
             operator_approval=auto,
             hosted_approval=auto or workspace_write,
-            vendor_managed_tools=auto or workspace_write or options.permission == "read-only",
+            vendor_managed_tools=auto or workspace_write or read_only_mode,
             effort=effort,
             workspace_write=workspace_write,
             collaboration_mode=options.collaboration_mode,

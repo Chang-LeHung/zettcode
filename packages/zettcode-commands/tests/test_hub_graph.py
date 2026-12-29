@@ -879,6 +879,13 @@ def test_hub_external_links_inherit_global_im_send_back_from_config(tmp_path, mo
                         "enabled": True,
                         "send_back": False,
                     },
+                    {
+                        "binding_id": "rel:dingtalk",
+                        "bot_id": "rel",
+                        "platform": "dingtalk",
+                        "enabled": True,
+                        "send_back": None,
+                    },
                 ]
             }
         ),
@@ -887,3 +894,5 @@ def test_hub_external_links_inherit_global_im_send_back_from_config(tmp_path, mo
     links = {link.platform: link for link in _read_external_links(im_root=im_dir, bots_path=tmp_path / "bots.json")}
     assert links["telegram"].send_back is True
     assert links["slack"].send_back is False
+    assert links["dingtalk"].platform_title == "DingTalk"
+    assert links["dingtalk"].send_back is True

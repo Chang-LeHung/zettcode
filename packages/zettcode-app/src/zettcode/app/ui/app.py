@@ -108,6 +108,7 @@ if TYPE_CHECKING:
 
 from ..agent.agent import SessionLink, TerminalAgent
 from ..agent.conversation.effort_gauge import EFFORT_SECONDS, EffortFrame, effort_frame
+from ..agent.conversation.pacer import STREAM_PACE_TOKEN, StreamPacer
 from ..agent.conversation.projection import TranscriptProjector
 from ..agent.conversation.shimmer import (
     SHIMMER_LEVELS,
@@ -356,12 +357,19 @@ class ZettCodeApp(
             self.transcript.notice(chosen)
         for failure in agent.plugin_failures:
             self.transcript.error(f"plugin: {failure}")
+        self._stream_pacer = StreamPacer(
+            emit_thinking=self._emit_paced_thinking,
+            emit_answer=self._emit_paced_answer,
+            enabled=self._stream_pacing_active,
+            on_active_changed=self._on_stream_pacer_active,
+        )
         self.projector = TranscriptProjector(
             self.transcript,
             on_usage=self._usage_updated,
             on_steering_started=self._steering_started,
             on_steering_interrupted=self._steering_interrupted,
             side_running=self._side_question_running,
+            pacer=self._stream_pacer,
         )
         self.agent.set_event_dispatcher(self.projector)
         self.view = TranscriptView(
@@ -769,6 +777,35 @@ class ZettCodeApp(
             if top is self._copy_flash_screen:
                 return self._flash_line(in_panel=True)
         return TextLine(())
+
+    def _stream_pacing_active(self) -> bool:
+        app = getattr(self, "app", None)
+        return app is not None and app.presenting and not app.reduced_motion
+
+    def _on_stream_pacer_active(self, active: bool) -> None:
+        app = getattr(self, "app", None)
+        if app is not None:
+            app.scheduler.animate(STREAM_PACE_TOKEN, active=active)
+
+    def _emit_paced_thinking(self, chunk: str) -> None:
+        self._primary_transcript.append_thinking(chunk)
+        app = getattr(self, "app", None)
+        if app is not None:
+            app.invalidate()
+
+    def _emit_paced_answer(self, chunk: str) -> None:
+        self._primary_transcript.append_answer(chunk)
+        app = getattr(self, "app", None)
+        if app is not None:
+            app.invalidate()
+
+    def advance_stream_pacer(self) -> bool:
+        """Advance adaptive thinking/answer reveal on the frame loop, flushing if reduced motion is active."""
+        if not self._stream_pacer.has_pending:
+            return False
+        if self.app.reduced_motion:
+            return self._stream_pacer.flush()
+        return self._stream_pacer.step()
 
     def _end_effort_animation(self) -> None:
         """Drop any effort switch animation and release the frame-loop token it held."""
@@ -1503,6 +1540,7 @@ class ZettCodeApp(
         failed = False
         tally = TurnTally(self.client.usage)
         self._turn_running = True
+        self.projector.reset_pacer()
         self.app.invalidate()
         try:
             if self.messenger is not None:
@@ -1517,16 +1555,19 @@ class ZettCodeApp(
         except asyncio.CancelledError:
             stopped = True
             logger.info("continue.stopped", extra={"session": session})
+            self.projector.flush_pacer()
             transcript.complete_thinking()
             transcript.notice("stopped")
             raise
         except Exception as error:
             failed = True
             logger.exception("continue.failed", extra={"session": session})
+            self.projector.flush_pacer()
             transcript.complete_thinking()
             transcript.error(failure_line(error))
         else:
             completed = True
+            self.projector.flush_pacer()
             if self._visible_is_primary():
                 self._follow_ups_held = False
             elif (primary := self._primary_session_state()) is not None:
@@ -1537,6 +1578,7 @@ class ZettCodeApp(
         finally:
             if self.messenger is not None:
                 self.messenger.answering = None
+            self.projector.end_turn()
             self._close_run()
             if completed:
                 transcript.summarize_changes(self.client.workspace)
@@ -2217,15 +2259,18 @@ class ZettCodeApp(
             self._turn_answer = run.result.text if run.result is not None else None
         except asyncio.CancelledError:
             stopped = True
+            self.projector.flush_pacer()
             self._primary_transcript.complete_thinking()
             self._primary_transcript.notice("stopped")
         except Exception as error:
             failed = True
             logger.exception("turn.failed", extra={"session": session})
+            self.projector.flush_pacer()
             self._primary_transcript.complete_thinking()
             self._primary_transcript.error(failure_line(error))
         else:
             completed = True
+            self.projector.flush_pacer()
             if self._primary_transcript.turn_said_nothing():
                 self._primary_transcript.notice(EMPTY_REPLY)
             primary_title = self.client.session.title

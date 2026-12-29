@@ -248,7 +248,7 @@ class BotsTuiPlugin(TuiPlugin):
         )
         tui.register_bot_command(
             "connect",
-            "bind WeChat, WeCom, Feishu, Telegram, Slack, or Discord to this Bot: /connect [status | pair <code>]",
+            "bind WeChat, WeCom, Feishu, DingTalk, Telegram, Slack, or Discord to this Bot: /connect [status | pair <code>]",
             self._handle_bot_connect_shortcut,
             when_busy="now",
         )

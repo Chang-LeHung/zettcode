@@ -68,7 +68,7 @@ def options(tmp_path, monkeypatch):
     return run.Options(workspace, "token", harness="agy", permission="auto", effort="high")
 
 
-@pytest.mark.parametrize("permission", ["deny", "ask", "safe", "full", "read-only"])
+@pytest.mark.parametrize("permission", ["deny", "read-only", "workspace-write"])
 async def test_sdk_spawn_and_child_refuse_any_non_auto_agy_launch(options, monkeypatch, capsys, permission):
     monkeypatch.setattr(process, "_Child", lambda *_a, **_kw: pytest.fail("launched a child without opt-in"))
     with pytest.raises(DaemonStartError, match="only support --permission auto"):

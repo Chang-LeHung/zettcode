@@ -67,7 +67,7 @@ def build_hub_parser(prog: str = "zettcode hub") -> argparse.ArgumentParser:
         prog=prog,
         description=(
             "Manage the independent multi-platform IM hub "
-            "(WeChat, WeCom, Feishu/Lark, Telegram, Slack, Discord) for ZettCode Bots."
+            "(WeChat, WeCom, Feishu/Lark, DingTalk, Telegram, Slack, Discord) for ZettCode Bots."
         ),
     )
     sub = parser.add_subparsers(dest="action")
@@ -82,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="zettcode-im",
         description=(
             "Independent multi-platform IM hub "
-            "(WeChat, WeCom, Feishu/Lark, Telegram, Slack, Discord) for ZettCode Bots."
+            "(WeChat, WeCom, Feishu/Lark, DingTalk, Telegram, Slack, Discord) for ZettCode Bots."
         ),
     )
     parser.add_argument("--version", action="version", version=f"zettcode-im {__version__}")

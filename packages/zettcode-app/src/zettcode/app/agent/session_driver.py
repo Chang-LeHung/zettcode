@@ -937,6 +937,8 @@ class ExternalSessionDriver(SessionDriver):
     effort: str | None = None
     title: str | None = None
     external_usage: Any = None
+    permission: str | None = None
+    permission_getter: Callable[[], str | None] | None = None
     _stop: ForegroundStop | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _running: bool = field(default=False, init=False, repr=False)
@@ -956,6 +958,12 @@ class ExternalSessionDriver(SessionDriver):
     @property
     def session_id(self) -> str | None:
         return None if self.session is None else self.session.id
+
+    def _effective_permission(self) -> str:
+        raw = self.permission
+        if not raw and self.permission_getter is not None:
+            raw = self.permission_getter()
+        return raw.strip().lower() if isinstance(raw, str) else ""
 
     async def _ensure_session_async(self) -> ForegroundSession:
         if self.session is None:
@@ -1078,6 +1086,11 @@ class ExternalSessionDriver(SessionDriver):
             self.sink.on_changed(self.session_key)
 
         async def on_approval(request: ApprovalRequest, capability: ApprovalCapability) -> ApprovalDecision:
+            perm = self._effective_permission()
+            if perm == "full":
+                return ApprovalDecision.FULL if capability is ApprovalCapability.FULL else ApprovalDecision.ALLOW_ONCE
+            if perm == "deny":
+                return ApprovalDecision.DENY
             loop = asyncio.get_running_loop()
             future: asyncio.Future[ApprovalDecision] = loop.create_future()
             self._pending_approval_future = future

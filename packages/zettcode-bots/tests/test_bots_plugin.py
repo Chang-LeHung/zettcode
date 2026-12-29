@@ -2291,3 +2291,30 @@ def test_role_prompts_teach_task_lifecycle_without_review_depends_on_or_wakeups(
     # The reviewer keeps its user-assigned review deliverables recorded, but its own follow-up rounds are plain daemons.
     assert "review deliverable" in REVIEWER_ROLE.system_prompt
     assert "plain daemons, not new task records" in REVIEWER_ROLE.system_prompt
+
+
+def test_bot_editor_preserves_full_permission_for_external_harnesses(tmp_path: Path):
+    """Editing an external-harness Bot configured with unified 'full' permission never silently downgrades it."""
+    from zettcode.sdk.bots import BotRecord
+
+    for harness in ("claude-code", "codex", "agy"):
+        existing = BotRecord(
+            bot_id=f"bot-{harness}",
+            name="Keep Full",
+            workspace=tmp_path,
+            harness=harness,
+            worker_permission="full",
+        )
+        submitted: list[BotEditorDraft] = []
+        editor = BotEditorPage(
+            default_workspace=tmp_path,
+            existing=existing,
+            on_submit=submitted.append,
+            on_cancel=lambda: None,
+        )
+        assert editor._current_permission() == "full"
+        editor._name.set_text("Renamed Bot")
+        assert editor.submit() is True
+        assert len(submitted) == 1
+        assert submitted[0].name == "Renamed Bot"
+        assert submitted[0].worker_permission == "full"

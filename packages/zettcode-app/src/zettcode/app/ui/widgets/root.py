@@ -190,6 +190,8 @@ class ZettCodeRoot(Widget):
         """
         changed = self.controller.settle_flash()
         changed = self.controller.settle_effort_animation() or changed
+        if hasattr(self.controller, "advance_stream_pacer"):
+            changed = self.controller.advance_stream_pacer() or changed
         if self.sync_ultra_breathe():
             now = self.app.clock() if self.app is not None else 0.0
             step = int(now / 0.2)

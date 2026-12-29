@@ -778,3 +778,11 @@ def test_batch_size_isolates_image_carrying_messages_to_respect_per_message_imag
     assert batch_size([with_img, with_img]) == 1
     assert batch_size([with_img, plain]) == 1
     assert batch_size([plain, with_img]) == 1
+
+
+def test_legacy_im_relay_recognises_dingtalk_envelope():
+    from zettcode.app.agent.conversation.replay import legacy_im_relay
+
+    marker = legacy_im_relay("[DingTalk from Alice (staff-1) | route=dingtalk:cid-1] hello")
+    assert marker is not None
+    assert marker.sender == "im-hub"

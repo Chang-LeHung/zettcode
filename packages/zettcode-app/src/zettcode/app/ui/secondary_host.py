@@ -1330,8 +1330,6 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def change_permission(self, name: str) -> str:
         from zettcode.modes import approval_mode_for_permission
 
-        if self._session.runtime_kind == "external":
-            raise ValueError("Permissions are managed by the external harness for this session.")
         if self._session.locked:
             raise ValueError("Session is open in another ZettCode process (read-only)")
         raw = name.strip().lower()

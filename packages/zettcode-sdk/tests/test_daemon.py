@@ -1600,7 +1600,7 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
     assert daemon_program([*spawn, "--harness", harness, "--target", "local"]) == 1
     assert "plugin arguments" in capsys.readouterr().err
     if harness == "codex":
-        for mode in ("deny", "safe", "full", "ask", "auto"):
+        for mode in ("deny", "auto"):
             assert daemon_program([*spawn, "--harness", harness, "--permission", mode]) == 1
             assert "only support --permission read-only" in capsys.readouterr().err
         assert len(seen) == 2
@@ -1620,9 +1620,7 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
 @pytest.mark.parametrize(
     ("options", "reason"),
     [
-        ({"permission": "full"}, "--permission deny"),
-        ({"permission": "safe"}, "--permission deny"),
-        ({"permission": "ask"}, "--permission deny"),
+        ({"permission": "read-only"}, "--permission deny"),
         ({"permission": "workspace-write"}, "--permission deny"),
         ({"collaboration_mode": "plan"}, "--collaboration-mode"),
         ({"collaboration_mode": "default"}, "--collaboration-mode"),
@@ -1654,7 +1652,7 @@ async def test_claude_run_dispatches_before_constructing_a_zettcode_client(home,
     monkeypatch.setattr(external, "serve_external", serve_external)
     monkeypatch.setattr(run, "_client", lambda _: pytest.fail("constructed a ZettCode client"))
     assert await run.serve(replace(options, parent_session_id="invalid parent")) == run.EXIT_UNUSABLE
-    assert await run.serve(replace(options, permission="full")) == run.EXIT_UNUSABLE
+    assert await run.serve(replace(options, permission="workspace-write")) == run.EXIT_UNUSABLE
     assert await run.serve(options) == 42
 
 

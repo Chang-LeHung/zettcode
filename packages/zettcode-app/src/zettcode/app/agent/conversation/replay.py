@@ -52,7 +52,7 @@ WINDOW_SLACK = 64
 #: Matches the envelope line ``im-hub`` prepends to external IM messages so legacy Bot transcripts
 #: stored before ``RELAY`` was persisted on direct turns still render with their external highlight.
 _IM_ENVELOPE_RE = re.compile(
-    r"^\[[^\[\]\r\n]+ from [^\r\n\]]+\|\s*route=(?:weixin|wecom|feishu|telegram|slack|discord):[^\r\n\]]+\]"
+    r"^\[[^\[\]\r\n]+ from [^\r\n\]]+\|\s*route=(?:weixin|wecom|feishu|dingtalk|telegram|slack|discord):[^\r\n\]]+\]"
 )
 
 

@@ -254,6 +254,7 @@ _IM_PLATFORM_TITLES: dict[str, str] = {
     "weixin": "WeChat",
     "wecom": "WeCom",
     "feishu": "Feishu",
+    "dingtalk": "DingTalk",
     "telegram": "Telegram",
     "slack": "Slack",
     "discord": "Discord",
@@ -493,7 +494,7 @@ class HubData:
     note: str = ""
     nodes: tuple[Node, ...] = ()
     links: tuple[Link, ...] = ()
-    #: External IM platform bindings configured for Bots (WeChat, Telegram, Feishu, Slack, Discord, WeCom).
+    #: External IM platform bindings configured for Bots (WeChat, WeCom, Feishu, DingTalk, Telegram, Slack, Discord).
     external_links: tuple[ExternalLink, ...] = ()
     #: How many sessions this broker has recorded, when the picture is a slice of the recent past rather than all of
     #: them: the summary says ``9 of 208 nodes`` so the reader knows a week of quiet sessions is not drawn. ``None``

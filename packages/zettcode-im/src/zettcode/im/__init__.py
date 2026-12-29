@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .adapter import (
+    PLATFORM_DINGTALK,
     PLATFORM_DISCORD,
     PLATFORM_FEISHU,
     PLATFORM_META,
@@ -47,6 +48,7 @@ __all__ = [
     "IncomingMessage",
     "MediaAttachment",
     "PLATFORMS",
+    "PLATFORM_DINGTALK",
     "PLATFORM_DISCORD",
     "PLATFORM_FEISHU",
     "PLATFORM_META",

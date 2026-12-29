@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from zettcode.im.adapter import (
+    PLATFORM_DINGTALK,
     PLATFORM_DISCORD,
     PLATFORM_FEISHU,
     PLATFORM_META,
@@ -33,6 +34,7 @@ from zettcode.im.bindings import (
     credential_account_key,
     make_binding_id,
 )
+from zettcode.im.dingtalk.adapter import verify_dingtalk_credentials
 from zettcode.im.discord.adapter import discord_invite_url, verify_discord_token
 from zettcode.im.feishu.adapter import DOMAIN_FEISHU, DOMAIN_LARK, verify_feishu_credentials
 from zettcode.im.hub import ensure_hub_running, hub_running
@@ -105,7 +107,7 @@ def _mask_secret(secret: str) -> str:
 
 
 class BotConnectionsPage(Widget):
-    """Multi-view bottom panel for binding a ZettCode Bot to WeChat, WeCom, Feishu, Telegram, Slack, and Discord."""
+    """Multi-view bottom panel for binding a ZettCode Bot to WeChat, WeCom, Feishu, DingTalk, Telegram, Slack, and Discord."""
 
     def __init__(
         self,
@@ -121,6 +123,7 @@ class BotConnectionsPage(Widget):
         qr_session_factory: Callable[[], WeChatQrSession] = WeChatQrSession,
         verify_wecom: Callable[..., Any] = verify_wecom_credentials,
         verify_feishu: Callable[..., Any] = verify_feishu_credentials,
+        verify_dingtalk: Callable[..., Any] = verify_dingtalk_credentials,
         verify_telegram: Callable[..., Any] = verify_telegram_token,
         verify_slack: Callable[..., Any] = verify_slack_tokens,
         verify_discord: Callable[..., Any] = verify_discord_token,
@@ -140,11 +143,12 @@ class BotConnectionsPage(Widget):
         self._qr_session_factory = qr_session_factory
         self._verify_wecom = verify_wecom
         self._verify_feishu = verify_feishu
+        self._verify_dingtalk = verify_dingtalk
         self._verify_telegram = verify_telegram
         self._verify_slack = verify_slack
         self._verify_discord = verify_discord
 
-        # Views: "overview" | "setup_weixin" | "setup_wecom" | "setup_feishu"
+        # Views: "overview" | "setup_weixin" | "setup_wecom" | "setup_feishu" | "setup_dingtalk"
         #      | "setup_telegram" | "setup_slack" | "setup_discord" | "policy" | "logs"
         self._view = "overview"
         self._selected_idx = 0
@@ -178,6 +182,18 @@ class BotConnectionsPage(Widget):
         )
         self._feishu_app_secret = TextArea(
             prompt="", placeholder="App Secret from Feishu / Lark Console", max_height=1, on_submit=lambda _: False
+        )
+        self._dingtalk_client_id = TextArea(
+            prompt="",
+            placeholder="Client ID (AppKey) from DingTalk Open Platform",
+            max_height=1,
+            on_submit=lambda _: False,
+        )
+        self._dingtalk_client_secret = TextArea(
+            prompt="",
+            placeholder="Client Secret (AppSecret) from DingTalk Open Platform",
+            max_height=1,
+            on_submit=lambda _: False,
         )
         self._tg_token = TextArea(
             prompt="", placeholder="123456:ABC-DEF… from @BotFather", max_height=1, on_submit=lambda _: False
@@ -228,6 +244,8 @@ class BotConnectionsPage(Widget):
             self._wecom_secret,
             self._feishu_app_id,
             self._feishu_app_secret,
+            self._dingtalk_client_id,
+            self._dingtalk_client_secret,
             self._tg_token,
             self._slack_app_token,
             self._slack_bot_token,
@@ -259,6 +277,11 @@ class BotConnectionsPage(Widget):
                 return self._feishu_app_id
             if self._form_row == 1:
                 return self._feishu_app_secret
+        if self._view == "setup_dingtalk":
+            if self._form_row == 0:
+                return self._dingtalk_client_id
+            if self._form_row == 1:
+                return self._dingtalk_client_secret
         if self._view == "setup_telegram" and self._form_row == 0:
             return self._tg_token
         if self._view == "setup_slack":
@@ -469,6 +492,11 @@ class BotConnectionsPage(Widget):
                 self._feishu_app_id.layout(Rect(field_x, ys["r0"], field_w, 1))
             if ys["r1"] < bottom_limit:
                 self._feishu_app_secret.layout(Rect(field_x, ys["r1"], field_w, 1))
+        elif self._view == "setup_dingtalk":
+            if ys["r0"] < bottom_limit:
+                self._dingtalk_client_id.layout(Rect(field_x, ys["r0"], field_w, 1))
+            if ys["r1"] < bottom_limit:
+                self._dingtalk_client_secret.layout(Rect(field_x, ys["r1"], field_w, 1))
         elif self._view == "setup_telegram" and ys["r0"] < bottom_limit:
             self._tg_token.layout(Rect(field_x, ys["r0"], field_w, 1))
         elif self._view == "setup_slack":
@@ -539,6 +567,22 @@ class BotConnectionsPage(Widget):
                 f"Saved ({_mask_secret(old_sec)}) — leave blank to keep"
                 if old_sec
                 else "App Secret from Feishu / Lark Console"
+            )
+        elif platform == PLATFORM_DINGTALK:
+            self._view = "setup_dingtalk"
+            self._dingtalk_client_id.set_text("")
+            self._dingtalk_client_secret.set_text("")
+            old_cid = str(self._existing_creds.get("client_id", "") or "")
+            old_sec = str(self._existing_creds.get("client_secret", "") or "")
+            self._dingtalk_client_id.placeholder = (
+                f"Saved ({old_cid}) — leave blank to keep"
+                if old_cid
+                else "Client ID (AppKey) from DingTalk Open Platform"
+            )
+            self._dingtalk_client_secret.placeholder = (
+                f"Saved ({_mask_secret(old_sec)}) — leave blank to keep"
+                if old_sec
+                else "Client Secret (AppSecret) from DingTalk Open Platform"
             )
         elif platform == PLATFORM_TELEGRAM:
             self._view = "setup_telegram"
@@ -782,6 +826,26 @@ class BotConnectionsPage(Widget):
                     old_app_id=old_aid,
                 )
             )
+        elif self._view == "setup_dingtalk":
+            client_id = self._dingtalk_client_id.text.strip() or str(self._existing_creds.get("client_id", "") or "")
+            client_secret = self._dingtalk_client_secret.text.strip() or str(
+                self._existing_creds.get("client_secret", "") or ""
+            )
+            if not client_id or not client_secret:
+                self._set_notice("Both Client ID (AppKey) and Client Secret (AppSecret) are required", tone="error")
+                return
+            old_cid = str(self._existing_creds.get("client_id", "") or "")
+            self._busy = True
+            self._set_notice("Verifying DingTalk Stream Mode credentials…", tone="info")
+            self._spawn(
+                self._verify_and_save_dingtalk(
+                    client_id,
+                    client_secret,
+                    host,
+                    group_mention=group_mention,
+                    old_client_id=old_cid,
+                )
+            )
         elif self._view == "setup_telegram":
             token = self._tg_token.text.strip() or str(self._existing_creds.get("bot_token", "") or "")
             if not token:
@@ -889,6 +953,41 @@ class BotConnectionsPage(Widget):
             else:
                 self._set_notice(f"Feishu / Lark connected: {info.handle}", tone="ok")
             if self._view == "setup_feishu":
+                self._enter_overview(host)
+        except Exception as error:  # noqa: BLE001
+            if not self._unmounted:
+                self._set_notice(str(error), tone="error")
+        finally:
+            self._busy = False
+            self._repaint()
+
+    async def _verify_and_save_dingtalk(
+        self,
+        client_id: str,
+        client_secret: str,
+        host: Host,
+        *,
+        group_mention: bool = True,
+        old_client_id: str = "",
+    ) -> None:
+        try:
+            info = await self._verify_dingtalk(client_id, client_secret)
+            if self._unmounted:
+                return
+            switched_app = bool(old_client_id and info.client_id and old_client_id != info.client_id)
+            _, hub_err = await self._save_binding_and_start(
+                PLATFORM_DINGTALK,
+                account_name=info.handle,
+                credentials={"client_id": info.client_id, "client_secret": client_secret},
+                group_mention_only=group_mention,
+                reply_in_thread=True,
+                reset_runtime=switched_app,
+            )
+            if hub_err:
+                self._set_notice(f"DingTalk saved ({info.handle}), but im-hub failed: {hub_err}", tone="error")
+            else:
+                self._set_notice(f"DingTalk Bot connected: {info.handle}", tone="ok")
+            if self._view == "setup_dingtalk":
                 self._enter_overview(host)
         except Exception as error:  # noqa: BLE001
             if not self._unmounted:
@@ -1055,7 +1154,14 @@ class BotConnectionsPage(Widget):
             if key in ("escape", "enter"):
                 return self._handle_weixin_key(key, event, host)
             return False
-        if self._view in ("setup_wecom", "setup_feishu", "setup_telegram", "setup_slack", "setup_discord"):
+        if self._view in (
+            "setup_wecom",
+            "setup_feishu",
+            "setup_dingtalk",
+            "setup_telegram",
+            "setup_slack",
+            "setup_discord",
+        ):
             if key in ("escape", "tab", "backtab", "up", "down", "enter", "ctrl_s", "ctrl_o"):
                 return self._handle_form_key(key, event, host)
             return False
@@ -1075,6 +1181,13 @@ class BotConnectionsPage(Widget):
             if not self._feishu_app_id.rect.empty and self._feishu_app_id.rect.contains(event.x, event.y):
                 self._form_row = 0
             elif not self._feishu_app_secret.rect.empty and self._feishu_app_secret.rect.contains(event.x, event.y):
+                self._form_row = 1
+        elif self._view == "setup_dingtalk":
+            if not self._dingtalk_client_id.rect.empty and self._dingtalk_client_id.rect.contains(event.x, event.y):
+                self._form_row = 0
+            elif not self._dingtalk_client_secret.rect.empty and self._dingtalk_client_secret.rect.contains(
+                event.x, event.y
+            ):
                 self._form_row = 1
         elif self._view == "setup_slack":
             if not self._slack_app_token.rect.empty and self._slack_app_token.rect.contains(event.x, event.y):
@@ -1098,7 +1211,14 @@ class BotConnectionsPage(Widget):
             return self._handle_overview_key(key, host)
         if self._view == "setup_weixin":
             return self._handle_weixin_key(key, event, host)
-        if self._view in ("setup_wecom", "setup_feishu", "setup_telegram", "setup_slack", "setup_discord"):
+        if self._view in (
+            "setup_wecom",
+            "setup_feishu",
+            "setup_dingtalk",
+            "setup_telegram",
+            "setup_slack",
+            "setup_discord",
+        ):
             return self._handle_form_key(key, event, host)
         if self._view == "policy":
             return self._handle_policy_key(key, event, host)
@@ -1154,7 +1274,8 @@ class BotConnectionsPage(Widget):
                 return True
             return False
         if (
-            self._view in ("setup_wecom", "setup_feishu", "setup_telegram", "setup_slack", "setup_discord")
+            self._view
+            in ("setup_wecom", "setup_feishu", "setup_dingtalk", "setup_telegram", "setup_slack", "setup_discord")
             and event.action == MouseAction.DOWN
         ):
             self._sync_form_row_from_mouse(event)
@@ -1280,7 +1401,7 @@ class BotConnectionsPage(Widget):
 
         if self._view in ("setup_slack", "setup_feishu"):
             max_row = 3
-        elif self._view == "setup_wecom":
+        elif self._view in ("setup_wecom", "setup_dingtalk"):
             max_row = 2
         else:
             max_row = 1
@@ -1450,7 +1571,14 @@ class BotConnectionsPage(Widget):
             self._render_overview(canvas, x, y, w, h)
         elif self._view == "setup_weixin":
             self._render_weixin_setup(canvas, x, y, w, h)
-        elif self._view in ("setup_wecom", "setup_feishu", "setup_telegram", "setup_slack", "setup_discord"):
+        elif self._view in (
+            "setup_wecom",
+            "setup_feishu",
+            "setup_dingtalk",
+            "setup_telegram",
+            "setup_slack",
+            "setup_discord",
+        ):
             self._render_form_setup(canvas, x, y, w, h)
         elif self._view == "policy":
             self._render_policy(canvas, x, y, w, h)
@@ -1801,6 +1929,35 @@ class BotConnectionsPage(Widget):
             if ys["r1"] < bottom_limit:
                 self._paint_field_label(canvas, inner_x, ys["r1"], label_w, "Secret", active=self._form_row == 1)
                 self._wecom_secret.render(canvas)
+            if ys["r2"] < bottom_limit:
+                self._paint_toggle_row(
+                    canvas,
+                    inner_x,
+                    ys["r2"],
+                    label_w,
+                    field_x,
+                    field_w,
+                    "Group chats",
+                    "Require @mention" if self._group_mention_only else "Respond to all",
+                    active=self._form_row == 2,
+                )
+            hints = (("Tab", "next", None), ("Enter", "verify & save", "accent"), ("Esc", "back", None))
+        elif self._view == "setup_dingtalk":
+            guide = "DingTalk Open Platform -> App -> Bot -> Stream Mode -> paste Client ID (AppKey) & Client Secret"
+            if ys["guide"] < bottom_limit:
+                canvas.draw_text(
+                    inner_x,
+                    ys["guide"],
+                    truncate(guide, inner_w, ellipsis=ELLIPSIS),
+                    Style(foreground=theme.subtle, background=bg),
+                    max_width=inner_w,
+                )
+            if ys["r0"] < bottom_limit:
+                self._paint_field_label(canvas, inner_x, ys["r0"], label_w, "Client ID", active=self._form_row == 0)
+                self._dingtalk_client_id.render(canvas)
+            if ys["r1"] < bottom_limit:
+                self._paint_field_label(canvas, inner_x, ys["r1"], label_w, "Client Secret", active=self._form_row == 1)
+                self._dingtalk_client_secret.render(canvas)
             if ys["r2"] < bottom_limit:
                 self._paint_toggle_row(
                     canvas,

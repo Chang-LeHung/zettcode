@@ -14,8 +14,8 @@ _GREEK_NAMES = (
     "phi chi psi omega varepsilon vartheta varphi varrho varsigma Gamma Delta Theta Lambda Xi Pi Sigma Phi Psi Omega"
 )
 _FUNCTIONS = frozenset(
-    "sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh log ln exp gcd "
-    "min max det lim sup inf dim ker hom arg deg".split()
+    "sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh log ln exp gcd lcm lg "
+    "min max det lim limsup liminf sup inf dim ker hom arg deg Pr rank tr diag sgn Var Cov".split()
 )
 _SYMBOLS = {
     **dict(zip(_GREEK_NAMES.split(), "αβγδεζηθικλμνξοπρστυφχψωϵϑϕϱςΓΔΘΛΞΠΣΦΨΩ", strict=True)),
@@ -26,16 +26,20 @@ _SYMBOLS = {
     "mp": "∓",
     "le": "≤",
     "leq": "≤",
+    "leqslant": "≤",
     "ge": "≥",
     "geq": "≥",
+    "geqslant": "≥",
     "ne": "≠",
     "neq": "≠",
     "approx": "≈",
+    "asymp": "≍",
     "equiv": "≡",
     "propto": "∝",
     "infty": "∞",
     "sum": "∑",
     "prod": "∏",
+    "coprod": "∐",
     "int": "∫",
     "iint": "∬",
     "iiint": "∭",
@@ -47,15 +51,31 @@ _SYMBOLS = {
     "hbar": "ℏ",
     "odot": "⊙",
     "sim": "∼",
+    "simeq": "≃",
     "cong": "≅",
+    "prec": "≺",
+    "succ": "≻",
+    "preceq": "≼",
+    "succeq": "≽",
+    "coloneqq": "≔",
+    "eqqcolon": "≕",
+    "triangleq": "≜",
+    "doteq": "≐",
+    "prime": "′",
+    "colon": ":",
+    "degree": "°",
     **{name: name for name in _FUNCTIONS},
     "mapsto": "↦",
     "implies": "⟹",
+    "impliedby": "⟸",
     "iff": "⟺",
     "parallel": "∥",
+    "nparallel": "∦",
     "perp": "⊥",
     "bot": "⊥",
     "top": "⊤",
+    "models": "⊨",
+    "vdash": "⊢",
     "circ": "∘",
     "star": "⋆",
     "ast": "∗",
@@ -68,6 +88,7 @@ _SYMBOLS = {
     "neg": "¬",
     "lnot": "¬",
     "setminus": "∖",
+    "backslash": "\\",
     "triangle": "△",
     "therefore": "∴",
     "because": "∵",
@@ -76,6 +97,9 @@ _SYMBOLS = {
     "subset": "⊂",
     "supset": "⊃",
     "supseteq": "⊇",
+    "nsubseteq": "⊈",
+    "subsetneq": "⊊",
+    "supsetneq": "⊋",
     "angle": "∠",
     "emptyset": "∅",
     "varnothing": "∅",
@@ -84,6 +108,10 @@ _SYMBOLS = {
     "Im": "ℑ",
     "otimes": "⊗",
     "oplus": "⊕",
+    "bigoplus": "⨁",
+    "bigotimes": "⨂",
+    "bigvee": "⋁",
+    "bigwedge": "⋀",
     "bullet": "•",
     "vdots": "⋮",
     "ddots": "⋱",
@@ -111,6 +139,7 @@ _SYMBOLS = {
     "nmid": "∤",
     " ": " ",
     "in": "∈",
+    "ni": "∋",
     "notin": "∉",
     "subseteq": "⊆",
     "cup": "∪",
@@ -120,6 +149,16 @@ _SYMBOLS = {
     "rightarrow": "→",
     "leftarrow": "←",
     "leftrightarrow": "↔",
+    "uparrow": "↑",
+    "downarrow": "↓",
+    "Uparrow": "⇑",
+    "Downarrow": "⇓",
+    "hookrightarrow": "↪",
+    "hookleftarrow": "↩",
+    "nearrow": "↗",
+    "searrow": "↘",
+    "swarrow": "↙",
+    "nwarrow": "↖",
     "Rightarrow": "⇒",
     "Leftarrow": "⇐",
     "Leftrightarrow": "⇔",
@@ -131,6 +170,7 @@ _SYMBOLS = {
     "Longleftrightarrow": "⟺",
     "forall": "∀",
     "exists": "∃",
+    "nexists": "∄",
     "mid": "∣",
     "ldots": "…",
     "cdots": "⋯",
@@ -140,24 +180,72 @@ _SYMBOLS = {
     "qquad": "    ",
     "!": "",
     "%": "%",
+    "#": "#",
     "{": "{",
     "}": "}",
     "_": "_",
     "$": "$",
     "&": "&",
 }
-_FONT_COMMANDS = {r"\mathcal", r"\mathrm", r"\mathsf", r"\mathbf", r"\mathit", r"\mathfrak", r"\boldsymbol"}
+_FONT_COMMANDS = {
+    r"\mathcal",
+    r"\mathrm",
+    r"\mathsf",
+    r"\mathbf",
+    r"\mathit",
+    r"\mathfrak",
+    r"\boldsymbol",
+    r"\bm",
+    r"\mathscr",
+    r"\mathtt",
+    r"\pmb",
+}
+_TEXT_COMMANDS = {r"\text", r"\textrm", r"\textbf", r"\textit", r"\texttt", r"\textsf", r"\mbox", r"\hbox"}
+_STYLE_SWITCHES = {r"\displaystyle", r"\textstyle", r"\scriptstyle", r"\scriptscriptstyle"}
+_NEGATIONS = {
+    "=": "≠",
+    r"\in": "∉",
+    r"\equiv": "≢",
+    r"\subset": "⊄",
+    r"\subseteq": "⊈",
+    r"\sim": "≁",
+    r"\approx": "≉",
+    r"\le": "≰",
+    r"\leq": "≰",
+    r"\leqslant": "≰",
+    r"\ge": "≱",
+    r"\geq": "≱",
+    r"\geqslant": "≱",
+    r"\parallel": "∦",
+    r"\mid": "∤",
+}
 _BLACKBOARD = str.maketrans("CNHPQRZ", "ℂℕℍℙℚℝℤ")
 _ENVIRONMENTS = {
     "matrix": ("", ""),
+    "smallmatrix": ("", ""),
     "pmatrix": ("(", ")"),
     "bmatrix": ("[", "]"),
     "Bmatrix": ("{", "}"),
     "vmatrix": ("|", "|"),
     "Vmatrix": ("‖", "‖"),
     "cases": ("{", ""),
+    "dcases": ("{", ""),
+    "rcases": ("", "}"),
     "aligned": ("", ""),
+    "align": ("", ""),
+    "align*": ("", ""),
+    "split": ("", ""),
+    "gather": ("", ""),
+    "gather*": ("", ""),
+    "gathered": ("", ""),
+    "equation": ("", ""),
+    "equation*": ("", ""),
+    "multline": ("", ""),
+    "multline*": ("", ""),
+    "array": ("", ""),
 }
+_ALIGNED_ENVIRONMENTS = {"aligned", "align", "align*", "split"}
+_STACKED_ENVIRONMENTS = {"gather", "gather*", "gathered", "equation", "equation*", "multline", "multline*"}
 _TALL_DELIMITERS = {
     "(": "⎛⎜⎝",
     ")": "⎞⎟⎠",
@@ -166,11 +254,30 @@ _TALL_DELIMITERS = {
     "{": "⎧⎪⎩",
     "}": "⎫⎪⎭",
 }
-_SIZED_DELIMITERS = {r"\big", r"\bigl", r"\bigr", r"\Big", r"\Bigl", r"\Bigr"}
+_SIZED_DELIMITERS = {
+    r"\big",
+    r"\bigl",
+    r"\bigr",
+    r"\bigm",
+    r"\Big",
+    r"\Bigl",
+    r"\Bigr",
+    r"\Bigm",
+    r"\bigg",
+    r"\biggl",
+    r"\biggr",
+    r"\biggm",
+    r"\Bigg",
+    r"\Biggl",
+    r"\Biggr",
+    r"\Biggm",
+    r"\middle",
+}
 _DELIMITERS = {
     **{char: char for char in "()[]|/"},
     r"\{": "{",
     r"\}": "}",
+    r"\backslash": "\\",
     r"\langle": "⟨",
     r"\rangle": "⟩",
     r"\lfloor": "⌊",
@@ -197,12 +304,29 @@ _WIDE_ACCENTS = {r"\widehat": "^", r"\widetilde": "~", r"\overline": RULE}
 _ACCENT_MARKS = dict(zip(_ACCENTS, ("^", RULE, "~", "·", "¨", "→"), strict=True))
 _LABELED_ARROWS = {r"\xrightarrow": "⟶", r"\xleftarrow": "⟵"}
 _SCRIPTS = {
-    "^": str.maketrans("0123456789+-=()in", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ"),
+    "^": str.maketrans("0123456789+-=()in′", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ′"),
     "_": str.maketrans("0123456789+-=()aehijklmnoprstuvx", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ"),
 }
 _TOKEN = re.compile(r"\\(?:[a-zA-Z]+|[ ]|[^\s])|\s+|.")
-_LIMIT_OPERATORS = {r"\sum", r"\prod", r"\bigcup", r"\bigcap", r"\lim", r"\min", r"\max", r"\sup", r"\inf"}
-_SIMPLE = re.compile(r"[^\W\d_]|[0-9]+(?:\.[0-9]+)?")
+_LIMIT_OPERATORS = {
+    r"\sum",
+    r"\prod",
+    r"\coprod",
+    r"\bigcup",
+    r"\bigcap",
+    r"\bigoplus",
+    r"\bigotimes",
+    r"\bigvee",
+    r"\bigwedge",
+    r"\lim",
+    r"\limsup",
+    r"\liminf",
+    r"\min",
+    r"\max",
+    r"\sup",
+    r"\inf",
+}
+_SIMPLE = re.compile(r"[^\W\d_][\u0300-\u036f\u20d0-\u20ff]*|[0-9]+(?:\.[0-9]+)?")
 _MAX_SOURCE = 2048
 _MAX_DEPTH = 24
 
@@ -258,6 +382,8 @@ class _Part:
     inline: str
     box: _Box
     fraction: bool = False
+    limits: bool = False
+    grouped: bool = False
 
 
 def _literal(text: str) -> _Part:
@@ -299,7 +425,8 @@ def _brace(part: _Part, label: str | None, *, above: bool) -> _Part:
 def _attach_scripts(part: _Part, scripts: dict[str, str], *, limits: bool = False) -> _Part:
     if not scripts:
         return part
-    base = f"({part.inline})" if part.fraction else part.inline
+    needs_group = part.fraction or (part.grouped and bool(part.inline) and not _SIMPLE.fullmatch(part.inline))
+    base = f"({part.inline})" if needs_group else part.inline
     inline = base
     needs_rows = False
     for marker, text in scripts.items():
@@ -319,13 +446,13 @@ def _attach_scripts(part: _Part, scripts: dict[str, str], *, limits: bool = Fals
         row = centered[len(top)]
         spacer = " " if display_width(row) == width else ""
         centered[len(top)] += spacer
-        return _Part(inline, _Box(tuple(centered), len(top)))
+        return _Part(inline, _Box(tuple(centered), len(top)), limits=True)
     if not needs_rows and (part.fraction or len(part.box.rows) == 1):
         return _literal(inline)
 
     # Keep a scripted fraction linear so the script belongs to the entire
     # quotient. Script arguments themselves are also linear, even in a display.
-    base_box = _Box((base,)) if part.fraction else part.box
+    base_box = _Box((base,)) if needs_group else part.box
     # Put an outer script beyond the rows of its base so nested exponents
     # don't appear at the same height as their enclosing exponent.
     padding = ("",) * len(base_box.rows)
@@ -352,12 +479,39 @@ class _Parser:
         if self.peek().isspace():
             self.take()
 
+    def skip_row_spacing(self) -> None:
+        """Consume optional ``*`` and ``[dim]`` spacing arguments after ``\\\\``."""
+        if self.peek() == "*":
+            self.take()
+        saved = self.index
+        self.skip_space()
+        if self.peek() != "[":
+            self.index = saved
+            return
+        self.take()
+        while (tok := self.peek()) and tok != "]":
+            if tok in ("{", "}", r"\end", r"\\"):
+                raise ValueError("unclosed row spacing")
+            self.take()
+        if self.peek() != "]":
+            raise ValueError("unclosed row spacing")
+        self.take()
+
     def expression(self, depth: int, *, stops: tuple[str, ...] = ("}",)) -> _Part:
         parts: list[_Part] = []
         while (token := self.peek()) and token not in stops:
             if token.isspace():
                 self.take()
                 parts.append(_literal(" "))
+                continue
+            if token in _STYLE_SWITCHES:
+                self.take()
+                self.skip_space()
+                continue
+            if token == r"\color":
+                self.take()
+                self.text()
+                self.skip_space()
                 continue
             if token in (r"\pmod", r"\bmod") and parts and parts[-1].inline == " ":
                 parts.pop()
@@ -371,29 +525,49 @@ class _Parser:
             while True:
                 end = self.index
                 self.skip_space()
-                if self.peek() not in ("^", "_"):
+                nxt = self.peek()
+                if nxt == r"\limits":
+                    self.take()
+                    limits = True
+                    continue
+                if nxt == r"\nolimits":
+                    self.take()
+                    limits = False
+                    continue
+                if nxt not in ("^", "_"):
                     self.index = end
                     break
                 marker = self.take()
                 if marker in scripts:
                     raise ValueError("duplicate math script")
                 scripts[marker] = self.argument(depth).inline
-            parts.append(_attach_scripts(part, scripts, limits=limits))
+            attached = _attach_scripts(part, scripts, limits=limits)
+            parts.append(attached)
         while parts and parts[-1].inline == " ":
             parts.pop()
         if not any(part.inline.strip() for part in parts):
             raise ValueError("empty math expression")
         if len(parts) == 1:
             return parts[0]
+        boxes: list[_Box] = []
+        for idx, item in enumerate(parts):
+            if idx > 0:
+                prev = parts[idx - 1]
+                if (prev.fraction and item.fraction) or (prev.limits and len(item.box.rows) > 1):
+                    boxes.append(_Box((" ",)))
+            boxes.append(item.box)
         inline = "".join(f"({part.inline})" if part.fraction else part.inline for part in parts)
-        return _Part(inline, _join([part.box for part in parts]))
+        return _Part(inline, _join(boxes))
 
-    def argument(self, depth: int) -> _Part:
+    def argument(self, depth: int, *, allow_empty: bool = False) -> _Part:
         self.skip_space()
         if self.peek() != "{":
             return self.atom(depth + 1)
         self.take()
         self.skip_space()
+        if allow_empty and self.peek() == "}":
+            self.take()
+            return _literal("")
         part = self.expression(depth + 1)
         if self.take() != "}":
             raise ValueError("unclosed math group")
@@ -404,14 +578,24 @@ class _Parser:
         if self.take() != "{":
             raise ValueError("expected a text group")
         words: list[str] = []
-        while (token := self.take()) != "}":
-            if token in (r"\,", r"\;", r"\:", r"\!"):
+        brace_depth = 0
+        while True:
+            token = self.take()
+            if token == "}":
+                if brace_depth == 0:
+                    break
+                brace_depth -= 1
+                continue
+            if token == "{":
+                brace_depth += 1
+                continue
+            if token in (r"\,", r"\;", r"\:", r"\!", r"\quad", r"\qquad"):
                 words.append(_SYMBOLS[token[1:]])
-            elif token in (r"\{", r"\}", r"\%", r"\$", r"\_", r"\&", "\\ "):
+            elif token in (r"\{", r"\}", r"\%", r"\$", r"\_", r"\&", r"\#", "\\ "):
                 words.append(token[1:])
             elif token.isspace():
                 words.append(" ")
-            elif token in "{$%&#" or token.startswith("\\") or not token.isprintable():
+            elif token in "$%&#" or token.startswith("\\") or not token.isprintable():
                 raise ValueError("unsupported math text")
             else:
                 words.append(token)
@@ -430,6 +614,9 @@ class _Parser:
         name = self.text()
         if name not in _ENVIRONMENTS:
             raise ValueError("unsupported math environment")
+        col_spec = ""
+        if name == "array":
+            col_spec = self.text()
         rows: list[list[_Part]] = [[]]
         while True:
             self.skip_space()
@@ -447,33 +634,49 @@ class _Parser:
                     raise ValueError("mismatched math environment")
                 break
             if separator == r"\\":
+                self.skip_row_spacing()
                 rows.append([])
         columns = max(map(len, rows))
-        if name != "aligned" and any(len(row) != columns for row in rows):
+        aligned_like = name in _ALIGNED_ENVIRONMENTS
+        stacked_like = name in _STACKED_ENVIRONMENTS
+        if not aligned_like and not stacked_like and any(len(row) != columns for row in rows):
             raise ValueError("ragged math environment")
         widths = [max(row[i].box.width for row in rows if i < len(row)) for i in range(columns)]
+        array_aligns = [ch for ch in col_spec if ch in ("l", "c", "r")]
         rendered: list[str] = []
         for row in rows:
             boxes: list[_Box] = []
             for i, cell in enumerate(row):
-                align_right = name == "aligned" and i % 2 == 0
-                padded = tuple(
-                    " " * (widths[i] - display_width(line)) + line
-                    if align_right
-                    else line + " " * (widths[i] - display_width(line))
-                    for line in cell.box.rows
+                pad = widths[i] - cell.box.width
+                align_mode = (
+                    "r"
+                    if aligned_like and i % 2 == 0
+                    else array_aligns[i]
+                    if name == "array" and i < len(array_aligns)
+                    else "c"
+                    if stacked_like and columns == 1
+                    else "l"
                 )
-                if i and not (name == "aligned" and i % 2 == 1):
+                if align_mode == "r":
+                    padded = tuple(" " * pad + line for line in cell.box.rows)
+                elif align_mode == "c":
+                    left_pad = pad // 2
+                    padded = tuple(" " * left_pad + line for line in cell.box.rows)
+                else:
+                    padded = tuple(line + " " * (widths[i] - display_width(line)) for line in cell.box.rows)
+                if i and not (aligned_like and i % 2 == 1):
                     boxes.append(_Box(("  ",)))
                 boxes.append(_Box(padded, cell.box.baseline))
             rendered.extend(_join(boxes).rows)
         left, right = _ENVIRONMENTS[name]
-        if name == "aligned":
+        if aligned_like or stacked_like:
             inline = "; ".join(" ".join(cell.inline for cell in row) for row in rows)
         else:
             inline = (left or "[") + "; ".join(", ".join(cell.inline for cell in row) for row in rows) + (right or "]")
-            if name == "cases":
+            if name in ("cases", "dcases"):
                 inline = inline[:-1] + "}"
+            elif name == "rcases":
+                inline = "{" + inline[1:]
         height = len(rendered)
         baseline = height // 2
         box = _Box(tuple(rendered), baseline)
@@ -486,7 +689,8 @@ class _Parser:
             raise ValueError("math nested too deeply")
         token = self.peek()
         if token == "{":
-            return _parenthesize(self.argument(depth))
+            part = self.argument(depth, allow_empty=True)
+            return _Part(part.inline, part.box, fraction=part.fraction, limits=part.limits, grouped=True)
         self.take()
         if token in (r"\frac", r"\dfrac", r"\tfrac"):
             top, bottom = self.argument(depth), self.argument(depth)
@@ -502,12 +706,49 @@ class _Parser:
             left_box = _Box(("⎛", *("⎜",) * (len(rows) - 2), "⎝"), baseline)
             right_box = _Box(("⎞", *("⎟",) * (len(rows) - 2), "⎠"), baseline)
             return _Part(f"({top.inline} choose {bottom.inline})", _join([left_box, _Box(rows, baseline), right_box]))
+        if token == r"\boxed":
+            inner = self.argument(depth)
+            w = inner.box.width
+            top_border = "┌" + RULE * (w + 2) + "┐"
+            bot_border = "└" + RULE * (w + 2) + "┘"
+            mid = tuple(f"│ {row}{' ' * (w - display_width(row))} │" for row in inner.box.rows)
+            return _Part(f"[{inner.inline}]", _Box((top_border, *mid, bot_border), inner.box.baseline + 1))
+        if token == r"\underline":
+            inner = self.argument(depth)
+            return _Part(inner.inline, _Box((*inner.box.rows, RULE * inner.box.width), inner.box.baseline))
+        if token in (r"\overset", r"\stackrel", r"\underset"):
+            annot = self.argument(depth)
+            base = self.argument(depth)
+            width = max(annot.box.width, base.box.width)
+            annot_rows = tuple(" " * ((width - annot.box.width) // 2) + r for r in annot.box.rows)
+            base_rows = tuple(" " * ((width - base.box.width) // 2) + r for r in base.box.rows)
+            if token == r"\underset":
+                return _Part(
+                    f"{base.inline}_{{{annot.inline}}}",
+                    _Box((*base_rows, *annot_rows), base.box.baseline),
+                )
+            return _Part(
+                f"{base.inline}^{{{annot.inline}}}",
+                _Box((*annot_rows, *base_rows), base.box.baseline + len(annot_rows)),
+            )
+        if token == r"\textcolor":
+            self.text()
+            return self.argument(depth)
+        if token == r"\not":
+            self.skip_space()
+            nxt = self.take()
+            if nxt in _NEGATIONS:
+                return _literal(_NEGATIONS[nxt])
+            sym = _SYMBOLS.get(nxt[1:]) if nxt.startswith("\\") else nxt
+            if sym is None:
+                raise ValueError("unsupported negated math symbol")
+            return _literal(sym + "\u0338")
         if token == r"\pmod":
             return _literal(f" (mod {self.argument(depth).inline})")
         if token == r"\bmod":
             self.skip_space()
             return _literal(" mod ")
-        if token == r"\text":
+        if token in _TEXT_COMMANDS:
             return _literal(self.text())
         if token == r"\begin":
             return self.environment(depth)
@@ -522,6 +763,7 @@ class _Parser:
             prefix = "√"
             if self.peek() == "[":
                 self.take()
+                self.skip_space()
                 index = self.expression(depth + 1, stops=("]",)).inline
                 if self.take() != "]":
                     raise ValueError("unclosed root index")
@@ -550,15 +792,22 @@ class _Parser:
             below = None
             if self.peek() == "[":
                 self.take()
+                self.skip_space()
                 below = self.expression(depth + 1, stops=("]",)).inline
                 if self.take() != "]":
                     raise ValueError("unclosed arrow label")
-            above = self.argument(depth).inline
+            above = self.argument(depth, allow_empty=True).inline
             arrow = _LABELED_ARROWS[token]
-            rows = (above, arrow, below) if below is not None else (above, arrow)
-            width = max(map(display_width, rows))
+            if not above and below is None:
+                return _literal(arrow)
+            if not above and below is not None:
+                rows_a = (arrow, below)
+                width = max(map(display_width, rows_a))
+                return _Part(f"{arrow}_{{{below}}}", _Box(tuple(_center(row, width) for row in rows_a), 0))
+            rows_b = (above, arrow, below) if below is not None else (above, arrow)
+            width = max(map(display_width, rows_b))
             inline = f"{arrow}_{{{below}}}^{{{above}}}" if below is not None else f"{arrow}^{{{above}}}"
-            return _Part(inline, _Box(tuple(_center(row, width) for row in rows), 1))
+            return _Part(inline, _Box(tuple(_center(row, width) for row in rows_b), 1))
         if token in _WIDE_ACCENTS or token in _ACCENTS:
             argument = self.argument(depth)
             body = argument.inline
@@ -588,11 +837,13 @@ class _Parser:
                     ]
                 ),
             )
+        if token == "~":
+            return _literal(" ")
         if token.startswith("\\"):
             if token[1:] not in _SYMBOLS:
                 raise ValueError("unsupported math command")
             return _literal(_SYMBOLS[token[1:]])
-        if token in "}^_$%&#~`" or token.isspace() or not token.isprintable():
+        if token in "}^_$%&#`" or token.isspace() or not token.isprintable():
             raise ValueError("unsupported math token")
         return _literal(token)
 
@@ -603,11 +854,23 @@ def render_formula(source: str, width: int = 0) -> tuple[str, ...] | None:
         return None
     parser = _Parser(source)
     try:
-        part = parser.expression(0)
+        rows: list[_Part] = [parser.expression(0, stops=("}", r"\\"))]
+        while parser.peek() == r"\\":
+            parser.take()
+            parser.skip_row_spacing()
+            parser.skip_space()
+            if not parser.peek():
+                break
+            rows.append(parser.expression(0, stops=("}", r"\\")))
     except ValueError:
         return None
     if parser.peek():
         return None
+    if len(rows) == 1:
+        part = rows[0]
+    else:
+        rendered_rows = tuple(line for item in rows for line in item.box.rows)
+        part = _Part("; ".join(item.inline for item in rows), _Box(rendered_rows, len(rendered_rows) // 2))
     if width and part.box.width <= width:
         return tuple(row.rstrip() for row in part.box.rows)
     return (part.inline,)
