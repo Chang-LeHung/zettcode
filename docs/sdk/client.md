@@ -51,6 +51,10 @@ call; a value of the wrong type is a `ConfigurationError` when the client is bui
 | `themes_dir` | `str`, `Path` | Where the reader's own palettes live. |
 | `pet` | `str`, `None` | The companion over the conversation, or `None` for none. |
 | `pet_position` | `tuple[float, float]`, `None` | Where it stands. |
+| `max_fps` | `float` | Maximum terminal refresh rate in frames per second (`> 0` to `240`, default `60`). |
+| `cpu_budget` | `float` | Base render CPU share (`> 0` to `1.0`, default `0.5`). |
+| `boost_cpu_budget` | `float` | Adaptive upper render CPU share under frame lag (`>= cpu_budget`, up to `1.0`, default `0.8`). |
+| `animation_cpu_budget` | `float` | Render CPU share for animation-only frames (`> 0` to `1.0`, default `0.25`). |
 | `reasoning_effort` | `ReasoningEffort`, `str` | The level a new session starts at. |
 | `shell_approval` | `ShellApprovalMode`, `str` | `deny`, `ask`, `safe` or `full`. |
 | `reduced_motion` | `bool` | No animation, for a reader who asked for none. |
@@ -79,6 +83,7 @@ call; a value of the wrong type is a `ConfigurationError` when the client is bui
 | `jit_harness` | `bool` | Let the model write and run its own tools. |
 | `shell_network` | `bool` | Let a sandboxed command reach the network. |
 | `sessions_enabled` | `bool` | Join the broker other sessions reach this one through. Off unless asked, and the terminal turns it on. |
+| `im_send_back` | `bool` | Default automatic turn-end reply (`send_back`) for external IM bindings (default `False`). |
 | `update_enabled` | `bool` | Check PyPI for a newer release in the background. Off unless asked. |
 | `update_file` | `str`, `Path` | What that check leaves behind. |
 | `harness_dir` | `str`, `Path` | Where the tools a model wrote are kept. |

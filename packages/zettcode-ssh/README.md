@@ -121,7 +121,7 @@ of those names, adding the tools stops that request with a sentence naming the s
   An interrupted request is not replayed; a later new request may reconnect. Closing or replacing the target
   permanently invalidates its old channels.
 - Remote Python operations have a 125-second remote deadline and a 135-second local SSH deadline. `bash` has a
-  configurable deadline greater than zero and at most 600 seconds (default 60); its remote alarm allows five
+  configurable deadline greater than zero and at most 1800 seconds (default 60); its remote alarm allows five
   extra seconds (rounded up), and its local SSH deadline allows fifteen extra seconds. It continuously drains
   output to a 50 KiB preview, reports the
   remote exit code, and kills its process group on completion or timeout. Cancellation kills and reaps the local

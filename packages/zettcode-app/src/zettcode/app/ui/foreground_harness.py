@@ -720,8 +720,12 @@ class ForegroundHarnessController:
         host = self._host
         if task.cancelled() and host._task is task:
             host._settle_queues(completed=False, turn=True)
-            if (choice := host._foreground_choice) is not None:
-                host._settle_wait(f"{choice.title} stopped")
+            if host._foreground_choice is not None:
+                clock = _app_attr("clock_text", clock_text)()
+                host._settle_wait(
+                    f"Stopped for {elapsed_text(0.0)} {SEPARATOR} {clock}",
+                    turn=TurnContext("Stopped", 0.0, clock, Usage(), 0, 0),
+                )
             host._finish_foreground()
 
     def finish_foreground(self) -> None:
@@ -988,9 +992,21 @@ class ForegroundHarnessController:
                     host._foreground_effort = end.telemetry.effort or host._foreground_effort
                 observed = True
             if end.interrupted:
-                outcome = f"{choice.title} stopped"
+                elapsed = _app_attr("monotonic", monotonic)() - started
+                clock = _app_attr("clock_text", clock_text)()
+                outcome = f"Stopped for {elapsed_text(elapsed)} {SEPARATOR} {clock}"
+                host._primary_transcript.complete_thinking()
+                host._primary_transcript.summarize_changes(host.client.workspace)
+                turn_usage = self.external_turn_usage(before_usage, end.telemetry)
+                turn_summary = TurnContext("Stopped", elapsed, clock, turn_usage, tool_calls, failed_tools)
             elif end.error:
+                elapsed = _app_attr("monotonic", monotonic)() - started
+                clock = _app_attr("clock_text", clock_text)()
+                outcome = f"Failed for {elapsed_text(elapsed)} {SEPARATOR} {clock}"
+                host._primary_transcript.complete_thinking()
                 host._primary_transcript.error(end.error)
+                turn_usage = self.external_turn_usage(before_usage, end.telemetry)
+                turn_summary = TurnContext("Failed", elapsed, clock, turn_usage, tool_calls, failed_tools)
             else:
                 elapsed = _app_attr("monotonic", monotonic)() - started
                 clock = _app_attr("clock_text", clock_text)()
@@ -1005,10 +1021,18 @@ class ForegroundHarnessController:
                 turn_usage = self.external_turn_usage(before_usage, end.telemetry)
                 turn_summary = TurnContext("Processed", elapsed, clock, turn_usage, tool_calls, failed_tools)
         except asyncio.CancelledError:
-            outcome = f"{choice.title} stopped"
+            elapsed = _app_attr("monotonic", monotonic)() - started
+            clock = _app_attr("clock_text", clock_text)()
+            outcome = f"Stopped for {elapsed_text(elapsed)} {SEPARATOR} {clock}"
+            turn_summary = TurnContext("Stopped", elapsed, clock, Usage(), tool_calls, failed_tools)
         except Exception as error:
             logger.exception("foreground_turn.failed")
+            elapsed = _app_attr("monotonic", monotonic)() - started
+            clock = _app_attr("clock_text", clock_text)()
+            outcome = f"Failed for {elapsed_text(elapsed)} {SEPARATOR} {clock}"
+            host._primary_transcript.complete_thinking()
             host._primary_transcript.error(f"{choice.title}: {describe_error(error)}")
+            turn_summary = TurnContext("Failed", elapsed, clock, Usage(), tool_calls, failed_tools)
             if (
                 fresh_codex_write
                 and relayed is None

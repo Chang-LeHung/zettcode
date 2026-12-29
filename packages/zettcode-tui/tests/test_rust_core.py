@@ -245,10 +245,11 @@ def test_scheduler_coalesces_repaints_and_applies_adaptive_cpu_budget():
     assert scheduler.requested is True
     assert scheduler.pending is False
 
-    # Slow requested paint widens the requested budget via EMA, capped at max_budget.
-    scheduler.record_paint(0.05)  # 50 ms / 0.08 = 0.625 s
-    assert scheduler.budget == pytest.approx(0.625)
-    scheduler.record_paint(1.0)  # extreme spike still capped at max_budget
+    # Slow requested paint widens the requested budget via EMA (with adaptive lag boost), capped at max_budget.
+    scheduler.record_paint(0.05)  # 50 ms on a lagged frame boosts effective budget from 0.50 toward 0.80
+    assert scheduler.budget == pytest.approx(0.05 / scheduler.effective_cpu_budget)
+    assert scheduler.budget > scheduler.interval
+    scheduler.record_paint(4.0)  # extreme spike still capped at max_budget
     assert scheduler.budget == pytest.approx(scheduler.max_budget)
     scheduler.request_repaint()
     now[0] = scheduler.interval + 0.10

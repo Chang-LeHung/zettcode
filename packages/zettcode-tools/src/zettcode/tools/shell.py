@@ -32,7 +32,7 @@ from .workspace import Located
 
 #: The runtime a command is given unless the model asks for another, and the most it may ask for.
 DEFAULT_TIMEOUT_SECONDS = 60
-MAX_TIMEOUT_SECONDS = 600
+MAX_TIMEOUT_SECONDS = 1800
 
 _ENVIRONMENT: ContextVar[Mapping[str, str | None] | None] = ContextVar("zettcode_shell_environment", default=None)
 _OUTPUT_DIRECTORY: ContextVar[Path | None] = ContextVar("zettcode_shell_output_directory", default=None)

@@ -294,6 +294,12 @@ def test_context_bar_shows_filled_meter_compaction_marker_and_numbers(tmp_path: 
     assert "\u2502" in rendered  # unreached compaction point marker
     assert "68.0k/200.0k" in rendered
 
+    # 10% below compaction threshold (70% vs 80%) must leave clear empty track cells before the marker.
+    near_spans = _context_bar_spans("ctx 70.0% (140.0k)", ctx, DARK)
+    near_bar = "".join(span.text for span in near_spans[3:-1])
+    marker_pos = near_bar.index("\u2502")
+    assert near_bar[marker_pos - 2 : marker_pos] == "\u2591\u2591"
+
     # Crossing the compaction threshold highlights the marker in error red.
     hot_spans = _context_bar_spans("ctx 85.0% (170.0k)", ctx, DARK)
     marker = next(span for span in hot_spans if span.text == "\u2503")

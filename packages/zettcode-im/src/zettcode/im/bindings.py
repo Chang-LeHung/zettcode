@@ -15,11 +15,38 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from zettcode._compat import tomllib
 from zettcode.filelock import SingletonLock
+from zettcode.paths import check_config_path
 
 from .adapter import PLATFORMS
 
 DEFAULT_IM_DIR = Path.home() / ".zettcode" / "im"
+_UNSET: Any = object()
+
+
+def default_im_send_back(config_file: Path | None = None) -> bool:
+    """Read the global ``[im] send_back`` default from ``config.toml`` (defaults to ``False``)."""
+    try:
+        source = check_config_path(config_file)
+    except ValueError:
+        return False
+    if not source.is_file():
+        return False
+    try:
+        data = tomllib.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    table = data.get("im")
+    if isinstance(table, dict) and isinstance(table.get("send_back"), bool):
+        return bool(table["send_back"])
+    return False
+
+
+def resolve_send_back(binding: ChannelBinding, *, default: bool = False) -> bool:
+    """Return the effective ``send_back`` setting for ``binding`` (per-binding override or global default)."""
+    return default if binding.send_back is None else binding.send_back
+
 
 POLICY_PAIRING = "pairing"
 POLICY_ALLOWLIST = "allowlist"
@@ -180,6 +207,7 @@ class ChannelBinding:
     dm_policy: str = POLICY_PAIRING
     group_mention_only: bool = True
     reply_in_thread: bool = True
+    send_back: bool | None = None
     allow: tuple[AllowedSender, ...] = ()
     pending_pairs: tuple[PendingPair, ...] = ()
     cursor: str = ""
@@ -211,6 +239,7 @@ class ChannelBinding:
             "dm_policy": self.dm_policy,
             "group_mention_only": self.group_mention_only,
             "reply_in_thread": self.reply_in_thread,
+            "send_back": self.send_back,
             "allow": [item.to_dict() for item in self.allow],
             "pending_pairs": [item.to_dict() for item in self.pending_pairs],
             "cursor": self.cursor,
@@ -273,6 +302,7 @@ class ChannelBinding:
             dm_policy=dm_policy,
             group_mention_only=raw.get("group_mention_only") is not False,
             reply_in_thread=raw.get("reply_in_thread") is not False,
+            send_back=raw.get("send_back") if isinstance(raw.get("send_back"), bool) else None,
             allow=tuple(allow_items),
             pending_pairs=tuple(pending_items),
             cursor=_text(raw.get("cursor")),
@@ -484,6 +514,7 @@ class BindingsStore:
                 updated = replace(
                     binding,
                     dm_policy=existing.dm_policy if preserve_auth else binding.dm_policy,
+                    send_back=existing.send_back if preserve_auth else binding.send_back,
                     allow=existing.allow if preserve_auth else binding.allow,
                     cursor="" if reset_runtime else (binding.cursor or existing.cursor),
                     chats={} if reset_runtime else (binding.chats or existing.chats),
@@ -605,6 +636,7 @@ class BindingsStore:
         dm_policy: str | None = None,
         group_mention_only: bool | None = None,
         reply_in_thread: bool | None = None,
+        send_back: bool | None = _UNSET,
     ) -> ChannelBinding | None:
         now = time.time()
         with self._locked():
@@ -620,6 +652,7 @@ class BindingsStore:
                     dm_policy=next_policy,
                     group_mention_only=(item.group_mention_only if group_mention_only is None else group_mention_only),
                     reply_in_thread=item.reply_in_thread if reply_in_thread is None else reply_in_thread,
+                    send_back=item.send_back if send_back is _UNSET else send_back,
                     updated_at=now,
                 )
                 items[idx] = updated

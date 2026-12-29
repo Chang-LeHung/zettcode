@@ -139,7 +139,7 @@ async def test_the_request_ends_the_wait_row_is_settled_and_the_composer_is_free
 
     screen = await ask(app, harness)
 
-    assert "Processed for" in screen and "Processing (" not in screen
+    assert "Failed for" in screen and "Processing (" not in screen
     assert not app._busy and app._activity.value == "ready"
     harness.write("again")
     assert app.composer.text == "again", "the composer takes the next message"
@@ -152,7 +152,7 @@ async def test_the_error_is_the_last_thing_said_before_the_line_that_ends_the_re
     texts = [getattr(entry, "text", "") for entry in app.transcript.entries]
 
     error = next(index for index, text in enumerate(texts) if "HTTP 500" in text)
-    assert "Processed for" in texts[error + 1]
+    assert "Failed for" in texts[error + 1]
 
 
 # -- a request that quietly produced nothing ---------------------------------------------------------------------------

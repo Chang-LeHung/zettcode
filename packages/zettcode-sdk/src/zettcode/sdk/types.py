@@ -406,12 +406,14 @@ class Relay:
         via: ``"user"`` when its reader typed it, ``"agent"`` when its agent sent it, ``"external"`` when the sender
             was a program that is not a ZettCode session.
         hops: How many sessions the message had passed through.
+        group: The group chat the message was written in (without ``#``), or ``""`` for a one-to-one message.
     """
 
     sender_id: str
     sender: str
     via: str = "agent"
     hops: int = 1
+    group: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -681,7 +683,8 @@ class IncomingMessage(WaitingLike):
             ``"followup"`` asks it to wait until that request ends. An idle session starts a turn either way. A
             front end that cannot steer a running request — a polled inbox — holds it as a follow-up and answers
             ``queued``.
-        images: The pictures a ``direct`` message carries, to put into the prompt with the text.
+        images: The pictures carried on a ``direct`` message or a reader-originated (``via="user"``) message to a
+            session that accepts direct prompts.
         batch: When several messages that waited were merged into this one (see :meth:`merged`), the messages
             themselves, oldest first. ``text`` is then their words in order, for a log or a title; the model is given
             each under its own line saying who sent it.
@@ -714,6 +717,7 @@ class IncomingMessage(WaitingLike):
             text="\n\n".join(f"{item.sender}: {item.text}" for item in items),
             via="agent" if any(item.via != "user" for item in items) else "user",
             hops=max(item.hops for item in items),
+            images=tuple(picture for item in items for picture in item.images),
             batch=tuple(items),
         )
 

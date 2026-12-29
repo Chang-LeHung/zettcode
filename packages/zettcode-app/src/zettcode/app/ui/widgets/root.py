@@ -189,7 +189,7 @@ class ZettCodeRoot(Widget):
             drawn. ``False`` for most of the steps of a long wait: they repeat.
         """
         changed = self.controller.settle_flash()
-        self.controller.settle_effort_animation()
+        changed = self.controller.settle_effort_animation() or changed
         if self.sync_ultra_breathe():
             now = self.app.clock() if self.app is not None else 0.0
             step = int(now / 0.2)

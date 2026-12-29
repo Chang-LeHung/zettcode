@@ -118,6 +118,10 @@ SETTINGS: tuple[str, ...] = (
     "pet_position",
     "icons",
     "inline_images",
+    "max_fps",
+    "cpu_budget",
+    "boost_cpu_budget",
+    "animation_cpu_budget",
     "reasoning_effort",
     "shell_approval",
     "reduced_motion",
@@ -151,6 +155,7 @@ SETTINGS: tuple[str, ...] = (
     "jit_harness",
     "shell_network",
     "sessions_enabled",
+    "im_send_back",
     "trusted_foreground_harnesses",
     "update_enabled",
     "update_file",
@@ -359,7 +364,26 @@ def build_config(
             # starts on the first it finds. Nothing available at all refuses the first request, with one sentence.
             base = load_config(root, path=config_path, require_models=False)
             embedded = dict(EMBEDDED_DEFAULTS)
-        return replace(base, **cast("dict[str, Any]", {**embedded, **_coerced(settings)}))
+        coerced = _coerced(settings)
+        if (
+            "cpu_budget" in coerced
+            and "boost_cpu_budget" in coerced
+            and isinstance(coerced["cpu_budget"], (int, float))
+            and isinstance(coerced["boost_cpu_budget"], (int, float))
+            and not isinstance(coerced["cpu_budget"], bool)
+            and not isinstance(coerced["boost_cpu_budget"], bool)
+            and float(coerced["boost_cpu_budget"]) < float(coerced["cpu_budget"])
+        ):
+            raise ValueError("boost_cpu_budget must be greater than or equal to cpu_budget")
+        if (
+            "boost_cpu_budget" in coerced
+            and "cpu_budget" not in coerced
+            and isinstance(coerced["boost_cpu_budget"], (int, float))
+            and not isinstance(coerced["boost_cpu_budget"], bool)
+            and float(coerced["boost_cpu_budget"]) < base.cpu_budget
+        ):
+            raise ValueError("boost_cpu_budget must be greater than or equal to cpu_budget")
+        return replace(base, **cast("dict[str, Any]", {**embedded, **coerced}))
     except ConfigurationError:
         raise
     except (ValueError, TypeError, AttributeError) as error:
@@ -408,12 +432,13 @@ class Client:
             context window. ``None`` uses the configured model threshold. Never written to disk.
         shared: Services handed to the plugins before activation, by name; a front end uses this for values its
             plugin flags parsed. A name the runtime owns is refused.
-        store, theme_file, theme, themes_dir, pet, pet_position, icons, inline_images, reasoning_effort, shell_approval, reduced_motion,
+        store, theme_file, theme, themes_dir, pet, pet_position, icons, inline_images, max_fps, cpu_budget,
+        boost_cpu_budget, animation_cpu_budget, reasoning_effort, shell_approval, reduced_motion,
         parallel_tool_call, max_iterations, transcript_max_entries, mouse_scroll_speed, tips, agents_md_enabled,
         ask_user_enabled, skills_enabled, skill_roots, skills_scope, mcp_enabled, mcp_config, mcp_scope,
         self_compaction, statusline_hidden, plugins_enabled, disabled_plugins, enabled_plugins, plugin_settings, config_tables, plugins_file, plugins_dir, subagent_enabled,
         subagent_max_iterations, subagent_messaging, todowrite_enabled, jit_harness, shell_network,
-        sessions_enabled, trusted_foreground_harnesses, update_enabled, update_file, harness_dir, harness_use: One
+        sessions_enabled, im_send_back, trusted_foreground_harnesses, update_enabled, update_file, harness_dir, harness_use: One
             :class:`~zettcode.config.ZettCodeConfig` field each, laid over the configuration this client read. Every
             one is named and typed here, so a misspelt setting is a ``TypeError`` from Python rather than a
             configuration error; a value of the wrong type is still a ``ConfigurationError``. ``None`` is a value
@@ -460,6 +485,10 @@ class Client:
         pet_position: tuple[float, float] | None = _UNSET,
         icons: str = _UNSET,
         inline_images: bool = _UNSET,
+        max_fps: float = _UNSET,
+        cpu_budget: float = _UNSET,
+        boost_cpu_budget: float = _UNSET,
+        animation_cpu_budget: float = _UNSET,
         reasoning_effort: ReasoningEffort | str = _UNSET,
         shell_approval: ShellApprovalMode | str = _UNSET,
         reduced_motion: bool = _UNSET,
@@ -493,6 +522,7 @@ class Client:
         jit_harness: bool = _UNSET,
         shell_network: bool = _UNSET,
         sessions_enabled: bool = _UNSET,
+        im_send_back: bool = _UNSET,
         trusted_foreground_harnesses: tuple[str, ...] = _UNSET,
         update_enabled: bool = _UNSET,
         update_file: str | Path = _UNSET,
@@ -1201,9 +1231,12 @@ class Client:
             mode: What a busy recipient does with it: ``"steer"`` (the default) hands it to the request that is
                 running so it changes course, and ``"followup"`` waits until that request ends. An idle recipient
                 starts a turn either way.
-            images: Pictures to send with it (at most four, 4 MiB each, 8 MiB together). Only a ``direct`` message
-                may carry them: the session that takes it puts them into its own prompt, and is refused one whose
-                model does not read images.
+            images: Pictures to send with it (at most four, 4 MiB each, 8 MiB together). Allowed on a ``direct``
+                message or on a reader-originated (``via="user"``, non-external) message to a session that accepts
+                direct prompts (``Peer.direct``); a group, an agent's message, an external sender or a non-direct
+                target is refused ``invalid``. On a direct turn, or on daemon/external front ends, a non-multimodal
+                model/harness refuses them; on a native relayed or steered turn, ``Session.relay``/``_steer_incoming``
+                omits them with a model-only note.
 
         Returns:
             What the receiving session answered: who took it, and whether the turn started, was steered into the
@@ -2154,6 +2187,7 @@ class Client:
         keep_events: bool = False,
         defer_answers: bool = False,
         cache: CacheMode | None = None,
+        relay: IncomingMessage | None = None,
     ) -> RunStream:
         """Send a prompt on the current session. Await the call for the result, or iterate it for the events.
 
@@ -2179,6 +2213,7 @@ class Client:
             keep_events=keep_events,
             defer_answers=defer_answers,
             cache=cache,
+            relay=relay,
         )
 
     #: The same method as :meth:`prompt`, for code that says "stream" when it means to iterate.

@@ -102,7 +102,9 @@ def test_the_limits_in_a_schema_are_the_ones_the_tools_enforce():
     assert grep.parameters["properties"]["max_results"]["maximum"] == 5000
     shell = CodingBundle().tools[-1].parameters["properties"]
     assert (
-        shell["timeout_seconds"]["maximum"] == 600 and shell["timeout_seconds"]["default"] == 60 and "work_dir" in shell
+        shell["timeout_seconds"]["maximum"] == 1800
+        and shell["timeout_seconds"]["default"] == 60
+        and "work_dir" in shell
     )
 
 

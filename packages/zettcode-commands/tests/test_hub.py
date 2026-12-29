@@ -838,7 +838,9 @@ def test_a_worker_layout_for_an_old_size_does_not_replace_the_newer_cached_pictu
     nodes, links = full.nodes, full.links
     width, height = 110, 32
     wide = min(width - 4, hub_module.MAX_ROUTED_WIDTH)
-    high = min(height - hub_module.TOP_ROWS - hub_module.BOTTOM_ROWS, hub_module.MAX_ROUTED_HEIGHT)
+    available = height - hub_module.TOP_ROWS - hub_module.BOTTOM_ROWS
+    reserved = 2 if (height >= 14 and available - 2 >= hub_module.MIN_GRAPH_HEIGHT) else 0
+    high = min(available - reserved, hub_module.MAX_ROUTED_HEIGHT)
     narrow = min(width - 10 - 4, hub_module.MAX_ROUTED_WIDTH)
     cached = hub_graph.layout(nodes, links, narrow, high)
     started, release = threading.Event(), threading.Event()

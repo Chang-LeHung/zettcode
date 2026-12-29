@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import math
 import os
@@ -114,7 +115,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
     HistoryReader = Callable[[HistorySource, int | None], Awaitable[HistoryRead]]
 
-__all__ = ["HubCommand", "HubData", "HubPage"]
+__all__ = ["ExternalLink", "HubCommand", "HubData", "HubPage"]
 
 #: The tabs, in navigation order, and the tabs where a row is a daemon record.
 TABS = ("Graph", "Sessions", "Daemons", "Subdaemons", "History")
@@ -248,6 +249,238 @@ class _ResumeOptions(TypedDict, total=False):
     harness: str
 
 
+#: Human-readable names for external IM platforms stored under ``~/.zettcode/im/bindings.json``.
+_IM_PLATFORM_TITLES: dict[str, str] = {
+    "weixin": "WeChat",
+    "wecom": "WeCom",
+    "feishu": "Feishu",
+    "telegram": "Telegram",
+    "slack": "Slack",
+    "discord": "Discord",
+}
+
+#: Prefix identifying a synthetic Graph node representing an external IM platform binding.
+_IM_NODE_PREFIX = "im:"
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalLink:
+    """One external IM platform channel bound to a Bot, read from ``~/.zettcode/im``."""
+
+    binding_id: str
+    platform: str
+    platform_title: str
+    bot_id: str
+    bot_name: str
+    bot_session_id: str = ""
+    account_name: str = ""
+    state: str = "offline"
+    enabled: bool = True
+    dm_policy: str = "pairing"
+    send_back: bool = False
+    allowed_count: int = 0
+    last_inbound_at: float = 0.0
+    error: str = ""
+
+
+def _read_external_links(
+    *,
+    im_root: Path | None = None,
+    bots_path: Path | None = None,
+) -> tuple[ExternalLink, ...]:
+    """Read configured Bot IM channel links and their live runtime states without importing ``zettcode-im``."""
+    root = (im_root or (Path.home() / ".zettcode" / "im")).expanduser()
+    bindings_file = root / "bindings.json"
+    if not bindings_file.is_file():
+        return ()
+    try:
+        raw_bindings = json.loads(bindings_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    entries = raw_bindings.get("bindings") if isinstance(raw_bindings, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return ()
+
+    status_map: dict[str, dict[str, Any]] = {}
+    hub_alive = False
+    status_file = root / "status.json"
+    if status_file.is_file():
+        try:
+            raw_status = json.loads(status_file.read_text(encoding="utf-8"))
+            if isinstance(raw_status, dict):
+                pid = raw_status.get("pid")
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                    from zettcode.processes import still_there
+
+                    hub_alive = still_there(pid)
+                raw_map = raw_status.get("bindings")
+                if isinstance(raw_map, dict):
+                    status_map = {str(k): v for k, v in raw_map.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+
+    bot_names: dict[str, tuple[str, str]] = {}
+    try:
+        from zettcode.sdk.bots import BotRegistry
+
+        registry = BotRegistry(bots_path) if bots_path is not None else BotRegistry()
+        for bot in registry.list():
+            bot_names[bot.bot_id] = (bot.name, bot.session_id or "")
+    except Exception:  # noqa: BLE001 - tolerate missing/unreadable bots.json
+        pass
+
+    global_send_back = False
+    try:
+        from zettcode._compat import tomllib
+        from zettcode.paths import check_config_path
+
+        cfg_path = check_config_path(None)
+        if cfg_path.is_file():
+            cfg_data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+            im_table = cfg_data.get("im") if isinstance(cfg_data, dict) else None
+            if isinstance(im_table, dict) and isinstance(im_table.get("send_back"), bool):
+                global_send_back = bool(im_table["send_back"])
+    except (OSError, ValueError):
+        pass
+
+    links: list[ExternalLink] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        platform = str(entry.get("platform") or "").strip().lower()
+        bot_id = str(entry.get("bot_id") or "").strip().lower()
+        if not platform or not bot_id:
+            continue
+        binding_id = str(entry.get("binding_id") or f"{bot_id}:{platform}").strip()
+        enabled = entry.get("enabled") is not False
+        account = str(entry.get("account_name") or "").strip()
+        dm_policy = str(entry.get("dm_policy") or "pairing").strip().lower()
+        raw_sb = entry.get("send_back")
+        send_back = raw_sb if isinstance(raw_sb, bool) else global_send_back
+        raw_allow = entry.get("allow")
+        allowed_count = len(raw_allow) if isinstance(raw_allow, list) else 0
+        raw_last = entry.get("last_inbound_at")
+        last_inbound = float(raw_last) if isinstance(raw_last, (int, float)) and not isinstance(raw_last, bool) else 0.0
+        bot_name, bot_session_id = bot_names.get(bot_id, (bot_id, ""))
+        runtime = status_map.get(binding_id, {})
+        error = str(runtime.get("error") or "").strip()
+        if not enabled:
+            state = "disabled"
+        elif hub_alive and isinstance(runtime.get("state"), str) and runtime["state"]:
+            state = str(runtime["state"])
+        else:
+            state = "offline"
+        links.append(
+            ExternalLink(
+                binding_id=binding_id,
+                platform=platform,
+                platform_title=_IM_PLATFORM_TITLES.get(platform, platform.title()),
+                bot_id=bot_id,
+                bot_name=bot_name,
+                bot_session_id=bot_session_id,
+                account_name=account or str(runtime.get("account_name") or "").strip(),
+                state=state,
+                enabled=enabled,
+                dm_policy=dm_policy,
+                send_back=send_back,
+                allowed_count=allowed_count,
+                last_inbound_at=last_inbound,
+                error=error,
+            )
+        )
+    return tuple(links)
+
+
+def _node_meta_for(peer: Peer | None, daemon: Daemon | None, now: float) -> tuple[str, str]:
+    """Build a concise ``(meta, kind)`` pair for a Graph node box and summary."""
+    if peer is not None:
+        kind = _peer_type(peer)
+        ctx = context_size(peer.context_tokens, peer.context_window)
+        if ctx:
+            return ctx.split(" ", 1)[0], kind
+        if peer.status == "working" and peer.work_started_at is not None and now > 0:
+            return _duration(peer.work_started_at, now), kind
+        if peer.model:
+            return peer.model, kind
+        return "", kind
+    if daemon is not None:
+        kind = (
+            "ZettCode"
+            if daemon.harness == HARNESS_ZETTCODE
+            else external_harness_title(daemon.harness) or daemon.harness
+        )
+        ctx = context_size(*(daemon.saved_context or (daemon.context_tokens, daemon.context_window)))
+        if ctx:
+            return ctx.split(" ", 1)[0], kind
+        if daemon.model:
+            return daemon.model, kind
+        return "", kind
+    return "", ""
+
+
+def _enrich_graph(
+    nodes: tuple[Node, ...],
+    links: tuple[Link, ...],
+    *,
+    peers: Sequence[Peer],
+    daemons: Sequence[Daemon],
+    external_links: Sequence[ExternalLink],
+    now: float,
+) -> tuple[tuple[Node, ...], tuple[Link, ...]]:
+    """Attach concise telemetry metadata to graph nodes and project connected external IM platforms into the graph."""
+    peer_by_id = {p.session_id: p for p in peers if p.session_id}
+    daemon_by_id = {d.session_id: d for d in daemons if d.session_id}
+    enriched_nodes: dict[str, Node] = {}
+    for node in nodes:
+        if node.meta or node.kind:
+            enriched_nodes[node.key] = node
+            continue
+        meta, kind = _node_meta_for(peer_by_id.get(node.key), daemon_by_id.get(node.key), now)
+        enriched_nodes[node.key] = dataclasses.replace(node, meta=meta, kind=kind)
+
+    enriched_links = list(links)
+    existing_pairs = {frozenset((link.a, link.b)) for link in enriched_links}
+    for ext in external_links:
+        if not ext.enabled:
+            continue
+        ext_key = f"{_IM_NODE_PREFIX}{ext.binding_id}"
+        ext_label = f"{ext.platform_title} ({ext.account_name})" if ext.account_name else ext.platform_title
+        ext_state: hub_graph.State = "external" if ext.state == "connected" else "offline"
+        enriched_nodes[ext_key] = Node(
+            key=ext_key,
+            label=ext_label,
+            state=ext_state,
+            meta=ext.state,
+            kind="IM Platform",
+        )
+        target_key = ext.bot_session_id or f"bot:{ext.bot_id}"
+        if target_key not in enriched_nodes:
+            peer = peer_by_id.get(target_key)
+            daemon = daemon_by_id.get(target_key)
+            bot_state: hub_graph.State = (
+                hub_graph.state_of(peer.status, peer.kind)
+                if peer is not None
+                else (
+                    hub_graph.state_of(daemon.status, "")
+                    if daemon is not None and daemon.status not in STARTABLE
+                    else "offline"
+                )
+            )
+            meta, kind = _node_meta_for(peer, daemon, now)
+            enriched_nodes[target_key] = Node(
+                key=target_key,
+                label=ext.bot_name,
+                state=bot_state,
+                meta=meta or "Bot",
+                kind=kind or "Bot",
+            )
+        pair = frozenset((ext_key, target_key))
+        if pair not in existing_pairs:
+            enriched_links.append(Link(ext_key, target_key, 0, label=ext.platform))
+            existing_pairs.add(pair)
+    return tuple(enriched_nodes.values()), tuple(enriched_links)
+
+
 @dataclass(frozen=True, slots=True)
 class HubData:
     """Everything the tabs show, read once per refresh."""
@@ -260,6 +493,8 @@ class HubData:
     note: str = ""
     nodes: tuple[Node, ...] = ()
     links: tuple[Link, ...] = ()
+    #: External IM platform bindings configured for Bots (WeChat, Telegram, Feishu, Slack, Discord, WeCom).
+    external_links: tuple[ExternalLink, ...] = ()
     #: How many sessions this broker has recorded, when the picture is a slice of the recent past rather than all of
     #: them: the summary says ``9 of 208 nodes`` so the reader knows a week of quiet sessions is not drawn. ``None``
     #: when the picture is the whole graph.
@@ -1140,6 +1375,7 @@ _DETAIL_GROUPS = (
             # no such line, because neither the broker nor the stored history says one.
             ("PERMISSION", "Permission"),
             ("ROLE", "Role"),
+            ("EXTERNAL_LINKS", "External IM"),
         ),
     ),
     ("Activity", (("STATE", "State"), ("UPTIME", "Uptime"), ("LAST", "Last active"))),
@@ -2175,13 +2411,157 @@ class HubPage(ListPage):
         ]
         return truncate(" \u00b7 ".join(parts), room) if parts else ""
 
+    def _external_links_for_session(self, session_id: str) -> tuple[ExternalLink, ...]:
+        if not session_id:
+            return ()
+        return tuple(link for link in self.data.external_links if link.bot_session_id == session_id)
+
+    @staticmethod
+    def _format_external_links(links: Sequence[ExternalLink]) -> str:
+        parts: list[str] = []
+        for link in links:
+            acct = f" {link.account_name}" if link.account_name else ""
+            reply_mode = "send-back" if link.send_back else "send_message"
+            parts.append(f"{link.platform_title}{acct} ({link.state}, {reply_mode})")
+        return " \u00b7 ".join(parts)
+
+    def _graph_detail_lines(self, room: int) -> tuple[tuple[Span, ...], tuple[Span, ...]]:
+        """Build up to two rich detail rows shown beneath the Graph picture."""
+        theme = self.theme
+        bg = theme.surface_alt
+        muted = Style(foreground=theme.muted, background=bg)
+        subtle = Style(foreground=theme.subtle, background=bg)
+        accent = Style(foreground=theme.accent, background=bg, bold=True)
+        warn = Style(foreground=theme.warning, background=bg, bold=True)
+        err = Style(foreground=theme.error, background=bg, bold=True)
+        text_st = Style(foreground=theme.text, background=bg)
+
+        data = self.data
+        selected = self.selected
+        if selected is not None:
+            if selected.startswith(_IM_NODE_PREFIX):
+                binding_id = selected[len(_IM_NODE_PREFIX) :]
+                ext = next((item for item in data.external_links if item.binding_id == binding_id), None)
+                if ext is not None:
+                    state_style = accent if ext.state == "connected" else (err if ext.state == "error" else warn)
+                    acct = f" ({ext.account_name})" if ext.account_name else ""
+                    reply_mode = "send_back=on" if ext.send_back else "send_message"
+                    row1: tuple[Span, ...] = (
+                        Span(f"{hub_graph.glyph('external')} {ext.platform_title}{acct}", warn),
+                        Span(f" \u2192 Bot {ext.bot_name} {SEPARATOR} ", text_st),
+                        Span(ext.state, state_style),
+                        Span(
+                            f" {SEPARATOR} {ext.dm_policy} {SEPARATOR} {reply_mode} {SEPARATOR} "
+                            f"{ext.allowed_count} allowed",
+                            subtle,
+                        ),
+                    )
+                    last_txt = _ago(ext.last_inbound_at, data.now) if ext.last_inbound_at > 0 else NEVER
+                    detail2 = f"Error: {ext.error}" if ext.error else f"Last inbound: {last_txt} {SEPARATOR} i details"
+                    row2: tuple[Span, ...] = (Span(truncate(detail2, room), err if ext.error else muted),)
+                    return row1, row2
+            found = self._find_graph_target(selected)
+            info_parts: list[str] = []
+            bound_ext: tuple[ExternalLink, ...] = ()
+            if found is not None:
+                _, record, _ = found
+                if isinstance(record, Daemon):
+                    runtime = (
+                        "ZettCode"
+                        if record.harness == HARNESS_ZETTCODE
+                        else external_harness_title(record.harness) or record.harness
+                    )
+                    info_parts.append(runtime)
+                    if record.model:
+                        info_parts.append(
+                            f"{record.model} {SEPARATOR} {record.effort}" if record.effort else record.model
+                        )
+                    ctx = context_size(*(record.saved_context or (record.context_tokens, record.context_window)))
+                    if ctx:
+                        info_parts.append(f"ctx {ctx}")
+                    if record.workspace:
+                        info_parts.append(record.workspace)
+                    bound_ext = self._external_links_for_session(record.session_id)
+                else:
+                    info_parts.append(_peer_type(record))
+                    if record.model:
+                        info_parts.append(record.model)
+                    ctx = context_size(record.context_tokens, record.context_window)
+                    if ctx:
+                        info_parts.append(f"ctx {ctx}")
+                    if record.title:
+                        info_parts.append(record.title)
+                    bound_ext = self._external_links_for_session(record.session_id)
+            else:
+                bound_ext = self._external_links_for_session(selected)
+            by_key = {n.key: n.label for n in data.nodes}
+            peer_bits: list[str] = []
+            for link in sorted(
+                (lk for lk in data.links if selected in (lk.a, lk.b)),
+                key=lambda lk: lk.count,
+                reverse=True,
+            )[:4]:
+                other = link.b if link.a == selected else link.a
+                other_name = by_key.get(other, other[:8])
+                if link.label and link.count == 0:
+                    peer_bits.append(f"{other_name} ({link.label})")
+                else:
+                    peer_bits.append(f"{other_name} ({link.count})")
+            line1_text = f" {SEPARATOR} ".join(info_parts) if info_parts else "Selected node · press i for full details"
+            row1 = (Span(truncate(line1_text, room), subtle),)
+            row2_parts: list[str] = []
+            if peer_bits:
+                row2_parts.append("Peers: " + ", ".join(peer_bits))
+            if bound_ext:
+                row2_parts.append("External: " + self._format_external_links(bound_ext))
+            line2_text = f"  {SEPARATOR}  ".join(row2_parts) if row2_parts else "Enter open · i details · Esc deselect"
+            row2 = (Span(truncate(line2_text, room), muted),)
+            return row1, row2
+
+        # Overview mode (no node selected): highlight external IM platform links and busiest routes.
+        ext_spans: list[Span] = []
+        if data.external_links:
+            ext_spans.append(Span(f"External ({len(data.external_links)}): ", accent))
+            for idx, ext in enumerate(data.external_links):
+                if idx:
+                    ext_spans.append(Span(f"  {SEPARATOR}  ", muted))
+                st = accent if ext.state == "connected" else (err if ext.state == "error" else warn)
+                acct = f" {ext.account_name}" if ext.account_name else ""
+                ext_spans.append(Span(f"{hub_graph.glyph('external')} {ext.platform_title}{acct}", st))
+                ext_spans.append(Span(f" \u2192 {ext.bot_name} ({ext.state})", subtle))
+        by_key = {n.key: n.label for n in data.nodes}
+        busiest = sorted((lk for lk in data.links if lk.count > 0), key=lambda lk: lk.count, reverse=True)[:3]
+        route_bits = [
+            f"{by_key.get(lk.a, lk.a[:8])} \u2194 {by_key.get(lk.b, lk.b[:8])} ({lk.count})" for lk in busiest
+        ]
+        if route_bits:
+            row2_text = (
+                f"Top traffic: {' · '.join(route_bits)}  {SEPARATOR}  \u2191\u2193\u2190\u2192 select node for details"
+            )
+            route_spans: tuple[Span, ...] = (Span(truncate(row2_text, room), muted),)
+        elif data.nodes:
+            route_spans = (
+                Span(truncate("\u2191\u2193\u2190\u2192 select a node · i details · Enter open", room), muted),
+            )
+        else:
+            route_spans = ()
+        return tuple(ext_spans), route_spans
+
     def _draw_graph(self, canvas: Canvas, hint: Style, room: int) -> None:
-        """Draw the summary, the note, the picture and the legend, or say why there is no picture."""
+        """Draw the summary, the note, the picture, the detail/external-links strip, and the legend."""
         theme = self.theme
         left = self.rect.x + 2
         top = self.rect.y + TOP_ROWS
-        height = self.rect.bottom - BOTTOM_ROWS - top
         data = self.data
+        detail_line1, detail_line2 = self._graph_detail_lines(room)
+        # Keep routed canvas height strictly independent of ``self.selected`` so arrow-key selection never
+        # changes ``_picture_key`` or triggers a relayout, and never overlay the routed graph area. Reserve
+        # a dedicated 2-row detail band below the graph whenever configured external links are present or
+        # the pane has enough vertical room (>= 26 rows) without squeezing compact 24-row graph layouts.
+        available = self.rect.bottom - BOTTOM_ROWS - top
+        want_detail = bool(data.external_links) or self.rect.height >= 26
+        reserved_rows = 2 if (want_detail and self.rect.height >= 14 and available - 2 >= MIN_GRAPH_HEIGHT) else 0
+        height = available - reserved_rows
         if data.note and self.rect.height > 4:
             notice = Style(foreground=theme.accent_bright, background=theme.surface_alt, bold=True)
             canvas.draw_text(left, self.rect.y + 3, data.note, notice, max_width=room)
@@ -2194,6 +2574,7 @@ class HubPage(ListPage):
             said = "too small for the graph"
         else:
             said = ""
+        if data.nodes and not said:
             # Routing costs more the bigger the area and stops improving past a point, so a big screen is routed in
             # a bounded rectangle and that is drawn in the middle of it.
             wide, high = min(room, MAX_ROUTED_WIDTH), min(height, MAX_ROUTED_HEIGHT)
@@ -2221,6 +2602,13 @@ class HubPage(ListPage):
                 canvas.draw_text(column, top + height // 2, said, hint, max_width=room)
         else:
             hub_graph.paint(canvas, theme, left + offset[0], top + offset[1], picture, self.selected)
+        if reserved_rows > 0:
+            dy = self.rect.bottom - BOTTOM_ROWS - reserved_rows
+            if detail_line1:
+                canvas.draw_spans(left, dy, detail_line1, max_width=room)
+                dy += 1
+            if detail_line2:
+                canvas.draw_spans(left, dy, detail_line2, max_width=room)
         if not pending and self.rect.height >= LEGEND_FROM and picture.nodes:
             x = left
             for group in hub_graph.legend(theme):
@@ -2560,6 +2948,8 @@ class HubPage(ListPage):
             fields["TOKENS"] = _tokens_text(daemon.input_tokens, daemon.output_tokens)
             fields["SPEED"] = _speed_text(daemon.output_rate)
             fields["REQUESTS"] = _requests_text(daemon.requests)
+        if session_id and (bound_ext := self._external_links_for_session(session_id)):
+            fields["EXTERNAL_LINKS"] = self._format_external_links(bound_ext)
         self.app.push_screen(Screen(_row_details_page(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
 
     def _find_graph_target(self, key: str) -> tuple[int, Daemon | Peer, str | tuple[str, str, str]] | None:
@@ -2594,6 +2984,44 @@ class HubPage(ListPage):
         """Open structured details for a selected Graph node."""
         if self.app is None:
             return
+        if key.startswith(_IM_NODE_PREFIX):
+            binding_id = key[len(_IM_NODE_PREFIX) :]
+            ext = next((item for item in self.data.external_links if item.binding_id == binding_id), None)
+            if ext is not None:
+                sections = [
+                    (
+                        "External platform",
+                        [
+                            ("Platform", ext.platform_title),
+                            ("Account", ext.account_name or NEVER),
+                            ("Bound Bot", f"{ext.bot_name} ({ext.bot_id})"),
+                            ("Bot Session", ext.bot_session_id or NEVER),
+                            ("Binding ID", ext.binding_id),
+                        ],
+                    ),
+                    (
+                        "Connection & policy",
+                        [
+                            ("State", f"{hub_graph.glyph('external')} {ext.state}"),
+                            ("DM policy", ext.dm_policy),
+                            ("Auto-reply (send_back)", "ON" if ext.send_back else "OFF (use send_message)"),
+                            ("Allowed senders", str(ext.allowed_count)),
+                            (
+                                "Last inbound",
+                                _ago(ext.last_inbound_at, self.data.now) if ext.last_inbound_at else NEVER,
+                            ),
+                            *(("Last error", ext.error) for _ in (0,) if ext.error),
+                        ],
+                    ),
+                ]
+                self.app.push_screen(
+                    Screen(
+                        DetailPage(sections, title=f"Graph \u00b7 {ext.platform_title} link"),
+                        name=PAGE_SCREEN,
+                        modal=True,
+                    )
+                )
+                return
         found = self._find_graph_target(key)
         if found is not None:
             target_tab, record, _ = found
@@ -2657,6 +3085,8 @@ class HubPage(ListPage):
                     "SPEED": _speed_text(record.output_rate),
                     "REQUESTS": _requests_text(record.requests),
                 }
+            if (sid := fields.get("ID", "")) and sid != NEVER and (bound_ext := self._external_links_for_session(sid)):
+                fields["EXTERNAL_LINKS"] = self._format_external_links(bound_ext)
             self.app.push_screen(Screen(_row_details_page("Graph", fields), name=PAGE_SCREEN, modal=True))
             return
         node = next((n for n in self.data.nodes if n.key == key), None)
@@ -3573,6 +4003,16 @@ class HubCommand(TuiPlugin):
             if info.id not in accounted
         )
         offline, daemons = await _with_branch_cache(client, offline, daemons, daemon_targets, history=history)
+        external_links = await asyncio.to_thread(_read_external_links)
+        if graph_ok or external_links:
+            nodes, links = _enrich_graph(
+                nodes,
+                links,
+                peers=peers,
+                daemons=daemons,
+                external_links=external_links,
+                now=now,
+            )
         lap("build")
         return HubData(
             peers=peers,
@@ -3581,6 +4021,7 @@ class HubCommand(TuiPlugin):
             note=note,
             nodes=nodes,
             links=links,
+            external_links=external_links,
             graph_ok=graph_ok,
             total_nodes=seen,
             me_name=me_name,

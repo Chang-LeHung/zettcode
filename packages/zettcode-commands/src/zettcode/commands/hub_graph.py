@@ -92,6 +92,8 @@ MAX_STRETCH = MAX_NODES * WINDOW_STEP
 #: A box is this many rows tall, and at most this many columns wide, label included.
 BOX_HEIGHT = 3
 MAX_BOX = 24
+#: Maximum box width when a node also carries a short secondary metadata tag (e.g. context % or IM state).
+MAX_RICH_BOX = 30
 
 # A cell of line is the set of sides it joins: these bits, and the glyph each set is drawn as.
 _N, _E, _S, _W = 1, 2, 4, 8
@@ -120,17 +122,21 @@ Cell = tuple[int, int]
 
 @dataclass(frozen=True, slots=True)
 class Node:
-    """One session, daemon or outsider the picture shows."""
+    """One session, daemon, external IM platform, or outsider the picture shows."""
 
     key: str
     label: str
     state: State
     me: bool = False
+    #: Optional short secondary tag shown inside the box when room permits (e.g. context % or link status).
+    meta: str = ""
+    #: Optional node category shown in the detail summary (e.g. ``"IM Platform"``, ``"ZettCode"``, ``"Claude Code"``).
+    kind: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class Link:
-    """Two nodes that exchanged messages: how many in the stretch the page read, and how many in all."""
+    """Two nodes that exchanged messages or share an external platform link."""
 
     a: str
     b: str
@@ -138,6 +144,8 @@ class Link:
     #: What the two have said since the broker opened its file, when the broker said it: ``None`` for a picture of the
     #: whole graph, where it would only repeat ``count``. The label is left out where the two are equal anyway.
     total: int | None = None
+    #: Optional short text label for structural/external links (e.g. ``"telegram"``) shown instead of ``0``.
+    label: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,8 +287,11 @@ def _text(node: Node) -> str:
 
 
 def _box(node: Node) -> int:
-    """Return the width of a node's box: its glyph, its label and a column of air on both sides."""
-    return min(MAX_BOX, display_width(_text(node)) + 6)
+    """Return the width of a node's box: its glyph, its label, optional short meta, and air on both sides."""
+    base = display_width(_text(node))
+    if node.meta:
+        return min(MAX_RICH_BOX, base + display_width(f" \u00b7 {node.meta}") + 6)
+    return min(MAX_BOX, base + 6)
 
 
 def _totals(links: Sequence[Link]) -> dict[str, int]:
@@ -744,7 +755,12 @@ def _place_labels(
         return None
 
     for index, route in enumerate(routes):
-        text = f" {route.link.count} "
+        badge = (
+            f"{route.link.label} {route.link.count}"
+            if route.link.label and route.link.count > 0
+            else (route.link.label or str(route.link.count))
+        )
+        text = f" {badge} "
         path = route.cells
         for start in range(1, len(path) - len(text)):
             run = path[start : start + len(text)]
@@ -762,7 +778,7 @@ def _place_labels(
             break
         if index in written:
             continue
-        number = str(route.link.count)
+        number = badge
         for cell_x, cell_y in path[:12]:
             for left, top in (
                 (cell_x + 1, cell_y),
@@ -859,7 +875,19 @@ def paint(canvas: Canvas, theme: Theme, x: int, y: int, picture: Picture, select
         canvas.draw_text(
             x + left + 2, y + top + 1, glyph(node.state), Style(foreground=colour, background=fill, bold=True)
         )
-        canvas.draw_text(x + left + 4, y + top + 1, truncate(_text(node), w - 6), body, max_width=w - 6)
+        inner = w - 6
+        label_text = truncate(_text(node), inner)
+        used = canvas.draw_text(x + left + 4, y + top + 1, label_text, body, max_width=inner)
+        if node.meta and inner - used >= 4:
+            meta_room = inner - used
+            meta_style = Style(foreground=theme.muted if dim else theme.subtle, background=fill)
+            canvas.draw_text(
+                x + left + 4 + used,
+                y + top + 1,
+                truncate(f" \u00b7 {node.meta}", meta_room),
+                meta_style,
+                max_width=meta_room,
+            )
 
 
 #: The step an arrow key takes on the picture, as (columns, rows).
@@ -921,11 +949,18 @@ def summary(
         mine = [link for link in links if selected in (link.a, link.b)]
         drawn = sum(1 for route in picture.routes if selected in (route.link.a, route.link.b))
         shown = f"{drawn}" if drawn == len(mine) else f"{drawn} of {len(mine)}"
-        return (
-            f"{glyph(chosen.state)} {_text(chosen)} \u00b7 {chosen.state} \u00b7 "
-            f"{shown} {'line' if len(mine) == 1 else 'lines'} \u00b7 {sum(link.count for link in mine)} messages"
-        )
+        parts = [f"{glyph(chosen.state)} {_text(chosen)}", chosen.state]
+        if chosen.kind:
+            parts.append(chosen.kind)
+        if chosen.meta and chosen.meta != chosen.state:
+            parts.append(chosen.meta)
+        parts.append(f"{shown} {'line' if len(mine) == 1 else 'lines'}")
+        msg_total = sum(link.count for link in mine)
+        if msg_total > 0 or not any(link.label for link in mine):
+            parts.append(f"{msg_total} messages")
+        return " \u00b7 ".join(parts)
     working = sum(1 for node in (picture.nodes or nodes) if node.state == "working")
+    external = sum(1 for node in (picture.nodes or nodes) if node.state == "external")
     # What was left out comes before the count of working ones, so a narrow page that cuts the line cuts that.
     held = f"{len(nodes)} of {total} nodes" if total is not None and total > len(nodes) else f"{len(nodes)} nodes"
     # `lately`, because the count is the stretch's and the line has just said how much of the whole the nodes are: the
@@ -941,7 +976,10 @@ def summary(
         text += f" \u00b7 {picture.undrawn} lines not drawn"
     if picture.unnumbered:
         text += f" \u00b7 {picture.unnumbered} without a number"
-    return f"{text} \u00b7 {working} working"
+    text += f" \u00b7 {working} working"
+    if external:
+        text += f" \u00b7 {external} external"
+    return text
 
 
 def legend(theme: Theme) -> list[list[tuple[str, Style]]]:

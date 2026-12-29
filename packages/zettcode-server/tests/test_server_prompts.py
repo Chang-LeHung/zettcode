@@ -344,7 +344,9 @@ async def test_cancelling_a_run_ends_its_stream_as_cancelled_and_leaves_the_serv
     assert cancelled.json() == {"cancelled": True}
     assert run.closed, "the SDK's run was closed, which is what stops the agent"
     assert [event for event, _ in frames(response.text)][-1] == "cancelled"
-    assert payloads(response.text, "cancelled")[0] == {"type": "cancelled"}
+    cancelled_payload = payloads(response.text, "cancelled")[0]
+    assert cancelled_payload["type"] == "cancelled"
+    assert isinstance(cancelled_payload.get("usage"), dict)
     assert afterwards.status_code == 200 and payloads(afterwards.text, "result")
     assert idle.json() == {"cancelled": False}
 
@@ -374,6 +376,47 @@ def test_an_sse_frame_is_one_named_event_and_one_data_line():
     assert sse_frame("event", {"type": "text_delta", "text": "a\nb \\ c"}) == (
         b'event: event\ndata: {"type":"text_delta","text":"a\\nb \\\\ c"}\n\n'
     )
+
+
+def test_message_out_serializes_relay_provenance():
+    from zettcode.sdk.types import Message, Relay
+    from zettcode.server.serialize import message_out
+
+    out = message_out(
+        Message(
+            role="user",
+            text="hello",
+            relay=Relay(sender_id="im-hub", sender="im-hub", via="user", hops=1, group="ops"),
+        )
+    )
+    assert out.relay is not None
+    assert out.relay.model_dump() == {
+        "sender_id": "im-hub",
+        "sender": "im-hub",
+        "via": "user",
+        "hops": 1,
+        "group": "ops",
+    }
+
+
+def test_runner_message_frame_carries_base64_images():
+    import base64
+
+    from zettcode.sdk.types import Image, IncomingMessage
+    from zettcode.server.runner import Runner, Waiting
+
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    incoming = IncomingMessage(
+        sender_id="im-hub",
+        sender="im-hub",
+        text="screenshot",
+        via="user",
+        hops=1,
+        images=(Image(png, "image/png"),),
+    )
+    event_name, payload = Runner._message_frame("sess-1", Waiting("message-1", incoming))
+    assert event_name == "message"
+    assert payload["images"] == [{"data": base64.b64encode(png).decode("ascii"), "media_type": "image/png"}]
 
 
 @pytest.mark.parametrize(

@@ -1003,7 +1003,9 @@ class Runner:
                 async with aclosing(
                     self._drive(
                         slot,
-                        lambda: slot.client.prompt(incoming.text, images=incoming.images, on_approval=handler),
+                        lambda: slot.client.prompt(
+                            incoming.text, images=incoming.images, on_approval=handler, relay=incoming
+                        ),
                         request=direct_request,
                         reservation=reservation,
                     )
@@ -1168,6 +1170,7 @@ class Runner:
         if reservation is None or slot.reserved_by is reservation:
             slot.reserved_by = None
         slot.side = side
+        before_usage = slot.client.usage
         try:
             run = start()
             # Only now is the draft consumed: if the SDK rejects the prompt before starting, the slot is still
@@ -1178,17 +1181,21 @@ class Runner:
                 steered_msg = self._settle_steered(slot, event)
                 payload = event_payload(event)
                 if steered_msg is not None and payload.get("type") == "steered":
-                    payload = {
-                        **payload,
-                        "relay": {
-                            "sender_id": steered_msg.sender_id,
-                            "sender": steered_msg.sender,
-                            "text": steered_msg.text,
-                            "via": steered_msg.via,
-                            "hops": steered_msg.hops,
-                            "group": getattr(steered_msg, "group", ""),
-                        },
+                    relay_payload: dict[str, object] = {
+                        "sender_id": steered_msg.sender_id,
+                        "sender": steered_msg.sender,
+                        "text": steered_msg.text,
+                        "via": steered_msg.via,
+                        "hops": steered_msg.hops,
+                        "group": getattr(steered_msg, "group", ""),
                     }
+                    steered_images = getattr(steered_msg, "images", ())
+                    if steered_images:
+                        relay_payload["images"] = [
+                            {"data": base64.b64encode(pic.data).decode("ascii"), "media_type": pic.media_type}
+                            for pic in steered_images[:4]
+                        ]
+                    payload = {**payload, "relay": relay_payload}
                 yield "event", payload
                 if request is not None:
                     note = await self._settle(slot, event, request)
@@ -1196,7 +1203,8 @@ class Runner:
                         yield "event", {"type": "notice", "text": note, "level": "warn"}
             result = run.result
             if result is None:
-                yield "cancelled", {"type": "cancelled"}
+                cancelled_usage = slot.client.usage.since(before_usage)
+                yield "cancelled", {"type": "cancelled", "usage": usage_out(cancelled_usage).model_dump()}
             else:
                 yield "result", result_payload(result)
         finally:
@@ -1950,6 +1958,11 @@ class Runner:
         }
         if waiting.message.group:
             payload["group"] = waiting.message.group
+        if waiting.message.images:
+            payload["images"] = [
+                {"data": base64.b64encode(pic.data).decode("ascii"), "media_type": pic.media_type}
+                for pic in waiting.message.images[:4]
+            ]
         return ("message", payload)
 
     async def inbox_events(self) -> AsyncIterator[Frame]:

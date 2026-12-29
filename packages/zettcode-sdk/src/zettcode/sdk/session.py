@@ -703,6 +703,7 @@ class Session:
         keep_events: bool = False,
         defer_answers: bool = False,
         cache: CacheMode | None = None,
+        relay: IncomingMessage | None = None,
     ) -> RunStream:
         """Send a prompt. Await the result of the call for the answer, or iterate it for the events.
 
@@ -731,6 +732,9 @@ class Session:
                 that starts a turn nobody will follow — a one-off report — is worth ``"read"`` instead, which reuses
                 the conversation's warm prefix without marking its own content. A value the provider cannot honour is
                 its own business; an unknown word is a ``ValueError`` raised when the run starts, not at this call.
+            relay: Optional incoming broker provenance stored beside the user message (for ``direct`` turns such as
+                external IM or gateway chats) so replaying the session keeps its sender highlight without framing the
+                prompt text.
 
         Raises:
             ValueError: The prompt is empty, or ``timeout`` is not a positive number.
@@ -763,9 +767,18 @@ class Session:
             multimodal=entry.multimodal,
             model_name=entry.shown_name,
         )
+        relay_attrs: dict[str, object] | None = None
+        if relay is not None:
+            from zettcode.relay import RELAY
+
+            from .relay import relayed_of
+
+            relay_attrs = {RELAY: relayed_of(relay).mark()}
         return RunStream(
             self,
-            lambda: client._agent.stream(parts, hint=_with_instructions(hint, instructions), side=False, cache=cache),
+            lambda: client._agent.stream(
+                parts, hint=_with_instructions(hint, instructions), side=False, attributes=relay_attrs, cache=cache
+            ),
             on_approval=on_approval,
             on_question=on_question,
             on_event=on_event,
@@ -806,12 +819,19 @@ class Session:
         client._check_free()
         _check_timeout(timeout)
 
+        from dataclasses import replace as _replace
+
         from .relay import relayed_of
 
         relayed = relayed_of(message)
+        entry = client._agent.active_model
+        omitted_note: str | None = None
+        if relayed.images and entry is not None and not entry.multimodal:
+            omitted_note = f"({len(relayed.images)} picture(s) omitted: {entry.shown_name} does not accept images)"
+            relayed = _replace(relayed, images=())
         return RunStream(
             self,
-            lambda: client._agent.stream((), incoming=relayed.message()),
+            lambda: client._agent.stream((), incoming=relayed.message(note=omitted_note)),
             on_approval=on_approval,
             on_question=on_question,
             on_event=on_event,
@@ -994,9 +1014,17 @@ class Session:
             The text the run will report the message by, or ``None`` when nothing is running in this session or the
             run refused it. Nothing is queued for later.
         """
+        from dataclasses import replace as _replace
+
         from .relay import relayed_of
 
-        return self._steer_message(relayed_of(message).message())
+        relayed = relayed_of(message)
+        entry = self._client._agent.active_model
+        omitted_note: str | None = None
+        if relayed.images and entry is not None and not entry.multimodal:
+            omitted_note = f"({len(relayed.images)} picture(s) omitted: {entry.shown_name} does not accept images)"
+            relayed = _replace(relayed, images=())
+        return self._steer_message(relayed.message(note=omitted_note))
 
     def _steer_message(self, message: UserMessage) -> str | None:
         """Send a message already made to the run in progress, and say what it will be reported as.
@@ -1458,11 +1486,13 @@ def _relay_of(attributes: object) -> Relay | None:
     if not isinstance(sender_id, str) or not isinstance(name, str):
         return None
     via, hops = mark.get("via"), mark.get("hops")
+    group = mark.get("group")
     return Relay(
         sender_id=sender_id,
         sender=name,
         via=via if via in ("user", "agent", "external") else "agent",
         hops=hops if isinstance(hops, int) and not isinstance(hops, bool) and hops >= 0 else 1,
+        group=group if isinstance(group, str) else "",
     )
 
 

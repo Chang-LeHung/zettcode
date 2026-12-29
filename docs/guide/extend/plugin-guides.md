@@ -589,6 +589,7 @@ Preserve non-secret backend descriptors across `Client.spawn_daemon` or customiz
 from typing import Any
 from zettcode.plugin_api import ChildSession, Plugin, PluginContext
 
+
 class Backend(Plugin[PluginContext]):
     name = "backend"
 
@@ -614,6 +615,7 @@ Reuse a built-in tool's transcript presentation without changing tool execution 
 
 ```python
 from zettcode.plugin_api import Presenter, ToolRenderingAlias
+
 
 class RemoteNames(Presenter):
     def tool_rendering_alias(self, name: str) -> ToolRenderingAlias | None:

@@ -138,6 +138,10 @@ class Presenter(Generic[E], ABC):
     """
 
     gutter: ClassVar[bool] = False
+    #: Whether the rows span the full viewport width without reserving the transcript's right margin
+    #: (used by full-width surface bars such as user prompts and relayed messages so they align flush
+    #: with the composer edge-to-edge).
+    full_width: ClassVar[bool] = False
     priority: ClassVar[int] = 0
 
     def tool_rendering_alias(self, name: str) -> ToolRenderingAlias | None:
@@ -201,7 +205,7 @@ class Presenter(Generic[E], ABC):
         )
         if entry.block is None or entry.block_key != key:
             left = 0 if self.gutter else min(CONTENT_INDENT, max(0, width - 1))
-            room = content_width(width, left=left)
+            room = max(1, width - left) if self.full_width else content_width(width, left=left)
             rendered = StaticLines(self.lines(entry, room, theme, frame))
             entry.block = rendered if self.gutter else Indented(rendered)
             entry.block_key = key

@@ -188,6 +188,8 @@ def _transcript() -> Transcript:
 def _limit(entry, width: int) -> int:
     """Return the widest row this entry may paint at a viewport ``width`` columns wide."""
     presenter = DEFAULT_PRESENTERS.for_entry(entry)
+    if presenter.full_width:
+        return width
     left = 0 if presenter.gutter else min(CONTENT_INDENT, max(0, width - 1))
     return width - right_margin(width, left=left)
 
@@ -221,7 +223,8 @@ def test_the_right_margin_clamps_on_narrow_widths_without_overrunning_the_viewpo
 @pytest.mark.parametrize("width", [100, 48, 24, 12])
 def test_the_rendered_viewport_leaves_the_last_two_columns_untouched(width: int):
     transcript = _transcript()
-    height = max(1, TranscriptSource(transcript, theme=DARK).count(width))
+    source = TranscriptSource(transcript, theme=DARK)
+    height = max(1, source.count(width))
     view = TranscriptView(transcript, theme=DARK)
     app = TuiApp(view, width=width, height=height, theme=DARK)
     app.mount()
@@ -229,6 +232,9 @@ def test_the_rendered_viewport_leaves_the_last_two_columns_untouched(width: int)
 
     assert (canvas.width, canvas.height) == (width, height)
     for y, row in enumerate(canvas.cells):
+        entry = source.entry_at(y, width)
+        if entry is not None and DEFAULT_PRESENTERS.for_entry(entry).full_width:
+            continue
         for x in (width - 2, width - 1):
             cell = row[x]
             assert cell.character == " " and cell.style == DEFAULT_STYLE and not cell.continuation, (
@@ -316,8 +322,8 @@ def test_long_notice_wraps_between_words_inside_the_inner_width():
     assert all("…" not in row.text for row in rows)
 
 
-def test_user_prompt_wraps_at_the_inner_width_and_keeps_the_surface_margin():
-    text = "u" * 28
+def test_user_prompt_spans_full_width_while_text_keeps_inner_padding():
+    text = "u" * 30
     transcript = Transcript(clock=lambda: 0.0)
     transcript.user_message(text)
 
@@ -325,16 +331,16 @@ def test_user_prompt_wraps_at_the_inner_width_and_keeps_the_surface_margin():
     source = TranscriptSource(transcript, theme=DARK)
     rows = [source.line(index, width) for index in range(source.count(width))]
 
-    assert all(row.width == width - CONTENT_RIGHT_MARGIN for row in rows if row.spans)
+    assert all(row.width == width for row in rows if row.spans)
     content = [row for row in rows if row.text.strip()]
-    # The prompt used to fit on one row at the full width; the two-cell right margin
-    # narrows both the surface and the text it wraps, so it now takes two rows.
+    # The surface bar spans the full viewport width (no outer right margin), while
+    # text wraps past the two-cell prompt gutter.
     assert len(content) == 2
     assert "".join(row.text[2:].rstrip() for row in content) == text
 
 
-def test_relay_surface_and_text_wrap_inside_the_right_margin():
-    text = "r" * 28
+def test_relay_surface_spans_full_width_while_text_keeps_inner_padding():
+    text = "r" * 30
     entry = RelayEntry(id=1, peer="peer", text=text, by_agent=True, outgoing=False)
     transcript = Transcript(clock=lambda: 0.0)
     transcript.replace([entry])
@@ -343,7 +349,7 @@ def test_relay_surface_and_text_wrap_inside_the_right_margin():
     source = TranscriptSource(transcript, theme=DARK)
     rows = [source.line(index, width) for index in range(source.count(width))]
 
-    assert all(row.width == width - CONTENT_RIGHT_MARGIN for row in rows if row.spans)
+    assert all(row.width == width for row in rows if row.spans)
     content = [row for row in rows if row.text.strip()]
     body = content[1:]
     assert len(body) == 2

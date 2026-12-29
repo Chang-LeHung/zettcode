@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 from collections.abc import Sequence
@@ -512,6 +513,17 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
         hops = int(msg.get("hops", 1) or 1)
         group = str(msg.get("group", ""))
         text = str(msg.get("text", ""))
+        raw_images = msg.get("images")
+        decoded_images: list[tuple[bytes, str]] = []
+        if isinstance(raw_images, list):
+            for item in raw_images[:4]:
+                if not isinstance(item, dict):
+                    continue
+                b64 = item.get("data")
+                mt = item.get("media_type")
+                if isinstance(b64, str) and isinstance(mt, str) and b64 and mt:
+                    with contextlib.suppress(ValueError):
+                        decoded_images.append((base64.b64decode(b64), mt))
         if not msg_id:
             return
         session.status = "starting"
@@ -523,7 +535,14 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
         async def _run_msg() -> None:
             try:
                 await driver.run_broker_message(
-                    msg_id, sender, text, sender_id=sender_id, via=via, hops=hops, group=group
+                    msg_id,
+                    sender,
+                    text,
+                    sender_id=sender_id,
+                    via=via,
+                    hops=hops,
+                    group=group,
+                    images=tuple(decoded_images),
                 )
             except asyncio.CancelledError:
                 raise

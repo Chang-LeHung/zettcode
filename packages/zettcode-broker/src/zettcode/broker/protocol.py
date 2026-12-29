@@ -125,7 +125,8 @@ from zettcode.wire import (
 
 from .text import clean_text, clean_title
 
-#: Bumped whenever this protocol changes meaning. 16: harness approvals may offer a third Full access choice;
+#: Bumped whenever this protocol changes meaning. 17: pictures may accompany a reader-originated non-direct
+#: message addressed to a session that accepts direct prompts; 16: harness approvals may offer a third Full access choice;
 #: 15: preserve scoped vendor cache and native branch cache
 #: in the roster and graph; older brokers strip or reject these measurements.
 #: 13: owner group removal can require exact IDs;
@@ -137,7 +138,7 @@ from .text import clean_text, clean_title
 #: the persistent ``/history``, and observers (``observe``, the ``traffic`` line); 7: a message says whether a busy recipient should steer its running
 #: request with it or wait behind that request (``mode``, default steer); 6 was the HTTP server and its WebSocket per
 #: session, 5 lines of JSON on a TCP socket.
-PROTOCOL_VERSION = 16
+PROTOCOL_VERSION = 17
 
 #: The longest message, in characters. Longer than anyone types, shorter than a paste of a file.
 MAX_TEXT = 32_000

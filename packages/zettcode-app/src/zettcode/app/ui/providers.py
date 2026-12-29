@@ -8,6 +8,7 @@ and nothing is written until the last answer is in. What is written is decided b
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, TypeAlias, cast
@@ -16,6 +17,7 @@ from zettcode._compat import tomllib
 from zettcode.config import (
     DEFAULT_COMPACT_PERCENT,
     DEFAULT_CONTEXT_WINDOW,
+    MAX_FPS,
     MAX_MOUSE_SCROLL_SPEED,
     ZettCodeConfig,
     load_config,
@@ -86,6 +88,10 @@ _CORE_CONFIG_KEYS: frozenset[tuple[str, str]] = frozenset(
     {
         ("ui", "inline_images"),
         ("ui", "icons"),
+        ("ui", "max_fps"),
+        ("ui", "cpu_budget"),
+        ("ui", "boost_cpu_budget"),
+        ("ui", "animation_cpu_budget"),
         ("transcript", "tool_display"),
         ("transcript", "max_entries"),
         ("transcript", "mouse_scroll_speed"),
@@ -209,6 +215,13 @@ class ConfigMixin(ShellState):
         """Build the Display tab: inline images, icons, tool display, max entries, scroll speed, tips."""
         icon_words = ("nerd", "unicode")
         tool_words = ("detailed", "compact")
+
+        def _format_budget_pct(ratio: float) -> str:
+            pct = ratio * 100.0
+            if pct >= 1e-4:
+                return f"{pct:.6f}".rstrip("0").rstrip(".")
+            return f"{pct:g}"
+
         settings = (
             Setting(
                 "inline_images",
@@ -257,6 +270,38 @@ class ConfigMixin(ShellState):
                 words=("off", "on"),
                 value=1 if cfg.tips else 0,
                 hint="Show a short tip below the waiting row while a request runs.",
+            ),
+            Setting(
+                "max_fps",
+                "Max FPS",
+                initial=str(whole_if_whole(cfg.max_fps)),
+                placeholder="60",
+                hint=f"Maximum terminal refresh rate in frames per second (up to {whole_if_whole(MAX_FPS)}; applies immediately).",
+                required=True,
+            ),
+            Setting(
+                "cpu_budget",
+                "CPU budget",
+                initial=_format_budget_pct(cfg.cpu_budget),
+                placeholder="50",
+                hint="Base render CPU share % before throttling (1-100; default 50%; applies immediately).",
+                required=True,
+            ),
+            Setting(
+                "boost_cpu_budget",
+                "Boost CPU %",
+                initial=_format_budget_pct(cfg.boost_cpu_budget),
+                placeholder="80",
+                hint="Adaptive upper render CPU share % when recent frames lag (>= CPU budget, up to 100; default 80%).",
+                required=True,
+            ),
+            Setting(
+                "animation_cpu_budget",
+                "Anim CPU %",
+                initial=_format_budget_pct(cfg.animation_cpu_budget),
+                placeholder="25",
+                hint="Animation-only render CPU share % (1-100; default 25%; applies immediately).",
+                required=True,
             ),
         )
         return ModelSettingsPage(
@@ -398,6 +443,14 @@ class ConfigMixin(ShellState):
                 hint="Register with the background session broker for @mentions and /hub.",
             ),
             Setting(
+                "im_send_back",
+                "IM auto-reply",
+                kind="switch",
+                words=("off", "on"),
+                value=1 if cfg.im_send_back else 0,
+                hint="Default IM auto-reply (send_back) for Bots; per-connection /connect policy can override.",
+            ),
+            Setting(
                 "plugins_enabled",
                 "Plugins",
                 kind="switch",
@@ -462,13 +515,64 @@ class ConfigMixin(ShellState):
                 "mouse_scroll_speed",
                 f"scroll speed must be a number up to {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}",
             )
-        if not 0.0 < scroll_speed <= MAX_MOUSE_SCROLL_SPEED:
+        if not math.isfinite(scroll_speed) or not 0.0 < scroll_speed <= MAX_MOUSE_SCROLL_SPEED:
             return (
                 "mouse_scroll_speed",
                 f"scroll speed must be greater than 0 and at most {whole_if_whole(MAX_MOUSE_SCROLL_SPEED)}",
             )
         if scroll_speed.is_integer():
             scroll_speed = float(int(scroll_speed))
+
+        raw_fps = str(answers.get("max_fps", whole_if_whole(previous.max_fps))).strip()
+        try:
+            max_fps = float(raw_fps)
+        except ValueError:
+            return "max_fps", f"max FPS must be a number up to {whole_if_whole(MAX_FPS)}"
+        if not math.isfinite(max_fps) or not 0.0 < max_fps <= MAX_FPS:
+            return "max_fps", f"max FPS must be greater than 0 and at most {whole_if_whole(MAX_FPS)}"
+        if max_fps.is_integer():
+            max_fps = float(int(max_fps))
+
+        def _format_budget_pct(ratio: float) -> str:
+            pct = ratio * 100.0
+            if pct >= 1e-4:
+                return f"{pct:.6f}".rstrip("0").rstrip(".")
+            return f"{pct:g}"
+
+        def _parse_budget_pct(field_key: str, label: str, fallback: float) -> float | tuple[str, str]:
+            default_text = _format_budget_pct(fallback)
+            raw = str(answers.get(field_key, default_text)).strip()
+            if raw == default_text:
+                return fallback
+            if raw.endswith("%"):
+                raw = raw[:-1].strip()
+            try:
+                value = float(raw)
+            except ValueError:
+                return field_key, f"{label} must be a percentage between 1 and 100"
+            if not math.isfinite(value) or not 0.0 < value <= 100.0:
+                return field_key, f"{label} must be greater than 0% and at most 100%"
+            ratio = round(value / 100.0, 10)
+            if not 0.0 < ratio <= 1.0:
+                return field_key, f"{label} must be greater than 0% and at most 100%"
+            return ratio
+
+        parsed_cpu = _parse_budget_pct("cpu_budget", "CPU budget", previous.cpu_budget)
+        if isinstance(parsed_cpu, tuple):
+            return parsed_cpu
+        cpu_budget = parsed_cpu
+
+        parsed_boost = _parse_budget_pct("boost_cpu_budget", "Boost CPU %", previous.boost_cpu_budget)
+        if isinstance(parsed_boost, tuple):
+            return parsed_boost
+        boost_cpu_budget = parsed_boost
+        if boost_cpu_budget < cpu_budget:
+            return "boost_cpu_budget", "boost CPU % must be greater than or equal to CPU budget"
+
+        parsed_anim = _parse_budget_pct("animation_cpu_budget", "Anim CPU %", previous.animation_cpu_budget)
+        if isinstance(parsed_anim, tuple):
+            return parsed_anim
+        animation_cpu_budget = parsed_anim
 
         inline_images = bool(answers.get("inline_images", True))
         icons = str(answers.get("icons", previous.icons))
@@ -480,6 +584,14 @@ class ConfigMixin(ShellState):
             edits.append(("bool", "ui", "inline_images", inline_images))
         if icons != previous.icons:
             edits.append(("str", "ui", "icons", icons))
+        if max_fps != previous.max_fps:
+            edits.append(("num", "ui", "max_fps", max_fps))
+        if cpu_budget != previous.cpu_budget:
+            edits.append(("num", "ui", "cpu_budget", cpu_budget))
+        if boost_cpu_budget != previous.boost_cpu_budget:
+            edits.append(("num", "ui", "boost_cpu_budget", boost_cpu_budget))
+        if animation_cpu_budget != previous.animation_cpu_budget:
+            edits.append(("num", "ui", "animation_cpu_budget", animation_cpu_budget))
         if tool_display != previous.tool_display:
             edits.append(("str", "transcript", "tool_display", tool_display))
         if max_entries != previous.transcript_max_entries:
@@ -501,10 +613,20 @@ class ConfigMixin(ShellState):
             self.agent.runtime.config,
             inline_images=inline_images,
             icons=icons,
+            max_fps=max_fps,
+            cpu_budget=cpu_budget,
+            boost_cpu_budget=boost_cpu_budget,
+            animation_cpu_budget=animation_cpu_budget,
             tool_display=tool_display,
             transcript_max_entries=max_entries,
             mouse_scroll_speed=scroll_speed,
             tips=tips,
+        )
+        self.app.configure_scheduler(
+            max_fps=max_fps,
+            cpu_budget=cpu_budget,
+            boost_cpu_budget=boost_cpu_budget,
+            animation_cpu_budget=animation_cpu_budget,
         )
         set_inline_images_enabled(inline_images)
         self.app.icons = icons_named(icons)
@@ -599,6 +721,7 @@ class ConfigMixin(ShellState):
         mcp_enabled = bool(answers.get("mcp_enabled", True))
         mcp_scope = str(answers.get("mcp_scope", previous.mcp_scope))
         sessions_enabled = bool(answers.get("sessions_enabled", True))
+        im_send_back = bool(answers.get("im_send_back", False))
         plugins_enabled = bool(answers.get("plugins_enabled", True))
         update_enabled = bool(answers.get("update_enabled", True))
 
@@ -617,6 +740,8 @@ class ConfigMixin(ShellState):
             edits.append(("str", "mcp", "scope", mcp_scope))
         if sessions_enabled != previous.sessions_enabled:
             edits.append(("bool", "sessions", "enabled", sessions_enabled))
+        if im_send_back != previous.im_send_back:
+            edits.append(("bool", "im", "send_back", im_send_back))
         if plugins_enabled != previous.plugins_enabled:
             edits.append(("bool", "plugins", "enabled", plugins_enabled))
         if update_enabled != previous.update_enabled:
@@ -639,6 +764,7 @@ class ConfigMixin(ShellState):
             mcp_enabled=mcp_enabled,
             mcp_scope=mcp_scope,
             sessions_enabled=sessions_enabled,
+            im_send_back=im_send_back,
             plugins_enabled=plugins_enabled,
             update_enabled=update_enabled,
         )

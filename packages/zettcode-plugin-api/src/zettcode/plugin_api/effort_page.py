@@ -26,7 +26,7 @@ from .panels import pressed
 EFFORT_ROWS = 11
 
 #: Seconds the knob takes to travel to the level it was sent to.
-SLIDE_SECONDS = 0.28
+SLIDE_SECONDS = 0.16
 
 #: Columns kept free on each side of the rail so the first and last labels stay inside the panel.
 RAIL_MARGIN = 5
@@ -83,6 +83,7 @@ class EffortPage(Widget):
         self._moving = False
         self._slide_running = False
         self._fx_running = False
+        self._last_fx_step: int | None = None
 
     @property
     def focusable(self) -> bool:
@@ -153,6 +154,7 @@ class EffortPage(Widget):
         fx = self._fx_active()
         if fx != self._fx_running:
             self._fx_running = fx
+            self._last_fx_step = None
             if app is not None:
                 app.scheduler.animate(self._fx_token, active=fx)
         slide = self._slide_active()
@@ -193,12 +195,15 @@ class EffortPage(Widget):
             return
         self._moving = True
         self._sync_animation()
+        if self.app is not None:
+            self.app.scheduler.request_repaint(urgent=True)
 
     def on_unmount(self) -> None:
         """Release the frame loop, so a closed panel stops costing frames."""
         self._moving = False
         self._slide_running = False
         self._fx_running = False
+        self._last_fx_step = None
         if self.app is not None:
             self.app.scheduler.animate(self._token, active=False)
             self.app.scheduler.animate(self._fx_token, active=False)
@@ -211,7 +216,15 @@ class EffortPage(Widget):
             self._origin = float(self.selected)
             self._sync_animation()
             return True  # the last frame, with the knob on its node
-        return changed or self._slide_active() or self._fx_active()
+        if changed or self._slide_active():
+            return True
+        if self._fx_active():
+            # Pace idle max/ultra shimmer preview at ~18 Hz instead of full 60 Hz full-screen repaints.
+            step = int(self._now() / 0.055)
+            if step != self._last_fx_step:
+                self._last_fx_step = step
+                return True
+        return False
 
     def capture_event(self, event, host: Host) -> bool:
         """Take Escape before the focused widget can."""

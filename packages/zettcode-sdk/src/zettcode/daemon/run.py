@@ -546,7 +546,9 @@ class Daemon:
         Nobody at a daemon reads its conversation as it runs, so the window is told how the turn ended: its answer, or
         that it ended without one.
         """
-        async with self.client.session.prompt(message.text, images=message.images, on_approval=self._approve) as run:
+        async with self.client.session.prompt(
+            message.text, images=message.images, on_approval=self._approve, relay=message
+        ) as run:
             async for event in run:
                 self._see(event)
                 if isinstance(event, QuestionAsked):

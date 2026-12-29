@@ -666,7 +666,6 @@ class WorkbenchSecondaryMixin(WorkbenchStateBase):
                         previous_driver_effort=previous_driver_effort,
                     )
                 )
-        self.app.request_layout()
         self._invalidate_workbench()
         return True
 

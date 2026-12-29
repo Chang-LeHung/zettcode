@@ -629,7 +629,42 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                     role = msg.get("role")
                     text = str(msg.get("text", ""))
                     if role == "user":
-                        reloaded.begin_turn(text)
+                        import base64
+
+                        raw_pics = msg.get("pictures")
+                        pics: list[tuple[bytes, str]] = []
+                        if isinstance(raw_pics, list):
+                            for pic in raw_pics[:4]:
+                                if isinstance(pic, dict):
+                                    b64 = pic.get("data")
+                                    mt = pic.get("media_type")
+                                    if isinstance(b64, str) and isinstance(mt, str) and b64 and mt:
+                                        with contextlib.suppress(ValueError):
+                                            pics.append((base64.b64decode(b64), mt))
+                        pic_tuple = tuple(pics)
+                        raw_relay = msg.get("relay")
+                        if isinstance(raw_relay, dict):
+                            from zettcode.messaging.relayed import Relayed
+
+                            reloaded.relayed_message(
+                                Relayed(
+                                    sender_id=str(raw_relay.get("sender_id") or ""),
+                                    sender=str(raw_relay.get("sender") or "peer"),
+                                    text=text,
+                                    via=str(raw_relay.get("via") or "agent"),
+                                    hops=int(raw_relay.get("hops", 1) or 1),
+                                    group=str(raw_relay.get("group") or ""),
+                                ),
+                                images=pic_tuple,
+                            )
+                        else:
+                            from ..agent.conversation.replay import legacy_im_relay
+
+                            legacy = legacy_im_relay(text)
+                            if legacy is not None:
+                                reloaded.relayed_message(legacy, images=pic_tuple)
+                            else:
+                                reloaded.user_message(text, images=pic_tuple)
                     elif role == "assistant" and text:
                         reloaded.markdown(text)
                 current_fn = getattr(worker, "current_session", None)
@@ -894,6 +929,8 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
 
     async def _cleanup_removed_session(self, removed: TuiSessionState) -> None:
         current = asyncio.current_task()
+        if removed.driver is not None and hasattr(removed.driver, "_closing"):
+            removed.driver._closing = True
         # Cancelling a run can finish through the driver's own callback and spawn the next queued item, so sweep
         # again until nothing new is running: a task created behind the sweep would outlive the session.
         for _ in range(3):

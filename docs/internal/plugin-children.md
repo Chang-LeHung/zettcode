@@ -8,6 +8,7 @@ Plugins import the shared contract from `zettcode.plugin_api`:
 from typing import Any
 from zettcode.plugin_api import CHILD_STATE, ChildSession, Plugin, PluginContext
 
+
 class Backend(Plugin[PluginContext]):
     name = "backend"
 

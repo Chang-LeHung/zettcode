@@ -68,7 +68,7 @@ class _Session:
     async def resumable(self):
         return None
 
-    def prompt(self, text, images=(), *, on_approval=None):
+    def prompt(self, text, images=(), *, on_approval=None, relay=None):
         return self._next()
 
     def relay(self, message, *, on_approval=None):

@@ -219,7 +219,8 @@ class TurnContext:
     """What a request came to, for the items of the line it ends on.
 
     Attributes:
-        label: How the request ended, as the line's first word: ``Processed``, or ``Continued`` for a ``/continue``.
+        label: How the request ended, as the line's first word: ``Processed``, ``Stopped``, ``Failed``, or
+            ``Continued`` for a ``/continue``.
         seconds: Wall time of the request.
         clock: The time of day it ended, as ``HH:MM``.
         usage: What the request spent: the session's usage after it, less before it.

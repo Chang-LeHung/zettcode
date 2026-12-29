@@ -589,6 +589,7 @@ example = "example_adapter.catalog:registration"
 from typing import Any
 from zettcode.plugin_api import ChildSession, Plugin, PluginContext
 
+
 class Backend(Plugin[PluginContext]):
     name = "backend"
 
@@ -614,6 +615,7 @@ class Backend(Plugin[PluginContext]):
 
 ```python
 from zettcode.plugin_api import Presenter, ToolRenderingAlias
+
 
 class RemoteNames(Presenter):
     def tool_rendering_alias(self, name: str) -> ToolRenderingAlias | None:

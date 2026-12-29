@@ -685,15 +685,15 @@ class ExternalDaemon:
             self.record.log(f"the execution result was not written to {path}: it already exists or failed")
 
     def _pop_next_batch(self) -> tuple[Incoming, ...]:
-        """Dequeue the next turn: priority steers and direct prompts run alone; queued follow-ups batch together."""
+        """Dequeue the next turn: priority steers, direct prompts, and image messages run alone; plain follow-ups batch."""
         if self.priority:
             return (self.priority.popleft(),)
         first = self.followups[0]
-        if first.direct or first.mode == MODE_STEER:
+        if first.direct or first.mode == MODE_STEER or first.images:
             return (self.followups.popleft(),)
         count, chars = 0, 0
         for item in self.followups:
-            if item.direct or item.mode == MODE_STEER:
+            if item.direct or item.mode == MODE_STEER or item.images:
                 break
             chars += len(item.text)
             if count and (count >= MERGE_MESSAGES or chars > MERGE_CHARS):
@@ -897,8 +897,9 @@ class ExternalDaemon:
                         primary.via,
                         primary.hops,
                         group=primary.group,
+                        images=primary.images,
                     )
-                    prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(primary)))
+                    prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(primary)), visible.images)
                 number = self.history.begin(
                     visible,
                     sender=primary.sender.handle,
@@ -915,6 +916,7 @@ class ExternalDaemon:
                         item.via,
                         item.hops,
                         group=item.group,
+                        images=item.images,
                     )
                     for item in items
                 )

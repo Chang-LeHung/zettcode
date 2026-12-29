@@ -2336,7 +2336,7 @@ async def test_app_steers_a_second_prompt_and_ctrl_c_stops_the_first():
     # reader looks for after interrupting one.
     settled = app.transcript.entries[-1]
     assert settled.kind == "wait" and settled.status is EntryStatus.COMPLETED
-    assert settled.text.startswith("Processed for ")
+    assert settled.text.startswith("Stopped for ")
     assert not any(getattr(entry, "status", None) is EntryStatus.RUNNING for entry in app.transcript.entries)
 
 
@@ -9937,13 +9937,13 @@ async def test_a_stopped_request_keeps_its_follow_ups_and_sends_none_of_them():
 
 
 async def test_the_note_about_held_follow_ups_comes_before_the_line_that_says_how_the_request_ended():
-    """The ``Processed for`` row stays the last line, where a reader looks for the outcome."""
+    """The settled wait row stays the last line, where a reader looks for the outcome."""
     app, _ = await _running_with("one")
 
     await _stop(app)
 
     last = app.transcript.entries[-1]
-    assert last.kind == "wait" and last.text.startswith("Processed for ")
+    assert last.kind == "wait" and last.text.startswith("Stopped for ")
     assert any(
         "1 follow-up is held and will be sent after your next reply completes" in e.text for e in app.transcript.entries
     )

@@ -202,7 +202,7 @@ def test_every_builtin_block_keeps_the_right_margin_clear(width: int, theme):
     for entry in _long_entries():
         presenter = DEFAULT_PRESENTERS.for_entry(entry)
         left = 0 if presenter.gutter else min(CONTENT_INDENT, max(0, width - 1))
-        limit = width - right_margin(width, left=left)
+        limit = width if presenter.full_width else width - right_margin(width, left=left)
         block = DEFAULT_PRESENTERS.block(entry, width, theme, 0)
         for index in range(block.count(width)):
             row = block.line(index, width)

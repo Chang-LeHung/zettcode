@@ -626,3 +626,155 @@ def test_the_send_tool_tells_the_model_to_reply_only_when_needed_and_never_to_cl
 
     assert "Reply only when the message needs an answer" in rules and "bye" in rules and "closing courtesy" in rules
     assert "costs its receiver a turn" in " ".join(tool.description.split())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Telegram from @alice (u1) | route=telegram:c1 | reply via: send_message to 'im-hub' with prefix '[telegram:c1]']\nping",
+        "[Feishu / Lark from Alice (ou_1) | route=feishu:oc_123 | async notify: send_message to 'im-hub' with prefix '[feishu:oc_123]']\nhello",
+    ],
+)
+async def test_legacy_im_envelope_without_relay_attribute_keeps_external_highlight_on_replay(tmp_path, text):
+    store = await _stored(tmp_path, UserMessage(content=text))
+
+    replayed = replay(store.read("s1"))
+
+    (row,) = [e for e in replayed.transcript.entries if isinstance(e, RelayEntry)]
+    assert row.peer == "im-hub" and row.text == text
+
+
+async def test_direct_im_turn_does_not_expand_local_mentions():
+    from test_zettcode_app import build_app
+
+    app = build_app()
+    seen_kwargs: list[dict[str, object]] = []
+    original_prompt = app.client.session.prompt
+
+    def spy_prompt(*args, **kwargs):
+        seen_kwargs.append(dict(kwargs))
+        return original_prompt(*args, **kwargs)
+
+    app.client.session.prompt = spy_prompt  # type: ignore[method-assign]
+    im_msg = Relayed(
+        sender_id="im-hub",
+        sender="im-hub",
+        text="[Telegram from @alice (u1) | route=telegram:c1] check @README.md",
+        via=VIA_USER,
+        hops=1,
+        direct=True,
+    )
+    await app._run_prompt(im_msg.text, (im_msg.text,), relayed=im_msg, direct=True)
+
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0]["mentions"] is False
+    assert seen_kwargs[0]["relay"] is not None
+
+
+async def test_relayed_im_message_preserves_images_live_and_on_replay(tmp_path):
+    from zett_agent.messages import ImageBytesSource, ImageContent, TextContent
+
+    from zettcode.wire import ImageData
+
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+    text = "[Telegram from @alice (u1) | route=telegram:c1] see picture"
+    rel = Relayed(
+        sender_id="im-hub",
+        sender="im-hub",
+        text=text,
+        via=VIA_USER,
+        hops=1,
+        images=(ImageData("image/png", png),),
+    )
+
+    live = Transcript()
+    live.begin_turn(text, relayed=rel)
+    (live_row,) = [e for e in live.entries if isinstance(e, RelayEntry)]
+    assert live_row.images == ((png, "image/png"),)
+
+    stored_msg = UserMessage(
+        content=[TextContent(text), ImageContent(source=ImageBytesSource(data=png, media_type="image/png"))],
+        attributes={"prompt": text, RELAY: rel.mark()},
+    )
+    store = await _stored(tmp_path, stored_msg)
+    replayed = replay(store.read("s1"))
+    (rep_row,) = [e for e in replayed.transcript.entries if isinstance(e, RelayEntry)]
+    assert rep_row.peer == "im-hub" and rep_row.images == ((png, "image/png"),)
+
+    # A model-only omission note stays in framed content and never leaks into the stored display prompt.
+    note = "(1 picture(s) omitted: text-only does not accept images)"
+    omitted = Relayed(sender_id="im-hub", sender="im-hub", text=text, via=VIA_USER, hops=1).message(note=note)
+    assert omitted.attributes["prompt"] == text
+    assert note in omitted.text and note not in omitted.attributes["prompt"]
+
+
+def test_history_view_and_external_replay_preserve_relay_group_and_images():
+    import base64
+
+    from zettcode.app.agent.conversation.external_replay import replay_external
+    from zettcode.app.ui.widgets.history_view import _native
+    from zettcode.sdk.external_history import USER, HistoryEvent
+    from zettcode.sdk.types import Image, Message, Relay
+
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    legacy_text = "[Feishu / Lark from Alice (ou_1) | route=feishu:oc_1] look"
+    t_native = Transcript()
+    _native(
+        t_native,
+        [
+            Message(
+                role="user",
+                text="hi",
+                images=1,
+                pictures=(Image(png, "image/png"),),
+                relay=Relay("id-a", "alice", via="user", hops=1, group="ops"),
+            ),
+            Message(
+                role="user",
+                text=legacy_text,
+                images=1,
+                pictures=(Image(png, "image/png"),),
+            ),
+        ],
+    )
+    n_row, legacy_row = [e for e in t_native.entries if isinstance(e, RelayEntry)]
+    assert n_row.group == "ops" and n_row.text == "hi" and n_row.images == ((png, "image/png"),)
+    assert legacy_row.peer == "im-hub" and legacy_row.text == legacy_text and legacy_row.images == ((png, "image/png"),)
+
+    t_ext = Transcript()
+    replay_external(
+        t_ext,
+        [
+            HistoryEvent(
+                turn=1,
+                kind=USER,
+                payload={
+                    "text": "check",
+                    "sender_id": "im-hub",
+                    "sender": "im-hub",
+                    "via": "user",
+                    "group": "ops",
+                    "images": [{"data": base64.b64encode(png).decode("ascii"), "media_type": "image/png"}],
+                },
+            )
+        ],
+        harness="claude-code",
+        has_older=False,
+    )
+    (e_row,) = [e for e in t_ext.entries if isinstance(e, RelayEntry)]
+    assert e_row.peer == "im-hub" and e_row.group == "ops" and e_row.text == "check"
+    assert e_row.images == ((png, "image/png"),)
+
+
+def test_batch_size_isolates_image_carrying_messages_to_respect_per_message_image_limits():
+    from zettcode.messaging.relayed import batch_size
+    from zettcode.wire import ImageData
+
+    pic = ImageData("image/png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    plain = Relayed(sender_id="a", sender="alice", text="hi", via=VIA_USER)
+    with_img = Relayed(sender_id="b", sender="bob", text="see", via=VIA_USER, images=(pic,))
+
+    assert batch_size([plain, plain]) == 2
+    assert batch_size([with_img, with_img]) == 1
+    assert batch_size([with_img, plain]) == 1
+    assert batch_size([plain, with_img]) == 1

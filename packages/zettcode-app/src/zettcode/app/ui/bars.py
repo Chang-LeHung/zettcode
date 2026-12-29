@@ -55,8 +55,21 @@ _ULTRA_WORD = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
 _PERCENT = re.compile(r"(\d+(?:\.\d+)?)%")
 
 
-#: Width in cells of the inline status-bar context progress meter.
-_CTX_BAR_WIDTH = 10
+#: Width in cells of the inline status-bar context progress meter (20 cells * 8 sub-steps = 0.625% granularity).
+_CTX_BAR_WIDTH = 20
+
+#: Fractional left-fill block glyphs (0/8..8/8) for fine-grained context progress rendering.
+_CTX_BLOCKS: tuple[str, ...] = (
+    "",
+    "\u258f",  # ▏ 1/8
+    "\u258e",  # ▎ 2/8
+    "\u258d",  # ▍ 3/8
+    "\u258c",  # ▌ 4/8
+    "\u258b",  # ▋ 5/8
+    "\u258a",  # ▊ 6/8
+    "\u2589",  # ▉ 7/8
+    "\u2588",  # █ 8/8
+)
 
 
 def _context_bar_spans(
@@ -66,7 +79,7 @@ def _context_bar_spans(
     *,
     short_context: bool = False,
 ) -> tuple[Span, ...]:
-    """Render the status-line context slot with a visual gauge, compaction marker, and numbers."""
+    """Render the status-line context slot with a fine-grained gauge, compaction marker, and numbers."""
     muted = Style(foreground=theme.muted)
     subtle = Style(foreground=theme.subtle)
     match = _PERCENT.search(text)
@@ -96,10 +109,20 @@ def _context_bar_spans(
             Span(pct_label, Style(foreground=fill_fg, bold=hot)),
         )
 
-    filled = 0 if pct <= 0.0 else max(1, min(_CTX_BAR_WIDTH, round(pct / 100.0 * _CTX_BAR_WIDTH)))
+    total_eighths = _CTX_BAR_WIDTH * 8
     mark: int | None = None
     if compact_pct is not None and 0.0 < compact_pct < 100.0:
-        mark = max(0, min(_CTX_BAR_WIDTH - 1, round(compact_pct / 100.0 * _CTX_BAR_WIDTH) - 1))
+        # Place the marker at the cell boundary representing ``compact_pct`` (not shifted left by one cell),
+        # so usage still 10% below compaction leaves clear empty cells before the line.
+        mark = max(1, min(_CTX_BAR_WIDTH - 1, round(compact_pct / 100.0 * _CTX_BAR_WIDTH)))
+
+    fill_eighths = 0 if pct <= 0.0 else max(1, min(total_eighths, round(pct / 100.0 * total_eighths)))
+    if mark is not None and compact_pct is not None and pct < compact_pct:
+        # Never touch the compaction marker cell before actually reaching the compaction threshold.
+        fill_eighths = min(fill_eighths, mark * 8 - 1)
+
+    full_cells, partial_eighths = divmod(fill_eighths, 8)
+    passed = compact_pct is not None and pct >= compact_pct
 
     spans: list[Span] = [
         Span("ctx ", muted),
@@ -110,15 +133,16 @@ def _context_bar_spans(
     track_style = Style(foreground=theme.border)
     for cell in range(_CTX_BAR_WIDTH):
         if mark is not None and cell == mark:
-            passed = cell < filled
             spans.append(
                 Span(
                     "\u2503" if passed else "\u2502",
                     Style(foreground=theme.error if passed else theme.warning, bold=passed),
                 )
             )
-        elif cell < filled:
+        elif cell < full_cells:
             spans.append(Span("\u2588", fill_style))
+        elif cell == full_cells and partial_eighths > 0:
+            spans.append(Span(_CTX_BLOCKS[partial_eighths], fill_style))
         else:
             spans.append(Span("\u2591", track_style))
 
@@ -499,6 +523,8 @@ class BarsMixin(ShellState):
         ultra = frame.word == "ultra"
         presence = frame.presence
         spans: list[Span] = []
+        blank_run = 0
+        plain = Style()
         for offset in range(gap_width):
             column = start + offset
             distance = total_width - 1 - column
@@ -509,8 +535,11 @@ class BarsMixin(ShellState):
             total_core = min(1.0, max(core, c_core) + collision * 0.9)
             intensity = min(1.0, (total_glow * 0.75 + total_core * 0.55) * presence)
             if intensity <= 0.04:
-                spans.append(Span(" ", Style()))
+                blank_run += 1
                 continue
+            if blank_run:
+                spans.append(Span(" " * blank_run, plain))
+                blank_run = 0
             wave_colour = (
                 plasma_colour(theme, frame.elapsed * 0.9 + column * 0.032)
                 if ultra
@@ -525,6 +554,8 @@ class BarsMixin(ShellState):
                 )
             else:
                 spans.append(Span(" ", Style(background=bg)))
+        if blank_run:
+            spans.append(Span(" " * blank_run, plain))
         return TextLine(tuple(spans))
 
     def _active_effort(self) -> str:

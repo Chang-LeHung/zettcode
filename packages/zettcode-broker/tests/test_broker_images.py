@@ -109,6 +109,54 @@ async def test_a_picture_reaches_a_session_that_takes_chat_prompts_and_the_histo
         await run.aclose()
 
 
+async def test_a_picture_reaches_a_direct_session_on_a_non_direct_user_steer_message(tmp_path: Path):
+    run = await started(store=Store(tmp_path / "broker.db"))
+    try:
+        hub = await run.peer(A, "im-hub")
+        bot = await run.peer(B, "bot")
+        assert "error" not in await bot.register(B, "bot", direct=True)
+
+        task = asyncio.ensure_future(
+            hub.post("bot", "check this screenshot", via="user", direct=False, mode="steer", images=[wire(PNG)])
+        )
+        delivery = await bot.accept("steered")
+        reply = await task
+
+        assert reply["status"] == 200 and reply["direct"] is False
+        assert delivery.get("direct") is not True and delivery["mode"] == "steer"
+        assert [item["media_type"] for item in delivery["images"]] == ["image/png"]
+        assert base64.b64decode(delivery["images"][0]["data"]) == PNG
+    finally:
+        await run.aclose()
+
+
+def test_broker_client_deliver_parses_pictures_on_non_direct_user_messages():
+    from zettcode.broker.client import BrokerClient
+    from zettcode.broker.models import Incoming, Receipt, SessionInfo
+    from zettcode.broker.protocol import PeerInfo
+
+    received: list[Incoming] = []
+    client = BrokerClient(on_message=lambda msg: received.append(msg) or Receipt(True, disposition="steered"))
+    client.set_session(SessionInfo(B, "bot", "", "idle", direct=True))
+    ack = client._deliver(
+        {
+            "id": "m1",
+            "recipient_session_id": B,
+            "from": PeerInfo(A, "im-hub", "im-hub", "", "idle").to_wire(),
+            "text": "look",
+            "hops": 1,
+            "via": "user",
+            "direct": False,
+            "mode": "steer",
+            "images": [wire(PNG)],
+        }
+    )
+    assert ack["accepted"] is True
+    assert len(received) == 1
+    assert received[0].direct is False
+    assert received[0].images == (ImageData("image/png", PNG),)
+
+
 async def test_pictures_alone_are_a_message_and_a_stored_one_says_so(tmp_path: Path):
     run = await started(store=Store(tmp_path / "broker.db"))
     try:

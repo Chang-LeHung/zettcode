@@ -405,6 +405,16 @@ class ToolOut(BaseModel):
     skipped: bool = False
 
 
+class RelayOut(BaseModel):
+    """Relay provenance for a stored message sent from another session or external source."""
+
+    sender_id: str
+    sender: str
+    via: str = "agent"
+    hops: int = 1
+    group: str = ""
+
+
 class MessageOut(BaseModel):
     """One message of a stored conversation."""
 
@@ -418,6 +428,7 @@ class MessageOut(BaseModel):
     pictures: list[ImageIn] = Field(default_factory=list)
     usage: UsageOut | None = None
     seconds: float = 0.0
+    relay: RelayOut | None = None
 
 
 class HistoryOut(BaseModel):
@@ -734,6 +745,7 @@ class InboxMessageOut(BaseModel):
     hops: int
     session_id: str | None = None
     group: str | None = None
+    images: list[ImageIn] | None = None
 
 
 class InboxOut(BaseModel):

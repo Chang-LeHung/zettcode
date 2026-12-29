@@ -124,6 +124,7 @@ async def test_hub_returns_offline_notice_when_bot_not_online_and_routes_when_on
             platform=PLATFORM_TELEGRAM,
             account_name="@rel_bot",
             credentials={"bot_token": "123:tok"},
+            send_back=True,
             allow=(AllowedSender(user_id="u1", user_name="@alice"),),
         )
     )
@@ -179,6 +180,7 @@ async def test_hub_returns_offline_notice_when_bot_not_online_and_routes_when_on
         assert broker.sent_calls[0]["to"] == "sess-rel-1"
         assert broker.sent_calls[0]["direct"] is True
         assert broker.sent_calls[0]["exact"] is True
+        assert broker.sent_calls[0]["mode"] == MODE_FOLLOWUP
         assert fake_adapter.typing_calls == ["c1"]
     finally:
         hub.stop()
@@ -348,6 +350,7 @@ async def test_hub_choice_notification_group_silence_and_mid_turn_offline(tmp_pa
             platform=PLATFORM_TELEGRAM,
             credentials={"bot_token": "123:tok"},
             dm_policy=POLICY_PAIRING,
+            send_back=True,
             allow=(AllowedSender(user_id="u1", user_name="@alice"),),
         )
     )
@@ -448,6 +451,7 @@ async def test_hub_proactive_push_routing_mid_turn_isolation_and_security(tmp_pa
             bot_id="rel",
             platform=PLATFORM_WEIXIN,
             credentials={"bot_token": "wx-tok"},
+            send_back=True,
             allow=(AllowedSender(user_id="wx_u1"),),
         )
     )
@@ -457,6 +461,7 @@ async def test_hub_proactive_push_routing_mid_turn_isolation_and_security(tmp_pa
             bot_id="rel",
             platform=PLATFORM_FEISHU,
             credentials={"app_id": "cli_1", "app_secret": "sec"},
+            send_back=True,
             allow=(AllowedSender(user_id="fs_u1"),),
         )
     )
@@ -569,6 +574,140 @@ async def test_hub_proactive_push_routing_mid_turn_isolation_and_security(tmp_pa
             Incoming(sender=other_peer, text="[feishu:oc_feishu_9] hijack", via="agent", hops=1, mode=MODE_STEER)
         )
         assert r_other.accepted is False
+    finally:
+        hub.stop()
+        await run_task
+
+
+async def test_hub_defaults_to_steer_without_send_back_and_delivers_via_send_message(tmp_path: Path) -> None:
+    """By default, IM messages steer immediately with send_back disabled so the Bot replies via send_message."""
+    store = BindingsStore(tmp_path / "im")
+    bid = make_binding_id("rel", PLATFORM_TELEGRAM)
+    binding = ChannelBinding(
+        binding_id=bid,
+        bot_id="rel",
+        platform=PLATFORM_TELEGRAM,
+        credentials={"bot_token": "123:tok"},
+        allow=(AllowedSender(user_id="u1", user_name="@alice"),),
+    )
+    assert binding.send_back is None
+    store.upsert(binding)
+
+    bot = BotRecord(bot_id="rel", name="Release", workspace=tmp_path, session_id="sess-rel-1")
+    fake_adapter = _FakeAdapter()
+    broker_holder: list[_FakeBrokerClient] = []
+
+    def make_broker(**kwargs: Any) -> _FakeBrokerClient:
+        client = _FakeBrokerClient(**kwargs)
+        broker_holder.append(client)
+        return client
+
+    link = HubBrokerLink(session_id="im-hub-test", client_factory=make_broker)
+    hub = ImHub(
+        store=store,
+        sync_interval=0.05,
+        adapter_factory=lambda _b: fake_adapter,
+        bot_lookup=lambda bid_: bot if bid_ == "rel" else None,
+        link=link,
+        config_file=tmp_path / "config.toml",
+    )
+    run_task = asyncio.create_task(hub.run())
+    try:
+        await _wait_for(lambda: bool(broker_holder) and bid in hub._runners)
+        broker = broker_holder[0]
+        broker.set_online("sess-rel-1")
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+        from zettcode.im.adapter import MediaAttachment
+
+        fake_adapter.inbox.put_nowait(
+            Delivery(
+                message=IncomingMessage(
+                    event_id="e1",
+                    chat_id="c1",
+                    user_id="u1",
+                    text="check status",
+                    media=(MediaAttachment(kind="image", data=png, media_type="image/png"),),
+                ),
+                cursor="1",
+            )
+        )
+        await _wait_for(lambda: len(broker.sent_calls) == 1)
+        assert broker.sent_calls[0]["direct"] is False
+        assert broker.sent_calls[0]["mode"] == MODE_STEER
+        assert len(broker.sent_calls[0]["images"]) == 1
+        assert broker.sent_calls[0]["images"][0].media_type == "image/png"
+        assert "reply via: send_message to 'im-hub' with prefix '[telegram:c1]'" in broker.sent_calls[0]["text"]
+        # No automatic send_back reply or typing loop when send_back is off.
+        await asyncio.sleep(0.05)
+        assert fake_adapter.sent == []
+        assert fake_adapter.typing_calls == []
+
+        # Bot replies explicitly via send_message -> delivered to the IM chat!
+        sender_rel = PeerInfo(session_id="sess-rel-1", handle="rel", title="Release", workspace="/tmp", status="idle")
+        receipt = broker.on_message(
+            Incoming(sender=sender_rel, text="[telegram:c1] All systems green", via="agent", hops=1, mode=MODE_STEER)
+        )
+        assert receipt.accepted is True
+        await _wait_for(lambda: ("c1", "All systems green", None) in fake_adapter.sent)
+    finally:
+        hub.stop()
+        await run_task
+
+
+async def test_hub_global_config_send_back_default_and_per_binding_override(tmp_path: Path) -> None:
+    """Global ``[im] send_back = true`` applies when binding.send_back is None, and binding.send_back=False overrides it."""
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[im]\nsend_back = true\n", encoding="utf-8")
+    store = BindingsStore(tmp_path / "im")
+    bid = make_binding_id("rel", PLATFORM_TELEGRAM)
+    store.upsert(
+        ChannelBinding(
+            binding_id=bid,
+            bot_id="rel",
+            platform=PLATFORM_TELEGRAM,
+            credentials={"bot_token": "123:tok"},
+            allow=(AllowedSender(user_id="u1", user_name="@alice"),),
+        )
+    )
+    bot = BotRecord(bot_id="rel", name="Release", workspace=tmp_path, session_id="sess-rel-1")
+    fake_adapter = _FakeAdapter()
+    broker_holder: list[_FakeBrokerClient] = []
+
+    def make_broker(**kwargs: Any) -> _FakeBrokerClient:
+        client = _FakeBrokerClient(**kwargs)
+        client.auto_reply = lambda _prompt: "auto-replied"
+        broker_holder.append(client)
+        return client
+
+    link = HubBrokerLink(session_id="im-hub-test", client_factory=make_broker)
+    hub = ImHub(
+        store=store,
+        sync_interval=0.05,
+        adapter_factory=lambda _b: fake_adapter,
+        bot_lookup=lambda bid_: bot if bid_ == "rel" else None,
+        link=link,
+        config_file=cfg,
+    )
+    run_task = asyncio.create_task(hub.run())
+    try:
+        await _wait_for(lambda: bool(broker_holder) and bid in hub._runners)
+        broker = broker_holder[0]
+        broker.set_online("sess-rel-1")
+        # 1. send_back=None inherits global [im] send_back = true -> direct=True and auto-reply sent.
+        fake_adapter.inbox.put_nowait(
+            Delivery(message=IncomingMessage(event_id="e1", chat_id="c1", user_id="u1", text="hi"), cursor="1")
+        )
+        await _wait_for(lambda: any(cid == "c1" and txt == "auto-replied" for cid, txt, _ in fake_adapter.sent))
+        assert broker.sent_calls[0]["direct"] is True
+
+        # 2. Per-binding override send_back=False disables auto-reply despite global true.
+        store.update_policy(bid, send_back=False)
+        fake_adapter.inbox.put_nowait(
+            Delivery(message=IncomingMessage(event_id="e2", chat_id="c1", user_id="u1", text="hi2"), cursor="2")
+        )
+        await _wait_for(lambda: len(broker.sent_calls) == 2)
+        assert broker.sent_calls[1]["direct"] is False
+        assert broker.sent_calls[1]["mode"] == MODE_STEER
     finally:
         hub.stop()
         await run_task

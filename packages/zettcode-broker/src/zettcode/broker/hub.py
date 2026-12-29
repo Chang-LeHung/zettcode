@@ -489,9 +489,12 @@ class Hub:
             message["raw"] = True
         pictures: tuple[ImageData, ...] = ()
         if offered:
-            # Only a session that runs the message as its reader's own prompt has anywhere to put a picture: for any
-            # other the pictures would be dropped on the way in, and the sender told it went through.
-            if message.get("direct") is not True:
+            # Only a session that accepts direct chat prompts (e.g. a daemon or Bot) has anywhere to put a picture —
+            # either on a direct turn or on a user-originated steer/followup message to that session.
+            can_take_images = message.get("direct") is True or (
+                via == VIA_USER and not sender.external and target.direct
+            )
+            if not can_take_images:
                 raise Refused(
                     "invalid",
                     f"@{target.handle} does not take pictures: it does not run a chat's text as its own prompt",

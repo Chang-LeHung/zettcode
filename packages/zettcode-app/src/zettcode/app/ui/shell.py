@@ -447,6 +447,7 @@ class ShellState:
         *,
         instructions: str | None = None,
         relayed: Relayed | None = None,
+        direct: bool = False,
         advance: bool = True,
     ) -> None:
         """Stream one agent turn."""
@@ -498,8 +499,9 @@ class ShellState:
     def _effort_gauge(self) -> EffortFrame | ShimmerFrame | None:
         """Return the effort gauge for this paint, or None when the switch is over."""
 
-    def settle_effort_animation(self) -> None:
-        """Repaint while an effort switch animates, and release its token at the end."""
+    def settle_effort_animation(self) -> bool:
+        """Advance an effort switch animation on the frame loop, and release its token at the end."""
+        return False
 
     def notify(self, message: str, *, level: str = "info") -> None:
         """Show a one-line toast."""
