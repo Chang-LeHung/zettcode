@@ -18,11 +18,11 @@ classifiers = [
 ]
 dependencies = [
   # The wire shapes and the modes a message is sent with.
-  "zettcode-wire>=0.7.1,<0.8",
+  "zettcode-wire>=0.7.2,<0.8",
   # The plugin base classes and the service names.
-  "zettcode-engine>=0.7.1,<0.8",
+  "zettcode-engine>=0.7.2,<0.8",
   # The protocol, the client and the errors the tools speak.
-  "zettcode-broker>=0.7.1,<0.8",
+  "zettcode-broker>=0.7.2,<0.8",
   # The tools this subclasses.
   "zett-agent>=0.3.8,<0.4",
 ]

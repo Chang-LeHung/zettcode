@@ -18,9 +18,9 @@ classifiers = [
 ]
 dependencies = [
   # Pure-stdlib wire, lock, logging, process, and message-mode leaves shared with the broker.
-  "zettcode-wire>=0.7.1,<0.8",
+  "zettcode-wire>=0.7.2,<0.8",
   # The coding tools the runtime hands the model, a leaf of its own beneath the engine.
-  "zettcode-tools>=0.7.1,<0.8",
+  "zettcode-tools>=0.7.2,<0.8",
   # The runtime this is a core over. Imported directly: the agent, the message types, the approval mode.
   "zett-agent>=0.3.8,<0.4",
   # The session store's records are pydantic models.
