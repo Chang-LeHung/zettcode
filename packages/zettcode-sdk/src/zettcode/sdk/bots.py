@@ -103,6 +103,8 @@ def _normalize_harness(harness: str | None) -> str:
 def _normalize_permission_for_harness(permission: str | None, harness: str) -> str:
     if harness == HARNESS_ZETTCODE:
         return _normalize_permission(permission)
+    from .harnesses import translate_external_permission
+
     modes = daemon_permissions(harness)
     if not modes:
         raise ConfigurationError(f"Harness {harness!r} cannot run background worker daemons on this platform")
@@ -112,11 +114,16 @@ def _normalize_permission_for_harness(permission: str | None, harness: str) -> s
         if default is None:
             raise ConfigurationError(f"Harness {harness!r} has no default daemon permission on this platform")
         return default
-    if cleaned not in modes:
-        raise ConfigurationError(
-            f"Invalid worker permission {permission!r} for harness {harness!r}: expected one of {list(modes)}"
-        )
-    return cleaned
+    if cleaned in modes:
+        return cleaned
+    vendor_mode, auto_approve = translate_external_permission(cleaned, harness=harness)
+    if auto_approve and vendor_mode in modes:
+        return "full"
+    if vendor_mode is not None and vendor_mode in modes:
+        return vendor_mode
+    raise ConfigurationError(
+        f"Invalid worker permission {permission!r} for harness {harness!r}: expected one of {list(modes)}"
+    )
 
 
 def _normalize_concurrency(value: int | None) -> int:

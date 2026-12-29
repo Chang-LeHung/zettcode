@@ -1,11 +1,11 @@
 [project]
 name = "zettcode-im"
-description = "Independent multi-platform IM hub (WeChat, WeCom, Feishu/Lark, Telegram, Slack, Discord) for ZettCode Bots"
+description = "Independent multi-platform IM hub (WeChat, WeCom, Feishu/Lark, DingTalk, Telegram, Slack, Discord) for ZettCode Bots"
 requires-python = ">=3.10"
 dynamic = ["version"]
 license = "MIT"
 authors = [{name = "Chang-LeHung"}]
-keywords = ["zettcode", "im", "wechat", "wecom", "feishu", "lark", "telegram", "slack", "discord", "bot", "bridge"]
+keywords = ["zettcode", "im", "wechat", "wecom", "feishu", "lark", "dingtalk", "telegram", "slack", "discord", "bot", "bridge"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Programming Language :: Python :: 3.10",

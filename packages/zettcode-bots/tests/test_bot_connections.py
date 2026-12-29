@@ -299,7 +299,8 @@ def test_bot_tasks_widget_displays_linked_external_channels_and_opens_connect(tm
 
 
 async def test_connections_page_wecom_and_feishu_setup_wizards(tmp_path: Path) -> None:
-    from zettcode.im.adapter import PLATFORM_FEISHU, PLATFORM_WECOM
+    from zettcode.im.adapter import PLATFORM_DINGTALK, PLATFORM_FEISHU, PLATFORM_WECOM
+    from zettcode.im.dingtalk.adapter import DingTalkBotInfo
     from zettcode.im.feishu.adapter import DOMAIN_LARK, FeishuBotInfo
     from zettcode.im.wecom.adapter import WeComBotInfo
 
@@ -316,6 +317,10 @@ async def test_connections_page_wecom_and_feishu_setup_wizards(tmp_path: Path) -
         assert app_id == "cli_ops" and app_secret == "fs-secret" and domain == DOMAIN_LARK
         return FeishuBotInfo(app_id=app_id, bot_open_id="ou_ops", bot_name="OpsFeishu", domain=domain)
 
+    async def fake_verify_dingtalk(client_id: str, client_secret: str) -> DingTalkBotInfo:
+        assert client_id == "ding_ops" and client_secret == "dt-secret"
+        return DingTalkBotInfo(client_id=client_id)
+
     page = BotConnectionsPage(
         bot=bot,
         store=store,
@@ -324,6 +329,7 @@ async def test_connections_page_wecom_and_feishu_setup_wizards(tmp_path: Path) -
         hub_is_running=lambda _s: bool(hub_started),
         verify_wecom=fake_verify_wecom,
         verify_feishu=fake_verify_feishu,
+        verify_dingtalk=fake_verify_dingtalk,
     )
     page.mount()
     page.layout(Rect(0, 0, 96, 20))
@@ -369,4 +375,24 @@ async def test_connections_page_wecom_and_feishu_setup_wizards(tmp_path: Path) -
     assert fs_saved.credentials["domain"] == DOMAIN_LARK
     assert fs_saved.credentials["bot_open_id"] == "ou_ops"
     assert page._view == "overview"
+
+    # 3. DingTalk setup wizard: fill Client ID & Client Secret, verify & save, check masking on reopen.
+    page._enter_setup(PLATFORM_DINGTALK, host)
+    assert page._view == "setup_dingtalk"
+    lines_dt = _render_lines(page, 96, 20)
+    assert any("DingTalk Setup" in line for line in lines_dt)
+    page._dingtalk_client_id.set_text("ding_ops")
+    page._dingtalk_client_secret.set_text("dt-secret")
+    assert page.capture_event(KeyEvent(key="enter"), host) is True
+    assert page._bg_tasks
+    await asyncio.gather(*list(page._bg_tasks))
+    dt_saved = store.get_for_bot("ops", PLATFORM_DINGTALK)
+    assert dt_saved is not None
+    assert dt_saved.credentials["client_id"] == "ding_ops"
+    assert dt_saved.credentials["client_secret"] == "dt-secret"
+    assert page._view == "overview"
+
+    page._enter_setup(PLATFORM_DINGTALK, host)
+    assert page._dingtalk_client_secret.text == ""
+    assert "dt-secret" not in page._dingtalk_client_secret.placeholder
     page.unmount()

@@ -304,3 +304,97 @@ async def test_foreground_done_pre_start_cancellation_settles_with_stopped_turn_
     # Because the coroutine never opened a WaitEntry, R10 falls back to a notice entry carrying the outcome line.
     notices = [e for e in app.transcript.entries if isinstance(e, TextEntry) and e.kind is EntryKind.NOTICE]
     assert any(n.text.startswith("Stopped for 0s") for n in notices)
+
+
+@pytest.mark.parametrize(
+    ("permission", "capability_name", "expected_decision"),
+    [
+        ("full", "FULL", "FULL"),
+        ("full", "ONCE", "ALLOW_ONCE"),
+        ("deny", "FULL", "DENY"),
+    ],
+)
+async def test_foreground_and_secondary_external_sessions_intercept_approvals_under_full_and_deny(
+    tmp_path, monkeypatch, permission, capability_name, expected_decision
+):
+    """When ZettCode permission is 'full', external ApprovalRequests are directly auto-approved with no modal/sink."""
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.app.agent.session_driver import ExternalSessionDriver, SessionSink
+    from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest, TurnEnd
+
+    cap = getattr(ApprovalCapability, capability_name)
+    expected = getattr(ApprovalDecision, expected_decision)
+    decisions: list[ApprovalDecision] = []
+
+    class _ApprovingSession:
+        def __init__(self) -> None:
+            self.id = "ext-perm"
+            self.model = "sonnet"
+            self.harness = "claude-code"
+
+        async def prompt(self, prompt, *, on_approval=None, **kwargs):
+            del prompt, kwargs
+            assert on_approval is not None, "on_approval must be passed under full/deny even without presenting"
+            req = ApprovalRequest(
+                request_id="req-1",
+                session_id=self.id,
+                action="bash",
+                details="echo hi",
+                work_dir=str(tmp_path),
+            )
+            decisions.append(await on_approval(req, cap))
+            return TurnEnd(text="done")
+
+    class _FakeBackend:
+        descriptor = harness_claude.CLAUDE_CODE
+
+    monkeypatch.setattr(external_session, "external_backends", lambda: {"claude-code": _FakeBackend()})
+
+    # 1. Primary foreground turn
+    app = build_app()
+    app.agent.runtime.config.workspace = tmp_path
+    app.client.use_permission(permission)
+    app._foreground_choice = ForegroundChoice("claude-code", "Claude Code", "sonnet", "Sonnet")
+    app._foreground_session = _ApprovingSession()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        app,
+        "_foreground_approval",
+        lambda *a, **kw: pytest.fail("foreground approval modal must not open under full/deny"),
+    )
+    assert app.submit("run tool")
+    assert app.task is not None
+    await asyncio.wait_for(app.task, 2)
+    assert decisions == [expected]
+
+    # 2. Secondary workbench ExternalSessionDriver
+    decisions.clear()
+    approval_events: list[object] = []
+
+    class _NullSink(SessionSink):
+        def on_session_bound(self, session_key: str, session_id: str) -> None: ...
+        def on_status(self, session_key: str, status) -> None: ...
+        def on_approval(self, session_key: str, pending) -> None:
+            if pending is not None:
+                approval_events.append(pending)
+
+        def on_question(self, session_key: str, pending) -> None: ...
+        def on_usage(self, session_key: str, usage) -> None: ...
+        def on_title(self, session_key: str, title: str) -> None: ...
+        def on_tasks(self, session_key: str, tasks) -> None: ...
+        def on_commands(self, harness_id: str, commands) -> None: ...
+        def on_finished(self, session_key: str, completed: bool, outcome: str, turn) -> None: ...
+        def on_changed(self, session_key: str) -> None: ...
+
+    driver = ExternalSessionDriver(
+        session_key="ext:1",
+        workspace=tmp_path,
+        harness_id="claude-code",
+        model="sonnet",
+        transcript=Transcript(),
+        sink=_NullSink(),
+        session=_ApprovingSession(),  # type: ignore[arg-type]
+        permission=permission,
+    )
+    await driver.send_prompt("run tool")
+    assert decisions == [expected]
+    assert approval_events == [], "secondary external sink must not receive PendingApproval under full/deny"

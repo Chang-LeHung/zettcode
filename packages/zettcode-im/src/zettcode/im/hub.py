@@ -38,6 +38,7 @@ from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.bots import BotRecord, BotRegistry
 
 from .adapter import (
+    PLATFORM_DINGTALK,
     PLATFORM_DISCORD,
     PLATFORM_FEISHU,
     PLATFORM_META,
@@ -60,6 +61,7 @@ from .bindings import (
     default_im_send_back,
     resolve_send_back,
 )
+from .dingtalk.adapter import DingTalkAdapter
 from .discord.adapter import DiscordAdapter
 from .feishu.adapter import DOMAIN_FEISHU, FeishuAdapter
 from .slack.adapter import SlackAdapter
@@ -368,6 +370,13 @@ def build_adapter(binding: ChannelBinding) -> ChannelAdapter:
             app_secret=str(creds.get("app_secret", "") or ""),
             domain=str(creds.get("domain", DOMAIN_FEISHU) or DOMAIN_FEISHU),
             bot_open_id=str(creds.get("bot_open_id", "") or ""),
+        )
+    if binding.platform == PLATFORM_DINGTALK:
+        return DingTalkAdapter(
+            client_id=str(creds.get("client_id", "") or ""),
+            client_secret=str(creds.get("client_secret", "") or ""),
+            chat_senders=dict(binding.chat_senders),
+            chat_kinds=dict(binding.chat_kinds),
         )
     if binding.platform == PLATFORM_TELEGRAM:
         token = str(creds.get("bot_token", "") or "")
@@ -678,6 +687,7 @@ class _ChannelRunner:
             self.binding_id,
             chat_id=message.chat_id,
             sender_id=message.user_id,
+            is_group=message.is_group,
             reply_token=message.reply_token,
             record_chat=True,
             inbound_at=self._last_message_at,
@@ -806,6 +816,7 @@ class _ChannelRunner:
             event_id=identity,
             chat_id=message.chat_id if authorized else None,
             sender_id=message.user_id if authorized else None,
+            is_group=message.is_group if authorized else None,
             reply_token=message.reply_token if authorized else None,
             record_chat=authorized,
             inbound_at=self._last_message_at if authorized else None,
@@ -827,8 +838,9 @@ class _ChannelRunner:
             self._log(f"proactive push dropped for {chat_id}: channel adapter is not connected")
             return False
         fresh = self._store.get(self.binding_id) or self._binding
-        # Personal WeChat requires the chat's last saved context_token; all other platforms push without reply_token.
-        reply_token = fresh.chats.get(chat_id) if fresh.platform == PLATFORM_WEIXIN else None
+        # Personal WeChat needs its saved context_token; DingTalk can reuse a fresh sessionWebhook
+        # (and automatically falls back to OpenAPI if expired). Other platforms push without reply_token.
+        reply_token = fresh.chats.get(chat_id) if fresh.platform in (PLATFORM_WEIXIN, PLATFORM_DINGTALK) else None
         chunk_limit = getattr(adapter, "max_chunk", 3000)
         pieces = split_text(text, chunk_limit)
         for piece in pieces:

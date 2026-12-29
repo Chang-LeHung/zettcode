@@ -67,6 +67,18 @@ DEFAULT_THEME_FILE = Path.home() / ".zettcode" / "theme.toml"
 #: it. Under this program's own directory the fetch happens once.
 DEFAULT_TOKENIZER_CACHE = Path.home() / ".zettcode" / "cache" / "tiktoken"
 
+#: Cached external-harness model catalogs (Claude Code, Codex, AGY) keyed by adapter/CLI/env fingerprint so
+#: opening `/model` or starting a session does not block on spawning a fresh vendor CLI subprocess every time.
+DEFAULT_HARNESS_CATALOG_CACHE = Path.home() / ".zettcode" / "cache" / "harness-catalogs.json"
+HARNESS_CATALOG_CACHE_VARIABLE = "ZETTCODE_HARNESS_CATALOG_CACHE"
+
+
+def harness_catalog_cache_path() -> Path:
+    """Return the external harness catalog cache file: ``$ZETTCODE_HARNESS_CATALOG_CACHE`` or default."""
+    override = os.getenv(HARNESS_CATALOG_CACHE_VARIABLE)
+    return Path(override).expanduser() if override else DEFAULT_HARNESS_CATALOG_CACHE
+
+
 #: Anything written to stderr while the TUI owns the screen is kept here: a
 #: child process — an MCP server announcing itself, say — cannot know that the
 #: frame is the interface, and the renderer only repaints what it changed.

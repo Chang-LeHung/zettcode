@@ -779,16 +779,19 @@ class Daemons:
                 if not modes:
                     raise UpdateFailed(f"{harness_title} daemons do not support changing permission through update")
                 if modes == ("auto",):
-                    raise UpdateFailed(f"{harness_title} daemons only support --permission auto")
+                    raise UpdateFailed(
+                        f"{harness_title} daemons only support --permission auto (or full/safe/sandbox/ask); "
+                        "stop and resume to change mode"
+                    )
                 if "workspace-write" in modes:
                     raise UpdateFailed(
                         f"{harness_title} daemons cannot change permission through update; stop and resume with "
-                        f"--permission {' or '.join(modes)}"
+                        f"--permission {' or '.join(modes)} (or full/safe/sandbox/ask)"
                     )
                 if len(modes) > 1:
                     raise UpdateFailed(
                         f"Stop and resume the {harness_title} daemon with --permission {' or '.join(modes)} "
-                        "to change mode"
+                        "(or full/safe/sandbox/ask) to change mode"
                     )
                 raise UpdateFailed(f"{harness_title} daemons only support --permission {modes[0]}")
             if role_changed and state.harness == HARNESS_AGY:
@@ -1501,14 +1504,22 @@ def _check_external_modes(
     permission: str,
     collaboration_mode: Literal["default", "plan"],
 ) -> None:
+    from zettcode.sdk.harnesses import translate_external_permission
+
     if harness == HARNESS_AGY:
         if not _external_modes(harness, capabilities):
             raise SpawnFailed(f"{title} adapter does not support daemon Auto with operator approval")
-        if permission != "auto":
-            raise SpawnFailed(f"{title} daemons only support --permission auto; deny is not supported")
+        vendor_mode, _ = translate_external_permission(permission, harness=harness, capabilities=capabilities)
+        if permission not in ("auto", "full", "safe", "sandbox", "ask") or vendor_mode != "auto":
+            raise SpawnFailed(
+                f"{title} daemons only support --permission auto (or full/safe/sandbox/ask); deny is not supported"
+            )
     else:
         modes = _external_modes(harness, capabilities)
-        if permission not in modes:
+        vendor_mode, _ = translate_external_permission(permission, harness=harness, capabilities=capabilities)
+        if permission not in modes and not (
+            permission in ("full", "safe", "sandbox", "ask") and vendor_mode is not None and vendor_mode in modes
+        ):
             raise SpawnFailed(f"{title} daemons only support --permission {' or '.join(modes)}")
     if collaboration_mode not in COLLABORATION_MODES:
         raise SpawnFailed("--collaboration-mode must be default or plan")

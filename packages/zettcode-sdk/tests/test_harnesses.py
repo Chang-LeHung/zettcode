@@ -658,3 +658,73 @@ async def test_discover_catalog_uses_single_probe_and_falls_back_cleanly(tmp_pat
     assert fallback2 is True
     assert models2 == DESCRIPTOR.models
     assert input2 == HarnessInputCatalog(commands=DESCRIPTOR.commands)
+
+
+async def test_translate_external_permission_and_daemon_full_auto_approve(tmp_path, monkeypatch):
+    from zettcode.broker.models import Incoming
+    from zettcode.broker.protocol import VIA_USER, PeerInfo
+    from zettcode.harness import ApprovalDecision, ApprovalRequest
+
+    backends = harnesses.external_backends()
+    # Claude Code: full -> (auto, True), safe/sandbox -> (auto, False), deny -> (deny, False)
+    claude_caps = backends["claude-code"].descriptor.capabilities
+    assert harnesses.translate_external_permission("full", harness="claude-code", capabilities=claude_caps) == (
+        "auto",
+        True,
+    )
+    assert harnesses.translate_external_permission("safe", harness="claude-code", capabilities=claude_caps) == (
+        "auto",
+        False,
+    )
+    assert harnesses.translate_external_permission("sandbox", harness="claude-code", capabilities=claude_caps) == (
+        "auto",
+        False,
+    )
+    assert harnesses.translate_external_permission("deny", harness="claude-code", capabilities=claude_caps) == (
+        "deny",
+        False,
+    )
+
+    # Codex: full -> (workspace-write, True), safe/sandbox -> (workspace-write, False), deny -> (read-only, False)
+    codex_caps = backends["codex"].descriptor.capabilities
+    assert harnesses.translate_external_permission("full", harness="codex", capabilities=codex_caps) == (
+        "workspace-write",
+        True,
+    )
+    assert harnesses.translate_external_permission("safe", harness="codex", capabilities=codex_caps) == (
+        "workspace-write",
+        False,
+    )
+    assert harnesses.translate_external_permission("deny", harness="codex", capabilities=codex_caps) == (
+        "read-only",
+        False,
+    )
+
+    # AGY: full -> (auto, True), safe -> (auto, False), deny -> (None, False)
+    agy_caps = backends["agy"].descriptor.capabilities
+    assert harnesses.translate_external_permission("full", harness="agy", capabilities=agy_caps) == ("auto", True)
+    assert harnesses.translate_external_permission("safe", harness="agy", capabilities=agy_caps) == ("auto", False)
+    assert harnesses.translate_external_permission("deny", harness="agy", capabilities=agy_caps) == (None, False)
+
+    # ExternalDaemon.approve_tool directly intercepts and approves when permission="full" without broker choice.
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    session_id = str(uuid4())
+
+    class _Adapter(Harness):
+        id = "claude-code"
+        title = "Claude Code"
+        capabilities = claude_caps
+
+        @asynccontextmanager
+        async def open(self, opening):  # pragma: no cover
+            yield None  # type: ignore[misc]
+
+    options = run.Options(tmp_path, "token", session=session_id, harness="claude-code", permission="full")
+    daemon = external.ExternalDaemon(options, session_id, _Adapter())
+    daemon.active = Incoming(PeerInfo("u", "User", "User", "", "idle"), "hi", 1, VIA_USER, direct=True)
+    daemon._request_choice = AsyncMock(side_effect=AssertionError("broker choice must not be sent under full"))  # type: ignore[method-assign]
+    req = ApprovalRequest(
+        request_id="req-1", session_id=session_id, action="bash", details="rm -rf tmp", work_dir=str(tmp_path)
+    )
+    decision = await daemon.approve_tool(req)
+    assert decision is ApprovalDecision.FULL

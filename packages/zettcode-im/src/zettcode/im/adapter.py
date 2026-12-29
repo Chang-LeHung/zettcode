@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlparse
 PLATFORM_WEIXIN = "weixin"
 PLATFORM_WECOM = "wecom"
 PLATFORM_FEISHU = "feishu"
+PLATFORM_DINGTALK = "dingtalk"
 PLATFORM_TELEGRAM = "telegram"
 PLATFORM_SLACK = "slack"
 PLATFORM_DISCORD = "discord"
@@ -19,6 +20,7 @@ PLATFORMS: tuple[str, ...] = (
     PLATFORM_WEIXIN,
     PLATFORM_WECOM,
     PLATFORM_FEISHU,
+    PLATFORM_DINGTALK,
     PLATFORM_TELEGRAM,
     PLATFORM_SLACK,
     PLATFORM_DISCORD,
@@ -57,6 +59,13 @@ PLATFORM_META: dict[str, PlatformMeta] = {
         short_label="FS",
         max_chunk=3500,
         summary="Feishu / Lark WebSocket long connection (App ID & Secret)",
+    ),
+    PLATFORM_DINGTALK: PlatformMeta(
+        id=PLATFORM_DINGTALK,
+        title="DingTalk",
+        short_label="DT",
+        max_chunk=3800,
+        summary="DingTalk Stream Mode WebSocket long connection (Client ID & Secret)",
     ),
     PLATFORM_TELEGRAM: PlatformMeta(
         id=PLATFORM_TELEGRAM,
@@ -256,6 +265,7 @@ __all__ = [
     "IncomingMessage",
     "MediaAttachment",
     "PLATFORMS",
+    "PLATFORM_DINGTALK",
     "PLATFORM_DISCORD",
     "PLATFORM_FEISHU",
     "PLATFORM_META",

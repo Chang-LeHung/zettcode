@@ -384,3 +384,65 @@ def test_specs_describe_both_optional_rust_extensions(native):
         assert (spec.crate_dir / "Cargo.lock").is_file(), spec.crate_dir
         assert (spec.crate_dir / ".cargo" / "config.toml").is_file(), spec.crate_dir
         assert spec.local_dir.is_dir(), spec.local_dir
+
+
+@pytest.mark.parametrize("which", ["tui", "engine"])
+def test_rust_extensions_ship_complete_pyi_type_stubs(tmp_path, native, which):
+    """Every PyO3 #[pymodule] symbol in each Rust crate has a matching stub in its sibling .pyi file."""
+    import ast
+    import re
+
+    spec = native.SPECS[which]
+    stub_path = spec.local_dir / f"{spec.extension}.pyi"
+    assert stub_path.is_file(), f"missing type stub: {stub_path}"
+
+    tree = ast.parse(stub_path.read_text(encoding="utf-8"), filename=str(stub_path))
+    stub_names = {
+        node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+
+    lib_rs = (spec.crate_dir / "src" / "lib.rs").read_text(encoding="utf-8")
+    mod_match = re.search(rf"#\[pymodule\]\s*fn\s+{re.escape(spec.extension)}\b.*?\n\}}", lib_rs, re.S)
+    assert mod_match is not None, f"#[pymodule] {spec.extension} not found in {spec.crate_dir}"
+    mod_body = mod_match.group(0)
+    exported_fns = set(re.findall(r"wrap_pyfunction!\(\s*(?:[a-zA-Z0-9_]+::)*([a-zA-Z0-9_]+)", mod_body))
+    exported_classes = set(re.findall(r"add_class::<\s*(?:[a-zA-Z0-9_]+::)*([a-zA-Z0-9_]+)\s*>", mod_body))
+    exported = exported_fns | exported_classes
+    assert exported, f"no PyO3 exports parsed from {spec.crate_dir}"
+    missing = exported - stub_names
+    assert not missing, f"{stub_path.name} is missing PyO3 exports: {sorted(missing)}"
+
+    # Verify top-level #[pyfunction] parameter names match the .pyi stub (PyO3 accepts keyword args by Rust name).
+    stub_fns = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    rust_sources = "\n".join(p.read_text(encoding="utf-8") for p in sorted((spec.crate_dir / "src").glob("*.rs")))
+    pyfn_re = re.compile(
+        r"#\[pyfunction(?:\([^)]*\))?\]\s*(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(([^)]*)\)",
+        re.S,
+    )
+    for fn_name, raw_params in pyfn_re.findall(rust_sources):
+        if fn_name not in exported_fns:
+            continue
+        rust_params: list[str] = []
+        for part in raw_params.split(","):
+            part = part.strip()
+            if not part or ":" not in part:
+                continue
+            pname = part.split(":", 1)[0].strip().removeprefix("mut ").lstrip("_")
+            ptype = part.split(":", 1)[1].strip()
+            if ptype.startswith("Python<") or ptype == "Python":
+                continue
+            rust_params.append(pname)
+        stub_node = stub_fns[fn_name]
+        stub_params = [a.arg for a in (*stub_node.args.posonlyargs, *stub_node.args.args, *stub_node.args.kwonlyargs)]
+        assert stub_params == rust_params, f"{stub_path.name}:{fn_name} params {stub_params} != Rust {rust_params}"
+
+    # Confirm the sibling .pyi survives repack_wheel (not stripped by crate_source_prefix).
+    base = make_base_wheel(tmp_path, spec)
+    stub_arcname = f"{spec.extension_dir}/{spec.extension}.pyi"
+    with zipfile.ZipFile(base, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(stub_arcname, stub_path.read_bytes())
+    library = tmp_path / "compiled.bin"
+    library.write_bytes(b"native")
+    out = native.repack_wheel(spec, base, library, platform_tag="manylinux_2_17_x86_64", out_dir=tmp_path / "out")
+    with zipfile.ZipFile(out) as archive:
+        assert stub_arcname in archive.namelist()

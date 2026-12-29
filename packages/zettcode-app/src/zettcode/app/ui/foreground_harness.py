@@ -892,7 +892,20 @@ class ForegroundHarnessController:
             def is_current() -> bool:
                 return host._task is task and host._foreground_session is session and host._foreground_choice is choice
 
+            def _host_permission() -> str:
+                raw = getattr(host.client, "permission", None)
+                return raw.strip().lower() if isinstance(raw, str) else ""
+
             async def approve(request: ApprovalRequest, capability: ApprovalCapability) -> ApprovalDecision:
+                from zettcode.harness import ApprovalCapability as _ApprovalCapability
+
+                perm = _host_permission()
+                if perm == "full":
+                    return (
+                        ApprovalDecision.FULL if capability is _ApprovalCapability.FULL else ApprovalDecision.ALLOW_ONCE
+                    )
+                if perm == "deny":
+                    return ApprovalDecision.DENY
                 if choice.harness == "codex" and any(not active_task.done() for active_task in host._now_tasks):
                     return ApprovalDecision.DENY
                 return await host._foreground_approval(
@@ -919,6 +932,7 @@ class ForegroundHarnessController:
                 detach = host.app.on_presentation_end(stop.revoke)
             if relayed is not None and not (host._foreground_broker_binding() is session and host._messaging_live):
                 raise RuntimeError("This foreground session is no longer accepting broker messages")
+            approve_cb = approve if (host.app.presenting or _host_permission() in ("full", "deny")) else None
             if host._foreground_broker_binding(allow_unbound=relayed is None) is session:
                 messenger = host.messenger if host._messaging_live else None
 
@@ -940,7 +954,7 @@ class ForegroundHarnessController:
                     prompt_payload,
                     on_event=on_event,
                     stop=stop,
-                    on_approval=approve if host.app.presenting else None,
+                    on_approval=approve_cb,
                     on_question=ask if host.app.presenting else None,
                     is_current=messaging_current if relayed is not None else is_current,
                     tools=tools,
@@ -954,7 +968,7 @@ class ForegroundHarnessController:
                 end = await session.prompt(
                     prompt_payload,
                     on_event=on_event,
-                    on_approval=approve if host.app.presenting else None,
+                    on_approval=approve_cb,
                     on_question=ask if host.app.presenting else None,
                     stop=stop,
                     on_preview=present_preview,
@@ -962,12 +976,12 @@ class ForegroundHarnessController:
                     on_ready=ready,
                     on_commands=on_commands,
                 )
-            elif host.app.presenting:
+            elif host.app.presenting or approve_cb is not None:
                 end = await session.prompt(
                     prompt_payload,
                     on_event=on_event,
-                    on_approval=approve,
-                    on_question=ask,
+                    on_approval=approve_cb,
+                    on_question=ask if host.app.presenting else None,
                     on_preview=present_preview,
                     on_ephemeral=on_ephemeral,
                     on_ready=ready,

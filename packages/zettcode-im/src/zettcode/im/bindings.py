@@ -213,6 +213,7 @@ class ChannelBinding:
     cursor: str = ""
     chats: dict[str, str] = field(default_factory=dict)
     chat_senders: dict[str, str] = field(default_factory=dict)
+    chat_kinds: dict[str, bool] = field(default_factory=dict)
     last_chat_id: str = ""
     last_inbound_at: float = 0.0
     seen: tuple[str, ...] = ()
@@ -245,6 +246,7 @@ class ChannelBinding:
             "cursor": self.cursor,
             "chats": dict(self.chats),
             "chat_senders": dict(self.chat_senders),
+            "chat_kinds": dict(self.chat_kinds),
             "last_chat_id": self.last_chat_id,
             "last_inbound_at": self.last_inbound_at,
             "seen": list(self.seen[-_SEEN_LIMIT:]),
@@ -286,6 +288,10 @@ class ChannelBinding:
         chat_senders = (
             {str(k): v for k, v in senders_raw.items() if isinstance(v, str)} if isinstance(senders_raw, dict) else {}
         )
+        kinds_raw = raw.get("chat_kinds")
+        chat_kinds = (
+            {str(k): v for k, v in kinds_raw.items() if isinstance(v, bool)} if isinstance(kinds_raw, dict) else {}
+        )
         seen_raw = raw.get("seen")
         seen = (
             tuple(item for item in seen_raw if isinstance(item, str))[-_SEEN_LIMIT:]
@@ -308,6 +314,7 @@ class ChannelBinding:
             cursor=_text(raw.get("cursor")),
             chats=chats,
             chat_senders=chat_senders,
+            chat_kinds=chat_kinds,
             last_chat_id=_text(raw.get("last_chat_id")).strip(),
             last_inbound_at=_number(raw.get("last_inbound_at")),
             seen=seen,
@@ -519,6 +526,7 @@ class BindingsStore:
                     cursor="" if reset_runtime else (binding.cursor or existing.cursor),
                     chats={} if reset_runtime else (binding.chats or existing.chats),
                     chat_senders={} if reset_runtime else (binding.chat_senders or existing.chat_senders),
+                    chat_kinds={} if reset_runtime else (binding.chat_kinds or existing.chat_kinds),
                     last_chat_id="" if reset_runtime else (binding.last_chat_id or existing.last_chat_id),
                     last_inbound_at=0.0 if reset_runtime else (binding.last_inbound_at or existing.last_inbound_at),
                     seen=() if reset_runtime else (binding.seen or existing.seen),
@@ -549,6 +557,7 @@ class BindingsStore:
         event_id: str | None = None,
         chat_id: str | None = None,
         sender_id: str | None = None,
+        is_group: bool | None = None,
         reply_token: str | None = None,
         record_chat: bool = False,
         inbound_at: float | None = None,
@@ -566,6 +575,7 @@ class BindingsStore:
                     del seen[:-_SEEN_LIMIT]
                 chats = dict(item.chats)
                 chat_senders = dict(item.chat_senders)
+                chat_kinds = dict(item.chat_kinds)
                 next_last_chat = item.last_chat_id
                 next_last_inbound = item.last_inbound_at
                 if chat_id and (record_chat or reply_token):
@@ -574,10 +584,14 @@ class BindingsStore:
                     if sender_id:
                         chat_senders.pop(chat_id, None)
                         chat_senders[chat_id] = sender_id
+                    if is_group is not None:
+                        chat_kinds.pop(chat_id, None)
+                        chat_kinds[chat_id] = is_group
                     while len(chats) > _CHATS_LIMIT:
                         evicted = next(iter(chats))
                         chats.pop(evicted, None)
                         chat_senders.pop(evicted, None)
+                        chat_kinds.pop(evicted, None)
                 if chat_id and record_chat:
                     next_last_chat = chat_id
                     next_last_inbound = time.time() if inbound_at is None else inbound_at
@@ -587,6 +601,7 @@ class BindingsStore:
                     seen=tuple(seen),
                     chats=chats,
                     chat_senders=chat_senders,
+                    chat_kinds=chat_kinds,
                     last_chat_id=next_last_chat,
                     last_inbound_at=next_last_inbound,
                     account_name=item.account_name if not account_name else account_name,
@@ -710,12 +725,14 @@ class BindingsStore:
                 kept = tuple(entry for entry in item.allow if entry.user_id != uid)
                 chats = dict(item.chats)
                 chat_senders = dict(item.chat_senders)
+                chat_kinds = dict(item.chat_kinds)
                 removed_chats = {cid for cid, sid in chat_senders.items() if sid == uid}
                 if uid in chats:
                     removed_chats.add(uid)
                 for cid in removed_chats:
                     chats.pop(cid, None)
                     chat_senders.pop(cid, None)
+                    chat_kinds.pop(cid, None)
                 next_last_chat = item.last_chat_id
                 if next_last_chat in removed_chats:
                     next_last_chat = next(reversed(chats)) if chats else ""
@@ -724,6 +741,7 @@ class BindingsStore:
                     allow=kept,
                     chats=chats,
                     chat_senders=chat_senders,
+                    chat_kinds=chat_kinds,
                     last_chat_id=next_last_chat,
                     updated_at=now,
                 )
@@ -870,6 +888,8 @@ def credential_account_key(platform: str, credentials: dict[str, Any]) -> str:
         return _text(credentials.get("bot_id")).strip()
     if plat == "feishu":
         return _text(credentials.get("app_id")).strip()
+    if plat == "dingtalk":
+        return _text(credentials.get("client_id")).strip()
     if plat == "telegram":
         return _text(credentials.get("bot_id")).strip() or _text(credentials.get("bot_username")).strip().lower()
     if plat == "slack":

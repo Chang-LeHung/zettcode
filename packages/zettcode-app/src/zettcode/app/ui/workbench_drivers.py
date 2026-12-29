@@ -90,6 +90,8 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
             effort=session.effort,
             title=self._normalized_draft_title(session.title),
             external_usage=session.external_usage,
+            permission=session.permission,
+            permission_getter=lambda: session.permission or self.client.permission,
         )
 
     def _workbench_submit(self, value: str, *, command: bool | None = None) -> bool | None:

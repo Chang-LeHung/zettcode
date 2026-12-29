@@ -75,11 +75,10 @@ def _permissions_for_harness(harness: str, *, fallback_permission: str | None = 
     if harness == DEFAULT_BOT_HARNESS:
         return _PERMISSIONS
     modes = daemon_permissions(harness)
-    if modes:
-        return modes
-    if fallback_permission:
-        return (fallback_permission,)
-    return ("auto",)
+    choices: list[str] = list(modes) if modes else []
+    if fallback_permission and fallback_permission not in choices:
+        choices.append(fallback_permission)
+    return tuple(choices) if choices else ("auto",)
 
 
 _ROLE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")

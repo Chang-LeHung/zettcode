@@ -18,7 +18,7 @@ HARNESS_AGY = "agy"
 #: Native daemon shell levels. ``ask`` uses live approvals in the terminal inbox.
 PERMISSIONS = ("deny", "ask", "safe", "full")
 #: External modes are validated against the selected adapter before starting it.
-SPAWN_PERMISSIONS = (*PERMISSIONS, "auto", "read-only", "workspace-write")
+SPAWN_PERMISSIONS = (*PERMISSIONS, "sandbox", "auto", "read-only", "workspace-write")
 COLLABORATION_MODES = ("default", "plan")
 
 __all__ = [

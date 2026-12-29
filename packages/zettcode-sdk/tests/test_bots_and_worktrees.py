@@ -1883,7 +1883,10 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
     with pytest.raises(ConfigurationError, match="Unknown harness"):
         registry.create("Bad Harness", repo, harness="not-a-harness")
     with pytest.raises(ConfigurationError, match="Invalid worker permission"):
-        registry.create("Bad Perm", repo, harness="claude-code", worker_permission="full")
+        registry.create("Bad Perm", repo, harness="claude-code", worker_permission="bogus")
+    full_ext = registry.create("Claude Full", repo, harness="claude-code", worker_permission="full")
+    assert full_ext.worker_permission == "full"
+    registry.delete(full_ext.bot_id)
 
     # Switching harness updates incompatible permission to the new harness default.
     switched = registry.update(ext_bot.bot_id, harness="zettcode")
@@ -1964,7 +1967,7 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
             "name": "Claude",
             "workspace": str(repo),
             "harness": "claude-code",
-            "worker_permission": "full",
+            "worker_permission": "bogus",
         }
     )
     assert bad_perm_claude is not None
@@ -1976,7 +1979,7 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
             "name": "Codex",
             "workspace": str(repo),
             "harness": "codex",
-            "worker_permission": "full",
+            "worker_permission": "bogus",
         }
     )
     assert bad_perm_codex is not None
@@ -1985,4 +1988,4 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
         assert bad_perm_codex.worker_permission == codex_default
     else:
         # Codex daemons are POSIX-only; on Windows preserve the stored permission string.
-        assert bad_perm_codex.worker_permission == "full"
+        assert bad_perm_codex.worker_permission == "bogus"

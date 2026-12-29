@@ -520,3 +520,165 @@ def test_compact_and_inline_math_render_dots_and_transpose():
 )
 def test_standard_symbol_commands_are_supported(command, symbol):
     assert _lines(f"$$a {command} b$$", width=120) == [f"a {symbol} b"]
+
+
+def test_multiline_math_with_content_on_opener_or_closer_does_not_swallow_document():
+    """P0 #1: Non-bare multi-line $$ / \\[ fences render properly and preserve following Markdown."""
+    src1 = "$$x^2\n+ y^2\n$$\n\nHere is **bold** text."
+    lines1 = [line.text for line in render_markdown(src1, 80) if line.text]
+    assert lines1 == ["x² + y²", "Here is bold text."]
+    assert stable_cut(src1) == src1.index("Here is")
+
+    src2 = "$$\nE = mc^2 $$\n\nHere is **bold** text."
+    lines2 = [line.text for line in render_markdown(src2, 80) if line.text]
+    assert lines2 == ["E = mc²", "Here is bold text."]
+    assert stable_cut(src2) == src2.index("Here is")
+
+    src3 = "$$\\begin{aligned}\nx &= 1 \\\\\ny &= 2\n\\end{aligned}$$\n\nAfter"
+    lines3 = [line.text for line in render_markdown(src3, 80) if line.text]
+    assert lines3 == ["x= 1", "y= 2", "After"]
+
+
+def test_inline_dollar_preserves_prices_cjk_and_shell_variables():
+    """P0 #2: Prices and shell vars never pair across prose into later formulas or strip '$'."""
+    assert "".join(s.text for s in inline_markdown(r"Prices are $5 ($x^2$).")) == "Prices are $5 (x²)."
+    assert "".join(s.text for s in inline_markdown(r"价格是$5，公式是$x^2$。")) == "价格是$5，公式是x²。"
+    assert "".join(s.text for s in inline_markdown(r"Path is $HOME/$USER and ($FOO) + ($BAR)")) == (
+        "Path is $HOME/$USER and ($FOO) + ($BAR)"
+    )
+    assert "".join(s.text for s in inline_markdown(r"公式$x^2$的值")) == "公式x²的值"
+    assert "".join(s.text for s in inline_markdown(r"$a$$b$")) == "ab"
+
+
+def test_inline_math_containing_bracket_parens_is_not_hijacked_as_link():
+    """P0 #3: `](...)` inside inline math stays math, while real links around math still work."""
+    assert "".join(s.text for s in inline_markdown(r"$\left[x^2\right](t)$ and $f[x](y)$")) == "[x²](t) and f[x](y)"
+    assert "".join(s.text for s in inline_markdown(r"\(f[x](y)\)")) == "f[x](y)"
+
+
+def test_table_cells_preserve_math_pipes_norms_and_row_breaks():
+    """P0 #4: Table row splitting keeps `|`, `\\|`, and `\\\\` intact inside inline math."""
+    table = (
+        "| Expr | Name |\n"
+        "| --- | --- |\n"
+        "| $|x|$ | abs |\n"
+        r"| $\|x\|$ | norm |" + "\n"
+        r"| $\begin{pmatrix} a \\ b \end{pmatrix}$ | vec |" + "\n"
+        "| $5 | $10 |"
+    )
+    rendered = "\n".join(_lines(table, width=80))
+    assert "|x|" in rendered and "abs" in rendered
+    assert "‖x‖" in rendered and "norm" in rendered
+    assert "(a; b)" in rendered and "vec" in rendered
+    assert "$5" in rendered and "$10" in rendered
+
+
+def test_paren_math_between_currency_and_later_dollar_math_still_renders():
+    """P0 #5: Currency `$10` before `\\(x^2\\)` and `$y^2$` does not hide `\\(x^2\\)`."""
+    assert "".join(s.text for s in inline_markdown(r"$10 and \(x^2\) and $y^2$")) == "$10 and x² and y²"
+
+
+def test_math_2d_alignment_separation_braces_and_arrows():
+    """P1 #6-#14: aligned rigid shift, adjacent fractions, limit spacing, bare {}, \\\\[4pt], quotes, arrows, sqrt."""
+    # P1 #6: aligned left-column fraction keeps internal centering
+    aligned = _lines(r"$$\begin{aligned}\frac{1}{1000} &= x \\ a + b + c &= y\end{aligned}$$")
+    assert aligned[0].strip() == "1"
+    assert aligned[0].index("1") < aligned[1].index("=") - 1
+
+    # P1 #7: adjacent fractions get a gap instead of fusing into one bar
+    fracs = _lines(r"$$\frac{1}{2}\frac{3}{4}$$")
+    assert fracs == ["1 3", "─ ─", "2 4"]
+
+    # P1 #8: limit operator does not collide into adjacent fraction or second sum
+    sum_frac = _lines(r"$$\sum_{i=1}^n\frac{1}{i}$$")
+    assert "i=1 i" in sum_frac[2]
+    double_sum = _lines(r"$$\sum_{k=1}^n\sum_{j=1}^k a_{jk}$$")
+    assert "k=1 j=1" in double_sum[2]
+
+    # P1 #9: bare grouping braces do not invent parentheses or flatten 2D fractions
+    assert "".join(s.text for s in inline_markdown(r"${x}_i + {\hat{y}}_j$")) == "xᵢ + y\u0302ⱼ"
+    assert _lines(r"$${\frac{a}{b}}$$") == ["a", "─", "b"]
+    assert "".join(s.text for s in inline_markdown(r"${a+b}^2$")) == "(a+b)²"
+
+    # P1 #10: \\[4pt] row spacing does not leak literally
+    spaced = _lines(r"$$\begin{aligned} a &= 1 \\[4pt] b &= 2 \end{aligned}$$")
+    assert all("[4pt]" not in line for line in spaced)
+    assert spaced == ["a= 1", "b= 2"]
+
+    # P1 #11: trailing punctuation, inline $$ emphasis safety, and quote/list display math
+    assert _lines(r"$$x * y * z$$.") == ["x * y * z."]
+    assert "".join(s.text for s in inline_markdown(r"See $$x * y * z$$ here")) == "See $$x * y * z$$ here"
+    assert _lines(r"> $$x_1 + x_2 = y$$") == ["│ x₁ + x₂ = y"]
+    assert _lines(r"- $$x_1 + x_2 = y$$") == ["  · x₁ + x₂ = y"]
+
+    # P1 #12: quoted math, prime apostrophe, and math ratios
+    assert "".join(s.text for s in inline_markdown(r'We define "\(x_1 + x_2\)" as the sum.')) == (
+        'We define "x₁ + x₂" as the sum.'
+    )
+    assert "".join(s.text for s in inline_markdown(r"Compute \((x)'\) and \(\alpha^2\) — it's simple.")) == (
+        "Compute (x)' and α² — it's simple."
+    )
+    assert "".join(s.text for s in inline_markdown(r"The ratio \(x\)/2 and \(a\)/\(b\)")) == "The ratio x/2 and a/b"
+
+    # P1 #13 & #14: empty above arrow label & spaces inside [...]
+    assert _lines(r"$$A \xrightarrow[n\to\infty]{} B$$") == ["A  ⟶  B", "  n→∞"]
+    assert _lines(r"$$\sqrt[ 3 ]{x}$$") == ["∛(x)"]
+
+
+def test_extended_latex_environments_commands_and_symbols():
+    """P2: Common LLM LaTeX environments, annotations, fonts, delimiters, and symbols render cleanly."""
+    # Environments: align*, gather*, equation*, array, rcases
+    assert _lines(r"$$\begin{align*}a &= 1 \\ b &= 2\end{align*}$$") == ["a= 1", "b= 2"]
+    assert _lines(r"$$\begin{gather*}x = 1 \\ y = 2\end{gather*}$$") == ["x = 1", "y = 2"]
+    assert _lines(r"$$\begin{equation*}E = mc^2\end{equation*}$$") == ["E = mc²"]
+    assert _lines(r"$$\begin{array}{cc}1 & 2 \\ 3 & 4\end{array}$$") == ["1  2", "3  4"]
+    assert any("}" in row or "⎫" in row for row in _lines(r"$$\begin{rcases}a \\ b\end{rcases}$$"))
+
+    # Structural & style commands
+    boxed = _lines(r"$$\boxed{x = 42}$$")
+    assert len(boxed) == 3 and "x = 42" in boxed[1] and boxed[0].startswith("┌")
+    underlined = _lines(r"$$\underline{abc}$$")
+    assert underlined == ["abc", "───"]
+    assert _lines(r"$$x \overset{\text{def}}{=} y$$") == ["  def", "x  =  y"]
+    assert _lines(r"$$\underset{x}{\arg\min} f(x)$$") == ["arg min f(x)", "   x"]
+    assert _lines(r"$$\sum\limits_{i=1}^n x_i$$") == [" n", " ∑  xᵢ", "i=1"]
+    assert _lines(r"$$\displaystyle \bm{x} + \textbf{y} + \textcolor{red}{z}$$") == ["x + y + z"]
+    assert _lines(r"$$a = 1 \\ b = 2$$") == ["a = 1", "b = 2"]
+    assert "".join(s.text for s in inline_markdown(r"${}_n C_k$")) == "ₙ Cₖ"
+
+    # Sized/middle delimiters & high-frequency symbols
+    assert _lines(r"$$\left( A \middle| B \right)$$") == ["(A | B)"]
+    assert _lines(r"$$\bigg[ x \bigg]$$") == ["[ x ]"]
+    assert _lines(r"$$f^\prime \colon X \to Y,\ a~b,\ x \leqslant y,\ p \not\in S,\ \Pr(A) \coloneqq 1$$") == [
+        "f′ : X → Y, a b, x ≤ y, p ∉ S, Pr(A) ≔ 1"
+    ]
+
+
+def test_inline_display_lines_do_not_swallow_following_markdown():
+    """Lines with closed $$...$$ or \\[...\\] plus trailing prose must not swallow subsequent blocks."""
+    from zettcode.tui.widgets.markdown import split_table_row
+
+    doc1 = "$$a$$ + $$b$$\n\nNext **bold** paragraph.\n"
+    rows1 = _lines(doc1)
+    assert any("Next bold paragraph." in row for row in rows1)
+    assert stable_cut(doc1) > 0
+
+    doc2 = "para\n\n$$a$$ and more\n\n**bold** tail\n"
+    rows2 = _lines(doc2)
+    assert any("bold tail" in row for row in rows2)
+    assert stable_cut(doc2) == len("para\n\n$$a$$ and more\n\n")
+
+    doc3 = r"\[a\] and more" + "\n\n**bold** paragraph.\n"
+    rows3 = _lines(doc3)
+    assert any("bold paragraph." in row for row in rows3)
+    assert stable_cut(doc3) > 0
+
+    # Link targets starting with math delimiters stay literal URLs (never converted to math).
+    assert "".join(s.text for s in inline_markdown("[x]($x^2$)")) == "x <$x^2$>"
+    assert "".join(s.text for s in inline_markdown(r"[x](\(a\))")) == r"x <\(a\>)"
+    assert "<a>" not in "".join(s.text for s in inline_markdown(r"[x](\(a\))"))
+    # While math containing brackets + parens still renders as math.
+    assert "".join(s.text for s in inline_markdown(r"$\left[x^2\right](t)$")) == "[x²](t)"
+
+    # Table cells preserve pipes inside inline $$...$$ spans.
+    assert split_table_row("| $$a|b$$ | x |") == ["$$a|b$$", "x"]

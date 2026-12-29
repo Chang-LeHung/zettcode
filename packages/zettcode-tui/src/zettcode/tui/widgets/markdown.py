@@ -24,9 +24,10 @@ from ._math import render_formula
 
 FENCE = "```"
 _MATH_FENCE = "$$"
-# A compact display occupies a whole line. A partial closing delimiter (or
-# escape) is kept literal while streaming; only a bare $$ opens a fence.
-_COMPACT_MATH = re.compile(r"\$\$(?!\$)((?:[^$\\]|\\.)*)(\$\$?|\\)?")
+# A compact display occupies a whole line (with optional trailing sentence punctuation).
+# A partial closing delimiter (or escape) is kept literal while streaming.
+_TRAILING_MATH_PUNCT = r"([.,;:!?。，；：！？]?)"
+_COMPACT_MATH = re.compile(rf"\$\$(?!\$)((?:[^$\\]|\\.)*)(\$\$?|\\)?{_TRAILING_MATH_PUNCT}")
 TABLE_GAP = 3
 TABLE_MIN_COLUMN = 4
 TABLE_MAX_COLUMN = 60
@@ -34,8 +35,9 @@ TABLE_MAX_COLUMN = 60
 #: reads as content under its heading instead of another paragraph.
 LIST_INDENT = 2
 _DISPLAY_FENCES = {"$$": "$$", r"\[": r"\]"}
-_BRACKET_DISPLAY = re.compile(r"\\\[((?:[^\\]|\\[^\]])*)(\\\]|\\)?")
-_BLOCK_BOUNDARY = re.compile(r"^[^\S\n]*(?P<fence>```|(?:\$\$|\\[\[\]])[^\S\n]*(?=\n|$))|(?<=\n)[ \t]*\n", re.MULTILINE)
+_BRACKET_DISPLAY = re.compile(rf"\\\[((?:[^\\]|\\[^\]])*)(\\\]|\\)?{_TRAILING_MATH_PUNCT}")
+_SHELL_CMD_BEFORE_QUOTE = re.compile(r"\b(?:sed|grep|egrep|fgrep|awk|gawk|perl|find|expr)\s+(?:-\S+\s+)*$")
+_BRE_SIGNAL = re.compile(r"(?:^s/|\\\||\\[1-9])")
 # Underscore emphasis needs a word boundary on both sides, as CommonMark does:
 # otherwise ``replace_in_file`` would lose the underscores that spell it.
 # A code span is opened by a run of backticks and closed by the same run, so
@@ -49,13 +51,17 @@ _INLINE = re.compile(
     r"(~~.+?~~|\*\*.+?\*\*|__.+?__|\[[^]]+\]\([^)]+\)|(?<!\*)\*[^*]+\*(?!\*)|(?<![\w_])_[^_\n]+_(?![\w_]))"
 )
 # Code, link destinations and math are atomic while Markdown emphasis is matched.
-_CODE_OR_TARGET = re.compile(rf"{_CODE.pattern}|(?<=\]\()[^)]+(?=\))")
+_LINK_TARGET = re.compile(r"(?<=\]\()[^)]+(?=\))")
 _ATOMIC_MARK = re.compile(r"\x00atom([0-9]+)\x00")
 # Stop at another opener instead of rescanning the whole tail for every unmatched pair.
-_INLINE_MATH = re.compile(r"(?<!\\)\\\((?P<body>(?:[^\\\x00\n]|\\[^()\x00\n])*)\\\)|(?<!\\)\\+\$+|\$+")
+_INLINE_MATH = re.compile(
+    r"(?<!\\)\\\((?P<body>(?:[^\\\x00\n]|\\[^()\x00\n])*)\\\)"
+    r"|(?<!\\)\$\$(?!\$)(?P<display>(?:[^$\\\x00\n]|\\[^\x00\n])+)\$\$(?!\$)"
+    r"|(?<!\\)\\+\$+|\$+"
+)
 _MATH_SIGNAL = re.compile(r"\\[A-Za-z]|(?<!\\)[^\\\w\s.*?()\[\]|]|[^\x00-\x7f]")
 _INLINE_QUOTES = re.compile(r"(?<![\w\\])'(?:[^'\n])*'|(?<!\\)\"(?:[^\"\\\n]|\\.)*\"")
-_DOLLAR_CLOSE = re.compile(r"(?<![\s$\\])\$(?![\d$])")
+_DOLLAR_CLOSE = re.compile(r"(?<![\s$\\])\$(?![A-Za-z0-9$])")
 _ESCAPED_DOLLAR = re.compile(r"(?<!\\)(\\+)\$")
 _HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
 _BULLET = re.compile(r"^(\s*)[-+*]\s+(.+)$")
@@ -127,6 +133,73 @@ def decode_entities(text: str) -> str:
     return _ENTITY.sub(replace_reference, text)
 
 
+def _strip_closing_math(line: str, closer: str) -> tuple[str, str] | None:
+    """If ``line`` ends with an unescaped math ``closer`` (plus optional punctuation), return ``(before, suffix)``."""
+    trimmed = line.rstrip()
+    if not trimmed:
+        return None
+    suffix = ""
+    if trimmed[-1] in ".,;:!?。，；：！？":
+        suffix = trimmed[-1]
+        trimmed = trimmed[:-1].rstrip()
+    if not trimmed.endswith(closer):
+        return None
+    prefix = trimmed[: -len(closer)]
+    if closer == _MATH_FENCE:
+        if prefix.endswith("$"):
+            return None
+        backslashes = len(prefix) - len(prefix.rstrip("\\"))
+        if backslashes % 2:
+            return None
+    else:
+        backslashes = len(prefix) - len(prefix.rstrip("\\"))
+        if backslashes % 2:
+            return None
+    return prefix, suffix
+
+
+def _has_unescaped_closer(text: str, closer: str) -> bool:
+    """Return whether ``text`` contains an unescaped ``closer`` (``$$`` or ``\\]``)."""
+    idx = 0
+    clen = len(closer)
+    limit = len(text) - clen
+    while idx <= limit:
+        found = text.find(closer, idx)
+        if found == -1:
+            return False
+        prefix = text[:found]
+        backslashes = len(prefix) - len(prefix.rstrip("\\"))
+        if backslashes % 2 == 0:
+            return True
+        idx = found + 1
+    return False
+
+
+def _compact_display_match(stripped: str) -> tuple[str | None, str, str] | None:
+    """Match a single-line ``$$...$$`` or ``\\[...\\]`` display block.
+
+    Returns ``(payload_or_none, opener, suffix)`` if ``stripped`` starts with ``$$`` (not ``$$$``)
+    or ``\\[`` and forms a single-line display (closed or partial streaming), or ``None`` otherwise.
+    """
+    if stripped.startswith(_MATH_FENCE) and not stripped.startswith("$$$"):
+        match = _COMPACT_MATH.fullmatch(stripped)
+        if match is not None:
+            payload = match[1] if match[2] == _MATH_FENCE else None
+            return payload, _MATH_FENCE, match[3] if payload is not None else ""
+        if _has_unescaped_closer(stripped[2:], _MATH_FENCE):
+            return None
+        return None, _MATH_FENCE, ""
+    if stripped.startswith(r"\["):
+        match = _BRACKET_DISPLAY.fullmatch(stripped)
+        if match is not None:
+            payload = match[1] if match[2] == r"\]" else None
+            return payload, r"\[", match[3] if payload is not None else ""
+        if _has_unescaped_closer(stripped[2:], r"\]"):
+            return None
+        return None, r"\[", ""
+    return None
+
+
 def stable_cut(text: str) -> int:
     """Return how much of the tail is closed and safe to cache.
 
@@ -135,17 +208,32 @@ def stable_cut(text: str) -> int:
     so appending the rest of a streamed line cannot invalidate the cut.
     """
     cut = 0
-    opened = None
-    for match in _BLOCK_BOUNDARY.finditer(text):
-        fence = match.group("fence")
-        if fence is not None:
-            kind = fence.strip()
-            if opened is None:
-                opened = FENCE if kind == FENCE else _DISPLAY_FENCES.get(kind)
-            elif opened == kind:
+    opened: str | None = None
+    pos = 0
+    length = len(text)
+    while pos < length:
+        nl = text.find("\n", pos)
+        has_nl = nl != -1
+        end = nl + 1 if has_nl else length
+        raw_line = text[pos : nl if has_nl else length]
+        stripped = raw_line.strip()
+        if opened == FENCE:
+            if stripped.startswith(FENCE):
                 opened = None
-        elif opened is None:
-            cut = match.end()
+        elif opened in ("$$", r"\]"):
+            if _strip_closing_math(raw_line, opened) is not None:
+                opened = None
+        else:
+            if stripped.startswith(FENCE):
+                opened = FENCE
+            elif stripped in _DISPLAY_FENCES:
+                opened = _DISPLAY_FENCES[stripped]
+            elif has_nl and (compact := _compact_display_match(stripped)) is not None and compact[0] is None:
+                # Non-bare opener with a newline after it opens a multi-line math fence.
+                opened = _DISPLAY_FENCES[compact[1]]
+            elif not stripped and has_nl and pos > 0:
+                cut = end
+        pos = end
     return cut
 
 
@@ -167,6 +255,7 @@ class _MathBlock:
 
     payload: str | None
     fallback: tuple[str, ...]
+    suffix: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,25 +379,44 @@ def _parse_markdown_blocks_with_state(text: str, theme: Theme) -> tuple[list[_Pa
             blocks.append(TextLine(tuple(code_spans(line, language, theme)), metadata=2))
             index += 1
             continue
-        compact = _COMPACT_MATH.fullmatch(stripped) if stripped.startswith(_MATH_FENCE) else None
-        bracket = _BRACKET_DISPLAY.fullmatch(stripped) if stripped.startswith(r"\[") else None
-        closer = _DISPLAY_FENCES.get(stripped)
-        if closer is not None or compact is not None or bracket is not None:
-            if closer is not None:
+        display_match = _compact_display_match(stripped)
+        if display_match is not None:
+            compact_payload, opener, suffix = display_match
+            closer = _DISPLAY_FENCES[opener]
+            if compact_payload is not None:
+                blocks.append(_MathBlock(payload=compact_payload, fallback=(source[index],), suffix=suffix))
+                index += 1
+                continue
+            # Bare opener or multi-line opener (with lines following it) scans to the closing fence.
+            # A non-bare unclosed line at the very end stays single-line while streaming (R24).
+            if stripped == opener or index + 1 < len(source):
                 end = index + 1
-                while end < len(source) and source[end].strip() != closer:
+                closing: tuple[str, str] | None = None
+                while end < len(source):
+                    closing = _strip_closing_math(source[end], closer)
+                    if closing is not None:
+                        break
                     end += 1
-                payload = "\n".join(source[index + 1 : end]) if end < len(source) else None
-                stop = min(end + 1, len(source))
-            else:
-                payload = None
-                if bracket and bracket[2] == r"\]":
-                    payload = bracket[1]
-                elif compact and compact[2] == _MATH_FENCE:
-                    payload = compact[1]
-                stop = index + 1
-            blocks.append(_MathBlock(payload=payload, fallback=tuple(source[index:stop])))
-            index = stop
+                if closing is not None:
+                    first_piece = stripped[len(opener) :].strip()
+                    last_piece, close_suffix = closing
+                    last_piece = last_piece.strip()
+                    parts_ml: list[str] = []
+                    if first_piece:
+                        parts_ml.append(first_piece)
+                    parts_ml.extend(source[index + 1 : end])
+                    if last_piece:
+                        parts_ml.append(last_piece)
+                    payload: str | None = "\n".join(parts_ml)
+                    stop = end + 1
+                    blocks.append(_MathBlock(payload=payload, fallback=tuple(source[index:stop]), suffix=close_suffix))
+                else:
+                    stop = len(source)
+                    blocks.append(_MathBlock(payload=None, fallback=tuple(source[index:stop])))
+                index = stop
+                continue
+            blocks.append(_MathBlock(payload=None, fallback=(source[index],)))
+            index += 1
             continue
         if index + 1 < len(source):
             header = split_table_row(line)
@@ -331,7 +439,12 @@ def _parse_markdown_blocks_with_state(text: str, theme: Theme) -> tuple[list[_Pa
             continue
         quote = _QUOTE.match(line)
         if quote:
-            blocks.append(_QuoteBlock(tuple(inline_markdown(quote.group(1), base=quote_base, theme=theme))))
+            qbody = quote.group(1)
+            qmath = _compact_display_match(qbody.strip())
+            if qmath is not None and qmath[0] is not None and (rendered_q := render_formula(qmath[0])) is not None:
+                blocks.append(_QuoteBlock((Span(rendered_q[0] + qmath[2], quote_base),)))
+            else:
+                blocks.append(_QuoteBlock(tuple(inline_markdown(qbody, base=quote_base, theme=theme))))
             index += 1
             continue
         heading = _HEADING.match(line)
@@ -345,25 +458,25 @@ def _parse_markdown_blocks_with_state(text: str, theme: Theme) -> tuple[list[_Pa
         bullet = _BULLET.match(line)
         if bullet:
             prefix = " " * LIST_INDENT + f"{bullet.group(1)}{SEPARATOR} "
-            blocks.append(
-                _ListBlock(
-                    prefix=prefix,
-                    prefix_width=display_width(prefix),
-                    spans=tuple(inline_markdown(bullet.group(2), theme=theme)),
-                )
-            )
+            bbody = bullet.group(2)
+            bmath = _compact_display_match(bbody.strip())
+            if bmath is not None and bmath[0] is not None and (rendered_b := render_formula(bmath[0])) is not None:
+                bspans: tuple[Span, ...] = (Span(rendered_b[0] + bmath[2], Style(foreground=theme.text)),)
+            else:
+                bspans = tuple(inline_markdown(bbody, theme=theme))
+            blocks.append(_ListBlock(prefix=prefix, prefix_width=display_width(prefix), spans=bspans))
             index += 1
             continue
         ordered = _ORDERED.match(line)
         if ordered:
             prefix = " " * LIST_INDENT + f"{ordered.group(1)}{ordered.group(2)}. "
-            blocks.append(
-                _ListBlock(
-                    prefix=prefix,
-                    prefix_width=display_width(prefix),
-                    spans=tuple(inline_markdown(ordered.group(3), theme=theme)),
-                )
-            )
+            obody = ordered.group(3)
+            omath = _compact_display_match(obody.strip())
+            if omath is not None and omath[0] is not None and (rendered_o := render_formula(omath[0])) is not None:
+                ospans: tuple[Span, ...] = (Span(rendered_o[0] + omath[2], Style(foreground=theme.text)),)
+            else:
+                ospans = tuple(inline_markdown(obody, theme=theme))
+            blocks.append(_ListBlock(prefix=prefix, prefix_width=display_width(prefix), spans=ospans))
             index += 1
             continue
         rendered = markdown_line(line, theme=theme)
@@ -410,6 +523,8 @@ def _layout_markdown_blocks(blocks: Sequence[_ParsedBlock], width: int, theme: T
                 )
         elif isinstance(block, _MathBlock):
             formula = render_formula(block.payload, width) if block.payload is not None else None
+            if formula is not None and block.suffix:
+                formula = (*formula[:-1], formula[-1] + block.suffix)
             logical.extend(TextLine((Span(row, math_style),)) for row in (formula or block.fallback))
         else:
             logical.extend(_layout_table_block(block, width, theme))
@@ -498,35 +613,103 @@ def list_lines(marker: str, body: str, width: int, theme: Theme) -> list[TextLin
     ]
 
 
+def _has_unescaped_dollar(value: str, start: int, end: int) -> bool:
+    """Return whether ``value[start:end]`` contains an unescaped ``$``."""
+    idx = value.find("$", start, end)
+    while idx != -1:
+        backslashes = 0
+        pos = idx - 1
+        while pos >= start and value[pos] == "\\":
+            backslashes += 1
+            pos -= 1
+        if backslashes % 2 == 0:
+            return True
+        idx = value.find("$", idx + 1, end)
+    return False
+
+
+def _is_shell_quoted_bre(value: str, quote_start: int, quote_end: int, body: str) -> bool:
+    """Return whether a quoted ``\\(...\\)`` looks like a shell/BRE regex rather than quoted math."""
+    quoted_inner = value[quote_start + 1 : quote_end - 1]
+    if _BRE_SIGNAL.search(quoted_inner):
+        return True
+    if _SHELL_CMD_BEFORE_QUOTE.search(value[:quote_start]):
+        return True
+    return not _MATH_SIGNAL.search(body)
+
+
 def _mask_math(value: str, atoms: list[tuple[str, Style | None]]) -> str:
-    """Hide inline formulas from the emphasis rules, even on fallback."""
+    """Hide inline formulas (and link targets outside math) from emphasis rules, even on fallback."""
+    # Precompute link targets; a target is only applied when outside an active math span.
+    link_targets = list(_LINK_TARGET.finditer(value))
+    link_idx = 0
     pieces: list[str] = []
     cursor = 0
-    opening = None
+    opening: int | None = None
     dollar_closers = iter(_DOLLAR_CLOSE.finditer(value))
     dollar_close = None
     quotes = iter(_INLINE_QUOTES.finditer(value))
     quote = next(quotes, None) if r"\(" in value else None
+
+    def flush_link_targets_before(limit: int) -> None:
+        nonlocal cursor, link_idx
+        while link_idx < len(link_targets) and link_targets[link_idx].start() <= limit:
+            lt = link_targets[link_idx]
+            link_idx += 1
+            if lt.start() < cursor:
+                continue
+            pieces.extend((value[cursor : lt.start()], _hold(atoms, decode_entities(lt.group()))))
+            cursor = lt.end()
+
     for match in _INLINE_MATH.finditer(value):
         start, end = match.span()
+        if start < cursor:
+            continue
+        if opening is None:
+            flush_link_targets_before(start)
+            if start < cursor:
+                continue
         token = match.group()
+        if match["display"] is not None:
+            # Inline $$...$$ stays literal (not converted to inline math), but is masked atomically
+            # so emphasis delimiters like * and _ inside it are never eaten.
+            if opening is None:
+                pieces.extend((value[cursor:start], _hold(atoms, token)))
+                cursor = end
+            continue
         if match["body"] is not None:
-            # A parenthesized pair inside dollar math belongs to the outer
-            # formula. Do not rewrite it if that formula falls back to source.
+            # A parenthesized pair inside dollar math belongs to the outer formula only when
+            # the matching closing $ does not belong to a later $ opener on the same line.
             if opening is not None:
                 while dollar_close is None or dollar_close.start() < end:
                     dollar_close = next(dollar_closers, None)
                     if dollar_close is None:
                         break
-                if dollar_close is not None and value.find("\x00", opening, dollar_close.start()) == -1:
+                if (
+                    dollar_close is not None
+                    and value.find("\x00", opening, dollar_close.start()) == -1
+                    and not _has_unescaped_dollar(value, end, dollar_close.start())
+                ):
+                    continue
+                # Not enclosed by opening (e.g. a prior currency like `$10`); flush link targets before \(.
+                opening = None
+                flush_link_targets_before(start)
+                if start < cursor:
                     continue
             # Quoted shell patterns can contain BRE groups anywhere in the argument.
             while quote is not None and quote.end() <= start:
                 quote = next(quotes, None)
             if quote is not None and quote.start() < start and end < quote.end():
-                continue
+                if _is_shell_quoted_bre(value, quote.start(), quote.end(), match["body"]):
+                    continue
             body = match["body"]
-            touches_shell = value[start - 1 : start] == "/" or value[end : end + 1] in ("/", "\\")
+            prev_ch = value[start - 1 : start]
+            next_ch = value[end : end + 1]
+            is_sed_prefix = prev_ch == "/" and value[max(0, start - 3) : start - 1] != r"\)"
+            is_backref_after = next_ch == "\\" or (
+                next_ch == "/" and len(value) > end + 2 and value[end + 1] == "\\" and value[end + 2].isdigit()
+            )
+            touches_shell = is_sed_prefix or is_backref_after
             if touches_shell and not _MATH_SIGNAL.search(body):
                 continue
             formula = render_formula(body)
@@ -537,14 +720,35 @@ def _mask_math(value: str, atoms: list[tuple[str, Style | None]]) -> str:
         escapes = len(token) - len(token.lstrip("\\"))
         if escapes % 2:
             continue
-        if end - start - escapes != 1:
+        run_len = end - start - escapes
+        if run_len != 1:
+            # Handle adjacent `$a$$b$`: if a single-dollar formula is open and `$$` closes it,
+            # close the first formula on the first `$` and treat the second `$` as a new opener.
+            if run_len == 2 and opening is not None:
+                first_pos = start + escapes
+                before = value[first_pos - 1 : first_pos]
+                if not before.isspace():
+                    source = value[opening + 1 : first_pos]
+                    if "\x00" not in source:
+                        formula = render_formula(source)
+                        pieces.extend(
+                            (
+                                value[cursor:opening],
+                                _hold(atoms, formula[0] if formula else value[opening : first_pos + 1]),
+                            )
+                        )
+                        cursor = first_pos + 1
+                        after_second = value[end : end + 1]
+                        opening = first_pos + 1 if after_second and not after_second.isspace() else None
+                        continue
             opening = None
             continue
         start += escapes
         before = value[start - 1 : start]
         after = value[end : end + 1]
-        # A closer needs a non-space on the left and cannot prefix another price.
-        if opening is not None and not before.isspace() and not after.isdecimal():
+        # A closer needs a non-space on the left and cannot precede an ASCII letter/digit
+        # (so prices like `$5 ($x^2$)` and shell vars like `$HOME/$USER` never mis-pair).
+        if opening is not None and not before.isspace() and not (after.isascii() and after.isalnum()):
             source = value[opening + 1 : start]
             if "\x00" not in source:
                 formula = render_formula(source)
@@ -552,7 +756,17 @@ def _mask_math(value: str, atoms: list[tuple[str, Style | None]]) -> str:
                 cursor = end
                 opening = None
                 continue
-        opening = start if after and not after.isspace() else None
+        if after and not after.isspace():
+            if opening is not None:
+                # Abandoning an unclosed `$` (like `$5` before `$x^2$`): flush any link targets up to here.
+                flush_link_targets_before(start)
+                if start < cursor:
+                    opening = None
+                    continue
+            opening = start
+        else:
+            opening = None
+    flush_link_targets_before(len(value))
     pieces.append(value[cursor:])
     return _ESCAPED_DOLLAR.sub(lambda match: "\\" * (len(match[1]) // 2) + "$", "".join(pieces))
 
@@ -567,19 +781,19 @@ def inline_markdown(value: str, *, base: Style | None = None, theme: Theme = DAR
     base_style = base if base is not None else Style(foreground=theme.text)
     atoms: list[tuple[str, Style | None]] = []
 
-    def hide(match: re.Match[str]) -> str:
+    def hide_code(match: re.Match[str]) -> str:
         content = match.group(2)
-        if content is None:
-            return _hold(atoms, decode_entities(match.group()))
         # CommonMark strips one space on each side unless the span is all spaces.
         if content.startswith(" ") and content.endswith(" ") and content.strip():
             content = content[1:-1]
         return _hold(atoms, content, Style(foreground=theme.code.inline))
 
     # Literal NULs are never placeholder syntax, including entity-encoded NULs.
-    masked = _CODE_OR_TARGET.sub(hide, value.replace("\x00", _REPLACEMENT))
+    masked = _CODE.sub(hide_code, value.replace("\x00", _REPLACEMENT))
     if "$" in masked or r"\(" in masked:
         masked = _mask_math(masked, atoms)
+    elif "](" in masked:
+        masked = _LINK_TARGET.sub(lambda match: _hold(atoms, decode_entities(match.group())), masked)
     fragments = _inline_fragments(masked, base_style, theme, atoms)
     revealed: list[Span] = []
     for fragment in fragments:
@@ -625,8 +839,53 @@ def _inline_fragments(value: str, base: Style, theme: Theme, atoms: list[tuple[s
     return fragments
 
 
+def _find_inline_math_end(text: str, start: int) -> int | None:
+    """Return the exclusive end index of an inline ``$...$`` or ``\\(...\\)`` starting at ``start``."""
+    length = len(text)
+    if text.startswith(r"\(", start):
+        i = start + 2
+        while i < length:
+            if text[i] == "\\":
+                if i + 1 < length and text[i + 1] == ")":
+                    return i + 2
+                i += 2
+                continue
+            i += 1
+        return None
+    if text[start] == "$":
+        if start + 1 < length and text[start + 1] == "$":
+            if start + 2 < length and text[start + 2] == "$":
+                return None
+            i = start + 2
+            while i < length - 1:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == "$" and text[i + 1] == "$":
+                    return i + 2
+                i += 1
+            return None
+        if start + 1 >= length or text[start + 1].isspace():
+            return None
+        i = start + 1
+        while i < length:
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "$":
+                before = text[i - 1]
+                after = text[i + 1] if i + 1 < length else ""
+                if not before.isspace() and not (after.isascii() and after.isalnum()) and after != "$":
+                    return i + 1
+                # An unescaped `$` followed by ASCII alnum is a new opener (e.g. `$5 | $10`), not our closer.
+                return None
+            i += 1
+    return None
+
+
 def split_table_row(value: str) -> list[str] | None:
-    """Split table cells while preserving escaped and inline-code pipes."""
+    """Split table cells while preserving escaped, inline-code, and inline-math pipes."""
     stripped = value.strip()
     if "|" not in stripped:
         return None
@@ -637,15 +896,27 @@ def split_table_row(value: str) -> list[str] | None:
 
     cells: list[str] = []
     current: list[str] = []
-    escaped = False
     in_code = False
-    for character in stripped:
-        if escaped:
-            current.append(character if character in ("|", "\\") else f"\\{character}")
-            escaped = False
-        elif character == "\\":
-            escaped = True
-        elif character == "`":
+    index = 0
+    length = len(stripped)
+    while index < length:
+        character = stripped[index]
+        if not in_code and (character == "$" or stripped.startswith(r"\(", index)):
+            math_end = _find_inline_math_end(stripped, index)
+            if math_end is not None:
+                current.append(stripped[index:math_end])
+                index = math_end
+                continue
+        if character == "\\":
+            if index + 1 < length:
+                nxt = stripped[index + 1]
+                current.append(nxt if nxt in ("|", "\\") else f"\\{nxt}")
+                index += 2
+            else:
+                current.append("\\")
+                index += 1
+            continue
+        if character == "`":
             in_code = not in_code
             current.append(character)
         elif character == "|" and not in_code:
@@ -653,8 +924,7 @@ def split_table_row(value: str) -> list[str] | None:
             current = []
         else:
             current.append(character)
-    if escaped:
-        current.append("\\")
+        index += 1
     cells.append("".join(current).strip())
     return cells if len(cells) >= 2 else None
 

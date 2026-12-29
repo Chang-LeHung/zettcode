@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from zettcode.plugin_api.model_page import ForegroundChoice
+from zettcode.sdk.harness_cache import read_cached_models
 from zettcode.sdk.harnesses import ExternalBackend, external_backends, external_model_display
 
 if TYPE_CHECKING:  # pragma: no cover - keep session_driver lazy at startup
@@ -44,12 +45,13 @@ def _foreground_backends() -> tuple[ExternalBackend, ...]:
 
 
 def foreground_choices() -> tuple[ForegroundChoice, ...]:
-    """Read only the static catalogs, without starting vendor discovery."""
-    return tuple(
-        ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label)
-        for backend in _foreground_backends()
-        for model in backend.descriptor.models
-    )
+    """Read cached or static catalogs synchronously, without starting vendor discovery."""
+    choices: list[ForegroundChoice] = []
+    for backend in _foreground_backends():
+        models = read_cached_models(backend.descriptor.id) or backend.descriptor.models
+        for model in models:
+            choices.append(ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label))
+    return tuple(choices)
 
 
 async def discover_foreground_choices(workspace: Path) -> tuple[tuple[ForegroundChoice, ...], bool]:

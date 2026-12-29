@@ -32,6 +32,8 @@ from zettcode.harness import (
 )
 from zettcode.wire import HARNESS_ZETTCODE
 
+from .harness_cache import cached_discover_catalog, cached_discover_models
+
 ENTRY_POINT_GROUP = "zettcode.harnesses"
 _ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 _LOG = logging.getLogger(__name__)
@@ -55,48 +57,74 @@ class ExternalBackend:
     input_discovery: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
     catalog_discovery: Callable[[Path], Awaitable[HarnessCatalog]] | None = None
 
-    async def discover_catalog(self, workspace: Path) -> tuple[tuple[HarnessModel, ...], bool, HarnessInputCatalog]:
+    async def discover_catalog(
+        self, workspace: Path, *, force_refresh: bool = False
+    ) -> tuple[tuple[HarnessModel, ...], bool, HarnessInputCatalog]:
         """Discover models and input catalog in a single probe when the adapter supports it."""
         static_input = HarnessInputCatalog(commands=self.descriptor.commands)
         if self.catalog_discovery is None:
             (models, fallback), discovered_input = await asyncio.gather(
-                self.discover_models(workspace),
+                self.discover_models(workspace, force_refresh=force_refresh),
                 self.discover_input(workspace),
             )
             return models, fallback, discovered_input
-        try:
-            timeout = max(_MODEL_DISCOVERY_TIMEOUT, _INPUT_DISCOVERY_TIMEOUT, self.descriptor.startup_timeout)
-            catalog = await asyncio.wait_for(self.catalog_discovery(workspace), timeout)
-            if isinstance(catalog, HarnessCatalog):
-                models = catalog.models
-                valid_models = bool(models) and _valid_models(models)
-                resolved_models = models if valid_models else self.descriptor.models
-                fallback = not valid_models
-                if isinstance(catalog.input, HarnessInputCatalog):
-                    commands = sanitize_commands((*self.descriptor.commands, *catalog.input.commands))
-                    mentions = sanitize_mentions(catalog.input.mentions)
-                    resolved_input = HarnessInputCatalog(commands=commands, mentions=mentions)
-                else:
-                    resolved_input = static_input
-                return resolved_models, fallback, resolved_input
-            _LOG.debug("Catalog discovery returned unusable payload for harness %s", self.descriptor.id)
-        except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
-            _LOG.debug("Catalog discovery failed for harness %s", self.descriptor.id)
-        return self.descriptor.models, True, static_input
+        discovery = self.catalog_discovery
 
-    async def discover_models(self, workspace: Path) -> tuple[tuple[HarnessModel, ...], bool]:
+        async def _probe() -> tuple[tuple[HarnessModel, ...], bool, HarnessInputCatalog]:
+            try:
+                timeout = max(_MODEL_DISCOVERY_TIMEOUT, _INPUT_DISCOVERY_TIMEOUT, self.descriptor.startup_timeout)
+                catalog = await asyncio.wait_for(discovery(workspace), timeout)
+                if isinstance(catalog, HarnessCatalog):
+                    models = catalog.models
+                    valid_models = bool(models) and _valid_models(models)
+                    resolved_models = models if valid_models else self.descriptor.models
+                    fallback = not valid_models
+                    if isinstance(catalog.input, HarnessInputCatalog):
+                        commands = sanitize_commands((*self.descriptor.commands, *catalog.input.commands))
+                        mentions = sanitize_mentions(catalog.input.mentions)
+                        resolved_input = HarnessInputCatalog(commands=commands, mentions=mentions)
+                    else:
+                        resolved_input = static_input
+                    return resolved_models, fallback, resolved_input
+                _LOG.debug("Catalog discovery returned unusable payload for harness %s", self.descriptor.id)
+            except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
+                _LOG.debug("Catalog discovery failed for harness %s", self.descriptor.id)
+            return self.descriptor.models, True, static_input
+
+        return await cached_discover_catalog(
+            self.descriptor.id,
+            discovery,
+            workspace,
+            static_input,
+            _probe,
+            force_refresh=force_refresh,
+        )
+
+    async def discover_models(
+        self, workspace: Path, *, force_refresh: bool = False
+    ) -> tuple[tuple[HarnessModel, ...], bool]:
         """Return the catalog and whether an optional probe fell back to static models."""
         if self.model_discovery is None:
             return self.descriptor.models, False
-        try:
-            timeout = max(_MODEL_DISCOVERY_TIMEOUT, self.descriptor.startup_timeout)
-            models = await asyncio.wait_for(self.model_discovery(workspace), timeout)
-            if models and _valid_models(models):
-                return models, False
-            _LOG.debug("Model discovery returned no usable models for harness %s", self.descriptor.id)
-        except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
-            _LOG.debug("Model discovery failed for harness %s", self.descriptor.id)
-        return self.descriptor.models, True
+        discovery = self.model_discovery
+
+        async def _probe() -> tuple[tuple[HarnessModel, ...], bool]:
+            try:
+                timeout = max(_MODEL_DISCOVERY_TIMEOUT, self.descriptor.startup_timeout)
+                models = await asyncio.wait_for(discovery(workspace), timeout)
+                if models and _valid_models(models):
+                    return models, False
+                _LOG.debug("Model discovery returned no usable models for harness %s", self.descriptor.id)
+            except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
+                _LOG.debug("Model discovery failed for harness %s", self.descriptor.id)
+            return self.descriptor.models, True
+
+        return await cached_discover_models(
+            self.descriptor.id,
+            discovery,
+            _probe,
+            force_refresh=force_refresh,
+        )
 
     async def discover_input(self, workspace: Path) -> HarnessInputCatalog:
         """Return slash commands and ``@`` mentions for this harness, falling back to static commands."""
@@ -362,6 +390,48 @@ def daemon_modes(harness: str, capabilities: Capabilities) -> tuple[str, ...]:
     if capabilities.daemon_workspace_write:
         modes.append("workspace-write")
     return tuple(modes)
+
+
+def translate_external_permission(
+    permission: str | None,
+    *,
+    harness: str,
+    capabilities: Capabilities | None = None,
+) -> tuple[str | None, bool]:
+    """Translate a ZettCode permission level (``full``, ``safe``/``sandbox``, ``ask``, ``deny``) or vendor mode
+    into ``(vendor_mode, auto_approve)`` for ``harness``.
+
+    - ``full`` maps to the harness's interactive auto/sandbox mode (``auto`` or ``workspace-write``) with
+      ``auto_approve=True``, so the host directly intercepts and approves vendor ``ApprovalRequest`` escalations.
+    - ``safe`` / ``sandbox`` maps to ``auto`` (Claude Code / AGY) or ``workspace-write`` (Codex) with
+      ``auto_approve=False`` so escalations still prompt the user.
+    - ``ask`` maps to the harness's interactive mode (``auto`` / ``workspace-write``) with ``auto_approve=False``.
+    - ``deny`` maps to ``deny`` (Claude Code) or ``read-only`` (Codex), or ``None`` when unsupported (AGY).
+    - Vendor-native modes (``auto``, ``workspace-write``, ``read-only``) pass through unchanged.
+    """
+    if capabilities is None:
+        installed = external_backends().get(harness)
+        if installed is None:
+            return None, False
+        capabilities = installed.descriptor.capabilities
+    modes = daemon_modes(harness, capabilities)
+    if not modes:
+        return None, False
+    cleaned = (permission or "").strip().lower()
+    if cleaned in modes:
+        return cleaned, False
+    interactive = "auto" if "auto" in modes else "workspace-write" if "workspace-write" in modes else None
+    if cleaned == "full":
+        return (interactive, True) if interactive is not None else (None, False)
+    if cleaned in ("safe", "sandbox", "ask"):
+        return (interactive, False) if interactive is not None else (None, False)
+    if cleaned == "deny":
+        if "deny" in modes:
+            return "deny", False
+        if "read-only" in modes:
+            return "read-only", False
+        return None, False
+    return None, False
 
 
 def daemon_permissions(

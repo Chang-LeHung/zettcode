@@ -23,9 +23,9 @@ from pathlib import Path
 from .style import Span, Style, TextLine
 
 try:
-    from . import _tui_core as _rust_core  # type: ignore[attr-defined]
+    from . import _tui_core as _rust_core
 except ImportError:
-    _rust_core = None
+    _rust_core = None  # type: ignore[assignment]
 
 #: Maximum raw image file / payload size decoded for terminal display (10 MiB).
 MAX_IMAGE_BYTES = 10 * 1024 * 1024

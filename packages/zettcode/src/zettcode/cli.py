@@ -370,7 +370,7 @@ def _add_hub(commands: Subcommands) -> None:
         help="manage the Bot IM hub: hub start | stop | restart | status | logs | pair",
         description=(
             "Start, stop, restart, or inspect the independent background IM hub that links external channels "
-            "(WeChat, WeCom, Feishu/Lark, Telegram, Slack, Discord) to ZettCode Bots."
+            "(WeChat, WeCom, Feishu/Lark, DingTalk, Telegram, Slack, Discord) to ZettCode Bots."
         ),
     )
 

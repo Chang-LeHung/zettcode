@@ -45,6 +45,7 @@ from zettcode.sdk.events import (
 from zettcode.sdk.translation import Bridge, translate
 from zettcode.sdk.types import Usage
 
+from .pacer import StreamPacer
 from .stops import stop_text
 from .transcript import Transcript
 
@@ -223,6 +224,7 @@ class TranscriptProjector(AgentEventDispatcher):
         on_steering_started: Callable[[str], Relayed | str | None] | None = None,
         on_steering_interrupted: Callable[[str], None] | None = None,
         side_running: Callable[[], bool] | None = None,
+        pacer: StreamPacer | None = None,
     ) -> None:
         """Send projected events to ``transcript``; approvals go to ``on_approval``.
 
@@ -269,6 +271,7 @@ class TranscriptProjector(AgentEventDispatcher):
         self._reported_side = False
         self._side_running = side_running
         self._steering_interruption_reported = False
+        self.pacer = pacer
 
     def begin_turn(
         self,
@@ -298,12 +301,26 @@ class TranscriptProjector(AgentEventDispatcher):
         self._begun = True
         self._reported_side = False
 
+    def reset_pacer(self) -> None:
+        """Reset stream pacer rate state for a new/resumed turn without adding a prompt row."""
+        if self.pacer is not None:
+            self.pacer.flush()
+            self.pacer.reset()
+
+    def flush_pacer(self) -> None:
+        """Immediately drain any buffered paced stream text (barrier before terminal notices/errors)."""
+        if self.pacer is not None:
+            self.pacer.flush()
+
     def end_turn(self) -> None:
         """Stop drawing, once the run the shell began has ended.
 
         Nothing of whatever runs next is drawn until a turn is begun for it, which is what keeps a plugin's own
         side question out of the transcript between turns.
         """
+        if self.pacer is not None:
+            self.pacer.flush()
+            self.pacer.reset()
         self._begun = False
 
     async def dispatch(self, event: AgentEvent) -> None:
@@ -335,6 +352,8 @@ class TranscriptProjector(AgentEventDispatcher):
         self.transcript.heard()
         kind = str(payload.get("type", event_name))
         if kind == "error":
+            if self.pacer is not None:
+                self.pacer.flush()
             self.transcript.complete_thinking()
             self.transcript.error(str(payload.get("message", "Run failed")))
             return
@@ -355,15 +374,27 @@ class TranscriptProjector(AgentEventDispatcher):
         match event:
             case TextDelta(text=text):
                 # Closes reasoning before the first answer token lands in the transcript.
-                transcript.complete_thinking()
-                transcript.append_answer(text)
+                if self.pacer is not None:
+                    self.pacer.flush("thinking")
+                    transcript.complete_thinking()
+                    self.pacer.push("answer", text)
+                else:
+                    transcript.complete_thinking()
+                    transcript.append_answer(text)
             case ReasoningStarted():
                 transcript.start_thinking()
             case ReasoningDelta(text=text):
-                transcript.append_thinking(text)
+                if self.pacer is not None:
+                    self.pacer.push("thinking", text)
+                else:
+                    transcript.append_thinking(text)
             case ReasoningFinished():
+                if self.pacer is not None:
+                    self.pacer.flush("thinking")
                 transcript.complete_thinking()
             case ToolStarted(call_id=call_id, name=name, arguments=arguments):
+                if self.pacer is not None:
+                    self.pacer.flush()
                 logger.debug("tool.start", extra={"tool": name, "call": call_id})
                 transcript.start_tool(call_id, name, arguments)
             case SubagentActivity(call_id=call_id, activity=activity):
@@ -371,9 +402,13 @@ class TranscriptProjector(AgentEventDispatcher):
             case ToolProgress(call_id=call_id, output=output):
                 transcript.update_tool_progress(call_id, output)
             case ToolFinished(call_id=call_id, name=name, output=output, ok=ok, skipped=skipped):
+                if self.pacer is not None:
+                    self.pacer.flush()
                 logger.debug("tool.finish", extra={"tool": name, "call": call_id, "ok": ok, "skipped": skipped})
                 self._tool_finished(call_id, name, output, ok, skipped)
             case ServerToolStarted(call_id=call_id, name=name, arguments=arguments):
+                if self.pacer is not None:
+                    self.pacer.flush()
                 transcript.start_tool(call_id, name, arguments)
             case ServerToolFinished(call_id=call_id, arguments=arguments, output=output, ok=ok):
                 if arguments:
@@ -382,6 +417,8 @@ class TranscriptProjector(AgentEventDispatcher):
                 status = EntryStatus.COMPLETED if ok else EntryStatus.FAILED
                 transcript.complete_tool(call_id, output or "Completed", status=status)
             case CompactionStarted():
+                if self.pacer is not None:
+                    self.pacer.flush()
                 transcript.start_compaction()
             case CompactionDelta(text=text):
                 transcript.append_compaction(text)
@@ -392,6 +429,8 @@ class TranscriptProjector(AgentEventDispatcher):
                 # The event follows the step's completion and is sent only for an abnormal ending, so the reply
                 # above it is whatever the model managed to write, and this line is what stands between it and
                 # being taken for an answer.
+                if self.pacer is not None:
+                    self.pacer.flush()
                 transcript.complete_thinking()
                 stop = source.stop if source is not None else None
                 if stop is not None and not stop.ok:
@@ -399,14 +438,20 @@ class TranscriptProjector(AgentEventDispatcher):
                 elif source is None and message:
                     transcript.error(message)
             case Steered(text=text):
+                if self.pacer is not None:
+                    self.pacer.flush()
                 adopted = self.on_steering_started(text) if self.on_steering_started is not None else None
                 if isinstance(adopted, Relayed):
                     transcript.begin_turn(adopted.text, relayed=adopted)
                 else:
                     transcript.begin_turn(adopted or text)
             case SteeringFinished():
+                if self.pacer is not None:
+                    self.pacer.flush()
                 transcript.complete_thinking()
             case SteeringInterrupted(text=text):
+                if self.pacer is not None:
+                    self.pacer.flush()
                 if self.on_steering_interrupted is not None:
                     self.on_steering_interrupted(text)
                 transcript.complete_thinking()
@@ -414,6 +459,8 @@ class TranscriptProjector(AgentEventDispatcher):
                     transcript.notice("steering superseded by a newer message")
                     self._steering_interruption_reported = True
             case Finished():
+                if self.pacer is not None:
+                    self.pacer.flush()
                 transcript.complete_thinking()
             case ApprovalRequested() if self.on_approval is not None:
                 self.on_approval(event)
