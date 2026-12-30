@@ -390,6 +390,11 @@ class Composer(TextArea):
         The tokens are found in the draft, so a chip that was edited away simply
         stops being painted, and a mention or command is styled wherever it sits.
         """
+        if not line:
+            return ()
+        text = self.text
+        if not self.pastes and not self.images and "@" not in text and not text.lstrip().startswith("/"):
+            return (Span(line, body),)
         base_bg = body.background or self.theme.surface_alt
         chip_bg = blend(base_bg, self.theme.warning, 0.18) if body.background else None
         mention_bg = blend(base_bg, self.theme.accent, 0.14) if body.background else None

@@ -181,12 +181,52 @@ class TerminalRunner:
                     if self._input.done():
                         raw = self._input.result()
                         self._input = asyncio.ensure_future(self.queue.get())
-                        self.deliver(raw)
-                        self._deliver_pending()
+                        self._deliver_batch(raw)
             finally:
                 app.set_pointer_shape(None)
                 app.set_hover_tracking(False)
                 await self._shutdown()
+
+    @staticmethod
+    def _coalesce_moves(batch: list[InputEvent]) -> list[InputEvent]:
+        """Collapse consecutive hover mouse MOVE bursts (no button held) to the latest position.
+
+        Drag moves (e.g. ``button == 0``) are delivered individually so edge auto-scrolling and
+        stationary-click cancellation never miss intermediate pointer excursions.
+        """
+        if len(batch) < 2:
+            return batch
+        out: list[InputEvent] = []
+        for item in batch:
+            if (
+                out
+                and item.type is EventType.MOUSE
+                and item.action is MouseAction.MOVE
+                and item.button == 3
+                and out[-1].type is EventType.MOUSE
+                and out[-1].action is MouseAction.MOVE
+                and out[-1].button == 3
+                and item.shift == out[-1].shift
+                and item.alt == out[-1].alt
+                and item.control == out[-1].control
+            ):
+                out[-1] = item
+            else:
+                out.append(item)
+        return out
+
+    def _deliver_batch(self, first: InputEvent) -> None:
+        """Deliver ``first`` plus any already-queued events, coalescing high-rate mouse MOVE bursts."""
+        batch: list[InputEvent] = [first]
+        for _ in range(MAX_BATCH):
+            try:
+                batch.append(self.queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        for item in self._coalesce_moves(batch):
+            if not self.app.running:
+                return
+            self.deliver(item)
 
     def _deliver_pending(self) -> None:
         """Hand over every event that is already waiting, so one frame answers all of them.
@@ -198,14 +238,16 @@ class TerminalRunner:
         it is applied together and drawn once. The batch is bounded, so a flood cannot starve the
         frame it is waiting for, and it stops the moment the app is leaving.
         """
+        batch: list[InputEvent] = []
         for _ in range(MAX_BATCH):
+            try:
+                batch.append(self.queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        for item in self._coalesce_moves(batch):
             if not self.app.running:
                 return
-            try:
-                raw = self.queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            self.deliver(raw)
+            self.deliver(item)
 
     def paint(self, *, animation_only: bool = False) -> None:
         """Draw one frame into the terminal, unless it would only repeat the last one.

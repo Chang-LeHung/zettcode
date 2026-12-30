@@ -80,6 +80,8 @@ class Widget:
         if self._mounted:
             return
         self._mounted = True
+        if self.app is not None:
+            self.app._invalidate_tickables()
         for child in self.children:
             child.parent = self
             child.app = self.app
@@ -90,6 +92,8 @@ class Widget:
         """Detach this subtree and run unmount hooks exactly once."""
         if not self._mounted:
             return
+        if self.app is not None:
+            self.app._invalidate_tickables()
         for child in self.children:
             child.unmount()
         self.on_unmount()

@@ -109,6 +109,8 @@ class ConfigTabsPage(Widget):
         if target == self._active:
             return False
         self._active = target
+        if self.app is not None:
+            self.app._invalidate_tickables()
         page = self.active_page
         if self._mounted and page.parent is not self:
             page.parent = self

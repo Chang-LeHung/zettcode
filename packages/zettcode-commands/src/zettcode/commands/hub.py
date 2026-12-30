@@ -266,7 +266,7 @@ _IM_NODE_PREFIX = "im:"
 
 @dataclass(frozen=True, slots=True)
 class ExternalLink:
-    """One external IM platform channel bound to a Bot, read from ``~/.zettcode/im``."""
+    """One external IM platform channel bound to a Bot or session, read from ``~/.zettcode/im``."""
 
     binding_id: str
     platform: str
@@ -274,6 +274,7 @@ class ExternalLink:
     bot_id: str
     bot_name: str
     bot_session_id: str = ""
+    target_kind: str = "bot"
     account_name: str = ""
     state: str = "offline"
     enabled: bool = True
@@ -350,8 +351,12 @@ def _read_external_links(
             continue
         platform = str(entry.get("platform") or "").strip().lower()
         bot_id = str(entry.get("bot_id") or "").strip().lower()
-        if not platform or not bot_id:
+        target_kind = str(entry.get("target_kind") or "bot").strip().lower()
+        raw_session_id = str(entry.get("session_id") or "").strip()
+        if not platform or (not bot_id and not raw_session_id):
             continue
+        if not bot_id and raw_session_id:
+            bot_id = f"session-{raw_session_id.lower()}"
         binding_id = str(entry.get("binding_id") or f"{bot_id}:{platform}").strip()
         enabled = entry.get("enabled") is not False
         account = str(entry.get("account_name") or "").strip()
@@ -362,7 +367,12 @@ def _read_external_links(
         allowed_count = len(raw_allow) if isinstance(raw_allow, list) else 0
         raw_last = entry.get("last_inbound_at")
         last_inbound = float(raw_last) if isinstance(raw_last, (int, float)) and not isinstance(raw_last, bool) else 0.0
-        bot_name, bot_session_id = bot_names.get(bot_id, (bot_id, ""))
+        if target_kind == "session" and raw_session_id:
+            bot_name = str(entry.get("target_name") or "").strip() or f"Session {raw_session_id[:8]}"
+            bot_session_id = raw_session_id
+        else:
+            target_kind = "bot"
+            bot_name, bot_session_id = bot_names.get(bot_id, (bot_id, ""))
         runtime = status_map.get(binding_id, {})
         error = str(runtime.get("error") or "").strip()
         if not enabled:
@@ -379,6 +389,7 @@ def _read_external_links(
                 bot_id=bot_id,
                 bot_name=bot_name,
                 bot_session_id=bot_session_id,
+                target_kind=target_kind,
                 account_name=account or str(runtime.get("account_name") or "").strip(),
                 state=state,
                 enabled=enabled,
@@ -468,12 +479,13 @@ def _enrich_graph(
                 )
             )
             meta, kind = _node_meta_for(peer, daemon, now)
+            fallback_kind = "Session" if ext.target_kind == "session" else "Bot"
             enriched_nodes[target_key] = Node(
                 key=target_key,
                 label=ext.bot_name,
                 state=bot_state,
-                meta=meta or "Bot",
-                kind=kind or "Bot",
+                meta=meta or fallback_kind,
+                kind=kind or fallback_kind,
             )
         pair = frozenset((ext_key, target_key))
         if pair not in existing_pairs:
@@ -2447,9 +2459,10 @@ class HubPage(ListPage):
                     state_style = accent if ext.state == "connected" else (err if ext.state == "error" else warn)
                     acct = f" ({ext.account_name})" if ext.account_name else ""
                     reply_mode = "send_back=on" if ext.send_back else "send_message"
+                    target_noun = "Session" if ext.target_kind == "session" else "Bot"
                     row1: tuple[Span, ...] = (
                         Span(f"{hub_graph.glyph('external')} {ext.platform_title}{acct}", warn),
-                        Span(f" \u2192 Bot {ext.bot_name} {SEPARATOR} ", text_st),
+                        Span(f" \u2192 {target_noun} {ext.bot_name} {SEPARATOR} ", text_st),
                         Span(ext.state, state_style),
                         Span(
                             f" {SEPARATOR} {ext.dm_policy} {SEPARATOR} {reply_mode} {SEPARATOR} "

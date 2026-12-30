@@ -589,7 +589,12 @@ def _print_resume(command: str) -> None:
     print(f"\nresume this session: {command}\n")
 
 
-def resolve_config(argv: list[str] | None = None, *, require_models: bool = False) -> ZettCodeConfig:
+def resolve_config(
+    argv: list[str] | None = None,
+    *,
+    workspace: Path | None = None,
+    require_models: bool = False,
+) -> ZettCodeConfig:
     """Build the settings from the config file, reporting a bad file as a clean exit.
 
     The workspace is parsed first: ``--help`` exits inside ``argparse``, and it
@@ -598,16 +603,21 @@ def resolve_config(argv: list[str] | None = None, *, require_models: bool = Fals
 
     Args:
         argv: Arguments to read the workspace from; ``sys.argv`` by default.
+        workspace: Already-parsed workspace directory, avoiding a second ``parse_args`` call.
         require_models: Refuse a file that lists no models. Off by default, because a file with no entry is not a
             machine with no model: a plugin can offer one, and the runtime starts on the first it finds. A process
             that really has none refuses the request with one sentence naming ``/config``.
     """
-    workspace = parse_args(argv).workspace
+    resolved_workspace = workspace if workspace is not None else parse_args(argv).workspace
     from zettcode.config import load_config
     from zettcode.tui.capabilities import detect_reduced_motion
 
     try:
-        return load_config(workspace, reduced_motion_default=detect_reduced_motion(), require_models=require_models)
+        return load_config(
+            resolved_workspace,
+            reduced_motion_default=detect_reduced_motion(),
+            require_models=require_models,
+        )
     except ValueError as error:
         raise SystemExit(f"zettcode: {error}") from error
 
@@ -767,7 +777,7 @@ def build_application(options: Options, *, terminal: TuiApp | None = None) -> Ze
     from zettcode.app.agent.agent import TerminalAgent
     from zettcode.tui import DARK
 
-    config = resolve_config(require_models=False)
+    config = resolve_config(workspace=options.workspace, require_models=False)
     foreground = _resolve_resume(config, options.resume)
     from zettcode.engine.plugins.services import PLUGIN_CLI
 
@@ -1118,13 +1128,14 @@ def main() -> None:
         raise SystemExit(plugin_program([]))
     tune_collector()
     _name_process()
-    from zettcode.engine.plugins.services import PLUGIN_CLI
 
     try:
         if options.dry_run:
+            from zettcode.engine.plugins.services import PLUGIN_CLI
+
             asyncio.run(
                 async_main(
-                    resolve_config(require_models=False),
+                    resolve_config(workspace=options.workspace, require_models=False),
                     resume=options.resume,
                     auto=options.auto,
                     dry_run=True,

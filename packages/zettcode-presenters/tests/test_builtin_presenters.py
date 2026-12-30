@@ -252,6 +252,23 @@ def test_status_left_renders_external_speed_only_when_reported():
     assert "↑100 ↓40" in unreported and "50.0% cached" in unreported and "ctx 18.0%" in unreported
 
 
+def test_status_left_omits_running_word_while_busy_unless_a_note_is_present():
+    from zettcode.plugin_api.state import Activity
+    from zettcode.presenters.rows import ShellRows
+
+    rows = ShellRows()
+    base = _shell_context()
+    assert "ready" in rows.render_status_left(base).text()
+
+    busy_ctx = replace(base, activity=replace(base.activity, busy=True, status=Activity.RUNNING, note=None))
+    busy_text = rows.render_status_left(busy_ctx).text()
+    assert "running" not in busy_text
+    assert busy_text.strip() != ""
+
+    note_ctx = replace(base, activity=replace(base.activity, busy=True, status=Activity.RUNNING, note="/model …"))
+    assert "/model …" in rows.render_status_left(note_ctx).text()
+
+
 def _shell_context(**overrides):
     from zettcode.plugin_api.state import Activity, ActivityState, DisplayState, ModelState, SessionState, ShellContext
     from zettcode.sdk.types import Usage

@@ -281,6 +281,8 @@ class Indented(LineSource):
         """
         self.source = source
         self.columns = max(0, columns)
+        self._cache_width: int = -1
+        self._cache: dict[int, tuple[TextLine, TextLine]] = {}
 
     def count(self, width: int) -> int:
         """Return the nested row count, which the margin does not change."""
@@ -290,7 +292,19 @@ class Indented(LineSource):
         """Draw the margin, then the nested row at the reduced width."""
         margin = self._margin(width)
         row = self.source.line(index, max(1, width - margin))
-        return inset_line(row, margin)
+        if margin <= 0 or not row.spans:
+            return row
+        if width != self._cache_width:
+            self._cache.clear()
+            self._cache_width = width
+        cached = self._cache.get(index)
+        if cached is not None and cached[0] is row:
+            return cached[1]
+        indented = inset_line(row, margin)
+        if len(self._cache) >= 512:
+            self._cache.clear()
+        self._cache[index] = (row, indented)
+        return indented
 
     def _margin(self, width: int) -> int:
         """Keep at least one column available for content on narrow screens."""

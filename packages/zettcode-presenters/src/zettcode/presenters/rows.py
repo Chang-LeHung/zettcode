@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from zettcode.plugin_api import PluginContext
 from zettcode.plugin_api.plugin import TuiPlugin
-from zettcode.plugin_api.state import ShellContext, TurnBuilder, UiCacheKey, UiRegion, UiSide
+from zettcode.plugin_api.state import Activity, ShellContext, TurnBuilder, UiCacheKey, UiRegion, UiSide
 from zettcode.presenters import labels
 from zettcode.presenters.pulse import activity_glyph
 from zettcode.presenters.statusline import TURN_PARTS, Row, compact_tokens, context_share, context_size, usage_parts
@@ -131,6 +131,7 @@ class ShellRows(TuiPlugin):
         """Show the activity glyph, status word, mode, and token use; the session is in the header."""
         activity = context.activity
         icon = activity_glyph(activity.frame) if activity.busy else STATUS
+        label = activity.note or ("" if activity.status == Activity.RUNNING else activity.status)
         if activity.external_usage is not None:
             tokens, window, rate = activity.external_usage
             size = context_size(tokens, window)
@@ -145,7 +146,7 @@ class ShellRows(TuiPlugin):
             speed = activity.external_speed
             speed_part = "" if speed is None else (f"{speed:.0f} tok/s" if speed >= 10 else f"{speed:.1f} tok/s")
             return labels.status_left(
-                activity.label,
+                label,
                 icon=icon,
                 permission=activity.external_mode or "ask",
                 tokens=token_parts,
@@ -156,8 +157,8 @@ class ShellRows(TuiPlugin):
         counters = usage_parts(activity.usage)
         model = context.model.config
         return labels.status_left(
-            activity.label,
-            icon=activity_glyph(activity.frame) if activity.busy else STATUS,
+            label,
+            icon=icon,
             permission=activity.permission,
             self_compact=activity.self_compact,
             # With no model configured there is no window to measure the context against, and the row leaves the

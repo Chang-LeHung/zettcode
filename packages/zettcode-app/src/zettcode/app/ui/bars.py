@@ -199,7 +199,7 @@ def _style_shell_part(
         word_fg = theme.text if context.activity.busy else theme.subtle
         if sep:
             return (Span(head, Style(foreground=icon_fg)), Span(f" {rest}", Style(foreground=word_fg)))
-        return (Span(text, Style(foreground=word_fg)),)
+        return (Span(text, Style(foreground=icon_fg if context.activity.busy else word_fg)),)
     if name in ("permission", "mode"):
         if text in ("full", "bypass"):
             return (Span(text, Style(foreground=theme.warning, bold=True)),)

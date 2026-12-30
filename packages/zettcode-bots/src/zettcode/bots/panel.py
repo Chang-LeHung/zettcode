@@ -9,11 +9,8 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from zettcode.im.adapter import PLATFORM_META
-from zettcode.im.bindings import BindingRuntimeStatus, BindingsStore, ChannelBinding
-from zettcode.im.hub import hub_running
 from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvider
 from zettcode.sdk.bot_runner import BotCoordinator, WorkerTranscript, read_worker_transcript
 from zettcode.sdk.bot_tasks import BotTask
@@ -21,6 +18,9 @@ from zettcode.sdk.bots import BotRecord
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.sdk.types import DaemonInfo
 from zettcode.session_mode import MODE_BOT
+
+if TYPE_CHECKING:
+    from zettcode.im.bindings import BindingRuntimeStatus, BindingsStore, ChannelBinding
 from zettcode.tui import (
     ELLIPSIS,
     AnyEvent,
@@ -1457,7 +1457,7 @@ class BotTasksWidget(Widget):
         on_edit_bot: Callable[[str], None] | None = None,
         on_connect_bot: Callable[[str], None] | None = None,
         bindings_store: BindingsStore | None = None,
-        hub_is_running: Callable[[BindingsStore], bool] = hub_running,
+        hub_is_running: Callable[[BindingsStore], bool] | None = None,
         store_root_provider: Callable[[Path], Path | None] | None = None,
         on_tasks_changed: Callable[[str], None] | None = None,
     ) -> None:
@@ -1466,7 +1466,15 @@ class BotTasksWidget(Widget):
         self._coordinator = coordinator
         self._on_edit_bot = on_edit_bot
         self._on_connect_bot = on_connect_bot
-        self._bindings_store = bindings_store if bindings_store is not None else BindingsStore()
+        if bindings_store is None:
+            from zettcode.im.bindings import BindingsStore as _BindingsStore
+
+            bindings_store = _BindingsStore()
+        self._bindings_store = bindings_store
+        if hub_is_running is None:
+            from zettcode.im.hub import hub_running as _hub_running
+
+            hub_is_running = _hub_running
         self._hub_is_running = hub_is_running
         self._store_root_provider = store_root_provider
         self._on_tasks_changed = on_tasks_changed
@@ -2298,6 +2306,8 @@ class BotTasksWidget(Widget):
         badge_w = display_width(badge) + 1 if badge else 0
         left_budget = max(4, w - 2 - badge_w)
         use_short = left_budget < 34
+        from zettcode.im.adapter import PLATFORM_META
+
         spans: list[Span] = [Span("⇄ ", Style(foreground=theme.accent_bright, background=bg, bold=True))]
         for idx, binding in enumerate(self._bindings):
             if idx:
@@ -3027,6 +3037,7 @@ class BotTasksPanel(RightPanelProvider):
         on_edit_bot: Callable[[str], None] | None = None,
         on_connect_bot: Callable[[str], None] | None = None,
         bindings_store: BindingsStore | None = None,
+        bindings_store_provider: Callable[[], BindingsStore] | None = None,
         store_root_provider: Callable[[Path], Path | None] | None = None,
         on_mount: Callable[[str], None] | None = None,
         on_tasks_changed: Callable[[str], None] | None = None,
@@ -3035,6 +3046,7 @@ class BotTasksPanel(RightPanelProvider):
         self._on_edit_bot = on_edit_bot
         self._on_connect_bot = on_connect_bot
         self._bindings_store = bindings_store
+        self._bindings_store_provider = bindings_store_provider
         self._store_root_provider = store_root_provider
         self._on_mount = on_mount
         self._on_tasks_changed = on_tasks_changed
@@ -3075,12 +3087,15 @@ class BotTasksPanel(RightPanelProvider):
         return f"{name} · Tasks" if name else "Bot Tasks"
 
     def build(self, context: RightPanelContext) -> Widget:
+        store = self._bindings_store
+        if store is None and self._bindings_store_provider is not None:
+            store = self._bindings_store_provider()
         widget = BotTasksWidget(
             context,
             coordinator=self._coordinator_provider(),
             on_edit_bot=self._on_edit_bot,
             on_connect_bot=self._on_connect_bot,
-            bindings_store=self._bindings_store,
+            bindings_store=store,
             store_root_provider=self._store_root_provider,
             on_tasks_changed=self._on_tasks_changed,
         )

@@ -26,10 +26,12 @@ from urllib.parse import urlparse
 from zett_agent.agent import AgentRunConfig
 from zett_agent.client import AgentClient
 from zett_agent.dispatcher import AgentEventDispatcher
-from zett_agent.extensions.shell_approval import ShellApprovalExtension
-from zett_agent.extensions.todo import TodoWriteExtension
 from zett_agent.ids import new_uuid7
 from zett_agent.model import ReasoningEffort
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zett_agent.extensions.shell_approval import ShellApprovalExtension
+    from zett_agent.extensions.todo import TodoWriteExtension
 
 from zettcode.config import (
     DEFAULT_ANTHROPIC_BASE_URL,
@@ -674,6 +676,10 @@ class ZettCodeEngine:
         own: the default executor's threads are joined while the interpreter
         shuts down, which is what would keep a launch that ends early alive for
         the whole import.
+
+        Only the active model's provider SDK gates ``_ready``; any secondary configured
+        provider SDK (for ``/model`` switching) warms immediately afterwards on the same
+        background thread so mixed-provider configs never stall the first prompt.
         """
         loop = asyncio.get_running_loop()
         self._ready = asyncio.Event()
@@ -682,7 +688,17 @@ class ZettCodeEngine:
             """Release the build, from whichever thread the pipeline reports on."""
             loop.call_soon_threadsafe(self._imports_done)
 
-        self._imports = ImportPipeline(self.warm_modules(), secondary=self.secondary_warm_modules())
+        all_warm = self.warm_modules()
+        active = self.active_model
+        deferred_sdks: tuple[str, ...] = ()
+        if active is not None:
+            deferred_set = set(OPENAI_WARM_MODULES if active.anthropic else ANTHROPIC_WARM_MODULES)
+            primary = tuple(name for name in all_warm if name not in deferred_set)
+            deferred_sdks = tuple(name for name in all_warm if name in deferred_set)
+        else:
+            primary = all_warm
+        secondary = tuple(dict.fromkeys((*deferred_sdks, *self.secondary_warm_modules())))
+        self._imports = ImportPipeline(primary, secondary=secondary)
         self._imports.start(on_finish=finished)
 
     def secondary_warm_modules(self) -> tuple[str, ...]:
@@ -715,13 +731,12 @@ class ZettCodeEngine:
         built at the end of the wait finds its SDK cached instead of importing
         it here; everything the loop owns is still built on the loop.
         """
+        # Overlap import-pipeline readiness and compaction encoding load (both run on separate
+        # background threads), bounded by COUNTER_WAIT so an offline first run falls back quickly.
         if self._ready is not None:
-            await self._ready.wait()
-        # The compaction's encoding, loaded on its own thread since `start`: what the first turn
-        # would otherwise load on this loop, with nothing painted and no key read until it was done.
-        # Waiting for it here is only a wait — the loop is free — and it is bounded, so a first run
-        # with no network goes on with an estimate instead of for as long as a download takes.
-        await self.compaction_counter.wait(COUNTER_WAIT)
+            await asyncio.gather(self._ready.wait(), self.compaction_counter.wait(COUNTER_WAIT))
+        else:
+            await self.compaction_counter.wait(COUNTER_WAIT)
 
         from zett_agent.client import create_agent
 
@@ -862,11 +877,15 @@ class ZettCodeEngine:
     @property
     def todos(self) -> TodoWriteExtension | None:
         """Return the extension that keeps the model's plan, or ``None`` when no plugin provides one."""
+        from zett_agent.extensions.todo import TodoWriteExtension
+
         return self.plugins.find(TODOS, TodoWriteExtension)
 
     @property
     def approval(self) -> ShellApprovalExtension:
         """Return the shell approval extension, whose memory the shell reads and resets."""
+        from zett_agent.extensions.shell_approval import ShellApprovalExtension
+
         return self.plugins.service(APPROVAL, ShellApprovalExtension)
 
     @property

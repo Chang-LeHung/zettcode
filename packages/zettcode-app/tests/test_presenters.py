@@ -230,13 +230,21 @@ def test_blocks_use_theme_styles_and_preserve_user_surface():
 def test_a_compaction_row_carries_its_own_label_and_timer():
     """The summarizer's row is a reasoning row under the label it was given."""
     running = ThinkingEntry(id=1, title=COMPACTING_LABEL, text="checkpoint", started_at=0.0)
-    done = ThinkingEntry(id=2, title=COMPACTING_LABEL, text="checkpoint", expanded=True, duration=1.5)
+    done = ThinkingEntry(
+        id=2,
+        title=COMPACTING_LABEL,
+        text="checkpoint",
+        expanded=True,
+        duration=1.5,
+        status=EntryStatus.COMPLETED,
+    )
 
     heading = render_entry(running, 40, DARK, 5)[1].text
     collapsed = render_entry(done, 40, DARK, 0)[1].text
 
     assert "Compacting" in heading and "working" in heading
-    assert "Compacting" in collapsed and "1.5 s" in collapsed
+    assert "Compacted in 1.5 s" in collapsed
+    assert "Compacting" not in collapsed
     assert "Thinking" not in heading
 
     # A reasoning row is painted flat, like every row but the waiting one: the
@@ -247,15 +255,19 @@ def test_a_compaction_row_carries_its_own_label_and_timer():
     assert brightness(5) == brightness(9)
 
 
-@pytest.mark.parametrize("title", ["Thinking", COMPACTING_LABEL])
+@pytest.mark.parametrize(
+    ("title", "settled_title"),
+    [("Thinking", "Thought"), (COMPACTING_LABEL, "Compacted")],
+)
 @pytest.mark.parametrize("status", [EntryStatus.RUNNING, EntryStatus.COMPLETED])
-def test_reasoning_and_compaction_always_show_their_fold_state(title, status):
+def test_reasoning_and_compaction_always_show_their_fold_state(title, settled_title, status):
     entry = ThinkingEntry(id=1, title=title, text="details", started_at=0.0, duration=1.0, status=status)
+    expected = title if entry.running else settled_title
     heading = render_entry(entry, 40, DARK, 0)[1].text.strip()
-    assert heading.startswith(f"▸ {title}")
+    assert heading.startswith(f"▸ {expected}")
     assert heading.endswith(f" {SEPARATOR} working" if entry.running else "1.0 s")
     entry.expanded = True
-    assert render_entry(entry, 40, DARK, 0)[1].text.strip().startswith(f"▾ {title}")
+    assert render_entry(entry, 40, DARK, 0)[1].text.strip().startswith(f"▾ {expected}")
 
 
 def test_the_waiting_row_puts_its_clock_and_the_stop_key_beside_the_word():
@@ -363,7 +375,8 @@ def test_a_finished_row_without_a_recorded_duration_claims_no_time():
 
     heading = render_entry(done, 40, DARK, 0)[1].text
 
-    assert "Thinking" in heading
+    assert "Thought" in heading
+    assert "Thinking" not in heading
     assert "working" not in heading and "0.0 s" not in heading
     assert "working" in render_entry(running, 40, DARK, 0)[1].text
 

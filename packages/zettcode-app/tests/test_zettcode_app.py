@@ -1089,7 +1089,7 @@ async def test_a_waiting_row_appears_as_soon_as_a_turn_starts():
     assert "slow question" in text
     assert "Processing" in text
     assert app.transcript.frame > 0
-    assert "running" in text
+    assert "running" not in text
 
 
 def test_the_status_icon_blinks_on_a_period_of_its_own():
@@ -2223,7 +2223,7 @@ def test_row_durations_count_tenths_of_a_second_under_a_minute():
 
     thinking.complete_thinking()
 
-    assert "Thinking  1.2 s" in "\n".join(_rendered(thinking, 40))
+    assert "Thought for 1.2 s" in "\n".join(_rendered(thinking, 40))
 
 
 def test_a_row_switches_to_minutes_once_a_minute_is_past():

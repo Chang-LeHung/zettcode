@@ -467,6 +467,7 @@ class WorkspaceSidebar(Widget):
         self._built_rows_cache: tuple[WorkbenchRows, tuple[SidebarRow, ...]] | None = None
         #: Off-screen canvases for session rows keyed by every painted value; cleared at the limit.
         self._row_canvas_cache: dict[tuple[object, ...], Canvas] | None = {}
+        self._row_canvas_palette: tuple[Theme, IconSet] | None = None
         #: Last inactive footer hint groups and the inputs they were derived from.
         self._inactive_hint_cache: (
             tuple[tuple[object, ...], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None
@@ -556,7 +557,6 @@ class WorkspaceSidebar(Widget):
                 self._clear_pointer_cursor(host)
             self._resume_hint_cycle()
             self._sync_freeze()
-            host.invalidate()
             host.invalidate()
 
     def clear_interaction_state(self) -> None:
@@ -2925,6 +2925,12 @@ class WorkspaceSidebar(Widget):
         """
         theme = self.theme
         icons = self.icons
+        cache = self._row_canvas_cache
+        palette = self._row_canvas_palette
+        if palette is None or palette[0] is not theme or palette[1] is not icons:
+            if palette is not None and (palette[0] != theme or palette[1] != icons) and cache is not None:
+                cache.clear()
+            self._row_canvas_palette = (theme, icons)
         glyph, glyph_fg = self._session_glyph(session, selected=selected)
         if self.rect.width >= _TIME_MIN_WIDTH:
             age_text, age_secs = _compact_age(session.last_activity_at, now=now)
@@ -2953,12 +2959,9 @@ class WorkspaceSidebar(Widget):
             glyph,
             glyph_fg,
             self._spinner_index if session.is_working else -1,
-            (id(theme), theme),
-            (id(icons), icons),
             guide_fg,
             sel_sub,
         )
-        cache = self._row_canvas_cache
         if cache is not None:
             cached = cache.get(key)
             if cached is not None:

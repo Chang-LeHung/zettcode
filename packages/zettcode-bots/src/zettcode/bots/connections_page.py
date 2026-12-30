@@ -27,6 +27,8 @@ from zettcode.im.bindings import (
     POLICY_ALLOWLIST,
     POLICY_OPEN,
     POLICY_PAIRING,
+    TARGET_BOT,
+    TARGET_SESSION,
     BindingRuntimeStatus,
     BindingsStore,
     ChannelBinding,
@@ -128,11 +130,15 @@ class BotConnectionsPage(Widget):
         verify_slack: Callable[..., Any] = verify_slack_tokens,
         verify_discord: Callable[..., Any] = verify_discord_token,
         config_file: Path | None = None,
+        target_kind: str = TARGET_BOT,
+        session_id: str = "",
     ) -> None:
         super().__init__()
         self._bot = bot
         self._store = store
         self._config_file = config_file
+        self._target_kind = target_kind
+        self._session_id = session_id or (bot.session_id or "")
         self._global_send_back = False
         self._on_close = on_close
         self._on_changed = on_changed
@@ -771,6 +777,9 @@ class BotConnectionsPage(Widget):
             binding_id=make_binding_id(self._bot.bot_id, platform),
             bot_id=self._bot.bot_id,
             platform=platform,
+            target_kind=self._target_kind,
+            session_id=self._session_id if self._target_kind == TARGET_SESSION else "",
+            target_name=self._bot.name if self._target_kind == TARGET_SESSION else "",
             enabled=True,
             account_name=account_name,
             credentials=credentials,
@@ -1625,12 +1634,15 @@ class BotConnectionsPage(Widget):
         hdr_bg = blend(theme.surface, theme.surface_alt, 0.5)
 
         bot_online = bool(self._bot_online_checker()) if self._bot_online_checker is not None else True
+        noun = "Session" if self._target_kind == TARGET_SESSION else "Bot"
         right_spans = (
             Span(
                 "● " if bot_online else "○ ",
                 Style(foreground=theme.addition if bot_online else theme.muted, background=hdr_bg),
             ),
-            Span("Bot online" if bot_online else "Bot offline", Style(foreground=theme.subtle, background=hdr_bg)),
+            Span(
+                f"{noun} online" if bot_online else f"{noun} offline", Style(foreground=theme.subtle, background=hdr_bg)
+            ),
             Span(" · ", Style(foreground=theme.muted, background=hdr_bg)),
             Span(
                 "● " if self._hub_alive else "○ ",

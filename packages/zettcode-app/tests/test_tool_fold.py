@@ -769,11 +769,11 @@ def test_compact_mode_hides_settled_thinking_and_streams_running_thinking_and_ba
     # Once thinking settles in compact mode, it collapses out of sight cleanly.
     transcript.complete_thinking()
     settled_think = _source_lines(transcript, width=80)
-    assert not any("Thinking" in row for row in settled_think)
+    assert not any("Thinking" in row or "Thought" in row for row in settled_think)
 
-    # Switching back to detailed mode brings the collapsible Thinking row back.
+    # Switching back to detailed mode brings the collapsible Thought row back.
     transcript.set_tool_display(ToolDisplayMode.DETAILED)
-    assert any("Thinking" in row for row in _source_lines(transcript, width=80))
+    assert any("Thought" in row for row in _source_lines(transcript, width=80))
     transcript.set_tool_display(ToolDisplayMode.COMPACT)
 
     # Running bash streams live output tail in compact mode and folds cleanly once completed.

@@ -95,6 +95,7 @@ class TextArea(Widget):
         self._history_index: int | None = None
         self._history_draft = ""
         self._completion_state: tuple[str, tuple[CompletionItem, ...], int] | None = None
+        self._layout_cache: tuple[tuple[str, int, int, int], tuple[list[str], tuple[int, int]]] | None = None
 
     @property
     def focusable(self) -> bool:
@@ -230,9 +231,19 @@ class TextArea(Widget):
         self._completion_state = None
         self._changed()
 
+    def _layout_cached(self, width: int) -> tuple[list[str], tuple[int, int]]:
+        """Return ``layout_input`` for the current draft, reusing the last result when inputs match."""
+        key = (self.text, self.position, width, self.prompt_width)
+        cached = self._layout_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        result = layout_input(self.text, self.position, width, key[3])
+        self._layout_cache = (key, result)
+        return result
+
     def preferred_height(self, width: int) -> int:
         """Return the rows the draft needs, capped at ``max_height``."""
-        lines, _ = layout_input(self.text, self.position, max(1, width), self.prompt_width)
+        lines, _ = self._layout_cached(max(1, width))
         return min(self.max_height, max(1, len(lines) + (2 if self.surface else 0)))
 
     @property
@@ -255,7 +266,7 @@ class TextArea(Widget):
         background = theme.surface_alt if self.surface else None
         if self.surface:
             canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=background))
-        lines, (cursor_row, cursor_column) = layout_input(self.text, self.position, inner_width, self.prompt_width)
+        lines, (cursor_row, cursor_column) = self._layout_cached(inner_width)
         first_visible = max(0, cursor_row - inner_height + 1)
         body_style = Style(foreground=theme.text, background=background)
         prompt_style = (

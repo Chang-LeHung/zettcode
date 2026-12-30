@@ -54,11 +54,13 @@ from .adapter import (
 )
 from .bindings import (
     POLICY_PAIRING,
+    TARGET_SESSION,
     BindingRuntimeStatus,
     BindingsStore,
     ChannelBinding,
     HubStatusSnapshot,
     default_im_send_back,
+    make_session_owner_id,
     resolve_send_back,
 )
 from .dingtalk.adapter import DingTalkAdapter
@@ -438,6 +440,17 @@ def _offline_reply(bot: BotRecord | None, bot_id: str) -> str:
     )
 
 
+def _offline_reply_for_binding(binding: ChannelBinding, bot: BotRecord | None) -> str:
+    if binding.target_kind == TARGET_SESSION:
+        label = binding.target_name or binding.session_id[:8] or binding.bot_id
+        return (
+            f"Session '{label}' is currently offline.\n"
+            f"Open or resume this session in ZettCode (`zettcode --resume {binding.session_id}`), "
+            "then send your message again."
+        )
+    return _offline_reply(bot, binding.bot_id)
+
+
 async def _collect_images(
     message: IncomingMessage, adapter: ChannelAdapter | None
 ) -> tuple[list[ImageData], list[str]]:
@@ -664,20 +677,22 @@ class _ChannelRunner:
                     self._pair_notified_at[message.user_id] = now
                     code_text = pair.code if pair is not None else "------"
                     self._log(f"issued pairing code {code_text} for {sender_label}")
+                    target_noun = "this session" if binding.target_kind == TARGET_SESSION else "this Bot"
                     await self._say(
                         message,
                         (
-                            f"Pairing required before messaging this Bot.\n"
+                            f"Pairing required before messaging {target_noun}.\n"
                             f"Code: {code_text}\n"
                             f"Approve in ZettCode with `/connect` (or `/connect pair {code_text}`).\n"
                             f"Sender ID: {message.user_id}"
                         ),
                     )
             else:
+                target_noun = "this session" if binding.target_kind == TARGET_SESSION else "this Bot"
                 self._log(f"refused {sender_label}: not in allowlist")
                 await self._say(
                     message,
-                    f"This sender is not allowed to message this Bot. Sender ID: {message.user_id}",
+                    f"This sender is not allowed to message {target_noun}. Sender ID: {message.user_id}",
                 )
             self._done(identity, cursor, message, authorized=False)
             return
@@ -721,22 +736,33 @@ class _ChannelRunner:
             return
         prompt = "\n".join(parts)
 
-        bot = self._bot_lookup(binding.bot_id)
-        if bot is None or not bot.session_id or not self._link.session_online(bot.session_id):
-            self._log(f"bot {binding.bot_id} is offline; replied with offline notice")
-            await self._say(message, _offline_reply(bot, binding.bot_id))
+        is_session_binding = binding.target_kind == TARGET_SESSION
+        bot: BotRecord | None = None
+        if is_session_binding:
+            target_session_id = binding.session_id
+            target_label = binding.target_name or binding.session_id[:8] or binding.bot_id
+            target_desc = f"Session '{target_label}'"
+        else:
+            bot = self._bot_lookup(binding.bot_id)
+            target_session_id = (bot.session_id or "") if bot is not None else ""
+            target_label = bot.name if bot is not None else binding.bot_id
+            target_desc = f"Bot '{target_label}'"
+
+        if not target_session_id or not self._link.session_online(target_session_id):
+            self._log(f"{binding.bot_id} is offline; replied with offline notice")
+            await self._say(message, _offline_reply_for_binding(binding, bot))
             self._done(identity, cursor, message)
             return
 
         if not send_back:
             try:
-                await self._link.send_to_session(bot.session_id, prompt, images=pictures, mode=MODE_STEER)
+                await self._link.send_to_session(target_session_id, prompt, images=pictures, mode=MODE_STEER)
             except BotOfflineError:
-                self._log(f"bot {binding.bot_id} went offline during delivery")
-                await self._say(message, _offline_reply(bot, binding.bot_id))
+                self._log(f"{binding.bot_id} went offline during delivery")
+                await self._say(message, _offline_reply_for_binding(binding, bot))
             except HubDeliveryError as error:
                 self._log(f"delivery failed for {message.event_id}: {error}")
-                await self._say(message, f"Could not deliver message to Bot '{bot.name}': {error}")
+                await self._say(message, f"Could not deliver message to {target_desc}: {error}")
             else:
                 self._log(f"delivered {message.event_id} to {binding.bot_id} (steer, send_back=off)")
             self._done(identity, cursor, message)
@@ -747,27 +773,27 @@ class _ChannelRunner:
 
         def _notify_choice(choice_prompt: str) -> None:
             detail = f": {choice_prompt}" if choice_prompt else ""
-            notice = f"Bot '{bot.name}' is waiting for your confirmation in ZettCode{detail}"
+            notice = f"{target_desc} is waiting for your confirmation in ZettCode{detail}"
             task = loop.create_task(self._say(message, notice))
             self._notify_tasks.add(task)
             task.add_done_callback(self._notify_tasks.discard)
 
         try:
             answer = await self._link.ask_session(
-                bot.session_id,
+                target_session_id,
                 prompt,
                 images=pictures,
                 mode=MODE_FOLLOWUP,
                 on_choice=_notify_choice,
             )
         except BotOfflineError:
-            self._log(f"bot {binding.bot_id} went offline during delivery")
-            await self._say(message, _offline_reply(bot, binding.bot_id))
+            self._log(f"{binding.bot_id} went offline during delivery")
+            await self._say(message, _offline_reply_for_binding(binding, bot))
             self._done(identity, cursor, message)
             return
         except HubDeliveryError as error:
             self._log(f"delivery failed for {message.event_id}: {error}")
-            await self._say(message, f"Could not get a reply from Bot '{bot.name}': {error}")
+            await self._say(message, f"Could not get a reply from {target_desc}: {error}")
             self._done(identity, cursor, message)
             return
         finally:
@@ -913,20 +939,34 @@ class ImHub:
         except Exception:  # noqa: BLE001
             return None
 
-    def _bot_for_session_id(
-        self, session_id: str
-    ) -> tuple[BotRecord, list[tuple[ChannelBinding, _ChannelRunner]]] | None:
+    def _target_for_session_id(self, session_id: str) -> tuple[str, list[tuple[ChannelBinding, _ChannelRunner]]] | None:
         if not session_id:
             return None
         bot = self._session_bots.get(session_id)
-        if bot is None:
-            return None
-        active: list[tuple[ChannelBinding, _ChannelRunner]] = []
+        bot_active: list[tuple[ChannelBinding, _ChannelRunner]] = []
+        if bot is not None:
+            for runner in self._runners.values():
+                binding = runner._binding
+                if binding.enabled and binding.target_kind != TARGET_SESSION and binding.bot_id == bot.bot_id:
+                    bot_active.append((binding, runner))
+            if bot_active:
+                return f"Bot '{bot.bot_id}'", bot_active
+        owner_id = make_session_owner_id(session_id)
+        session_active: list[tuple[ChannelBinding, _ChannelRunner]] = []
         for runner in self._runners.values():
             binding = runner._binding
-            if binding.enabled and binding.bot_id == bot.bot_id:
-                active.append((binding, runner))
-        return bot, active
+            if (
+                binding.enabled
+                and binding.target_kind == TARGET_SESSION
+                and (binding.session_id == session_id or binding.bot_id == owner_id)
+            ):
+                session_active.append((binding, runner))
+        if session_active:
+            label = session_active[0][0].target_name or session_id[:8]
+            return f"Session '{label}'", session_active
+        if bot is not None:
+            return f"Bot '{bot.bot_id}'", []
+        return None
 
     @staticmethod
     def _chat_is_authorized(binding: ChannelBinding, chat_id: str) -> bool:
@@ -950,12 +990,12 @@ class ImHub:
         req_platform, req_chat_id, body = parse_proactive_target(text)
         if not body:
             return False, "proactive IM message text cannot be empty"
-        match = self._bot_for_session_id(sender_session_id)
+        match = self._target_for_session_id(sender_session_id)
         if match is None:
-            return False, "sender session is not a Bot with enabled IM bindings"
-        bot, active_pairs = match
+            return False, "sender session has no enabled IM bindings"
+        owner_desc, active_pairs = match
         if not active_pairs:
-            return False, f"Bot '{bot.bot_id}' has no active IM connections right now"
+            return False, f"{owner_desc} has no active IM connections right now"
 
         chosen_binding: ChannelBinding | None = None
         chosen_runner: _ChannelRunner | None = None
@@ -967,7 +1007,7 @@ class ImHub:
                     chosen_binding, chosen_runner = binding, runner
                     break
             if chosen_binding is None or chosen_runner is None:
-                return False, f"Bot '{bot.bot_id}' is not connected to {req_platform}"
+                return False, f"{owner_desc} is not connected to {req_platform}"
             if req_chat_id is not None:
                 if not self._chat_is_authorized(chosen_binding, req_chat_id):
                     return False, f"unknown or unauthorized {req_platform} chat '{req_chat_id}'"
@@ -985,7 +1025,7 @@ class ImHub:
                 chosen_binding, chosen_runner, target_chat = candidates[0]
 
         if chosen_binding is None or chosen_runner is None or not target_chat:
-            return False, f"no recent authorized IM chat recorded for Bot '{bot.bot_id}'; have a user message it first"
+            return False, f"no recent authorized IM chat recorded for {owner_desc}; have a user message it first"
 
         try:
             chosen_runner.enqueue_proactive(target_chat, body)
@@ -1019,6 +1059,11 @@ class ImHub:
         session_bots: dict[str, BotRecord] = {}
         for binding in self.store.list_all():
             if not binding.enabled:
+                continue
+            if binding.target_kind == TARGET_SESSION:
+                if not binding.session_id:
+                    continue
+                desired[binding.binding_id] = binding
                 continue
             bot = self._bot_lookup(binding.bot_id)
             if bot is None:

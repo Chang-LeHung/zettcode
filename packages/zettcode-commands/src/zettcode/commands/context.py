@@ -8,11 +8,8 @@ from typing import TYPE_CHECKING
 
 from zettcode.plugin_api.commands import CommandContext, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin, require_tui
-from zettcode.sdk.translation import context_report_from
-from zettcode.sdk.types import ContextReport
 from zettcode.tui.widgets.chrome import whole_if_whole
 
-from .context_page import ContextPage
 from .handlers import COMMAND_ERRORS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -32,6 +29,11 @@ class ContextPagePlugin(TuiPlugin):
 
         async def show(context: CommandContext) -> CommandResult:
             """Open the context page, or say why there is nothing to measure yet."""
+            from zettcode.sdk.translation import context_report_from
+            from zettcode.sdk.types import ContextReport
+
+            from .context_page import ContextPage
+
             host = context.require_host()
             external_snapshot = getattr(host, "external_context_snapshot", None)
             if callable(external_snapshot) and (snap := external_snapshot()) is not None:

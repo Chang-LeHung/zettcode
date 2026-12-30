@@ -115,16 +115,17 @@ def truncate_spans(spans: Sequence[Span], width: int) -> tuple[Span, ...]:
     remaining = max(0, width - 1)
     clipped: list[Span] = []
     for span in spans:
-        text = ""
-        for character in span.text:
+        source = span.text
+        end = 0
+        for index, character in enumerate(source):
             size = character_width(character)
             if size > remaining:
                 break
-            text += character
+            end = index + 1
             remaining -= size
-        if text:
-            clipped.append(Span(text, span.style))
-        if remaining == 0 or len(text) < len(span.text):
+        if end:
+            clipped.append(Span(source[:end], span.style))
+        if remaining == 0 or end < len(source):
             break
     style = clipped[-1].style if clipped else spans[0].style if spans else Style()
     clipped.append(Span(ELLIPSIS, style))
@@ -187,16 +188,16 @@ def wrap_columns(text: str, width: int) -> list[str]:
         # last is whatever is left. An empty line is still one (empty) row.
         return [text[start : start + width] for start in range(0, len(text), width)] or [""]
     lines: list[str] = []
-    current = ""
+    start = 0
     used = 0
-    for character in text:
+    for index, character in enumerate(text):
         char_width = character_width(character)
-        if current and used + char_width > width:
-            lines.append(current)
-            current, used = "", 0
-        current += character
+        if index > start and used + char_width > width:
+            lines.append(text[start:index])
+            start = index
+            used = 0
         used += char_width
-    lines.append(current)
+    lines.append(text[start:])
     return lines
 
 
@@ -270,17 +271,17 @@ def expand_span_tabs(spans: Sequence[Span], *, tab_size: int = 4, start_column: 
             expanded.append(span)
             column += display_width(span.text)
             continue
-        chunk = ""
+        parts: list[str] = []
         for character in span.text:
             if character == "\t":
                 spaces = tab_size - (column % tab_size)
-                chunk += " " * spaces
+                parts.append(" " * spaces)
                 column += spaces
             else:
-                chunk += character
+                parts.append(character)
                 column += character_width(character)
-        if chunk:
-            expanded.append(Span(chunk, span.style))
+        if parts:
+            expanded.append(Span("".join(parts), span.style))
     return tuple(expanded)
 
 
@@ -297,43 +298,43 @@ def wrap_spans(spans: Sequence[Span], width: int) -> list[tuple[Span, ...]]:
     width = max(1, width)
     rows: list[tuple[Span, ...]] = []
     row: list[Span] = []
-    chunk = ""
+    chunk_parts: list[str] = []
     chunk_style: Style = Style()
     used = 0
     for span in spans:
         text = span.text
         if not text:
             continue
-        span_width = display_width(text)
+        span_width = span.width
         if used + span_width <= width:
             # The whole fragment fits on this row, so no character of it can wrap:
             # it joins the run in progress when the style is the same and starts a
             # new one when it is not, exactly as placing it character by character
             # would, without visiting each character to say so.
-            if chunk and chunk_style != span.style:
-                row.append(Span(chunk, chunk_style))
-                chunk = ""
+            if chunk_parts and chunk_style != span.style:
+                row.append(Span("".join(chunk_parts), chunk_style))
+                chunk_parts.clear()
             chunk_style = span.style
-            chunk += text
+            chunk_parts.append(text)
             used += span_width
             continue
         for character in text:
             char_width = character_width(character)
             if used and used + char_width > width:
-                if chunk:
-                    row.append(Span(chunk, chunk_style))
-                    chunk = ""
+                if chunk_parts:
+                    row.append(Span("".join(chunk_parts), chunk_style))
+                    chunk_parts.clear()
                 rows.append(tuple(row))
                 row = []
                 used = 0
-            if chunk and chunk_style != span.style:
-                row.append(Span(chunk, chunk_style))
-                chunk = ""
+            if chunk_parts and chunk_style != span.style:
+                row.append(Span("".join(chunk_parts), chunk_style))
+                chunk_parts.clear()
             chunk_style = span.style
-            chunk += character
+            chunk_parts.append(character)
             used += char_width
-    if chunk:
-        row.append(Span(chunk, chunk_style))
+    if chunk_parts:
+        row.append(Span("".join(chunk_parts), chunk_style))
     rows.append(tuple(row))
     return rows
 

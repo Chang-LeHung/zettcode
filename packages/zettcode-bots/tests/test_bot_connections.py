@@ -63,7 +63,9 @@ def _coordinator(tmp_path: Path) -> BotCoordinator:
     )
 
 
-async def test_connect_command_is_bot_only_and_opens_connections_page(tmp_path: Path) -> None:
+async def test_connect_command_opens_connections_page_for_general_and_bot_sessions(tmp_path: Path) -> None:
+    from zettcode.im.bindings import TARGET_SESSION
+
     coordinator = _coordinator(tmp_path)
     ws = tmp_path / "repo"
     ws.mkdir()
@@ -78,18 +80,64 @@ async def test_connect_command_is_bot_only_and_opens_connections_page(tmp_path: 
     plugin.activate(ctx)
     registered_cmds = {cmd.name: cmd for cmd in require_tui(ctx).registered_commands}
     assert "/connect" in registered_cmds
-    assert registered_cmds["/connect"].modes == (MODE_BOT,)
+    assert registered_cmds["/connect"].modes == ()
 
-    # General session cannot run /bot connect.
+    # General session can open /connect and bind IM channels to its own session_id.
     general_host = SimpleNamespace(
-        client=SimpleNamespace(workspace=ws, session=SimpleNamespace(mode=MODE_GENERAL, bot_id=None)),
+        client=SimpleNamespace(
+            workspace=ws,
+            session=SimpleNamespace(id="gen-sess-1234", title="Refactor PR", mode=MODE_GENERAL, bot_id=None),
+        ),
         screen_height=30,
         ensure_bot_hosted=lambda _bid: None,
         is_bot_session_online=lambda _bid, _sid=None: False,
         close_page=lambda: None,
     )
-    refused = await plugin._handle_bot_command(CommandContext(argument="connect", ui=None, host=general_host))
-    assert refused.notification is not None and "only available in bot sessions" in refused.notification
+    opened_gen = await plugin._handle_bot_connect_shortcut(CommandContext(argument="", ui=None, host=general_host))
+    assert opened_gen.widget is not None
+    gen_lines = _render_lines(opened_gen.widget, 96, 18)
+    assert any("Session online" in line for line in gen_lines)
+
+    # Also test saving a general-session binding persists target_kind=session + session_id.
+    gen_page = BotConnectionsPage(
+        bot=BotRecord(bot_id="session:gen-sess-1234", name="Refactor PR", workspace=ws, session_id="gen-sess-1234"),
+        store=store,
+        on_close=lambda: None,
+        ensure_hub=lambda _s: 1234,
+        hub_is_running=lambda _s: True,
+        target_kind=TARGET_SESSION,
+        session_id="gen-sess-1234",
+    )
+    saved_gen, _ = await gen_page._save_binding_and_start(
+        PLATFORM_TELEGRAM,
+        account_name="@gen_bot",
+        credentials={"bot_token": "123:gen"},
+        group_mention_only=True,
+        reply_in_thread=True,
+    )
+    assert saved_gen.target_kind == TARGET_SESSION
+    assert saved_gen.session_id == "gen-sess-1234"
+    assert store.list_for_session("gen-sess-1234")[0].binding_id == saved_gen.binding_id
+
+    # Upserting without repeating target_kind preserves existing session binding metadata.
+    from zettcode.im.bindings import ChannelBinding
+
+    refreshed = store.upsert(
+        ChannelBinding(
+            binding_id=saved_gen.binding_id,
+            bot_id=saved_gen.bot_id,
+            platform=saved_gen.platform,
+            account_name="@gen_bot_v2",
+            credentials={"bot_token": "123:gen"},
+        ),
+        preserve_auth=True,
+    )
+    assert refreshed.target_kind == TARGET_SESSION
+    assert refreshed.session_id == "gen-sess-1234"
+    assert refreshed.target_name == "Refactor PR"
+
+    assert store.delete_for_session("gen-sess-1234") == 1
+    assert store.list_for_session("gen-sess-1234") == []
 
     # Bot session opens interactive BotConnectionsPage bottom panel.
     bot_host = SimpleNamespace(

@@ -9,7 +9,7 @@ from zettcode.tui import RULE
 
 from ..core.geometry import Constraints, Size
 from ..core.widget import Widget
-from ..render import Alignment, Canvas, Span, Style, TextLine
+from ..render import Alignment, Canvas, Span, Style, TextLine, display_width
 from .rich_text import RichText
 
 Value: TypeAlias = str | Callable[[], str]
@@ -127,5 +127,12 @@ class VRule(Widget):
         if self.rect.empty:
             return
         style = Style(foreground=self.theme.border)
+        x = self.rect.x
+        y0 = self.rect.y
+        ch = self.character
+        if len(ch) == 1 and display_width(ch) == 1:
+            for offset in range(self.rect.height):
+                canvas.set_cell(x, y0 + offset, ch, style)
+            return
         for offset in range(self.rect.height):
-            canvas.draw_text(self.rect.x, self.rect.y + offset, self.character, style, max_width=1)
+            canvas.draw_text(x, y0 + offset, ch, style, max_width=1)
