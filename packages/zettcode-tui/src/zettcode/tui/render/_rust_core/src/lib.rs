@@ -1204,6 +1204,21 @@ impl RustCanvas {
 
         // General path: handles Unicode, wide glyphs, combining marks, tabs, negative x, and out-of-bounds y.
         let mut used: usize = 0;
+        let on_visible_row = y >= 0 && (y as usize) < self.height;
+        let row_start = if on_visible_row {
+            (y as usize) * self.width
+        } else {
+            0
+        };
+        let base_has_bg = if on_visible_row {
+            let tbl = styles().read().unwrap();
+            tbl.entries[style_id as usize].key.bg.is_some()
+        } else {
+            false
+        };
+        let mut last_existing = u32::MAX;
+        let mut last_resolved = style_id;
+        let mut last_char: Option<(char, bool, usize, u32)> = None;
         for c in text.chars() {
             if c == '\r' || c == '\n' {
                 break;
@@ -1225,11 +1240,55 @@ impl RustCanvas {
                 used += spaces;
                 continue;
             }
-            let (replaced, w) = char_width_and_replacement(py, c);
+            let (replaced, w, cached_gid) = match last_char {
+                Some((lc, lr, lw, lgid)) if lc == c => (lr, lw, Some(lgid)),
+                _ => {
+                    let (r, width) = char_width_and_replacement(py, c);
+                    (r, width, None)
+                }
+            };
             if used + w > limit_u {
                 break;
             }
-            self.set_char_with_width(x + (used as isize), y, c, replaced, w, style_id);
+            let col = x + (used as isize);
+            if on_visible_row && col >= 0 && w > 0 && (col as usize) + w <= self.width {
+                let xu = col as usize;
+                let resolved_sid = if base_has_bg {
+                    style_id
+                } else {
+                    let existing_sid = cell_style_id(self.cells[row_start + xu]);
+                    if existing_sid == last_existing {
+                        last_resolved
+                    } else {
+                        let r = keep_background(style_id, existing_sid);
+                        last_existing = existing_sid;
+                        last_resolved = r;
+                        r
+                    }
+                };
+                let gid = match cached_gid {
+                    Some(g) => g,
+                    None => {
+                        let g = if replaced {
+                            GLYPH_REPLACEMENT
+                        } else {
+                            intern_glyph_char(c)
+                        };
+                        last_char = Some((c, replaced, w, g));
+                        g
+                    }
+                };
+                self.clear_overlapping_glyphs(row_start, xu, w);
+                self.cells[row_start + xu] = pack_cell(gid, resolved_sid, false);
+                if w > 1 {
+                    let cont_cell = pack_cell(GLYPH_EMPTY, resolved_sid, true);
+                    for offset in 1..w {
+                        self.cells[row_start + xu + offset] = cont_cell;
+                    }
+                }
+            } else {
+                self.set_char_with_width(col, y, c, replaced, w, style_id);
+            }
             used += w;
         }
         used
@@ -1380,14 +1439,36 @@ impl RustCanvas {
             return;
         }
         let row_start = (y as usize) * self.width;
-        let mut tbl = styles().write().unwrap();
+        let mut last_sid = u32::MAX;
+        let mut last_inv = 0u32;
+        let mut tbl_read = Some(styles().read().unwrap());
         for col in x0..x1 {
             let cell = self.cells[row_start + col];
             if cell_is_cont(cell) {
                 continue;
             }
             let sid = cell_style_id(cell);
-            let inv = tbl.invert_id(sid);
+            let inv = if sid == last_sid {
+                last_inv
+            } else {
+                let found = tbl_read
+                    .as_ref()
+                    .and_then(|tbl| tbl.invert.get(&sid).copied());
+                let resolved = match found {
+                    Some(id) => id,
+                    None => {
+                        drop(tbl_read.take());
+                        let mut tbl = styles().write().unwrap();
+                        let id = tbl.invert_id(sid);
+                        drop(tbl);
+                        tbl_read = Some(styles().read().unwrap());
+                        id
+                    }
+                };
+                last_sid = sid;
+                last_inv = resolved;
+                resolved
+            };
             self.cells[row_start + col] = pack_cell(cell_glyph_id(cell), inv, false);
         }
     }

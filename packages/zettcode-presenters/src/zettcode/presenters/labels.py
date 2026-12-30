@@ -89,13 +89,15 @@ def compact_path(path: PurePath, *, limit: int | None = 38) -> str:
     # Count the tail from the end so a wide glyph is dropped whole rather than
     # overhanging the budget, which the ellipsis also has to fit inside.
     budget = limit - 1
-    tail = ""
+    tail_chars: list[str] = []
     for character in reversed(value):
-        if display_width(character) > budget:
+        char_width = display_width(character)
+        if char_width > budget:
             break
-        tail = character + tail
-        budget -= display_width(character)
-    return f"{ELLIPSIS}{tail}"
+        tail_chars.append(character)
+        budget -= char_width
+    tail_chars.reverse()
+    return f"{ELLIPSIS}{''.join(tail_chars)}"
 
 
 #: The most columns of a session's title the header keeps. A title can be a hundred and twenty characters, and the
@@ -269,7 +271,8 @@ def status_left(
         ctx: How full the context window is, as it reads.
     """
     row = StatusRow(lead="  ")
-    row.add("state", "The activity icon and what is happening: ready, thinking, a tool running", f"{icon} {label}")
+    state_text = f"{icon} {label}" if label else icon
+    row.add("state", "The activity icon and what is happening: ready, thinking, a tool running", state_text)
     row.add(
         "mode",
         "How much of the shell may run unasked; shown unless it is ask",

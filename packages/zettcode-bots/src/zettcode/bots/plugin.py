@@ -9,23 +9,24 @@ import shlex
 import weakref
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandResult
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin
 from zettcode.engine.service_contracts import SESSION_STORE, SessionStoreService
-from zettcode.im.adapter import PLATFORM_META
-from zettcode.im.bindings import BindingsStore
-from zettcode.im.hub import hub_running
 from zettcode.plugin_api.subcommand import Subcommand
-from zettcode.sdk.bot_runner import BotCoordinator
-from zettcode.sdk.bots import DEFAULT_BOT_HARNESS
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import MODE_BOT, BotRole
 
-from .extension import BotOrchestratorExtension
 from .roles import BUILTIN_BOT_ROLES
 from .runtime import get_bot_coordinator
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zettcode.im.bindings import BindingsStore
+    from zettcode.sdk.bot_runner import BotCoordinator
+
+DEFAULT_BOT_HARNESS = "zettcode"
 
 __all__ = [
     "BotsAgentPlugin",
@@ -41,8 +42,7 @@ BOT_TASK_SUBCOMMANDS = (
     Subcommand("tasks", "show Running / Completed / Failed / Cancelled tasks", modes=(MODE_BOT,)),
     Subcommand(
         "connect",
-        "manage external IM connections (WeChat, WeCom, Feishu, DingTalk, Telegram, Slack, Discord) for this Bot",
-        modes=(MODE_BOT,),
+        "manage external IM connections (WeChat, WeCom, Feishu, DingTalk, Telegram, Slack, Discord) for this session or Bot",
     ),
     Subcommand(
         "dispatch",
@@ -100,15 +100,26 @@ def render_connections_markdown(
     bot_id: str,
     *,
     store: BindingsStore | None = None,
+    target_name: str | None = None,
 ) -> str:
-    """Format a Bot's linked external IM channels and pending pairing codes as Markdown."""
-    bot = coordinator.get_bot(bot_id)
-    target = store or BindingsStore()
-    bindings = target.list_for_bot(bot.bot_id)
+    """Format a Bot's or general session's linked external IM channels and pending pairing codes as Markdown."""
+    from zettcode.im.adapter import PLATFORM_META
+    from zettcode.im.bindings import BindingsStore as _BindingsStore
+    from zettcode.im.hub import hub_running
+
+    if target_name is not None:
+        owner_id = bot_id
+        heading_name = target_name
+    else:
+        bot = coordinator.get_bot(bot_id)
+        owner_id = bot.bot_id
+        heading_name = bot.name
+    target = store or _BindingsStore()
+    bindings = target.list_for_bot(owner_id)
     alive = hub_running(target)
     snap = target.read_status() if alive else None
     lines = [
-        f"### External Connections for {bot.name} (`{bot.bot_id}`)",
+        f"### External Connections for {heading_name} (`{owner_id}`)",
         "",
         f"- **IM Hub**: {'running' if alive else 'stopped'}",
         "",
@@ -239,8 +250,14 @@ class BotsAgentPlugin(Plugin[PluginContext]):
     name = "bots"
     description = "Bot role templates and mode-gated worktree task orchestration tools"
 
-    def __init__(self, *, bindings_store_provider: Callable[[], BindingsStore] = BindingsStore) -> None:
-        self._bindings_store_provider = bindings_store_provider
+    def __init__(self, *, bindings_store_provider: Callable[[], BindingsStore] | None = None) -> None:
+        self._bindings_store_provider = bindings_store_provider or self._default_bindings_store
+
+    @staticmethod
+    def _default_bindings_store() -> BindingsStore:
+        from zettcode.im.bindings import BindingsStore as _BindingsStore
+
+        return _BindingsStore()
 
     def activate(self, ctx: PluginContext) -> None:
         # Hosts may supply their own coordinator during plugin construction.
@@ -272,6 +289,8 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 roles_by_name[item.name] = item
             return roles_by_name.get(name)
 
+        from .extension import BotOrchestratorExtension
+
         ctx.agent.register_extension(
             BotOrchestratorExtension(
                 coordinator_provider=lambda: self._coordinator,
@@ -295,9 +314,9 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 self._plain_tasks_shortcut,
                 when_busy="now",
             )
-            ctx.commands.register_bot_command(
+            ctx.commands.register(
                 "/connect",
-                "manage external IM connections for this Bot: /connect [status | pair <code|list>]",
+                "manage external IM connections for this session or Bot: /connect [status | pair <code|list>]",
                 self._plain_connect_shortcut,
                 when_busy="now",
             )
@@ -376,19 +395,32 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                     return TextCommandResult(notification="Usage: /bot tasks <bot_id>")
                 return TextCommandResult(message=await asyncio.to_thread(render_tasks_markdown, coordinator, bot_id))
             if sub == "connect":
+                from zettcode.im.bindings import make_session_owner_id
+
                 bot_id = opts.get("bot_id") or context.bot_id or ""
-                if not bot_id:
-                    return TextCommandResult(notification="Switch to a Bot session to run /connect.")
+                target_name: str | None = None
+                if bot_id:
+                    owner_id = bot_id
+                    owner_label = f"Bot '{bot_id}'"
+                else:
+                    sid = getattr(context.host, "session_id", "") or ""
+                    if not sid:
+                        return TextCommandResult(notification="Open a session or pass --bot-id <id> to run /connect.")
+                    owner_id = make_session_owner_id(sid)
+                    target_name = f"Session {sid[:8]}"
+                    owner_label = target_name
                 store = self._bindings_store_provider()
                 if pos and pos[0].lower() == "pair" and len(pos) >= 2 and pos[1].lower() != "list":
-                    approved = await asyncio.to_thread(store.approve_pairing_code, pos[1], bot_id=bot_id)
+                    approved = await asyncio.to_thread(store.approve_pairing_code, pos[1], bot_id=owner_id)
                     if approved is None:
                         return TextCommandResult(notification=f"No active pairing code matching {pos[1]!r}")
                     binding, sender = approved
                     who = f"{sender.user_name} ({sender.user_id})" if sender.user_name else sender.user_id
-                    return TextCommandResult(notification=f"Approved {who} on {binding.platform} for Bot '{bot_id}'")
+                    return TextCommandResult(notification=f"Approved {who} on {binding.platform} for {owner_label}")
                 return TextCommandResult(
-                    message=await asyncio.to_thread(render_connections_markdown, coordinator, bot_id, store=store)
+                    message=await asyncio.to_thread(
+                        render_connections_markdown, coordinator, owner_id, store=store, target_name=target_name
+                    )
                 )
             if sub == "dispatch":
                 bot_id = opts.get("bot_id") or context.bot_id or ""

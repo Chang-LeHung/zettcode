@@ -155,7 +155,7 @@ def _hub_command(args: argparse.Namespace) -> int:
         print(f"broker:    {'connected' if worker.running() and snap.broker_connected else 'disconnected'}")
         bindings = store.list_all()
         if not bindings:
-            print("bindings:  none (use `/connect` inside a Bot session in ZettCode)")
+            print("bindings:  none (use `/connect` inside any ZettCode session)")
             return 0
         print("bindings:")
         for item in bindings:
@@ -166,7 +166,12 @@ def _hub_command(args: argparse.Namespace) -> int:
             pending = len(item.active_pending_pairs())
             extra = f" · {pending} pending" if pending else ""
             err = f" · {live.error}" if (live is not None and live.error) else ""
-            print(f"  - {item.bot_id} -> {label} [{state}] policy={item.dm_policy} allow={len(item.allow)}{extra}{err}")
+            owner = (
+                f"session:{item.target_name or item.session_id[:8]}"
+                if item.target_kind == "session" and item.session_id
+                else item.bot_id
+            )
+            print(f"  - {owner} -> {label} [{state}] policy={item.dm_policy} allow={len(item.allow)}{extra}{err}")
         return 0
     if action == "run":
         return asyncio.run(_run_hub(store, turn_timeout=getattr(args, "turn_timeout", DEFAULT_TURN_TIMEOUT)))

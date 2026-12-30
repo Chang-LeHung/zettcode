@@ -1020,6 +1020,8 @@ class TranscriptView(ScrollView):
         self._tool_wheel_owed: tuple[int, Literal["up", "down"], float] | None = None
         self._last_outer_scroll: tuple[float, Literal["up", "down"]] | None = None
         self._clock: Callable[[], float] = monotonic
+        self._badge_cache: tuple[tuple[bool, bool, Rect], tuple[Rect, str] | None] | None = None
+        self._last_hover_key: tuple[int, int, int, Rect, int, bool, bool] | None = None
 
     def _presenting(self) -> bool:
         """Return whether a live runner is painting this view, enabling viewport-first lazy reflow."""
@@ -1310,18 +1312,23 @@ class TranscriptView(ScrollView):
 
     def _badge_layout(self) -> tuple[Rect, str] | None:
         """Return the rectangle and label of the return badge, stepping down cleanly on narrow viewports."""
-        if not self._back_badge or not self.scrolled_up or self.rect.empty:
-            return None
-        margin = right_margin(self.rect.width)
-        available = self.rect.width - margin
-        if available < 3:
-            return None
-        for label in _BADGE_FALLBACKS:
-            width = display_width(BADGE_ARROW + label) + 2
-            if width <= available:
-                x = self.rect.x + self.rect.width - width - margin
-                return Rect(x, self.rect.bottom - 1, width, 1), label
-        return None
+        key = (self._back_badge, self.scrolled_up, self.rect)
+        cached = self._badge_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        result: tuple[Rect, str] | None = None
+        if self._back_badge and self.scrolled_up and not self.rect.empty:
+            margin = right_margin(self.rect.width)
+            available = self.rect.width - margin
+            if available >= 3:
+                for label in _BADGE_FALLBACKS:
+                    width = display_width(BADGE_ARROW + label) + 2
+                    if width <= available:
+                        x = self.rect.x + self.rect.width - width - margin
+                        result = (Rect(x, self.rect.bottom - 1, width, 1), label)
+                        break
+        self._badge_cache = (key, result)
+        return result
 
     def badge_rect(self) -> Rect | None:
         """Return the cell rectangle of the return badge, or None while at the tail.
@@ -1447,6 +1454,7 @@ class TranscriptView(ScrollView):
 
     def clear_hover(self, host: Host) -> None:
         """Reset badge hover and pointer shape when the pointer leaves the transcript."""
+        self._last_hover_key = None
         changed = False
         if self._badge_hovered:
             self._badge_hovered = False
@@ -1461,12 +1469,14 @@ class TranscriptView(ScrollView):
         """Clear stale badge/pointer hover on returning to tail and notify hover-tracking owners."""
         scrolled = self.scrolled_up
         if not scrolled:
+            self._last_hover_key = None
             self._badge_hovered = False
             if self._pointer_cursor_active:
                 self._pointer_cursor_active = False
                 if self.app is not None:
                     self.app.set_pointer_shape(None)
         if scrolled != self._last_scrolled_up:
+            self._last_hover_key = None
             self._last_scrolled_up = scrolled
             if self._on_scroll_state_change is not None:
                 self._on_scroll_state_change()
@@ -1504,6 +1514,18 @@ class TranscriptView(ScrollView):
         if event.action is MouseAction.MOVE and event.button == 3:
             if press is not None and (not self._press_valid(press) or (event.x, event.y) != (press.x, press.y)):
                 self._fold_press = None
+            hover_key = (
+                event.x,
+                event.y,
+                self.top,
+                self.rect,
+                self.transcript.version,
+                self.scrolled_up,
+                self._back_badge,
+            )
+            if hover_key == self._last_hover_key and press is None:
+                return super().handle(event, host)
+            self._last_hover_key = hover_key
             badge = self.badge_rect()
             over_badge = badge is not None and badge.contains(event.x, event.y)
             if over_badge != self._badge_hovered:

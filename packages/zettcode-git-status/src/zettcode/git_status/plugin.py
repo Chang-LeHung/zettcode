@@ -166,7 +166,7 @@ class GitStatusPlugin(TuiPlugin):
             ("status", "left"): ctx.tui.register_status_left,
             ("status", "right"): ctx.tui.register_status_right,
         }[(self._position, self._side)]
-        register(self.render, name="git-status")
+        register(self.render, name="git-status", cache_key=self._cache_key)
 
     def _apply_settings(self, values: Mapping[str, object]) -> bool:
         """Apply updated settings live when changed from ``/config``; placement changes take effect on restart."""
@@ -218,6 +218,16 @@ class GitStatusPlugin(TuiPlugin):
             return self._branch_width
         # Grow smoothly with extra viewport columns so long branch names render untruncated on wide screens.
         return max(self._branch_width, min(80, self._branch_width + (display_width - 100) // 2))
+
+    def _cache_key(self, context: ShellContext) -> object:
+        """Return every displayed input of :meth:`render` so unchanged frames reuse the header side."""
+        status = self._cache.get(context.session.workspace, on_ready=self._notify_ready)
+        return (
+            status,
+            self._icon,
+            self._show_diff,
+            self._effective_branch_width(context.display.width),
+        )
 
     def render(self, context: ShellContext) -> TextLine | None:
         """Return the branch and line counts for the session's workspace, or nothing outside a repository."""

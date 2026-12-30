@@ -592,3 +592,73 @@ def test_runner_attaches_terminal_color_depth_to_app():
     finally:
         os.close(read_fd)
         os.close(write_fd)
+
+
+def test_runner_coalesces_consecutive_mouse_move_bursts():
+    from zettcode.tui.core.events import MouseAction
+    from zettcode.tui.input.events import EventType, InputEvent
+
+    batch = [
+        InputEvent(type=EventType.MOUSE, x=1, y=1, action=MouseAction.MOVE, button=3),
+        InputEvent(type=EventType.MOUSE, x=2, y=1, action=MouseAction.MOVE, button=3),
+        InputEvent(type=EventType.MOUSE, x=9, y=2, action=MouseAction.MOVE, button=3),
+        InputEvent(type=EventType.MOUSE, x=9, y=2, action=MouseAction.DOWN, button=0),
+        InputEvent(type=EventType.MOUSE, x=10, y=2, action=MouseAction.MOVE, button=0),
+        InputEvent(type=EventType.MOUSE, x=11, y=2, action=MouseAction.MOVE, button=0),
+        InputEvent(type=EventType.MOUSE, x=11, y=2, action=MouseAction.UP, button=0),
+    ]
+    coalesced = TerminalRunner._coalesce_moves(batch)
+    assert [(ev.action, ev.button, ev.x, ev.y) for ev in coalesced] == [
+        (MouseAction.MOVE, 3, 9, 2),
+        (MouseAction.DOWN, 0, 9, 2),
+        (MouseAction.MOVE, 0, 10, 2),
+        (MouseAction.MOVE, 0, 11, 2),
+        (MouseAction.UP, 0, 11, 2),
+    ]
+
+
+def test_scrollview_drag_past_line_end_skips_noop_invalidation():
+    from zettcode.tui import LineSource, MouseAction, MouseEvent, ScrollView, Span, TextLine
+
+    class _OneRow(LineSource):
+        def count(self, width: int) -> int:
+            return 1
+
+        def line(self, index: int, width: int) -> TextLine:
+            return TextLine((Span("abc"),))
+
+    view = ScrollView(_OneRow(), selectable=True)
+    app = TuiApp(view, width=40, height=5)
+    app.mount()
+    app.render()
+
+    assert app.dispatch(MouseEvent(x=0, y=0, action=MouseAction.DOWN, button=0)) is True
+    assert app.dispatch(MouseEvent(x=10, y=0, action=MouseAction.MOVE, button=0)) is True
+    # Dragging further right past the end of "abc" clamps to the same (0, 3) endpoint.
+    assert app.dispatch(MouseEvent(x=20, y=0, action=MouseAction.MOVE, button=0)) is False
+    assert view.selected_text() == "abc"
+
+
+def test_canvas_row_uniform_tracks_copy_from_and_restyle_and_vrule_clips_wide_chars():
+    from zettcode.tui import Canvas, Rect, Style, VRule
+
+    src = Canvas(10, 2, _use_rust=False)
+    src.draw_text(0, 0, "hello", Style(foreground="#ffffff"))
+    assert src._row_uniform == [False, True]
+
+    dst = Canvas(10, 2, _use_rust=False)
+    assert dst._row_uniform == [True, True]
+    dst.copy_from(src)
+    assert dst._row_uniform == [False, True]
+
+    dst.restyle(0, 1, 3, lambda s: Style(foreground="#ff0000", background=s.background))
+    assert dst._row_uniform == [False, False]
+
+    # VRule with wide or multi-character string must never overflow 1 column or crash.
+    for ch in ("界", "ab", "│"):
+        c = Canvas(4, 2, _use_rust=False)
+        rule = VRule(ch)
+        rule.layout(Rect(1, 0, 1, 2))
+        rule.render(c)
+        assert c.cell_at(2, 0).character == " "
+        assert c.cell_at(2, 0).continuation is False

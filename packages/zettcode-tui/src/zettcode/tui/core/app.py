@@ -158,6 +158,11 @@ class TuiApp(Host):
         #: Watchers of every event that arrives, before any widget sees it. A resize or a focus report has no widget
         #: target of its own, so this is where an application learns about it.
         self._listeners: list[Callable[[AnyEvent], None]] = []
+        self._tickable: list[Widget] | None = None
+
+    def _invalidate_tickables(self) -> None:
+        """Drop the cached tickable-widget list after any tree topology change."""
+        self._tickable = None
 
     def configure_scheduler(
         self,
@@ -229,6 +234,7 @@ class TuiApp(Host):
             screen.widget.app = self
             screen.widget.mount()
         self._mounted = True
+        self._tickable = None
         if self.focus_manager.focused is None:
             candidates = self.focus_manager.focusables(self.screens.top.widget)
             if candidates:
@@ -243,6 +249,7 @@ class TuiApp(Host):
         for screen in self.screens:
             screen.widget.unmount()
         self._mounted = False
+        self._tickable = None
 
     def set_root(self, root: Widget) -> None:
         """Replace the base widget, mounting the new tree where the old one stood.
@@ -258,6 +265,7 @@ class TuiApp(Host):
         previous = self._main.widget
         self.root = root
         self._main.widget = root
+        self._tickable = None
         if not self._mounted:
             return
         root.app = self
@@ -369,6 +377,7 @@ class TuiApp(Host):
     def request_layout(self) -> None:
         """Mark the geometry stale so the next paint measures the tree again."""
         self._layout_dirty = True
+        self._tickable = None
         self.scheduler.request_repaint()
 
     @property
@@ -453,6 +462,7 @@ class TuiApp(Host):
         """
         self.screens.top.remembered_focus = self.focus_manager.focused
         self.screens.push(screen)
+        self._tickable = None
         if self._mounted:
             screen.widget.app = self
             screen.widget.mount()
@@ -469,6 +479,7 @@ class TuiApp(Host):
         screen = self.screens.pop()
         if screen is None:
             return None
+        self._tickable = None
         if self._mounted:
             screen.widget.unmount()
         restored = self.screens.top
@@ -616,11 +627,20 @@ class TuiApp(Host):
             whatever the first one said: each reacts to the clock whether or not another did.
         """
         changed = False
+        tickable = self._tickable
+        if tickable is None:
+            default_tick = Widget.on_tick
+            tickable = [
+                widget
+                for screen in self.screens
+                for widget in walk(screen.widget)
+                if type(widget).on_tick is not default_tick or "on_tick" in widget.__dict__
+            ]
+            self._tickable = tickable
         with use_icons(self._icons):
-            for screen in list(self.screens):
-                for widget in walk(screen.widget):
-                    if widget.on_tick() is not False:
-                        changed = True
+            for widget in tuple(tickable):
+                if widget.on_tick() is not False:
+                    changed = True
         return changed
 
     # -- input --------------------------------------------------------------
@@ -725,10 +745,12 @@ class TuiApp(Host):
             and self._mouse_capture is not None
             and event.button == 0
         ):
-            self._select_head = self._clamp_to_screen(event.x, event.y)
-            # The mark has to follow the pointer; nothing else will ask for a
-            # frame while the button is held.
-            self.invalidate()
+            clamped = self._clamp_to_screen(event.x, event.y)
+            if clamped != self._select_head:
+                self._select_head = clamped
+                # The mark has to follow the pointer; nothing else will ask for a
+                # frame while the button is held.
+                self.invalidate()
         elif event.action is MouseAction.UP and event.button == 0 and self._select_anchor is not None:
             selected = self.screen_selection_text()
             if selected:

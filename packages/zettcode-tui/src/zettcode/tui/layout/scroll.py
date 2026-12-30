@@ -12,7 +12,7 @@ from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
 from ..render import Canvas, CanvasImage, Cell, ImagePlacement, Style, TextLine, detect_graphics_protocol
-from ..render.text import display_width, slice_columns
+from ..render.text import slice_columns
 
 #: Rows one wheel event scrolls. One event is one row however fast they come, which is how Codex does it:
 #: a mouse wheel's notch is one row, a trackpad that sends sixty events a second scrolls sixty rows a
@@ -197,17 +197,23 @@ class ScrollView(Widget):
                 x1 = min(canvas.width, x0 + self.rect.width)
                 target_row = canvas._cells[y]
                 first_cell = target_row[x0]
+                row_uniform = canvas._row_uniform
                 uniform_bg = (
                     x1 > x0
                     and first_cell.character == " "
                     and first_cell.style.foreground is None
-                    and all(cell is first_cell for cell in target_row[x0:x1])
+                    and (
+                        (row_uniform is not None and row_uniform[y])
+                        or all(cell is first_cell for cell in target_row[x0:x1])
+                    )
                 )
                 if uniform_bg:
                     key = (id(line), x1 - x0, first_cell.style.background)
                     cached = self._row_cache.get(key)
                     if cached is not None and cached[0] is line:
                         target_row[x0:x1] = cached[1]
+                        if row_uniform is not None:
+                            row_uniform[y] = False
                     else:
                         canvas.draw_spans(x0, y, line.spans, max_width=self.rect.width)
                         self._row_cache[key] = (line, list(target_row[x0:x1]))
@@ -338,8 +344,7 @@ class ScrollView(Widget):
         last = min(last, count - 1)
 
         def row_span(index: int) -> tuple[int, int] | None:
-            text = self.source.line(index, self.line_width).text
-            width = display_width(text)
+            width = self.source.line(index, self.line_width).width
             left = min(max(0, first_column), width) if index == first else 0
             if index == last and removed_end:
                 right = width
@@ -373,10 +378,10 @@ class ScrollView(Widget):
         (first, first_column), (last, last_column) = bounds
         lines: list[str] = []
         for index in range(first, last + 1):
-            text = self.source.line(index, self.line_width).text
+            line = self.source.line(index, self.line_width)
             left = first_column if index == first else 0
-            right = last_column if index == last else display_width(text)
-            lines.append(slice_columns(text, left, right))
+            right = last_column if index == last else line.width
+            lines.append(slice_columns(line.text, left, right))
         return "\n".join(lines)
 
     def clear_selection(self) -> None:
@@ -441,14 +446,19 @@ class ScrollView(Widget):
             # A double click that keeps moving is a drag: the second press
             # selected the whole line, and carrying on from there extends it
             # instead of leaving the reader stuck with that one row.
+            was_double = self._double_click
+            prev_top = self.top
+            prev_end = self._selection_end
             self._double_click = False
             self._dragging = True
             if event.y < self.rect.y:
                 self.scroll_by(-1)
             elif event.y >= self.rect.y + self.rect.height:
                 self.scroll_by(1)
-            self._selection_end = self._point_clamped(event.x, event.y)
-            return True
+            new_end = self._point_clamped(event.x, event.y)
+            self._selection_end = new_end
+            # Avoid scheduling a full repaint when the clamped selection corner and viewport did not move.
+            return was_double or self.top != prev_top or new_end != prev_end
         if event.action is MouseAction.UP and (self._dragging or self._double_click):
             finish_double_click = self._double_click
             self._double_click = False
@@ -485,7 +495,7 @@ class ScrollView(Widget):
         if not first <= index <= last:
             return
         start = first_column if index == first else 0
-        end = last_column if index == last else display_width(line.text)
+        end = last_column if index == last else line.width
         if end > start:
             canvas.invert_range(self.rect.x + start, self.rect.y + row, end - start)
 
@@ -500,16 +510,16 @@ class ScrollView(Widget):
         if self.line_count() == 0:
             return
         index = min(max(0, index), self.line_count() - 1)
-        text = self.source.line(index, self.line_width).text
+        width = self.source.line(index, self.line_width).width
         self._selection_start = (index, 0)
-        self._selection_end = (index, max(1, display_width(text)))
+        self._selection_end = (index, max(1, width))
 
     def _point(self, x: int, y: int) -> tuple[int, int]:
         """Translate a screen cell into a clamped (line, column) point."""
         count = max(0, self.line_count())
         line = min(max(0, self.top + y - self.rect.y), max(0, count - 1))
-        text = self.source.line(line, self.line_width).text if count else ""
-        column = min(max(0, x - self.rect.x), display_width(text))
+        width = self.source.line(line, self.line_width).width if count else 0
+        column = min(max(0, x - self.rect.x), width)
         return line, column
 
     def _point_clamped(self, x: int, y: int) -> tuple[int, int]:

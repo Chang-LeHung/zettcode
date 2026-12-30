@@ -1469,10 +1469,11 @@ class WorkbenchState:
     ) -> tuple[list[TuiSessionState], int]:
         """Enforce the paginated Tier 4 display limit on already-ordered sessions.
 
-        Focusing or hovering a Tier 4 session never increases the visible count past
-        ``limit``. If an anchored Tier 4 session would otherwise fall past ``limit``
-        (for example when a newer session arrives while the reader holds it), it
-        replaces the oldest visible non-active Tier 4 row instead of expanding the list.
+        Activating, focusing, or hovering a Tier 4 session never increases the visible count past
+        ``limit``. If the active or anchored Tier 4 session would otherwise fall past ``limit``
+        (for example when opened from search or displaced by newer sessions), it replaces the
+        oldest visible non-active Tier 4 row so switching workspaces never collapses or expands
+        either workspace's visible session count.
         """
         if entry is not None and entry.show_all_history:
             return list(ordered), 0
@@ -1481,17 +1482,47 @@ class WorkbenchState:
         visible: list[TuiSessionState] = []
         tier4_seen = 0
         hidden = 0
+        active_outside: TuiSessionState | None = None
         anchored_outside: TuiSessionState | None = None
         for session in ordered:
-            if session_priority_tier(session) < 4 or session.key == active_key:
+            if session_priority_tier(session) < 4:
                 visible.append(session)
             elif tier4_seen < limit:
                 visible.append(session)
                 tier4_seen += 1
             else:
-                if session.key == session_anchor:
+                if session.key == active_key:
+                    active_outside = session
+                elif session.key == session_anchor:
                     anchored_outside = session
                 hidden += 1
+        if active_outside is not None:
+            if limit > 0:
+                replaced = False
+                for idx in range(len(visible) - 1, -1, -1):
+                    candidate = visible[idx]
+                    if (
+                        session_priority_tier(candidate) >= 4
+                        and candidate.key != active_key
+                        and candidate.key != session_anchor
+                        and not candidate.pinned
+                    ):
+                        visible[idx] = active_outside
+                        replaced = True
+                        break
+                if not replaced:
+                    for idx in range(len(visible) - 1, -1, -1):
+                        candidate = visible[idx]
+                        if (
+                            session_priority_tier(candidate) >= 4
+                            and candidate.key != active_key
+                            and not candidate.pinned
+                        ):
+                            visible[idx] = active_outside
+                            break
+            else:
+                visible.append(active_outside)
+                hidden = max(0, hidden - 1)
         if anchored_outside is not None and limit > 0:
             for idx in range(len(visible) - 1, -1, -1):
                 candidate = visible[idx]
@@ -1524,8 +1555,7 @@ class WorkbenchState:
 
     def _can_collapse(self, sessions: Iterable[TuiSessionState], *, cap: int) -> bool:
         """Return whether the sessions of an already-resolved workspace have more Tier 4 rows than ``cap``."""
-        active_key = self.active_session_key
-        tier4_total = sum(1 for s in sessions if session_priority_tier(s) >= 4 and s.key != active_key)
+        tier4_total = sum(1 for s in sessions if session_priority_tier(s) >= 4)
         return tier4_total > cap
 
     def can_collapse_history(

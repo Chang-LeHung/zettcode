@@ -2288,6 +2288,8 @@ def test_role_prompts_teach_task_lifecycle_without_review_depends_on_or_wakeups(
         assert "daemon spawn" in prompt and "--workspace <worktree> --parent-session-id self" in prompt, role.name
         assert "send_message" in prompt and "/code-review" in prompt, role.name
         assert "read-only" in prompt and "recorded task" in prompt, role.name
+        assert "acknowledge" in prompt.lower() and "interim progress" in prompt.lower(), role.name
+        assert "im-hub" in prompt, role.name
     # The reviewer keeps its user-assigned review deliverables recorded, but its own follow-up rounds are plain daemons.
     assert "review deliverable" in REVIEWER_ROLE.system_prompt
     assert "plain daemons, not new task records" in REVIEWER_ROLE.system_prompt

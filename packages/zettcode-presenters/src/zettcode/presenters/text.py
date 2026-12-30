@@ -28,9 +28,15 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only; the wording reads figu
 
 #: Label of the row that shows a reasoning span while it streams.
 
+#: Label of a settled reasoning span after thinking finishes.
+THOUGHT_LABEL = "Thought"
+
 #: Label of the row that shows the summarizer working: the same kind of row, so
 #: it carries the same marker and timer as reasoning does.
 COMPACTING_LABEL = "Compacting"
+
+#: Label of a settled compaction span after compaction finishes.
+COMPACTED_LABEL = "Compacted"
 
 MAX_TOOL_OUTPUT = 64_000
 TOOL_PREVIEW_ROWS = 5

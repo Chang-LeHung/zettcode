@@ -32,6 +32,19 @@ _USER_TASK_RECORD_RULE = (
     "titles), use `bot_set_title(title)` when the user asks or when a concise descriptive title is clearly helpful."
 )
 
+#: Appended to every built-in Bot role prompt: acknowledge receipt up front on long tasks and share brief interim
+#: progress updates when execution takes a while, especially over external IM channels.
+_LONG_TASK_COMMUNICATION_RULE = (
+    "User communication for long-running tasks: when the user assigns a multi-step or long-running task (such as "
+    "dispatching worktree workers, running slow builds/tests, or deep investigations — especially when replying over "
+    "an external IM channel via `send_message` to `im-hub`), first send a brief acknowledgement confirming you "
+    "received the request and what you are starting so the user is not left waiting in silence. If a noticeable "
+    "amount of time passes before final completion (for example across long tool runs, review passes, or while "
+    "workers finish milestones), send concise interim progress updates noting what is done, what is currently "
+    "running, and any blockers — then send the final verified summary when done. Keep quick/simple requests to a "
+    "single direct reply without unnecessary chatter."
+)
+
 ORCHESTRATOR_ROLE = BotRole(
     name="orchestrator",
     title="Orchestrator",
@@ -65,7 +78,8 @@ ORCHESTRATOR_ROLE = BotRole(
         "use `bot_cancel_task` to stop a worker daemon and mark a task cancelled (optionally cleaning up its "
         "worktree), and `bot_delete_task` to remove a task record (optionally removing its worktree). Never mark a "
         "task completed without verifying its diff and checks.\n"
-        "7. Report concise progress, branch names, recorded outcomes, and verification results to the user."
+        "7. Report concise progress, branch names, recorded outcomes, and verification results to the user.\n"
+        f"8. {_LONG_TASK_COMMUNICATION_RULE}"
     ),
     default_worker_permission="full",
     default_max_concurrency=5,
@@ -84,7 +98,7 @@ IMPLEMENTER_ROLE = BotRole(
         "slice. When a worker replies, review its branch diff and test results yourself and record the task outcome "
         "with `bot_update_task(task_id, status=..., note=...)`. `max_concurrency` is advisory — keep at most that "
         "many worker daemons running at once. Summarize verified branches cleanly for integration.\n"
-        "\n" + _USER_TASK_RECORD_RULE
+        "\n" + _USER_TASK_RECORD_RULE + "\n\n" + _LONG_TASK_COMMUNICATION_RULE
     ),
     default_worker_permission="full",
     default_max_concurrency=5,
@@ -104,7 +118,7 @@ REVIEWER_ROLE = BotRole(
         "Send follow-ups to a worker's `daemon_session_id` with `send_message` when more evidence is needed, "
         "synthesize findings clearly, cite file paths and line numbers, and prioritize actionable issues. Keep "
         "`max_concurrency` as an advisory limit you enforce yourself.\n"
-        "\n" + _USER_TASK_RECORD_RULE
+        "\n" + _USER_TASK_RECORD_RULE + "\n\n" + _LONG_TASK_COMMUNICATION_RULE
     ),
     default_worker_permission="safe",
     default_max_concurrency=5,
@@ -122,7 +136,7 @@ DEBUGGER_ROLE = BotRole(
         "`daemon_session_id` with `send_message` when needed, and record the task outcome with "
         "`bot_update_task(status=..., note=...)`. Keep `max_concurrency` as an advisory limit you enforce "
         "yourself.\n"
-        "\n" + _USER_TASK_RECORD_RULE
+        "\n" + _USER_TASK_RECORD_RULE + "\n\n" + _LONG_TASK_COMMUNICATION_RULE
     ),
     default_worker_permission="full",
     default_max_concurrency=5,
@@ -138,7 +152,7 @@ MAINTAINER_ROLE = BotRole(
         "`bot_dispatch_task`. Keep changes minimal and verifiable, review each worker's diff and tests when it "
         "replies, and record the task outcome with `bot_update_task(status=..., note=...)`. Report branch summaries "
         "and test outcomes clearly, and keep `max_concurrency` as an advisory limit you enforce yourself.\n"
-        "\n" + _USER_TASK_RECORD_RULE
+        "\n" + _USER_TASK_RECORD_RULE + "\n\n" + _LONG_TASK_COMMUNICATION_RULE
     ),
     default_worker_permission="full",
     default_max_concurrency=5,

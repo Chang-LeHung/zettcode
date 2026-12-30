@@ -20,6 +20,7 @@ from dataclasses import replace
 from typing import Any, ClassVar, TypeVar
 
 from zettcode.plugin_api.entries import (
+    THINKING_LABEL,
     ChangesEntry,
     DeleteEntry,
     EditEntry,
@@ -89,10 +90,12 @@ from zettcode.tui.widgets.markdown import MarkdownSource
 
 from .pulse import ANIMATION_FPS, RUNNING_GLYPHS, WAIT_RAMP, moving, sweep_column
 from .text import (
+    COMPACTED_LABEL,
     COMPACTING_LABEL,
     LIVE_SHELL_ROWS,
     LIVE_THINKING_ROWS,
     STOP_HINT,
+    THOUGHT_LABEL,
     TOOL_EXPANDED_DIFF_ROWS,
     TOOL_EXPANDED_ROWS,
     TOOL_EXPANDED_VIEWPORT,
@@ -530,7 +533,17 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
         timing = "  working" if entry.running else ""
         if entry.duration is not None:
             timing = f"  {duration_text(entry.duration)}"
-        heading: tuple[Span, ...] = (Span(f"{marker} ", header), Span(f"{entry.title}{timing}", header))
+        title = entry.title
+        if not entry.running:
+            if title == THINKING_LABEL:
+                title = THOUGHT_LABEL
+                if entry.duration is not None:
+                    timing = f" for {duration_text(entry.duration)}"
+            elif title == COMPACTING_LABEL:
+                title = COMPACTED_LABEL
+                if entry.duration is not None:
+                    timing = f" in {duration_text(entry.duration)}"
+        heading: tuple[Span, ...] = (Span(f"{marker} ", header), Span(f"{title}{timing}", header))
         if entry.running and entry.duration is not None:
             heading += (Span(f" {SEPARATOR} working", Style(foreground=theme.muted)),)
         lines = [TextLine(), layout_rich_lines((TextLine(heading),), width, wrap=False)[0]]

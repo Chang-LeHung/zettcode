@@ -711,3 +711,78 @@ async def test_hub_global_config_send_back_default_and_per_binding_override(tmp_
     finally:
         hub.stop()
         await run_task
+
+
+async def test_hub_routes_general_session_im_binding_without_bot_record(tmp_path: Path) -> None:
+    """An ordinary (non-Bot) session binding runs in ImHub, routes inbound steer messages, and accepts proactive replies."""
+    from zettcode.im.bindings import TARGET_SESSION, make_session_owner_id
+
+    store = BindingsStore(tmp_path / "im")
+    owner_id = make_session_owner_id("gen-sess-99")
+    bid = make_binding_id(owner_id, PLATFORM_TELEGRAM)
+    store.upsert(
+        ChannelBinding(
+            binding_id=bid,
+            bot_id=owner_id,
+            platform=PLATFORM_TELEGRAM,
+            target_kind=TARGET_SESSION,
+            session_id="gen-sess-99",
+            target_name="Main Session",
+            credentials={"bot_token": "123:tok"},
+            allow=(AllowedSender(user_id="u1", user_name="@alice"),),
+        )
+    )
+    fake_adapter = _FakeAdapter()
+    broker_holder: list[_FakeBrokerClient] = []
+
+    def make_broker(**kwargs: Any) -> _FakeBrokerClient:
+        client = _FakeBrokerClient(**kwargs)
+        broker_holder.append(client)
+        return client
+
+    link = HubBrokerLink(session_id="im-hub-test", client_factory=make_broker)
+    # bot_lookup always returns None — proves no BotRecord is required for TARGET_SESSION bindings!
+    hub = ImHub(
+        store=store,
+        sync_interval=0.05,
+        adapter_factory=lambda _b: fake_adapter,
+        bot_lookup=lambda _bid: None,
+        link=link,
+        config_file=tmp_path / "config.toml",
+    )
+    run_task = asyncio.create_task(hub.run())
+    try:
+        await _wait_for(lambda: bool(broker_holder) and bid in hub._runners)
+        broker = broker_holder[0]
+
+        # When the general session is offline, ImHub sends a session-specific offline notice.
+        fake_adapter.inbox.put_nowait(
+            Delivery(message=IncomingMessage(event_id="e0", chat_id="c1", user_id="u1", text="ping"), cursor="0")
+        )
+        await _wait_for(lambda: any("zettcode --resume gen-sess-99" in txt for _, txt, _ in fake_adapter.sent))
+
+        # Bring the general session online: inbound message steers into gen-sess-99.
+        broker.set_online("gen-sess-99")
+        fake_adapter.inbox.put_nowait(
+            Delivery(message=IncomingMessage(event_id="e1", chat_id="c1", user_id="u1", text="run tests"), cursor="1")
+        )
+        await _wait_for(lambda: len(broker.sent_calls) == 1)
+        assert broker.sent_calls[0]["to"] == "gen-sess-99"
+        assert broker.sent_calls[0]["mode"] == MODE_STEER
+
+        # Bound general session can reply proactively via send_message; unrelated session is refused.
+        sender_gen = PeerInfo(session_id="gen-sess-99", handle="main", title="Main", workspace="/tmp", status="idle")
+        ok_receipt = broker.on_message(
+            Incoming(sender=sender_gen, text="[telegram:c1] Starting tests now", via="agent", hops=1, mode=MODE_STEER)
+        )
+        assert ok_receipt.accepted is True
+        await _wait_for(lambda: ("c1", "Starting tests now", None) in fake_adapter.sent)
+
+        sender_other = PeerInfo(session_id="other-sess", handle="other", title="Other", workspace="/tmp", status="idle")
+        bad_receipt = broker.on_message(
+            Incoming(sender=sender_other, text="[telegram:c1] hijack", via="agent", hops=1, mode=MODE_STEER)
+        )
+        assert bad_receipt.accepted is False
+    finally:
+        hub.stop()
+        await run_task

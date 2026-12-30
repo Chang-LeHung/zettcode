@@ -567,3 +567,31 @@ def test_engine_tui_group_declares_sidebar_section_and_composer_slot_stubs():
     assert hasattr(TuiGroup, "register_sidebar_section")
     assert isinstance(TuiGroup.composer_slots, property)
     assert hasattr(TuiGroup, "register_composer_slot")
+
+
+def test_indented_preserves_line_identity_when_source_row_is_unchanged():
+    from zettcode.plugin_api.presenters import Indented
+    from zettcode.tui import LineSource, Span, TextLine
+
+    class MutableSource(LineSource):
+        def __init__(self) -> None:
+            self.row = TextLine((Span("hello"),))
+
+        def count(self, width: int) -> int:
+            return 1
+
+        def line(self, index: int, width: int) -> TextLine:
+            return self.row
+
+    src = MutableSource()
+    indented = Indented(src, columns=2)
+    first = indented.line(0, 40)
+    second = indented.line(0, 40)
+    assert first is second
+    assert first.text == "  hello"
+
+    # Mutating the underlying row invalidates the cached indented line immediately.
+    src.row = TextLine((Span("world"),))
+    third = indented.line(0, 40)
+    assert third is not first
+    assert third.text == "  world"

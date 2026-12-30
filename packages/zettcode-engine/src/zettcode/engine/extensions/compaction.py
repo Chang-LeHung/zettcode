@@ -50,7 +50,7 @@ COMPACTION_ENCODING = "o200k_base"
 #: goes on with an estimate. The wait costs nothing — the interface keeps painting and reading
 #: keys — and it is bounded because a first run with no network would otherwise wait for a
 #: download that is not coming.
-COUNTER_WAIT = 2.0
+COUNTER_WAIT = 0.5
 
 #: What zett-agent charges for one image, so an estimate agrees with it about pictures.
 _IMAGE_TOKENS = 1_100

@@ -10,7 +10,12 @@ from .keys import CONTROL_KEYS, KEY_SEQUENCES, csi_event, meta_csi, split_csi
 
 # SGR mouse report: CSI < Cb ; Cx ; Cy M (press or motion) or m (release).
 # Coordinates arrive 1-based, so the decoder subtracts one from each.
-_MOUSE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+_MOUSE = re.compile(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+
+#: Longest-first key sequence table precomputed once so decoding never sorts per event.
+_SORTED_KEY_SEQUENCES: tuple[tuple[bytes, str], ...] = tuple(
+    sorted(KEY_SEQUENCES.items(), key=lambda item: len(item[0]), reverse=True)
+)
 
 #: An operating-system command, which is how a terminal answers a query.
 _OSC = b"\x1b]"
@@ -65,15 +70,20 @@ class InputDecoder:
             self._deferred_lead = False
         self.buffer.extend(data)
         events: list[InputEvent] = []
-        while self.buffer:
-            event, consumed, incomplete = self._next()
+        buf = bytes(self.buffer)
+        total = len(buf)
+        offset = 0
+        while offset < total:
+            event, consumed, incomplete = self._next(buf, offset)
             if incomplete:
                 break
             if consumed == 0:
                 consumed = 1
-            del self.buffer[:consumed]
+            offset += consumed
             if event is not None:
                 events.append(event)
+        if offset:
+            del self.buffer[:offset]
         return events
 
     def flush_escape(self) -> InputEvent | None:
@@ -138,9 +148,35 @@ class InputDecoder:
             return InputEvent(EventType.KEY, key="space" if data[1] == 0x20 else chr(data[1]), alt=True)
         return InputEvent(EventType.KEY, key="escape")
 
-    def _next(self) -> tuple[InputEvent | None, int, bool]:
-        """Decode one event, reporting bytes consumed and whether more are needed."""
-        data = bytes(self.buffer)
+    def _next(self, buf: bytes | None = None, offset: int = 0) -> tuple[InputEvent | None, int, bool]:
+        """Decode one event at ``offset``, reporting bytes consumed and whether more are needed."""
+        if buf is None:
+            buf = bytes(self.buffer)
+            offset = 0
+        # Fast path for SGR mouse bursts: match directly at ``offset`` without slicing ``buf``.
+        if buf[offset] == 0x1B:
+            mouse = _MOUSE.match(buf, offset)
+            if mouse is not None:
+                code = int(mouse.group(1))
+                x = int(mouse.group(2))
+                y = int(mouse.group(3))
+                suffix = mouse.group(4)
+                action = _mouse_action(code, suffix)
+                return (
+                    InputEvent(
+                        EventType.MOUSE,
+                        x=max(0, x - 1),
+                        y=max(0, y - 1),
+                        button=code & 3,  # low two bits: which button
+                        action=action,
+                        shift=bool(code & 4),  # bit 2
+                        alt=bool(code & 8),  # bit 3, reported as "meta" by some terminals
+                        control=bool(code & 16),  # bit 4
+                    ),
+                    mouse.end() - offset,
+                    False,
+                )
+        data = buf if offset == 0 else buf[offset:]
         # Bracketed paste: 200~ opens the payload, 201~ closes it. Until the
         # closing guard arrives the payload is held back, so a paste containing
         # newlines or escape bytes is delivered whole rather than replayed.
@@ -222,27 +258,7 @@ class InputDecoder:
         if data.startswith(_FOCUS_OUT):
             return InputEvent(EventType.FOCUS, focused=False), len(_FOCUS_OUT), False
 
-        mouse = _MOUSE.match(data)
-        if mouse:
-            code, x, y = (int(mouse.group(index)) for index in (1, 2, 3))
-            suffix = mouse.group(4)
-            action = _mouse_action(code, suffix)
-            return (
-                InputEvent(
-                    EventType.MOUSE,
-                    x=max(0, x - 1),
-                    y=max(0, y - 1),
-                    button=code & 3,  # low two bits: which button
-                    action=action,
-                    shift=bool(code & 4),  # bit 2
-                    alt=bool(code & 8),  # bit 3, reported as "meta" by some terminals
-                    control=bool(code & 16),  # bit 4
-                ),
-                mouse.end(),
-                False,
-            )
-
-        for sequence, key in sorted(KEY_SEQUENCES.items(), key=lambda item: len(item[0]), reverse=True):
+        for sequence, key in _SORTED_KEY_SEQUENCES:
             if data.startswith(sequence):
                 return InputEvent(EventType.KEY, key=key), len(sequence), False
             if sequence.startswith(data):

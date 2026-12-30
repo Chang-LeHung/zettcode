@@ -717,6 +717,39 @@ def test_anchoring_visible_tier4_session_never_expands_displayed_count(tmp_path:
     assert expanded_hidden == 0
 
 
+def test_switching_active_session_between_workspaces_keeps_visible_counts_stable(tmp_path: Path):
+    repo_a = tmp_path / "alpha"
+    repo_b = tmp_path / "beta"
+    wb = WorkbenchState(repo_a)
+    wb.ensure_workspace(repo_b)
+    for idx in range(TIER4_DISPLAY_CAP + 3):
+        wb.add_session(TuiSessionState(f"a{idx}", repo_a, status="idle", last_activity_at=float(idx)))
+        wb.add_session(TuiSessionState(f"b{idx}", repo_b, status="idle", last_activity_at=float(idx)))
+
+    wb.activate_session(f"a{TIER4_DISPLAY_CAP + 2}")
+    vis_a_before, hid_a_before = wb.visible_sessions(repo_a)
+    vis_b_before, hid_b_before = wb.visible_sessions(repo_b)
+    assert len(vis_a_before) == TIER4_DISPLAY_CAP
+    assert len(vis_b_before) == TIER4_DISPLAY_CAP
+    assert hid_a_before == 3 and hid_b_before == 3
+
+    # Switching to a session in another workspace must not collapse a row in the previous workspace
+    # or expand a row in the target workspace.
+    wb.activate_session(f"b{TIER4_DISPLAY_CAP + 2}")
+    vis_a_after, hid_a_after = wb.visible_sessions(repo_a)
+    vis_b_after, hid_b_after = wb.visible_sessions(repo_b)
+    assert [s.key for s in vis_a_after] == [s.key for s in vis_a_before]
+    assert [s.key for s in vis_b_after] == [s.key for s in vis_b_before]
+    assert hid_a_after == 3 and hid_b_after == 3
+
+    # Activating an older session beyond the display cap keeps it visible without inflating the cap.
+    wb.activate_session("a0")
+    vis_a_old, hid_a_old = wb.visible_sessions(repo_a)
+    assert len(vis_a_old) == TIER4_DISPLAY_CAP
+    assert hid_a_old == 3
+    assert any(s.key == "a0" for s in vis_a_old)
+
+
 def test_sort_anchor_clears_when_the_anchored_workspace_is_removed(tmp_path: Path):
     now = 10_000_000.0
     repo_a = tmp_path / "a"

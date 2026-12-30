@@ -886,6 +886,16 @@ def test_hub_external_links_inherit_global_im_send_back_from_config(tmp_path, mo
                         "enabled": True,
                         "send_back": None,
                     },
+                    {
+                        "binding_id": "session:gen-1:feishu",
+                        "bot_id": "session:gen-1",
+                        "platform": "feishu",
+                        "target_kind": "session",
+                        "session_id": "gen-1",
+                        "target_name": "Daily Chat",
+                        "enabled": True,
+                        "send_back": None,
+                    },
                 ]
             }
         ),
@@ -896,3 +906,6 @@ def test_hub_external_links_inherit_global_im_send_back_from_config(tmp_path, mo
     assert links["slack"].send_back is False
     assert links["dingtalk"].platform_title == "DingTalk"
     assert links["dingtalk"].send_back is True
+    assert links["feishu"].target_kind == "session"
+    assert links["feishu"].bot_session_id == "gen-1"
+    assert links["feishu"].bot_name == "Daily Chat"

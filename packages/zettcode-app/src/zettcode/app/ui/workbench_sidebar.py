@@ -8,10 +8,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from zettcode.keybinds import format_keybind
-from zettcode.tui import SEPARATOR, FocusEvent, Screen, Span, Style, TextLine, current_icons
+from zettcode.tui import (
+    SEPARATOR,
+    FocusEvent,
+    MouseAction,
+    MouseEvent,
+    Screen,
+    Span,
+    Style,
+    TextLine,
+    current_icons,
+)
 
 from .shell import PAGE_SCREEN
 from .widgets import InputPage, bottom_panel
+from .widgets.input_page import DirectoryCompleter
 from .workbench_state import RESIZE_SAVE_SECONDS, WorkbenchStateBase
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -194,8 +205,6 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
 
     def _sync_sidebar_pointer_state(self, event: Any, host: Any) -> None:
         """Clear sidebar/divider hover when pointer leaves them, and cancel pending chord on click."""
-        from zettcode.tui import MouseAction, MouseEvent
-
         if not isinstance(event, MouseEvent):
             return
         if event.action is MouseAction.DOWN:
@@ -487,11 +496,13 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
 
         page = InputPage(
             "Add workspace directory",
-            placeholder="/path/to/project",
+            help_lines=(f"Prefix + directory suggestions (~/…, /…, or relative to {self.client.workspace})",),
+            placeholder=f"{self.client.workspace.parent}/project",
             on_submit=_add,
             on_cancel=self.close_page,
+            completer=DirectoryCompleter(cwd=self.client.workspace),
         )
-        self.app.push_screen(Screen(bottom_panel(page, rows=8), name=PAGE_SCREEN, modal=True))
+        self.app.push_screen(Screen(bottom_panel(page, rows=13), name=PAGE_SCREEN, modal=True))
 
     def _ordered_visible_sessions(self) -> list[TuiSessionState]:
         workbench = self._ensure_workbench()

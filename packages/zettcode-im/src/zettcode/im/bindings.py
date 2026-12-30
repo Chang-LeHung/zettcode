@@ -53,6 +53,10 @@ POLICY_ALLOWLIST = "allowlist"
 POLICY_OPEN = "open"
 DM_POLICIES: tuple[str, ...] = (POLICY_PAIRING, POLICY_ALLOWLIST, POLICY_OPEN)
 
+TARGET_BOT = "bot"
+TARGET_SESSION = "session"
+TARGET_KINDS: tuple[str, ...] = (TARGET_BOT, TARGET_SESSION)
+
 PAIRING_TTL_SECONDS = 600.0
 PAIRING_CODE_LENGTH = 6
 _PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -62,6 +66,15 @@ _CHATS_LIMIT = 100
 _MAX_LOG_BYTES = 256 * 1024
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _SCHEMA_VERSION = 1
+
+
+def make_session_owner_id(session_id: str) -> str:
+    """Return the canonical binding owner id for an ordinary (non-Bot) session.
+
+    Uses a ``:`` separator which ``normalize_bot_id`` rejects, so a general-session owner id
+    can never collide with any valid Bot identifier.
+    """
+    return f"session:{session_id.strip().lower()}"
 
 
 def make_binding_id(bot_id: str, platform: str) -> str:
@@ -201,6 +214,9 @@ class ChannelBinding:
     binding_id: str
     bot_id: str
     platform: str
+    target_kind: str = TARGET_BOT
+    session_id: str = ""
+    target_name: str = ""
     enabled: bool = True
     account_name: str = ""
     credentials: dict[str, Any] = field(default_factory=dict)
@@ -234,6 +250,9 @@ class ChannelBinding:
             "binding_id": self.binding_id,
             "bot_id": self.bot_id,
             "platform": self.platform,
+            "target_kind": self.target_kind,
+            "session_id": self.session_id,
+            "target_name": self.target_name,
             "enabled": self.enabled,
             "account_name": self.account_name,
             "credentials": dict(self.credentials),
@@ -260,7 +279,16 @@ class ChannelBinding:
             return None
         bot_id = _text(raw.get("bot_id")).strip().lower()
         platform = _text(raw.get("platform")).strip().lower()
+        target_kind = _text(raw.get("target_kind"), TARGET_BOT).strip().lower()
+        if target_kind not in TARGET_KINDS:
+            target_kind = TARGET_BOT
+        session_id = _text(raw.get("session_id")).strip()
+        target_name = _text(raw.get("target_name")).strip()
+        if target_kind == TARGET_SESSION and session_id and not bot_id:
+            bot_id = make_session_owner_id(session_id)
         if not bot_id or platform not in PLATFORMS:
+            return None
+        if target_kind == TARGET_SESSION and not session_id:
             return None
         binding_id = _text(raw.get("binding_id")).strip() or make_binding_id(bot_id, platform)
         dm_policy = _text(raw.get("dm_policy"), POLICY_PAIRING).strip().lower()
@@ -302,6 +330,9 @@ class ChannelBinding:
             binding_id=binding_id,
             bot_id=bot_id,
             platform=platform,
+            target_kind=target_kind,
+            session_id=session_id,
+            target_name=target_name,
             enabled=raw.get("enabled") is not False,
             account_name=_text(raw.get("account_name")).strip(),
             credentials=credentials,
@@ -504,6 +535,21 @@ class BindingsStore:
     def get_for_bot(self, bot_id: str, platform: str) -> ChannelBinding | None:
         return self.get(make_binding_id(bot_id, platform))
 
+    def list_for_session(self, session_id: str) -> list[ChannelBinding]:
+        sid = session_id.strip()
+        owner_id = make_session_owner_id(sid)
+        return [
+            item
+            for item in self._load_unlocked()
+            if item.target_kind == TARGET_SESSION and (item.session_id == sid or item.bot_id == owner_id)
+        ]
+
+    def get_for_session(self, session_id: str, platform: str) -> ChannelBinding | None:
+        item = self.get(make_binding_id(make_session_owner_id(session_id), platform))
+        if item is not None and item.target_kind == TARGET_SESSION:
+            return item
+        return None
+
     # -- mutations ------------------------------------------------------------------------------------
     def upsert(
         self,
@@ -518,8 +564,23 @@ class BindingsStore:
             items = self._load_unlocked()
             existing = next((item for item in items if item.binding_id == binding.binding_id), None)
             if existing is not None:
+                is_session = (
+                    binding.target_kind == TARGET_SESSION
+                    or bool(binding.session_id)
+                    or existing.target_kind == TARGET_SESSION
+                )
+                resolved_kind = TARGET_SESSION if is_session else TARGET_BOT
+                if resolved_kind == TARGET_SESSION:
+                    resolved_session_id = binding.session_id or existing.session_id
+                    resolved_target_name = binding.target_name or existing.target_name
+                else:
+                    resolved_session_id = ""
+                    resolved_target_name = ""
                 updated = replace(
                     binding,
+                    target_kind=resolved_kind,
+                    session_id=resolved_session_id,
+                    target_name=resolved_target_name,
                     dm_policy=existing.dm_policy if preserve_auth else binding.dm_policy,
                     send_back=existing.send_back if preserve_auth else binding.send_back,
                     allow=existing.allow if preserve_auth else binding.allow,
@@ -689,6 +750,24 @@ class BindingsStore:
         with self._locked():
             items = self._load_unlocked()
             kept = [item for item in items if item.bot_id != target]
+            removed = len(items) - len(kept)
+            if removed:
+                self._save_unlocked(kept)
+            return removed
+
+    def delete_for_session(self, session_id: str) -> int:
+        """Delete every general-session IM binding targeting ``session_id``."""
+        sid = session_id.strip()
+        if not sid:
+            return 0
+        owner_id = make_session_owner_id(sid)
+        with self._locked():
+            items = self._load_unlocked()
+            kept = [
+                item
+                for item in items
+                if not (item.target_kind == TARGET_SESSION and (item.session_id == sid or item.bot_id == owner_id))
+            ]
             removed = len(items) - len(kept)
             if removed:
                 self._save_unlocked(kept)
@@ -925,6 +1004,10 @@ __all__ = [
     "POLICY_OPEN",
     "POLICY_PAIRING",
     "PendingPair",
+    "TARGET_BOT",
+    "TARGET_KINDS",
+    "TARGET_SESSION",
     "credential_account_key",
     "make_binding_id",
+    "make_session_owner_id",
 ]
