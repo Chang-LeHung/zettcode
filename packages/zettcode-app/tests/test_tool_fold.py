@@ -763,7 +763,7 @@ def test_compact_mode_hides_settled_thinking_and_streams_running_thinking_and_ba
     transcript.start_thinking()
     transcript.append_thinking("\n".join(f"thought step {i}" for i in range(8)))
     running_think = _source_lines(transcript, width=80)
-    assert any("┆" in row and "thought step 7" in row for row in running_think)
+    assert any("thought step 7" in row and "┆" not in row for row in running_think)
     assert not any("thought step 0" in row for row in running_think)
 
     # Once thinking settles in compact mode, it collapses out of sight cleanly.
@@ -781,7 +781,7 @@ def test_compact_mode_hides_settled_thinking_and_streams_running_thinking_and_ba
     transcript.update_tool_progress("b1", "\n".join(f"test_{i} PASSED" for i in range(10)))
     running_bash = _source_lines(transcript, width=80)
     assert any("$ pytest -q" in row for row in running_bash)
-    assert any("test_9 PASSED" in row for row in running_bash)
+    assert any("test_9 PASSED" in row and "┆" not in row for row in running_bash)
     assert any("live" in row for row in running_bash)
 
     transcript.complete_tool("b1", "10 passed", wait=False)

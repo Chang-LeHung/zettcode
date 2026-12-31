@@ -32,7 +32,7 @@ from zettcode.tui import (
     key_id,
 )
 from zettcode.tui.render import display_width, truncate, wrap_words
-from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule, rule_colour
 
 CHROME = 7
 LIST_TOP = 3
@@ -261,7 +261,8 @@ class KeybindsPage(Widget):
         width = self.rect.width
         height = self.rect.height
         room = max(1, width - 4)
-        canvas.fill(x, y, width, height, Style(background=theme.surface))
+        surface = theme.surface_alt
+        canvas.fill(x, y, width, height, Style(background=surface))
 
         custom_count = sum(1 for spec in self._specs if self._current.get(spec.action) != KEYBIND_DEFAULTS[spec.action])
         summary = f"{custom_count} customized" if custom_count else "all defaults"
@@ -269,7 +270,7 @@ class KeybindsPage(Widget):
         canvas.draw_spans(
             x + 2,
             title_y,
-            (Span("Keybinds", Style(foreground=theme.text, background=theme.surface, bold=True)),),
+            (Span("Keybinds", Style(foreground=theme.text, background=surface, bold=True)),),
             max_width=room,
         )
         summary_w = display_width(summary)
@@ -277,10 +278,10 @@ class KeybindsPage(Widget):
             canvas.draw_spans(
                 x + width - 2 - summary_w,
                 title_y,
-                (Span(summary, Style(foreground=theme.muted, background=theme.surface)),),
+                (Span(summary, Style(foreground=theme.muted, background=surface)),),
                 max_width=summary_w,
             )
-        draw_rule(canvas, theme, x + 2, title_y + 1, max(0, width - 4), background=theme.surface)
+        draw_rule(canvas, theme, x + 2, title_y + 1, max(0, width - 4), background=surface)
 
         rows = self._rows()
         list_height, note_lines, show_tip, show_bottom_rule = self._bottom_geometry(room, height)
@@ -296,17 +297,25 @@ class KeybindsPage(Widget):
             kind, payload = rows[idx]
             ry = y + LIST_TOP + offset
             if kind == "header" and isinstance(payload, str):
-                canvas.draw_spans(
-                    x + 2,
-                    ry,
-                    (Span(payload, Style(foreground=theme.muted, background=theme.surface, bold=True)),),
-                    max_width=room,
+                head_w = display_width(payload)
+                trail = max(0, room - head_w - 1)
+                head_spans: tuple[Span, ...] = (
+                    (
+                        Span(payload, Style(foreground=theme.subtle, background=surface, bold=True)),
+                        Span(
+                            " " + "\u2500" * trail,
+                            Style(foreground=rule_colour(theme, background=surface), background=surface),
+                        ),
+                    )
+                    if trail >= 4
+                    else (Span(payload, Style(foreground=theme.subtle, background=surface, bold=True)),)
                 )
+                canvas.draw_spans(x + 2, ry, head_spans, max_width=room)
                 continue
             if not isinstance(payload, KeybindSpec):
                 continue
             is_sel = payload.action == self._specs[self._selected].action
-            bg = theme.selection if is_sel else theme.surface
+            bg = theme.selection if is_sel else surface
             if is_sel:
                 canvas.fill(x + 1, ry, max(1, width - 2), 1, Style(background=bg))
             marker = "\u25b8 " if is_sel else "  "
@@ -320,19 +329,22 @@ class KeybindsPage(Widget):
             label = _pad_cell(payload.label, label_col)
             key_cell = _pad_cell(key_text, key_col)
             spans: list[Span] = [
-                Span(marker, Style(foreground=theme.accent if is_sel else theme.muted, background=bg, bold=is_sel)),
+                Span(
+                    marker,
+                    Style(foreground=theme.accent_bright if is_sel else theme.muted, background=bg, bold=is_sel),
+                ),
                 Span(label, Style(foreground=theme.text, background=bg, bold=is_sel)),
                 Span(key_cell, Style(foreground=key_fg, background=bg, bold=is_custom or (is_sel and self._capturing))),
             ]
             if desc_budget >= 14:
                 desc = truncate(payload.description, desc_budget, ellipsis=ELLIPSIS)
-                spans.append(Span(desc, Style(foreground=theme.muted, background=bg)))
+                spans.append(Span(desc, Style(foreground=theme.subtle if not is_sel else theme.text, background=bg)))
             canvas.draw_spans(x + 2, ry, tuple(spans), max_width=room)
 
         footer_y = y + height - 1
         cursor_y = footer_y - 1
         if show_bottom_rule and cursor_y >= y + LIST_TOP:
-            draw_rule(canvas, theme, x + 2, cursor_y, max(0, width - 4), background=theme.surface)
+            draw_rule(canvas, theme, x + 2, cursor_y, max(0, width - 4), background=surface)
             if len(rows) > list_height:
                 shown_end = min(len(rows), self._scroll + list_height)
                 pos_tag = f" {self._scroll + 1}-{shown_end}/{len(rows)} "
@@ -342,7 +354,7 @@ class KeybindsPage(Widget):
                         x + 2 + room - tag_w,
                         cursor_y,
                         pos_tag,
-                        Style(foreground=theme.muted, background=theme.surface),
+                        Style(foreground=theme.muted, background=surface),
                         max_width=tag_w,
                     )
             cursor_y -= 1
@@ -353,7 +365,7 @@ class KeybindsPage(Widget):
             canvas.draw_spans(
                 x + 2,
                 cursor_y,
-                (Span(truncate(line, room, ellipsis=ELLIPSIS), Style(foreground=note_fg, background=theme.surface)),),
+                (Span(truncate(line, room, ellipsis=ELLIPSIS), Style(foreground=note_fg, background=surface)),),
                 max_width=room,
             )
             cursor_y -= 1
@@ -362,11 +374,7 @@ class KeybindsPage(Widget):
             canvas.draw_spans(
                 x + 2,
                 cursor_y,
-                (
-                    Span(
-                        truncate(tip, room, ellipsis=ELLIPSIS), Style(foreground=theme.muted, background=theme.surface)
-                    ),
-                ),
+                (Span(truncate(tip, room, ellipsis=ELLIPSIS), Style(foreground=theme.muted, background=surface)),),
                 max_width=room,
             )
         draw_key_footer(
@@ -376,7 +384,7 @@ class KeybindsPage(Widget):
             footer_y,
             room,
             _CAPTURE_FOOTER if self._capturing else _IDLE_FOOTER,
-            background=theme.surface,
+            background=surface,
         )
 
     def _apply_binding(self, spec: KeybindSpec, canonical: str, *, verb: str = "Set") -> None:

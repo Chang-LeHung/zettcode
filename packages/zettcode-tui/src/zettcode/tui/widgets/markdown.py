@@ -343,7 +343,7 @@ def _layout_table_block(
         header=True,
         gap=gap,
     )
-    lines.append(table_rule(widths, theme, gap=gap))
+    lines.append(table_rule(widths, theme, gap=gap, header=True))
     for row in body_rows:
         cells = [wrap_styled_words(row[index], widths[index]) for index in range(columns)]
         lines.extend(table_row(cells, widths, alignments, theme, gap=gap))
@@ -511,14 +511,27 @@ def _layout_markdown_blocks(blocks: Sequence[_ParsedBlock], width: int, theme: T
         elif isinstance(block, _HeadingBlock):
             logical.extend(TextLine(row) for row in wrap_styled_words(block.spans, width))
         elif isinstance(block, _ListBlock):
+            marker_style = (
+                Style(foreground=theme.accent)
+                if block.prefix.rstrip().endswith(SEPARATOR)
+                else Style(foreground=theme.subtle)
+            )
             if width <= block.prefix_width:
-                logical.append(TextLine((Span(block.prefix, prefix_style), *block.spans), metadata=block.prefix_width))
+                logical.append(TextLine((Span(block.prefix, marker_style), *block.spans), metadata=block.prefix_width))
             else:
                 indent = " " * block.prefix_width
                 room = max(1, width - block.prefix_width)
                 rows = wrap_styled_words(block.spans, room)
                 logical.extend(
-                    TextLine((Span(block.prefix if row_index == 0 else indent, prefix_style), *row))
+                    TextLine(
+                        (
+                            Span(
+                                block.prefix if row_index == 0 else indent,
+                                marker_style if row_index == 0 else prefix_style,
+                            ),
+                            *row,
+                        )
+                    )
                     for row_index, row in enumerate(rows)
                 )
         elif isinstance(block, _MathBlock):
@@ -577,7 +590,7 @@ def markdown_line(line: str, *, theme: Theme) -> TextLine | None:
 
 
 def quote_lines(body: str, width: int, theme: Theme) -> list[TextLine]:
-    """Return one quote line as rows that keep their bar, wrapped between words."""
+    """Return one quote line as rows that keep their accent bar, wrapped between words."""
     room = max(1, width - 2)
     bar = Span("\u2502 ", Style(foreground=theme.accent))
     base = Style(foreground=theme.subtle)
@@ -594,7 +607,10 @@ def list_item(marker: str, body: str, *, theme: Theme) -> TextLine:
         theme: Palette used for the marker and the body.
     """
     prefix = " " * LIST_INDENT + marker
-    spans = (Span(prefix, Style(foreground=theme.text)), *inline_markdown(body, theme=theme))
+    marker_style = (
+        Style(foreground=theme.accent) if marker.rstrip().endswith(SEPARATOR) else Style(foreground=theme.subtle)
+    )
+    spans = (Span(prefix, marker_style), *inline_markdown(body, theme=theme))
     return TextLine(spans, metadata=display_width(prefix))
 
 
@@ -607,9 +623,13 @@ def list_lines(marker: str, body: str, width: int, theme: Theme) -> list[TextLin
     indent = " " * prefix_width
     room = max(1, width - prefix_width)
     rows = wrap_styled_words(inline_markdown(body, theme=theme), room)
-    prefix_style = Style(foreground=theme.text)
+    marker_style = (
+        Style(foreground=theme.accent) if marker.rstrip().endswith(SEPARATOR) else Style(foreground=theme.subtle)
+    )
+    indent_style = Style(foreground=theme.text)
     return [
-        TextLine((Span(prefix if row_index == 0 else indent, prefix_style), *row)) for row_index, row in enumerate(rows)
+        TextLine((Span(prefix if row_index == 0 else indent, marker_style if row_index == 0 else indent_style), *row))
+        for row_index, row in enumerate(rows)
     ]
 
 
@@ -1196,16 +1216,15 @@ def render_table(
     return _layout_table_block(_parse_table_block(header, alignments, rows, theme), width, theme, fixed=fixed)
 
 
-def table_rule(widths: Sequence[int], theme: Theme, *, gap: int = TABLE_GAP) -> TextLine:
+def table_rule(widths: Sequence[int], theme: Theme, *, gap: int = TABLE_GAP, header: bool = False) -> TextLine:
     """Return the line under a table's header or one of its rows.
 
-    A table rule is structure, not a page divider: it is drawn per column, one
-    segment per column width, and one step brighter than the thematic break that
-    only separates sections. Every row is closed by one, so wrapped cells never
-    look like they belong to the row above.
+    The header rule uses ``muted`` to anchor column titles, while inter-row body
+    dividers step down to ``hairline`` so multi-row tables stay calm and legible.
     """
     segments = (" " * gap).join(RULE * width for width in widths)
-    return TextLine((Span(segments, Style(foreground=theme.subtle)),))
+    colour = theme.muted if header else theme.hairline
+    return TextLine((Span(segments, Style(foreground=colour)),))
 
 
 def table_widths(header: list[str], rows: list[list[str]]) -> list[int]:

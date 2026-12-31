@@ -314,16 +314,16 @@ def test_usage_short_names_at_200w_avoid_blank_canyon() -> None:
     )
     page = UsagePage(local, workspace="~/api", global_ledger=global_u, today=TODAY, tab="Models")
     snap = Harness(page, width=200, height=22, theme=DARK).render()
-    model_row = next(line for line in snap.text.splitlines() if "gpt-5" in line and "\u2501" in line)
+    model_row = next(line for line in snap.text.splitlines() if "gpt-5" in line and "\u2588" in line)
     # No giant 40+ space canyon between short name and share bar, and share bar expands cleanly.
     assert " " * 40 not in model_row
-    assert "\u2501" * 28 in model_row
+    assert "\u2588" * 28 in model_row
 
     page_ws = UsagePage(local, workspace="~/api", global_ledger=global_u, today=TODAY, tab="Workspaces")
     ws_snap = Harness(page_ws, width=200, height=22, theme=DARK).render()
-    ws_row = next(line for line in ws_snap.text.splitlines() if api_path in line and "\u2501" in line)
+    ws_row = next(line for line in ws_snap.text.splitlines() if api_path in line and "\u2588" in line)
     assert " " * 40 not in ws_row
-    assert "\u2501" * 28 in ws_row
+    assert "\u2588" * 28 in ws_row
 
 
 @pytest.mark.parametrize("width", (80, 60))

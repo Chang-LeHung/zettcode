@@ -88,11 +88,11 @@ def draw_switch(
     """
     surface = background if background is not None else theme.surface_alt
     knob = round(max(0.0, min(1.0, position)) * (SWITCH_WIDTH - 1))
-    lit = blend(blend(theme.muted, surface, 0.25), theme.accent, position)
+    lit = blend(theme.subtle, theme.accent, position)
     for cell in range(SWITCH_WIDTH):
         if cell < knob:
             canvas.draw_text(x + cell, y, "\u2501", Style(foreground=lit, background=surface))
         elif cell > knob:
             canvas.draw_text(x + cell, y, "\u2500", Style(foreground=groove, background=surface))
-    colour = blend(lit, theme.text, 0.35 * position)
+    colour = blend(theme.subtle, theme.accent_bright, position) if position > 0 else theme.subtle
     canvas.draw_text(x + knob, y, "\u25cf", Style(foreground=colour, background=surface, bold=True))

@@ -13,13 +13,14 @@ from zettcode.tui.render import (
     SHELL,
     Span,
     Style,
+    blend,
     display_width,
     highlight,
     truncate,
     wrap_columns,
     wrap_spans,
 )
-from zettcode.tui.widgets.chrome import tail_text
+from zettcode.tui.widgets.chrome import draw_rule, tail_text
 
 
 class ApprovalChoice(StrEnum):
@@ -404,6 +405,7 @@ class ApprovalPage(Widget):
                 canvas.draw_text(x, header_y, meta, hint, max_width=room)
                 header_y += 1
         else:
+            draw_rule(canvas, theme, self.rect.x, self.rect.y, self.rect.width, background=theme.surface_alt)
             canvas.draw_text(x, self.rect.y + 1, question, heading, max_width=room)
             canvas.draw_text(x, self.rect.y + 3, meta, hint, max_width=room)
         cmd_y = self.rect.y + cmd_offset
@@ -452,12 +454,14 @@ class ApprovalPage(Widget):
         line naming the visible line range and ``PgUp/PgDn``. A one-row budget
         keeps that row for the command itself so it stays inspectable at any size.
         """
-        code = self.theme.code
-        prompt = Span("$ ", Style(foreground=self.theme.accent, bold=True))
+        theme = self.theme
+        code = theme.code
+        prompt = Span("$ ", Style(foreground=theme.accent, bold=True))
         indent = Span("  ", Style(foreground=code.text))
+        wrap_w = max(1, width - 2)
         rows: list[tuple[Span, ...]] = []
         for line in self.command.splitlines() or [""]:
-            for chunk in wrap_spans(highlight(line, SHELL, code), max(1, width - 2)):
+            for chunk in wrap_spans(highlight(line, SHELL, code), wrap_w):
                 rows.append((prompt if not rows else indent, *chunk))
         budget = max(0, budget)
         self._command_total = len(rows)
@@ -479,11 +483,12 @@ class ApprovalPage(Widget):
         start = self._command_offset + 1
         end = self._command_offset + len(window)
         status = f"{ELLIPSIS} lines {start}\u2013{end}/{len(rows)} {SEPARATOR} PgUp/PgDn to scroll"
-        if display_width(status) > max(1, width - 2):
+        if display_width(status) > wrap_w:
             status = f"{ELLIPSIS} {start}\u2013{end}/{len(rows)} {SEPARATOR} PgUp/PgDn"
-        if display_width(status) > max(1, width - 2):
-            status = truncate(f"{ELLIPSIS} {start}\u2013{end}/{len(rows)}", max(1, width - 2))
-        return [*window, (indent, Span(status, Style(foreground=self.theme.muted)))]
+        if display_width(status) > wrap_w:
+            status = truncate(f"{ELLIPSIS} {start}\u2013{end}/{len(rows)}", wrap_w)
+        status_span = Span(status, Style(foreground=theme.muted))
+        return [*window, (indent, status_span)]
 
     def _render_option(
         self, canvas: Canvas, y: int, index: int, option: ApprovalOption, *, tier: int = 0, compact: bool = False
@@ -504,17 +509,28 @@ class ApprovalPage(Widget):
             return
         theme = self.theme
         selected = index == self.selected
+        bg = theme.selection if selected else theme.surface_alt
         if selected:
-            style = Style(foreground=theme.text, background=theme.selection, bold=True)
-            canvas.fill(self.rect.x + 1, y, max(0, self.rect.width - 2), 1, style)
-        else:
-            style = Style(foreground=theme.text)
+            canvas.fill(self.rect.x + 1, y, max(0, self.rect.width - 2), 1, Style(background=bg))
+        is_escalating = option.choice is ApprovalChoice.RUN_AUTO
+        is_abort = option.choice is ApprovalChoice.ABORT
         marker = f"{MARKER} " if selected else "  "
         hint = self._hint(option)
         room = max(0, self.rect.width - 4)
-        lead = f"{marker}{index + 1}. "
+        num = f"{index + 1}. "
+        lead = f"{marker}{num}"
         budget = room - display_width(lead) - display_width(hint)
         label = option.words(tier)
         if display_width(label) > budget:
             label = truncate(label, budget)
-        canvas.draw_text(self.rect.x + 2, y, f"{lead}{label}{hint}", style, max_width=room)
+        marker_fg = theme.warning if is_escalating else theme.accent_bright
+        label_fg = theme.warning if is_escalating else (theme.subtle if (is_abort and not selected) else theme.text)
+        quiet_sel = blend(theme.subtle, theme.text, 0.55) if selected else theme.muted
+        hint_fg = theme.warning if is_escalating else quiet_sel
+        spans = (
+            Span(marker, Style(foreground=marker_fg, background=bg, bold=selected)),
+            Span(num, Style(foreground=quiet_sel, background=bg, bold=selected)),
+            Span(label, Style(foreground=label_fg, background=bg, bold=selected)),
+            Span(hint, Style(foreground=hint_fg, background=bg, bold=selected and is_escalating)),
+        )
+        canvas.draw_spans(self.rect.x + 2, y, spans, max_width=room)

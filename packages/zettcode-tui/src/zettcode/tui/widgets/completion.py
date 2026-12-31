@@ -233,6 +233,7 @@ class CompletionPopup(Widget):
                 # what makes the current choice readable at a glance.
                 canvas.fill(self.rect.x, self.rect.y + row, width, 1, base, " ")
             quiet_fg = selected_quiet if selected else theme.muted
+            desc_fg = selected_quiet if selected else theme.subtle
             right_parts: list[tuple[str, Style]] = []
             if item.current:
                 right_parts.append(
@@ -277,7 +278,7 @@ class CompletionPopup(Widget):
                     self.rect.x + description_column,
                     self.rect.y + row,
                     truncate(item.description, room),
-                    Style(foreground=quiet_fg, background=base.background),
+                    Style(foreground=desc_fg, background=base.background),
                     max_width=room,
                 )
             if show_right:
@@ -288,10 +289,23 @@ class CompletionPopup(Widget):
                     )
         if show_footer:
             footer_style = Style(foreground=theme.muted, background=theme.surface, italic=True)
+            footer_limit = width
+            if len(self.items) > visible:
+                counter = f"{self.selected + 1}/{len(self.items)} "
+                counter_w = display_width(counter)
+                if width >= counter_w + 10:
+                    footer_limit = width - counter_w - 1
+                    canvas.draw_text(
+                        self.rect.x + width - counter_w,
+                        self.rect.y + visible,
+                        counter,
+                        Style(foreground=theme.muted, background=theme.surface),
+                        max_width=counter_w,
+                    )
             canvas.draw_text(
                 self.rect.x,
                 self.rect.y + visible,
-                truncate(f" {self.footer}", width),
+                truncate(f" {self.footer}", footer_limit),
                 footer_style,
-                max_width=width,
+                max_width=footer_limit,
             )

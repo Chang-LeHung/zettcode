@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..render.code import CodeTheme
-from ..render.color import blend, parse_hex
+from ..render.color import blend, contrast, parse_hex, relative_luminance, rgb_to_ansi16
 
 #: How much of a diff line's colour is mixed into the page to make the fill behind that line.
 DIFF_FILL_SHARE = 0.16
@@ -131,7 +131,7 @@ class Theme:
             change rewrote stand out from the rest of the line. Read it through :attr:`addition_emphasis_fill`.
         diff_removed_emphasis_fill: The same for a removed line; read it through :attr:`deletion_emphasis_fill`.
         border: Frame glyphs and separators.
-        focus: Focus ring colour; reserved, no built-in widget draws a ring yet.
+        focus: Focus ring and active-divider highlight colour.
         selection: Background of a selected or emphasised cell, used by list
             rows and the panels a mark moves through; text selection uses
             reverse video instead.
@@ -163,6 +163,39 @@ class Theme:
     selection: str = "#4a5f52"
     tools: ToolTheme = ToolTheme()
     code: CodeTheme = CodeTheme()
+
+    @property
+    def is_dark(self) -> bool:
+        """Return whether this palette sits on a dark surface."""
+        lum = relative_luminance(self.background or self.surface)
+        return lum is None or lum < 0.5
+
+    @property
+    def page_bg(self) -> str:
+        """Return a concrete hex background for tonal blending."""
+        return self.background or self.surface
+
+    @property
+    def hairline(self) -> str:
+        """Return a calm low-contrast divider derived from ``page_bg`` and ``border``.
+
+        Softens higher-contrast borders slightly while keeping a readability floor
+        and never dropping below ``border``'s own ANSI-16 bucket on dark palettes.
+        """
+        candidate = blend(self.page_bg, self.border, 0.80)
+        if contrast(candidate, self.page_bg) < 1.50:
+            return self.border
+        if self.is_dark:
+            cand_rgb = parse_hex(candidate)
+            border_rgb = parse_hex(self.border)
+            if (
+                cand_rgb is not None
+                and border_rgb is not None
+                and rgb_to_ansi16(*cand_rgb) == 0
+                and rgb_to_ansi16(*border_rgb) != 0
+            ):
+                return self.border
+        return candidate
 
     @property
     def addition_fill(self) -> str:

@@ -372,7 +372,7 @@
 <rect x="240" y="60" width="10" height="20" fill="#343f44"/>
 <text x="240" y="76" fill="#a7c080">━</text>
 <rect x="250" y="60" width="10" height="20" fill="#343f44"/>
-<text x="250" y="76" fill="#c1d3a8" font-weight="700">●</text>
+<text x="250" y="76" fill="#83c092" font-weight="700">●</text>
 <rect x="260" y="60" width="10" height="20" fill="#343f44"/>
 <rect x="270" y="60" width="10" height="20" fill="#343f44"/>
 <text x="270" y="76" fill="#a7c080">o</text>
@@ -505,7 +505,7 @@
 <rect x="140" y="80" width="10" height="20" fill="#343f44"/>
 <rect x="150" y="80" width="10" height="20" fill="#343f44"/>
 <rect x="160" y="80" width="10" height="20" fill="#343f44"/>
-<text x="160" y="96" fill="#68736b" font-weight="700">●</text>
+<text x="160" y="96" fill="#9da9a0" font-weight="700">●</text>
 <rect x="170" y="80" width="10" height="20" fill="#343f44"/>
 <text x="170" y="96" fill="#545e5b">─</text>
 <rect x="180" y="80" width="10" height="20" fill="#343f44"/>

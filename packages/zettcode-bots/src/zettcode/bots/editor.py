@@ -438,14 +438,13 @@ class BotEditorPage(Widget):
                 continue
             active = row_id == self._active_row or (row_id == 2 and self._active_row == 6)
             if active:
-                for dy in range(row_rect.height):
-                    canvas.draw_text(
-                        x,
-                        row_rect.y + dy,
-                        "▌",
-                        Style(foreground=theme.accent_bright, background=theme.surface, bold=True),
-                        max_width=1,
-                    )
+                canvas.draw_text(
+                    x,
+                    row_rect.y,
+                    "\u25b8",
+                    Style(foreground=theme.accent_bright, background=theme.surface, bold=True),
+                    max_width=1,
+                )
             label_style = Style(
                 foreground=theme.accent_bright if active else theme.subtle,
                 background=theme.surface,

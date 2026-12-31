@@ -13,7 +13,7 @@ from ..core.geometry import Rect
 from ..core.widget import Widget
 from ..glyphs import SEPARATOR
 from ..render import Span, Style, TextLine, display_width, layout_rich_lines, truncate, wrap_columns, wrap_words
-from .chrome import EMPTY_VALUE, RULE_GLYPH, DetailSection, _safe_text, draw_rule
+from .chrome import EMPTY_VALUE, RULE_GLYPH, DetailSection, _safe_text, draw_hint_line, draw_rule, rule_colour
 from .markdown import Markdown
 
 #: Rows a wheel notch moves the document.
@@ -218,13 +218,7 @@ class DocumentPage(Widget):
                 Style(foreground=theme.muted, background=bg),
                 max_width=pos_w,
             )
-        canvas.draw_text(
-            x,
-            rect.bottom - 1,
-            truncate(hint, hint_room),
-            Style(foreground=theme.muted, background=bg),
-            max_width=hint_room,
-        )
+        draw_hint_line(canvas, theme, x, rect.bottom - 1, hint_room, hint, background=bg)
 
 
 class DetailPage(DocumentPage):
@@ -256,8 +250,8 @@ class DetailPage(DocumentPage):
         if cached is not None and cached[0] == width and cached[1] == theme:
             return cached[2]
         heading_style = Style(foreground=theme.accent_bright, bold=True)
-        rule_style = Style(foreground=theme.border)
-        label_style = Style(foreground=theme.muted)
+        rule_style = Style(foreground=rule_colour(theme, background=theme.surface_alt))
+        label_style = Style(foreground=theme.subtle)
         value_style = Style(foreground=theme.text)
 
         all_labels = [label for _, pairs in self._sections for label, _ in pairs]

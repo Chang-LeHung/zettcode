@@ -17,7 +17,7 @@ from zettcode.prompt import MentionPart, PromptPart, plain_text_part
 from zettcode.tui import Canvas, KeyEvent, Point, Span, Style, TextArea
 from zettcode.tui.core.events import AnyEvent
 from zettcode.tui.core.host import Host
-from zettcode.tui.render import blend, display_width
+from zettcode.tui.render import display_width
 
 from ..clipboard import image_from_paste
 
@@ -414,15 +414,16 @@ class Composer(TextArea):
         text = self.text
         if not self.pastes and not self.images and "@" not in text and not text.lstrip().startswith("/"):
             return (Span(line, body),)
-        base_bg = body.background or self.theme.surface_alt
-        chip_bg = blend(base_bg, self.theme.warning, 0.18) if body.background else None
-        mention_bg = blend(base_bg, self.theme.accent, 0.14) if body.background else None
-        chip = Style(foreground=self.theme.warning, background=chip_bg, bold=True)
+        paste_chip = Style(foreground=self.theme.warning, background=body.background, bold=True)
+        image_chip = Style(foreground=self.theme.tools.image, background=body.background, bold=True)
         styles = {
-            "mention": Style(foreground=self.theme.accent_bright, background=mention_bg),
-            "command": Style(foreground=self.theme.accent, background=body.background),
+            "mention": Style(foreground=self.theme.accent_bright, background=body.background),
+            "command": Style(foreground=self.theme.accent, background=body.background, bold=True),
         }
-        ranges = [(begin, end, chip) for begin, end, _ in self._chip_ranges()]
+        ranges = [
+            (begin, end, image_chip if chip_label in self.images else paste_chip)
+            for begin, end, chip_label in self._chip_ranges()
+        ]
         ranges += [(begin, end, styles[kind]) for begin, end, kind in self._token_hits()]
         return self._row_spans(line, start, body, self._first_wins(ranges))
 

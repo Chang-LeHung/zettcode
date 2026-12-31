@@ -85,12 +85,76 @@ def tail_text(text: str, width: int) -> str:
     return "\u2026" + "".join(reversed(kept))
 
 
-def draw_rule(canvas: Canvas, theme: Theme, x: int, y: int, width: int, *, background: str | None = None) -> None:
-    """Paint a subtle horizontal separator across ``width`` columns."""
+def rule_colour(theme: Theme, *, background: str | None = None) -> str:
+    """Return a calm divider colour guaranteed legible against ``background`` (defaults to ``surface_alt``)."""
+    fill = background if background is not None else theme.surface_alt
+    return theme.hairline if contrast(theme.hairline, fill) >= 1.25 else theme.border
+
+
+def draw_rule(
+    canvas: Canvas,
+    theme: Theme,
+    x: int,
+    y: int,
+    width: int,
+    *,
+    background: str | None = None,
+    active_span: tuple[int, int] | None = None,
+) -> None:
+    """Paint a calm surface-aware hairline separator, with an optional active-tab ``━`` accent segment."""
     if width <= 0:
         return
     fill = background if background is not None else theme.surface_alt
-    canvas.draw_text(x, y, RULE_GLYPH * width, Style(foreground=theme.border, background=fill), max_width=width)
+    rule_fg = rule_colour(theme, background=fill)
+    canvas.draw_text(x, y, RULE_GLYPH * width, Style(foreground=rule_fg, background=fill), max_width=width)
+    if active_span is not None:
+        start = max(x, active_span[0])
+        end = min(x + width, active_span[1])
+        if end > start:
+            canvas.draw_text(
+                start,
+                y,
+                "\u2501" * (end - start),
+                Style(foreground=theme.accent_bright, background=fill, bold=True),
+                max_width=end - start,
+            )
+
+
+def draw_hint_line(
+    canvas: Canvas,
+    theme: Theme,
+    x: int,
+    y: int,
+    room: int,
+    text: str,
+    *,
+    background: str | None = None,
+) -> None:
+    """Paint a `` · ``-separated ``key label`` footer string with bold ``accent_bright`` keycaps."""
+    if not text or room <= 0:
+        return
+    fill = background if background is not None else theme.surface_alt
+    sep = f" {SEPARATOR} "
+    muted = Style(foreground=theme.muted, background=fill)
+    key_style = Style(foreground=theme.accent_bright, background=fill, bold=True)
+    label_style = Style(foreground=theme.subtle, background=fill)
+    spans: list[Span] = []
+    for index, chunk in enumerate(text.split(sep)):
+        if index:
+            spans.append(Span(sep, muted))
+        parts = chunk.split(" ")
+        arrows = ("\u2191", "\u2193", "\u2190", "\u2192")
+        if len(parts) >= 3 and parts[0] in arrows and parts[1] in arrows:
+            key = " ".join(parts[:2])
+            desc = " ".join(parts[2:])
+            spans.append(Span(key, key_style))
+            spans.append(Span(" " + desc, label_style))
+        elif len(parts) >= 2 and parts[0]:
+            spans.append(Span(parts[0], key_style))
+            spans.append(Span(" " + " ".join(parts[1:]), label_style))
+        else:
+            spans.append(Span(chunk, muted))
+    canvas.draw_spans(x, y, truncate_spans(tuple(spans), room), max_width=room)
 
 
 def _tab_spans(
@@ -143,7 +207,7 @@ def draw_tab_bar(
     active = max(0, min(active, len(tabs) - 1))
     fill = background if background is not None else theme.surface_alt
     title_style = Style(foreground=theme.text, background=fill, bold=True)
-    active_style = Style(foreground=accent_ink(theme, theme.accent), background=theme.accent, bold=True)
+    active_style = Style(foreground=theme.text, background=theme.selection, bold=True)
     inactive_style = Style(foreground=theme.subtle, background=fill)
     count_style = Style(foreground=theme.muted, background=fill)
     spacer_style = Style(background=fill)

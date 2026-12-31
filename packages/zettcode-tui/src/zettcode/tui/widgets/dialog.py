@@ -67,7 +67,7 @@ class _ActionRow(Widget):
             selected = index == self.dialog.action_index
             fg = theme.surface if contrast(theme.surface, theme.accent) >= 4.5 else accent_ink(theme, theme.accent)
             style = (
-                Style(foreground=fg, background=theme.accent, bold=True) if selected else Style(foreground=theme.muted)
+                Style(foreground=fg, background=theme.accent, bold=True) if selected else Style(foreground=theme.subtle)
             )
             used = canvas.draw_text(x, y, truncate(label, right - x), style, max_width=right - x)
             if used > 0:
@@ -358,7 +358,7 @@ class ConfirmDialog(Widget):
         icon, tone_fg = self._tone_accent()
         border_fg = blend(theme.border, tone_fg, 0.55)
         border_style = Style(foreground=border_fg, background=theme.surface)
-        rule_style = Style(foreground=theme.border, background=theme.surface)
+        rule_style = Style(foreground=theme.hairline, background=theme.surface)
 
         # Fill opaque elevated card surface so underlying screens never bleed through.
         canvas.fill(x, y, w, h, Style(background=theme.surface))
@@ -433,7 +433,9 @@ class ConfirmDialog(Widget):
                 max_width=tag_w,
             )
         if draw_separator:
-            canvas.draw_text(x, y + 2, f"├{horiz}┤", border_style, max_width=w)
+            canvas.draw_text(x, y + 2, "├", border_style, max_width=1)
+            canvas.draw_text(x + 1, y + 2, horiz, rule_style, max_width=inner_w)
+            canvas.draw_text(x + w - 1, y + 2, "┤", border_style, max_width=1)
 
         for idx, line in enumerate(body_lines[self._body_offset : self._body_offset + visible_body]):
             ly = cur_y + top_pad + idx
@@ -483,12 +485,12 @@ class ConfirmDialog(Widget):
             canvas.draw_text(x + 1, footer_rule_y, horiz, rule_style, max_width=inner_w)
             canvas.draw_text(x + w - 1, footer_rule_y, "┤", border_style, max_width=1)
 
-        # Bottom tactile key hint footer strip inside card.
+        # Bottom key hint footer strip inside card.
         if show_hints and hints_y > buttons_y:
             hint_bg = theme.surface
             canvas.fill(x + 1, hints_y, inner_w, 1, Style(background=hint_bg))
-            key_style = Style(foreground=theme.subtle, background=theme.surface_alt, bold=True)
-            lbl_style = Style(foreground=theme.muted, background=hint_bg)
+            key_style = Style(foreground=theme.accent_bright, background=hint_bg, bold=True)
+            lbl_style = Style(foreground=theme.subtle, background=hint_bg)
             gap_style = Style(foreground=theme.muted, background=hint_bg)
             scrollable = self._body_total > self._body_visible > 0
             hint_groups: list[tuple[Span, ...]] = []

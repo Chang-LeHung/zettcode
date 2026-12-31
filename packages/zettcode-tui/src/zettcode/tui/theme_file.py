@@ -23,6 +23,7 @@ from .render.color import parse_hex
 
 #: The palettes that ship as files, in the order a menu lists them: the dark ones, then the light ones.
 BUNDLED = (
+    "studio-dark",
     "catppuccin-mocha",
     "tokyo-night",
     "nord",
@@ -34,6 +35,7 @@ BUNDLED = (
     "solarized-dark",
     "github-dimmed",
     "ayu-mirage",
+    "studio-light",
     "catppuccin-latte",
     "rose-pine-dawn",
     "gruvbox-light",

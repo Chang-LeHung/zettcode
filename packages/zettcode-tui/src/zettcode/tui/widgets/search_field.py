@@ -8,7 +8,7 @@ a solid caret after it. While the field is empty it says what a query is matched
 from __future__ import annotations
 
 from ..core.theme import Theme
-from ..render import Canvas, Style, display_width, truncate
+from ..render import Canvas, Style, blend, display_width, truncate
 from .chrome import tail_text
 
 #: The corners and rules of the search box, the rounded shape a form's fields are drawn in.
@@ -51,7 +51,10 @@ def draw_search(
     """
     if room < 2:
         return  # narrower than its own two uprights: there is no box to draw
-    frame = Style(foreground=theme.accent_bright if active else theme.subtle, background=theme.surface_alt)
+    frame = Style(
+        foreground=theme.focus if active else blend(theme.border, theme.muted, 0.5),
+        background=theme.surface_alt,
+    )
     rule = BOX_HORIZONTAL * max(0, room - 2)
     canvas.draw_text(x, y, f"{BOX_TOP_LEFT}{rule}{BOX_TOP_RIGHT}", frame, max_width=room)
     canvas.draw_text(x, y + 1, BOX_VERTICAL, frame)
@@ -59,7 +62,7 @@ def draw_search(
     canvas.draw_text(x, y + 2, f"{BOX_BOTTOM_LEFT}{rule}{BOX_BOTTOM_RIGHT}", frame, max_width=room)
     if room > 8:
         label = Style(
-            foreground=theme.accent_bright if active else theme.muted,
+            foreground=theme.accent_bright if active else theme.subtle,
             background=theme.surface_alt,
             bold=active,
         )
@@ -71,7 +74,7 @@ def draw_search(
     if field_room <= 0:
         return  # a box too narrow to hold a query keeps its border and says nothing inside it
     muted = Style(foreground=theme.muted, background=theme.surface_alt)
-    caret = Style(foreground=theme.text, background=theme.surface_alt)
+    caret = Style(foreground=theme.focus, background=theme.surface_alt)
     if query:
         shown = tail_text(query, max(0, field_room - (1 if active else 0)))
         canvas.draw_text(

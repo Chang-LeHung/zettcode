@@ -709,13 +709,13 @@ class SessionTreePage(ListPage):
                 out: list[Part] = []
                 for text, role in segments:
                     if role == "branch":
-                        colour: str | None = theme.subtle
+                        colour: str | None = theme.muted
                     elif role == "fold_closed":
                         colour = theme.accent
                     elif role == "fold_open":
                         colour = theme.subtle
                     elif role == "fold_leaf":
-                        colour = theme.subtle
+                        colour = theme.muted
                     elif role == "glyph":
                         colour = state_colour(theme, state_name)
                     elif role == "issue":

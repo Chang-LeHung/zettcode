@@ -197,7 +197,7 @@ def test_hub_style_tabs_summary_and_selection_remain_distinct_in_both_palettes()
         frame = terminal.render()
         assert "Session tree" in frame.lines[1] and "Active 2" in frame.lines[1] and "All 3" in frame.lines[1]
         active = next(span for span in frame.styled[1] if "Active" in span.text)
-        assert active.style.background == theme.accent
+        assert active.style.foreground == theme.text and active.style.bold
         assert contrast(active.style.foreground, active.style.background) >= 4.5
         assert "2 sessions" in frame.lines[1] and "* current" in frame.lines[2]
         terminal.press("down")
@@ -215,7 +215,7 @@ def test_hub_style_tabs_summary_and_selection_remain_distinct_in_both_palettes()
         frame = terminal.render()
         assert "3 sessions" in frame.lines[1] and "Earlier run" in frame.text
         all_tab = next(span for span in frame.styled[1] if "All" in span.text)
-        assert all_tab.style.background == theme.accent
+        assert all_tab.style.foreground == theme.text and all_tab.style.bold
         terminal.press("left")  # The selected child returns to its parent.
         terminal.press("enter")
         assert "1 folded" in terminal.text()
@@ -516,9 +516,9 @@ def test_tree_updated_column_inspector_bar_and_activity_details():
     assert "3d ago" in child_line
     assert _column(header, "STATE") == _column(root_line, "working")
 
-    # Tree connectors get subtle styling while the working glyph gets accent_bright.
+    # Tree connectors get quiet muted styling while the working glyph gets accent_bright.
     child_idx = frame.lines.index(child_line)
-    assert any("└─" in span.text and span.style.foreground == DARK.subtle for span in frame.styled[child_idx])
+    assert any("└─" in span.text and span.style.foreground == DARK.muted for span in frame.styled[child_idx])
     root_idx = frame.lines.index(root_line)
     assert any("●" in span.text and span.style.foreground == DARK.accent_bright for span in frame.styled[root_idx])
 

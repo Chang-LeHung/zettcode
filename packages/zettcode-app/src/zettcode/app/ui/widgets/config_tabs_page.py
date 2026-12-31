@@ -14,6 +14,7 @@ from zettcode.tui import (
     MouseEvent,
     Rect,
     Size,
+    Span,
     Style,
     TextArea,
     Widget,
@@ -22,6 +23,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.core.geometry import Point
 from zettcode.tui.render import display_width, truncate
+from zettcode.tui.widgets.chrome import draw_rule
 
 #: Columns reserved on each side of the tab bar.
 TAB_MARGIN = 2
@@ -83,6 +85,8 @@ class ConfigTabsPage(Widget):
     def on_mount(self) -> None:
         """Mount every tab's subtree so switching tabs has full parent/app ancestry immediately."""
         for _, _, page in self._tabs:
+            if isinstance(page, ListPage):
+                page.top_rule = False
             page.parent = self
             page.app = self.app
             page.mount()
@@ -157,7 +161,13 @@ class ConfigTabsPage(Widget):
             return
         theme = self.theme
         surface = theme.surface_alt
-        canvas.fill(self.rect.x, self.rect.y, self.rect.width, TAB_BAR_ROWS, Style(background=surface))
+        canvas.fill(
+            self.rect.x,
+            self.rect.y,
+            self.rect.width,
+            min(TAB_BAR_ROWS, self.rect.height),
+            Style(background=surface),
+        )
 
         x = self.rect.x + TAB_MARGIN
         y = self.rect.y
@@ -166,43 +176,63 @@ class ConfigTabsPage(Widget):
 
         hint = "Tab / Shift+Tab · click tab"
         hint_w = display_width(hint)
-        pills = [f" {index + 1} {label} " for index, (_, label, _) in enumerate(self._tabs)]
-        tabs_total = sum(display_width(pill) for pill in pills) + max(0, len(pills) - 1)
+        gap = 2
+        pills = [(str(index + 1), label) for index, (_, label, _) in enumerate(self._tabs)]
+        tabs_total = sum(display_width(f"{d} {lbl}" if lbl else d) for d, lbl in pills) + gap * max(0, len(pills) - 1)
         available = right_limit - x
         if tabs_total > available:
-            # Compact pills drop outer padding on narrow terminals so every tab remains visible and clickable.
-            pills = [f"{index + 1} {label}" for index, (_, label, _) in enumerate(self._tabs)]
-            tabs_total = sum(display_width(pill) for pill in pills) + max(0, len(pills) - 1)
+            gap = 1
+            tabs_total = sum(display_width(f"{d} {lbl}" if lbl else d) for d, lbl in pills) + gap * max(
+                0, len(pills) - 1
+            )
         if tabs_total > available and self._tabs:
-            # Ultra-compact tier for very narrow panes (<=50 cols): budget equal columns per tab down to digit pills.
+            # Ultra-compact tier for very narrow panes (<=50 cols): budget equal columns per tab down to digit labels.
             gaps = max(0, len(self._tabs) - 1)
             per_tab = max(1, (available - gaps) // len(self._tabs))
             pills = []
             for index, (_, label, _) in enumerate(self._tabs):
                 digit = str(index + 1)
                 if per_tab <= len(digit) + 1:
-                    pills.append(digit[:per_tab])
+                    pills.append((digit[:per_tab], ""))
                 else:
                     room = per_tab - len(digit) - 1
-                    pills.append(f"{digit} {label[:room]}")
-            tabs_total = sum(display_width(pill) for pill in pills) + gaps
+                    pills.append((digit, truncate(label, room, ellipsis="")))
+            tabs_total = sum(display_width(f"{d} {lbl}" if lbl else d) for d, lbl in pills) + gaps
         show_hint = available >= tabs_total + hint_w + 2
         tabs_limit = right_limit - hint_w - 2 if show_hint else right_limit
 
-        for index, pill in enumerate(pills):
+        active_span: tuple[int, int] | None = None
+        for index, (digit, label) in enumerate(pills):
             active = index == self._active
-            width = display_width(pill)
+            text = f"{digit} {label}" if label else digit
+            width = display_width(text)
             if x + width > tabs_limit:
                 break
             if active:
-                pill_style = Style(foreground=theme.background or "#1b2125", background=theme.accent, bold=True)
+                spans: tuple[Span, ...] = (
+                    (
+                        Span(f"{digit} ", Style(foreground=theme.accent_bright, background=surface, bold=True)),
+                        Span(label, Style(foreground=theme.text, background=surface, bold=True)),
+                    )
+                    if label
+                    else (Span(digit, Style(foreground=theme.accent_bright, background=surface, bold=True)),)
+                )
+                active_span = (x, x + width)
             else:
-                pill_style = Style(foreground=theme.subtle, background=surface)
-            canvas.draw_text(x, y, pill, pill_style, max_width=width)
+                spans = (
+                    (
+                        Span(f"{digit} ", Style(foreground=theme.muted, background=surface)),
+                        Span(label, Style(foreground=theme.subtle, background=surface)),
+                    )
+                    if label
+                    else (Span(digit, Style(foreground=theme.muted, background=surface)),)
+                )
+            canvas.draw_spans(x, y, spans, max_width=width)
             self._tab_hits.append((x, x + width, index))
-            x += width + 1
+            x += width + gap
 
-        if show_hint and right_limit - x >= hint_w + 1:
+        tabs_end = self._tab_hits[-1][1] if self._tab_hits else x
+        if show_hint and right_limit - tabs_end >= hint_w + 2:
             canvas.draw_text(
                 right_limit - hint_w,
                 y,
@@ -211,15 +241,17 @@ class ConfigTabsPage(Widget):
                 max_width=hint_w,
             )
 
-        # Hairline divider between the tab bar and the active page.
+        # Hairline divider with bold accent underline beneath the active tab.
         rule_w = max(0, self.rect.width - TAB_MARGIN * 2)
         if rule_w > 0 and self.rect.height >= TAB_BAR_ROWS:
-            canvas.draw_text(
+            draw_rule(
+                canvas,
+                theme,
                 self.rect.x + TAB_MARGIN,
                 y + 1,
-                "\u2500" * rule_w,
-                Style(foreground=theme.border, background=surface),
-                max_width=rule_w,
+                rule_w,
+                background=surface,
+                active_span=active_span,
             )
 
         self.active_page.render(canvas)

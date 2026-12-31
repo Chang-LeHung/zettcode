@@ -444,7 +444,7 @@ class ZettCodeApp(
         body = VBox(
             [
                 Slot(self.header, size=1),
-                Slot(Rule(), size=1),
+                Slot(Rule(hairline=True), size=1),
                 Slot(content, flex=1),
                 Slot(self.status, size=1),
             ]

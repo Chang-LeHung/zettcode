@@ -317,7 +317,7 @@ def _paint_scrollbar(
 ) -> None:
     if height <= 0 or total <= height:
         return
-    track = Style(foreground=theme.muted, background=background)
+    track = Style(foreground=theme.hairline, background=background)
     thumb = Style(foreground=theme.accent, background=background)
     thumb_y, thumb_h = _scrollbar_thumb(height, total, scroll)
     for row in range(height):
@@ -382,25 +382,20 @@ def _paint_key_hints(
                 spans.append(Span(gap, pad))
             if tone == "warning":
                 k_fg = theme.warning
-                k_bg = blend(background, theme.warning, 0.20)
                 l_fg = theme.subtle
             elif tone == "error":
                 k_fg = theme.error
-                k_bg = blend(background, theme.error, 0.18)
                 l_fg = theme.subtle
             elif tone == "muted":
                 k_fg = theme.muted
-                k_bg = theme.surface_alt
                 l_fg = theme.muted
             elif focused or tone == "accent":
                 k_fg = theme.accent_bright
-                k_bg = theme.surface_alt
                 l_fg = theme.subtle
             else:
                 k_fg = blend(theme.subtle, theme.accent_bright, 0.45)
-                k_bg = theme.surface_alt
                 l_fg = theme.subtle
-            spans.append(Span(key, Style(foreground=k_fg, background=k_bg, bold=tone != "muted")))
+            spans.append(Span(key, Style(foreground=k_fg, background=background, bold=tone != "muted")))
             if label:
                 spans.append(Span(f" {label}", Style(foreground=l_fg, background=background)))
         canvas.draw_spans(x, y, tuple(spans), max_width=max(1, hints_w - 1 if hints_w >= 4 else hints_w))

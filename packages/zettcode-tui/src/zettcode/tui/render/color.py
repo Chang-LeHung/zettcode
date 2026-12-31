@@ -88,6 +88,7 @@ def _channel_luminance(value: float) -> float:
     return (value / 12.92) if value <= 0.03928 else (((value + 0.055) / 1.055) ** 2.4)
 
 
+@lru_cache(maxsize=1024)
 def relative_luminance(colour: str | None) -> float | None:
     """Return the WCAG 2.1 relative luminance of a colour, or None when there is no colour to read.
 

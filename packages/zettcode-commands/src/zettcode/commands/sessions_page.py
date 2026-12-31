@@ -560,7 +560,7 @@ class SessionsPage(ListPage):
                     x + MARKER,
                     heading_y,
                     "Session",
-                    Style(foreground=theme.muted, background=surface),
+                    Style(foreground=theme.subtle, background=surface, bold=True),
                     max_width=heading_indent - MARKER - 1,
                 )
         rule_y = heading_y + 1

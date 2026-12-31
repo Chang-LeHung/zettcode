@@ -184,13 +184,14 @@ class WelcomePresenter(Presenter[TextEntry]):
         title, *body = entry.text.split("\n")
         name, gap, version = title.partition("  ")
         quiet = Style(foreground=theme.subtle)
-        accent = Style(foreground=theme.accent)
-        keycap = Style(foreground=theme.accent_bright)
+        muted = Style(foreground=theme.muted)
+        accent = Style(foreground=theme.accent, bold=True)
+        keycap = Style(foreground=theme.accent_bright, bold=True)
         heading = TextLine(
             (
                 Span(f"  {HEADER} ", accent),
                 Span(name, Style(foreground=theme.text, bold=True)),
-                Span(gap + version, quiet),
+                Span(gap + version, muted),
             )
         )
         lines = [heading]
@@ -199,7 +200,7 @@ class WelcomePresenter(Presenter[TextEntry]):
                 spans = [Span("    ")]
                 for index, part in enumerate(line.split("  ·  ")):
                     if index:
-                        spans.append(Span("  ·  ", quiet))
+                        spans.append(Span("  ·  ", muted))
                     if part.startswith("/"):
                         command, space, description = part.partition(" ")
                         spans.extend((Span(command, accent), Span(space + description, quiet)))
@@ -211,7 +212,7 @@ class WelcomePresenter(Presenter[TextEntry]):
                             spans.append(Span(part, quiet))
                 lines.append(TextLine(tuple(spans)))
             else:
-                style = Style(foreground=theme.text) if line.startswith("Finish tasks") else quiet
+                style = Style(foreground=theme.text) if line.startswith("Finish tasks") else muted
                 for wrapped in self.text_lines(line, max(1, width - 4), style, words=True):
                     lines.append(TextLine((Span("    "), *wrapped.spans)))
         return list(layout_rich_lines(lines, width, wrap=False))
@@ -256,7 +257,7 @@ class AnnouncementPresenter(Presenter[TextEntry]):
         """
         available = max(1, width)
         if available <= 2:
-            return [TextLine(), TextLine((Span("─" * available, Style(foreground=theme.border)),)), TextLine()]
+            return [TextLine(), TextLine((Span("─" * available, Style(foreground=theme.hairline)),)), TextLine()]
         heading = TextLine(
             (Span("◇ ", Style(foreground=theme.accent)), Span(entry.text, Style(foreground=theme.subtle)))
         )
@@ -264,7 +265,7 @@ class AnnouncementPresenter(Presenter[TextEntry]):
         remaining = max(0, available - heading.width - 2)
         left = remaining // 2
         right = remaining - left
-        rule = Style(foreground=theme.border)
+        rule = Style(foreground=theme.hairline)
         line = TextLine(
             (
                 Span("─" * left + " ", rule),
@@ -400,37 +401,35 @@ class RelayPresenter(Presenter[RelayEntry]):
         else:
             tone = theme.warning
         style = Style(foreground=theme.text, background=theme.surface_peer)
+        head_muted = Style(foreground=tone, background=theme.surface_peer)
         head_style = Style(foreground=tone, background=theme.surface_peer, bold=True)
         margin = min(CONTENT_INDENT, max(0, width - 1))
         right_inset = min(CONTENT_INDENT, max(0, width - margin - 1))
         pad = " " * display_width(PROMPT)
         peer = terminal_safe(entry.peer).replace("\n", " ")
+        group_name = terminal_safe(entry.group) if entry.group else ""
         if entry.outgoing:
-            label = f"\u2192 to session {peer}"
+            prefix_label = f"{pad} \u2192 to session "
             detail = f" {SEPARATOR} {entry.note}" if entry.note else ""
         else:
-            label = (
-                f"\u2190 external source {peer}"
+            prefix_label = (
+                f"{pad} \u2190 external source "
                 if entry.external
-                else f"\u2190 {'agent' if entry.by_agent else 'user'} of session {peer}"
+                else f"{pad} \u2190 {'agent' if entry.by_agent else 'user'} of session "
             )
-            detail = ""
-            if entry.group:
-                # A group message is read by every member: say so in the header, where a one-to-one message has nothing.
-                label += f" in #{terminal_safe(entry.group)}"
-                detail = f" {SEPARATOR} to the whole group"
+            detail = f" {SEPARATOR} to the whole group" if group_name else ""
 
         def row(*spans: Span) -> TextLine:
             used = sum(display_width(span.text) for span in spans)
             return TextLine((*spans, Span(" " * max(0, width - used), style)))
 
         head_limit = max(1, width - right_inset)
-        head = truncate(f"{pad} {label}", head_limit)
-        tail = truncate(detail, max(0, head_limit - display_width(head)))
-        header = row(
-            Span(head, head_style),
-            Span(tail, Style(foreground=relay_detail(theme), background=theme.surface_peer)),
-        )
+        head_parts: list[Span] = [Span(prefix_label, head_muted), Span(peer, head_style)]
+        if not entry.outgoing and group_name:
+            head_parts.extend((Span(" in ", head_muted), Span(f"#{group_name}", head_style)))
+        if detail:
+            head_parts.append(Span(detail, Style(foreground=relay_detail(theme), background=theme.surface_peer)))
+        header = row(*truncate_spans(tuple(head_parts), head_limit))
         blank = row()
         lines = [TextLine(), blank, header]
         for index, text in enumerate(
@@ -482,15 +481,27 @@ class WaitPresenter(Presenter[WaitEntry]):
         if not entry.running:
             settled = entry.text or f"Processed for {elapsed_text(entry.duration or 0.0)}"
             ink = Style(foreground=theme.muted)
+            lead_ink = Style(foreground=theme.subtle)
+            sep_ink = Style(foreground=theme.hairline)
+            fail_ink = Style(foreground=blend(theme.muted, theme.error, 0.75))
+            sep = f" {SEPARATOR} "
             room = max(1, width - CONTENT_INDENT)
-            packed = pack_segments(list(entry.parts) or settled.split(f" {SEPARATOR} "), room)
-            return [
-                TextLine(),
-                *(
-                    layout_rich_lines((TextLine((Span(" " * CONTENT_INDENT + row, ink),)),), width, wrap=False)[0]
-                    for row in packed
-                ),
-            ]
+            packed = pack_segments(list(entry.parts) or settled.split(sep), room)
+            settled_rows: list[TextLine] = [TextLine()]
+            for row_idx, row_text in enumerate(packed):
+                row_spans: list[Span] = [Span(" " * CONTENT_INDENT, ink)]
+                for seg_idx, segment in enumerate(row_text.split(sep)):
+                    if seg_idx:
+                        row_spans.append(Span(sep, sep_ink))
+                    seg_style = lead_ink if (row_idx == 0 and seg_idx == 0) else ink
+                    if ", " in segment and segment.endswith(" failed"):
+                        head_part, _, fail_part = segment.rpartition(", ")
+                        row_spans.append(Span(head_part + ", ", seg_style))
+                        row_spans.append(Span(fail_part, fail_ink))
+                    else:
+                        row_spans.append(Span(segment, seg_style))
+                settled_rows.append(layout_rich_lines((TextLine(tuple(row_spans)),), width, wrap=False)[0])
+            return settled_rows
         spans = list(_running_label(entry.title, theme, frame))
         if entry.duration is not None:
             quiet = quiet_text(entry.quiet)
@@ -508,11 +519,20 @@ class WaitPresenter(Presenter[WaitEntry]):
         if tip is not None:
             # Under the word, in the quiet ink and hung from it the way a tool's result is: it is not about the
             # request, so it must not read as part of it.
-            gutter, ink = Style(foreground=theme.muted), Style(foreground=theme.muted)
-            text = self.text_lines(f"Tip: {tip}", max(1, width - TIP_INDENT * 2), ink, words=True)
+            gutter = Style(foreground=theme.hairline)
+            tip_body = Style(foreground=theme.muted, italic=True)
+            tip_label = Style(foreground=theme.subtle)
+            text = self.text_lines(f"Tip: {tip}", max(1, width - TIP_INDENT * 2), tip_body, words=True)
             for index, row in enumerate(text):
                 lead = f"{' ' * CONTENT_INDENT}\u2514 " if index == 0 else " " * (CONTENT_INDENT * 2)
-                line = TextLine((Span(lead, gutter), *row.spans))
+                if index == 0 and row.spans and row.spans[0].text.startswith("Tip:"):
+                    first_text = row.spans[0].text
+                    rest_spans = (
+                        (Span(first_text[4:], tip_body), *row.spans[1:]) if len(first_text) > 4 else row.spans[1:]
+                    )
+                    line = TextLine((Span(lead, gutter), Span("Tip:", tip_label), *rest_spans))
+                else:
+                    line = TextLine((Span(lead, gutter), *row.spans))
                 rows.append(layout_rich_lines((line,), width, wrap=False)[0])
         return rows
 
@@ -535,7 +555,6 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
         compact = current_tool_display() is ToolDisplayMode.COMPACT
         if compact and not entry.running and not entry.expanded and entry.title != COMPACTING_LABEL:
             return []
-        header = Style(foreground=theme.accent_bright if entry.running else theme.subtle)
         marker = EXPANDED if entry.expanded else MARKER
         timing = "  working" if entry.running else ""
         if entry.duration is not None:
@@ -550,10 +569,20 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
                 title = COMPACTED_LABEL
                 if entry.duration is not None:
                     timing = f" in {duration_text(entry.duration)}"
-        heading: tuple[Span, ...] = (Span(f"{marker} ", header), Span(f"{title}{timing}", header))
+        if entry.running:
+            marker_style = Style(foreground=theme.accent_bright)
+            title_style = Style(foreground=theme.accent_bright, bold=True)
+            timing_style = Style(foreground=theme.muted)
+        else:
+            marker_style = Style(foreground=theme.muted)
+            title_style = Style(foreground=theme.subtle)
+            timing_style = Style(foreground=theme.muted)
+        heading_parts: list[Span] = [Span(f"{marker} ", marker_style), Span(title, title_style)]
+        if timing:
+            heading_parts.append(Span(timing, timing_style))
         if entry.running and entry.duration is not None:
-            heading += (Span(f" {SEPARATOR} working", Style(foreground=theme.muted)),)
-        lines = [TextLine(), layout_rich_lines((TextLine(heading),), width, wrap=False)[0]]
+            heading_parts.append(Span(f" {SEPARATOR} working", Style(foreground=theme.muted)))
+        lines = [TextLine(), layout_rich_lines((TextLine(tuple(heading_parts)),), width, wrap=False)[0]]
         if entry.expanded:
             waiting = "summary" if entry.title == COMPACTING_LABEL else "reasoning"
             source = "\n".join(entry.text.splitlines()) if entry.text else f"Waiting for {waiting}{ELLIPSIS}"
@@ -562,7 +591,7 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
             )
             return lines
         if entry.running and entry.text:
-            inner = max(1, width - CONTENT_INDENT * 2 - 2)
+            inner = max(1, width - CONTENT_INDENT * 2)
             wrap_w = max(1, inner - 1)
             # Keep a bounded suffix of the newest lines so a single very long line always shows its newest tail.
             char_budget = max(256, wrap_w * LIVE_THINKING_ROWS * 4)
@@ -576,15 +605,14 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
             total = len(tail)
             for idx, row_text in enumerate(tail):
                 ratio = (idx + 1) / max(1, total)
-                rail_fg = blend(theme.muted, theme.accent_bright, 0.35 + 0.65 * ratio)
                 text_fg = (
                     blend(theme.subtle, theme.accent_bright, 0.28)
                     if idx == total - 1
                     else blend(theme.muted, theme.subtle, 0.45 + 0.55 * ratio)
                 )
-                rail = f"{' ' * CONTENT_INDENT}\u2506 "
+                indent = " " * CONTENT_INDENT
                 spans: list[Span] = [
-                    Span(rail, Style(foreground=rail_fg)),
+                    Span(indent),
                     Span(
                         truncate(row_text, max(1, inner - (1 if idx == total - 1 else 0))),
                         Style(foreground=text_fg, italic=True),
@@ -732,14 +760,14 @@ class ToolPresenter(Presenter[T]):
         travel = view_h - thumb_h
         thumb_y = round(travel * top / max_scroll) if travel > 0 else 0
         bar_room = max(1, width - 2)
-        track = Style(foreground=theme.border)
+        track = Style(foreground=theme.hairline)
         thumb = (
             Style(foreground=theme.warning, bold=True)
             if active_edge is not None
             else Style(foreground=theme.accent_bright)
         )
-        edge_fill = blend(theme.surface, theme.warning, 0.22)
-        edge_pill_bg = blend(theme.surface, theme.warning, 0.28)
+        edge_fill = blend(theme.page_bg, theme.warning, 0.14)
+        edge_pill_bg = blend(theme.surface, theme.warning, 0.22)
         framed: list[TextLine] = []
         for idx, line in enumerate(window):
             # Drop full-row diff padding before clipping so a trailing space run never triggers an ellipsis.
@@ -790,27 +818,24 @@ class ToolPresenter(Presenter[T]):
                 (
                     Span(f"{' ' * CONTENT_INDENT}\u2514 ", Style(foreground=theme.warning, bold=True)),
                     Span(badge_label, Style(foreground=theme.warning, background=edge_pill_bg, bold=True)),
-                    Span(
-                        f" rows {top + 1}\u2013{top + len(window)} / {total}  {SEPARATOR}  scroll again to continue",
-                        Style(foreground=theme.warning),
-                    ),
+                    Span(f" rows {top + 1}\u2013{top + len(window)}", Style(foreground=theme.subtle)),
+                    Span(f" / {total}  {SEPARATOR}  scroll again to continue", muted),
                 ),
                 max(1, width),
             )
             framed.append(layout_rich_lines((TextLine(status_spans),), width, wrap=False)[0])
         else:
             edge_note = f"  {SEPARATOR}  top" if top == 0 else (f"  {SEPARATOR}  bottom" if top == max_scroll else "")
-            status = (
-                f"{' ' * CONTENT_INDENT}\u2514 \u2195 rows {top + 1}\u2013{top + len(window)} / {total}"
-                f"{edge_note}  {SEPARATOR}  scroll wheel"
+            normal_spans = truncate_spans(
+                (
+                    Span(f"{' ' * CONTENT_INDENT}\u2514 ", muted),
+                    Span("\u2195 ", Style(foreground=theme.accent_bright)),
+                    Span(f"rows {top + 1}\u2013{top + len(window)}", Style(foreground=theme.subtle)),
+                    Span(f" / {total}{edge_note}  {SEPARATOR}  scroll wheel", muted),
+                ),
+                max(1, width),
             )
-            framed.append(
-                layout_rich_lines(
-                    (TextLine((Span(truncate(status, max(1, width)), Style(foreground=theme.accent_bright)),)),),
-                    width,
-                    wrap=False,
-                )[0]
-            )
+            framed.append(layout_rich_lines((TextLine(normal_spans),), width, wrap=False)[0])
         return framed
 
     def _settled_raw_body_lines(
@@ -1010,7 +1035,7 @@ class ToolPresenter(Presenter[T]):
     ) -> list[TextLine]:
         """Draw a bounded group of detail rows below the heading, in ``tone`` when the caller has one."""
         inner = max(1, width - CONTENT_INDENT * 2)
-        gutter = Style(foreground=theme.muted)
+        gutter = Style(foreground=theme.hairline)
         lines: list[TextLine] = []
         if language is None:
             rows, omitted = bounded_rows(output, inner, limit)
@@ -1074,14 +1099,18 @@ class SessionMessagePresenter(NamedToolPresenter[MessageEntry]):
         inner = max(1, width - CONTENT_INDENT * 2)
         limit = TOOL_EXPANDED_ROWS if entry.expanded else TOOL_PREVIEW_ROWS
         detail = Style(foreground=theme.subtle)
-        gutter = Style(foreground=theme.muted)
+        gutter = Style(foreground=theme.hairline)
         lines: list[TextLine] = []
         rows, omitted = bounded_rows(entry.message, inner, limit) if entry.message else ([], 0)
         for index, row in enumerate(rows):
             lead = _hook(index, len(rows), bool(omitted) or bool(entry.text))
             lines.append(TextLine((Span(lead, gutter), Span(row, detail))))
         if omitted:
-            lines.append(TextLine((Span(f"{' ' * CONTENT_INDENT}\u2514 {ELLIPSIS} {omitted} more rows", muted),)))
+            lines.append(
+                TextLine(
+                    (Span(f"{' ' * CONTENT_INDENT}\u2514 ", gutter), Span(f"{ELLIPSIS} {omitted} more rows", muted))
+                )
+            )
         if entry.text:
             ended = Style(foreground=theme.error if entry.status is EntryStatus.FAILED else theme.muted)
             # An arrow, so the answer is not read as the last line of the message above it. The outcome and the
@@ -1130,13 +1159,14 @@ class ReadPresenter(NamedToolPresenter[ReadEntry]):
             img_bg = theme.background or theme.surface
             rendered = render_image_file(entry.path, max_cols=max_cols, max_rows=max_rows, background=img_bg)
             if rendered is not None:
+                gutter = Style(foreground=theme.hairline)
                 lines: list[TextLine] = []
                 for idx, img_line in enumerate(rendered.lines):
                     lead = _hook(idx, len(rendered.lines), True)
                     meta: dict[str, object] = {"picture_preview": True}
                     if rendered.placement is not None:
                         meta["image_placement"] = (rendered.placement, idx, display_width(lead))
-                    lines.append(TextLine((Span(lead, muted), *img_line.spans), metadata=meta))
+                    lines.append(TextLine((Span(lead, gutter), *img_line.spans), metadata=meta))
                 hint = "click to shrink" if entry.expanded else "click to enlarge"
                 caption = (
                     f"{' ' * CONTENT_INDENT}\u2514 {rendered.orig_width}\u00d7{rendered.orig_height} "
@@ -1153,12 +1183,14 @@ def _has_picture_preview(lines: list[TextLine]) -> bool:
 
 
 def _change_counts(added: int, removed: int, theme: Theme) -> list[Span]:
-    """Return ``+N`` and ``-M`` in the colours an addition and a deletion get; a zero is left out."""
+    """Return ``+N`` and ``-M`` in bold semantic ink; a zero is left out."""
     spans: list[Span] = []
     if added:
-        spans.append(Span(f" +{added}", Style(foreground=theme.addition)))
+        spans.append(Span(" "))
+        spans.append(Span(f"+{added}", Style(foreground=theme.addition, bold=True)))
     if removed:
-        spans.append(Span(f" -{removed}", Style(foreground=theme.deletion)))
+        spans.append(Span(" "))
+        spans.append(Span(f"-{removed}", Style(foreground=theme.deletion, bold=True)))
     return spans
 
 
@@ -1238,6 +1270,7 @@ class FileChangePresenter(NamedToolPresenter[F]):
             "+": Style(foreground=theme.addition, background=theme.addition_emphasis_fill),
             "-": Style(foreground=theme.deletion, background=theme.deletion_emphasis_fill),
         }
+        gutter = Style(foreground=theme.hairline)
         lines: list[TextLine] = []
         for index, (sign, segments) in enumerate(rows[:limit]):
             lead = _hook(index, min(len(rows), limit), len(entry.diff) > limit)
@@ -1249,10 +1282,14 @@ class FileChangePresenter(NamedToolPresenter[F]):
             if style.background is not None:
                 # A band runs the width of the row, so a short line is as much a line as a long one.
                 cut.append(Span(" " * max(0, room - sum(span.width for span in cut)), style))
-            lines.append(TextLine((Span(lead, muted), *cut)))
+            lines.append(TextLine((Span(lead, gutter), *cut)))
         omitted = len(entry.diff) - limit
         if omitted > 0:
-            lines.append(TextLine((Span(f"{' ' * CONTENT_INDENT}\u2514 {ELLIPSIS} {omitted} more rows", muted),)))
+            lines.append(
+                TextLine(
+                    (Span(f"{' ' * CONTENT_INDENT}\u2514 ", gutter), Span(f"{ELLIPSIS} {omitted} more rows", muted))
+                )
+            )
         return lines
 
 
@@ -1315,13 +1352,12 @@ class ShellPresenter(NamedToolPresenter[ToolEntry]):
             total = len(tail)
             for idx, row_text in enumerate(tail):
                 ratio = (idx + 1) / max(1, total)
-                rail_fg = blend(theme.muted, shell_hue, 0.4 + 0.6 * ratio)
                 text_fg = theme.text if idx == total - 1 else blend(theme.muted, theme.subtle, 0.45 + 0.55 * ratio)
-                rail = f"{' ' * CONTENT_INDENT}\u2506 "
+                rail = f"{' ' * CONTENT_INDENT}\u2502 "
                 lines.append(
                     TextLine(
                         (
-                            Span(rail, Style(foreground=rail_fg)),
+                            Span(rail, Style(foreground=theme.hairline)),
                             Span(truncate(row_text, inner), Style(foreground=text_fg)),
                         )
                     )

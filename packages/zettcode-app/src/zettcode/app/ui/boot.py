@@ -71,7 +71,7 @@ def _effort_heat_colour(theme: Theme, heat: float) -> str:
 
 
 def _style_keycap(text: str, theme: Theme) -> tuple[Span, ...]:
-    """Highlight the leading shortcut keycap while preserving any right-alignment padding spaces."""
+    """Highlight the leading shortcut keycap in crisp accent ink while preserving padding spaces."""
     muted = Style(foreground=theme.muted)
     stripped = text.lstrip(" ")
     pad = text[: len(text) - len(stripped)]
@@ -81,7 +81,7 @@ def _style_keycap(text: str, theme: Theme) -> tuple[Span, ...]:
     spans: list[Span] = []
     if pad:
         spans.append(Span(pad, muted))
-    spans.append(Span(key, Style(foreground=theme.accent_bright)))
+    spans.append(Span(key, Style(foreground=theme.accent_bright, bold=True)))
     if sep:
         spans.append(Span(f" {rest}", muted))
     return tuple(spans)
@@ -108,9 +108,9 @@ def _style_boot_row(
         text = piece.part.text
         if name == "app" and text.startswith(HEADER):
             spans.append(Span(HEADER, Style(foreground=theme.accent, bold=True)))
-            spans.append(Span(text[len(HEADER) :], subtle))
+            spans.append(Span(text[len(HEADER) :], muted))
         elif name == "session":
-            spans.append(Span(text, Style(foreground=theme.text)))
+            spans.append(Span(text, Style(foreground=theme.text, bold=True)))
         elif name == "workspace":
             spans.append(Span(text, muted))
         elif name == "model":
@@ -119,7 +119,7 @@ def _style_boot_row(
             if text in ("full", "bypass"):
                 spans.append(Span(text, Style(foreground=theme.warning, bold=True)))
             elif text == "safe":
-                spans.append(Span(text, Style(foreground=theme.accent)))
+                spans.append(Span(text, Style(foreground=theme.addition, bold=True)))
             else:
                 spans.append(Span(text, subtle))
         elif name == "effort":
@@ -205,7 +205,7 @@ def boot_tree(
     return VBox(
         [
             Slot(header, size=1),
-            Slot(Rule(), size=1),
+            Slot(Rule(hairline=True), size=1),
             Slot(Text("") if resuming else Welcome(), flex=1),
             Slot(Text(""), size=1),
             Slot(composer, size=lambda width: composer.preferred_height(width)),

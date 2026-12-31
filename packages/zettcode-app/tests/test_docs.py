@@ -677,6 +677,9 @@ def test_every_shipped_theme_is_the_one_the_generator_writes():
 
     written = {palette.key: palette_gallery.toml_of(palette) for palette in palette_data.palettes()}
     shipped = {path.stem: path.read_text(encoding="utf-8") for path in THEMES.glob("*.toml")}
+    # Hand-crafted optional studio palettes live outside palette_data.py.
+    hand_crafted = {"studio-dark", "studio-light"}
+    shipped = {name: text for name, text in shipped.items() if name not in hand_crafted}
     # The two built-in palettes are the code's own defaults, not files: they are what a first start runs on.
     written = {name: text for name, text in written.items() if name in shipped or name not in {"dark", "light"}}
 
@@ -699,9 +702,14 @@ def test_a_read_row_is_measurably_not_a_write_row_in_every_palette():
         sys.path.remove(str(ROOT / "docs/scripts"))
 
     from zettcode.tui import DARK, LIGHT
+    from zettcode.tui.theme_file import ThemeCatalog, bundled_themes
 
     pairs = [(palette.key, palette.theme.tools.read, palette.theme.tools.write) for palette in palette_data.palettes()]
     pairs += [("dark", DARK.tools.read, DARK.tools.write), ("light", LIGHT.tools.read, LIGHT.tools.write)]
+    catalog = ThemeCatalog(bundled_themes())
+    for extra in ("studio-dark", "studio-light"):
+        loaded = catalog.load(extra)
+        pairs.append((extra, loaded.tools.read, loaded.tools.write))
     # The number, not the constant: a generator that lowered it would keep this test green while the guide keeps
     # promising ten.
     close = [

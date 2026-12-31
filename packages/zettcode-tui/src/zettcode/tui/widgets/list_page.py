@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
-from zettcode.tui import RULE, SEPARATOR
+from zettcode.tui import SEPARATOR
 
 from ..core.events import KeyEvent
 from ..core.geometry import Rect
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, Span, Style, display_width, truncate, truncate_spans
+from ..render import Canvas, Style, display_width, truncate
+from .chrome import draw_hint_line, draw_rule
 from .list import ListItem, ListView, Parts, draw_parts
 
 
@@ -69,6 +70,7 @@ class ListPage(Widget):
         on_cancel: Callable[[], None] | None = None,
         selected: int = 0,
         visible_rows: int | None = None,
+        top_rule: bool = True,
     ) -> None:
         """Build the page and its list, highlighting ``selected`` without notifying."""
         super().__init__()
@@ -78,6 +80,7 @@ class ListPage(Widget):
         self.footer = footer
         self.on_cancel = on_cancel
         self.visible_rows = None if visible_rows is None else max(1, visible_rows)
+        self.top_rule = top_rule
         self.list = ListView(items, on_select=on_select, wrap=True, band=True)
         if items:
             self.list.select(selected, notify=False)
@@ -113,16 +116,11 @@ class ListPage(Widget):
         canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=theme.surface_alt))
         heading = Style(foreground=theme.text, background=theme.surface_alt, bold=True)
         hint = Style(foreground=theme.muted, background=theme.surface_alt)
+        sub_style = Style(foreground=theme.subtle, background=theme.surface_alt)
         room = max(0, self.rect.width - 4)
         compact = self._compact_chrome(self.rect.height)
-        if not compact:
-            canvas.draw_text(
-                self.rect.x,
-                self.rect.y,
-                RULE * self.rect.width,
-                Style(foreground=theme.border, background=theme.surface_alt),
-                max_width=self.rect.width,
-            )
+        if not compact and self.top_rule:
+            draw_rule(canvas, theme, self.rect.x, self.rect.y, self.rect.width, background=theme.surface_alt)
         title_y = self.rect.y if compact else self.rect.y + 1
         title_room = room
         total = len(self.list.items)
@@ -141,14 +139,14 @@ class ListPage(Widget):
         canvas.draw_text(self.rect.x + 2, title_y, truncate(self.title, title_room), heading, max_width=title_room)
         if self.subtitle is not None and title_y + 1 < self.rect.bottom - 1:
             if self.subtitle_parts is None:
-                canvas.draw_text(self.rect.x + 2, title_y + 1, truncate(self.subtitle, room), hint, max_width=room)
+                canvas.draw_text(self.rect.x + 2, title_y + 1, truncate(self.subtitle, room), sub_style, max_width=room)
             else:
                 draw_parts(
                     canvas,
                     self.rect.x + 2,
                     title_y + 1,
                     self.subtitle_parts(theme),
-                    hint,
+                    sub_style,
                     max_width=room,
                 )
         self.list.render(canvas)
@@ -159,24 +157,10 @@ class ListPage(Widget):
         """Draw the footer with bold ``accent_bright`` keycaps when formatted as ``key label · ...``."""
         if not self.footer or room <= 0:
             return
-        sep = f" {SEPARATOR} "
-        if sep not in self.footer:
+        if f" {SEPARATOR} " not in self.footer:
             canvas.draw_text(x, y, truncate(self.footer, room), hint, max_width=room)
             return
-        theme = self.theme
-        key_style = Style(foreground=theme.accent_bright, background=theme.surface_alt, bold=True)
-        label_style = Style(foreground=theme.subtle, background=theme.surface_alt)
-        spans: list[Span] = []
-        for index, chunk in enumerate(self.footer.split(sep)):
-            if index:
-                spans.append(Span(sep, hint))
-            key, space, desc = chunk.partition(" ")
-            if space and key:
-                spans.append(Span(key, key_style))
-                spans.append(Span(space + desc, label_style))
-            else:
-                spans.append(Span(chunk, hint))
-        canvas.draw_spans(x, y, truncate_spans(tuple(spans), room), max_width=room)
+        draw_hint_line(canvas, self.theme, x, y, room, self.footer, background=self.theme.surface_alt)
 
     def capture_event(self, event, host: Host) -> bool:
         """Close on Escape before the focused list can see the key."""

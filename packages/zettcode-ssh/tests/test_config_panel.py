@@ -226,11 +226,21 @@ def test_the_switch_turns_the_way_the_keys_say():
 
 
 def test_the_edited_row_looks_like_a_field():
+    from zettcode.tui import DARK
+
     widget, _ = page()
     widget.mark = HOST
-    assert "\u258f" in Harness(widget, width=80, height=ROWS).render().text
+    h = Harness(widget, width=80, height=ROWS, theme=DARK)
+    frame = h.render()
+    assert "\u258f" not in frame.text
+    assert any(
+        span.style.background == DARK.surface and "(type a host)" in span.text for row in frame.styled for span in row
+    )
     widget.mark = CONNECT
-    assert "\u258f" not in Harness(widget, width=80, height=ROWS).render().text
+    frame2 = h.render()
+    assert not any(
+        span.style.background == DARK.surface and "(type a host)" in span.text for row in frame2.styled for span in row
+    )
 
 
 async def test_connecting_is_a_working_notice_not_an_error():

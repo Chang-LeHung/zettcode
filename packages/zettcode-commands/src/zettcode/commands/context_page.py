@@ -813,17 +813,14 @@ class ContextPage(Widget):
             x,
             y,
             label,
-            Style(
-                foreground=self.theme.accent_bright if label == "Workspace" else self.theme.tools.read,
-                background=surface,
-            ),
+            Style(foreground=self.theme.muted, background=surface),
             max_width=PATH_LABEL - 1,
         )
         canvas.draw_text(
             x + PATH_LABEL,
             y,
             compact_path(path, limit=room - PATH_LABEL),
-            Style(foreground=self.theme.subtle, background=surface),
+            Style(foreground=self.theme.text if label == "Workspace" else self.theme.subtle, background=surface),
             max_width=room - PATH_LABEL,
         )
 

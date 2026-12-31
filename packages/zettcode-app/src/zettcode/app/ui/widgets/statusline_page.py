@@ -375,8 +375,6 @@ class StatuslinePage(Widget):
         left = self.rect.x
         width = self.rect.width
         canvas.fill(left, y, width, 1, Style(background=strip))
-        gutter_colour = theme.accent_bright if active else theme.border
-        canvas.draw_text(left, y, "\u258e", Style(foreground=gutter_colour, background=strip, bold=active))
         hidden = {name for name, shown in self.shown.items() if not shown}
         runs = [self._runs(side, hidden) for side in sides]
         lengths = [sum(display_width(text) for text, _ in side) for side in runs]
@@ -451,12 +449,11 @@ class StatuslinePage(Widget):
             on = rail.position(now)
             marked = at == self.mark
             band = theme.selection if marked else surface
-            groove = blend(theme.muted, band, 0.55)
+            groove = blend(theme.muted, band, 0.28)
             if marked:
                 canvas.fill(x, y, max(0, right - x), 1, Style(background=band))
-                canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent, background=band, bold=True))
-            lit = blend(theme.muted, theme.text, 0.55) if on < 0.5 else theme.text
-            name_style = Style(foreground=lit if on >= 0.5 else blend(theme.muted, band, 0.25), background=band)
+                canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent_bright, background=band, bold=True))
+            name_style = Style(foreground=theme.text if on >= 0.5 else theme.muted, background=band)
             if marked:
                 name_style = Style(foreground=theme.text, background=band, bold=True)
             name_text = part.name if display_width(part.name) < name_w else truncate(part.name, max(1, name_w - 1))
@@ -467,13 +464,15 @@ class StatuslinePage(Widget):
             word_x = switch + SWITCH_WIDTH + 1
             word_room = max(0, min(WORD_WIDTH, right - word_x))
             if word_room > 0:
+                off_fg = blend(theme.subtle, theme.text, 0.5) if marked else theme.muted
                 canvas.draw_text(
                     word_x,
                     y,
                     truncate(word, word_room),
                     Style(
-                        foreground=theme.accent if rail.selected else blend(theme.muted, band, 0.25),
+                        foreground=((theme.accent_bright if marked else theme.accent) if rail.selected else off_fg),
                         background=band,
+                        bold=bool(rail.selected) and marked,
                     ),
                     max_width=word_room,
                 )

@@ -136,7 +136,11 @@ def test_a_tip_is_one_more_line_in_the_quiet_ink_and_changes_nothing_else_about_
     assert len(after) == len(before) + 1
     source = TranscriptSource(transcript, theme=DARK)
     tip_row = next(source.line(i, 90) for i in range(source.count(90)) if "Tip:" in source.line(i, 90).text)
-    assert {span.style.foreground for span in tip_row.spans if span.text.strip()} == {DARK.muted}
+    assert {span.style.foreground for span in tip_row.spans if span.text.strip()} == {
+        DARK.hairline,
+        DARK.subtle,
+        DARK.muted,
+    }
 
 
 def test_a_tip_is_hung_the_way_a_tools_result_is_with_the_same_hook_and_indent():
