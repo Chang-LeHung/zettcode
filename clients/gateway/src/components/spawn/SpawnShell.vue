@@ -17,7 +17,7 @@ const hint = computed(
   () =>
     ({
       deny: t("It can read and edit files and talk, but never runs a command."),
-      ask: t("Approve each command in /inbox in a terminal on the same broker, not in the Gateway. An approved command runs once without a sandbox. Without an eligible listener, it is denied."),
+      ask: t("Approve each command in Needs you in a terminal on the same broker, not in the Gateway. You can allow once or upgrade shell permission there; without an eligible listener, it is denied."),
       safe: t("Every command runs in a sandbox: it writes only the workspace, credentials are hidden, the network is open."),
       full: t("Commands run with your account's full access: no sandbox, no approval, no network limit."),
     })[draft.permission] ?? "",

@@ -625,7 +625,7 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
         page = await asyncio.wait_for(visible_question(), 2)
         assert page.on_answer is None
         assert "Which release?" in terminal.render().text
-        assert app.submit("/inbox") is False
+        assert app.submit("/help") is False
         terminal.press("enter")
         await asyncio.wait_for(replied.wait(), 2)
         assert answers == [((0,),)]

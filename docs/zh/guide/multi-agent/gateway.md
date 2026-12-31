@@ -30,7 +30,7 @@ zettcode restart all             # 按顺序重启 broker 与网关（亦支持 
 ## 网页功能
 
 - **会话与新建机器人：** 查看机器人私聊和群聊。点 **新建机器人**，选择后端（ZettCode、内置外部引擎 Codex / Claude Code / AGY，或安装 `zettcode[code-agents]` 后的 Gemini）、名称和模型。访问本地文件的后端需选择工作区和 shell 权限；外部引擎 Bot 需选择工作区并使用该引擎自己的权限模式。可选填 **系统提示词**（创建时固定）。创建后在对话中发出第一条消息；停止机器人不会丢失历史记录。
-  - ZettCode 机器人选 **Shell 权限 → 先审批** 时，命令审批会路由到同一 broker 上的[终端 `/inbox`](/zh/guide/multi-agent/daemons#daemon-choices)（无法在浏览器中审批）。批准后无沙箱执行一次；无监听终端时自动拒绝。默认为 **沙箱**，**重启** 保持原级别。
+  - ZettCode 机器人选 **Shell 权限 → 先审批** 时，命令审批会路由到同一 broker 上的[终端 **Needs you** 侧栏](/zh/guide/multi-agent/daemons#daemon-choices)（无法在浏览器中审批）。可单次放行或直接升级 shell 权限；无监听终端时自动拒绝。默认为 **沙箱**，**重启** 保持原级别。
   - 使用视觉模型的 ZettCode 机器人支持每条消息附带最多 4 张图片（单张 ≤ 4 MiB，合计 ≤ 8 MiB）。外部机器人仅支持文本。broker 不存储图片内容。
 - **配置 → 模型：** 增删改 `~/.zettcode/config.toml` 中的模型。API 密钥只写不读，永不回显。
 - **日志：** 按回合与工具调用结构化展示 daemon 日志，支持按工具和错误筛选。
@@ -48,7 +48,7 @@ zettcode restart all             # 按顺序重启 broker 与网关（亦支持 
 - **Plan 模式：** `POST /api/daemons` 接受 `collaboration_mode` 为 `default` 或 `plan`（Codex）；新建机器人表单尚未提供该项，因此在表单中创建的 Bot 使用 daemon 默认值。
 - **重启：** **重启** 会在同一对话上恢复，并保留引擎、权限、模型、推理强度与 Plan 模式。尚未产生首轮对话就停止的 Bot 没有可继续的历史，会返回 `nothing_to_resume`。
 - **历史：** 会话读取该工作区与会话的 ZettCode 本地外部日志，流式回答增量合并为一条消息。网关观察时运行中的轮次会实时显示。引擎会话不提供图片。
-- **审批：** 引擎 Bot 的实时提权与提问会发往已连接终端的 [`/inbox`](/zh/guide/multi-agent/daemons#daemon-choices)，详见[后台外部引擎](/zh/guide/external-harnesses/background)；浏览器中无法审批。外部引擎审批提供 **Deny / Allow once / Full access**，且仅作用于该 Bot 的 daemon 连接。
+- **审批：** 引擎 Bot 的实时提权与提问会发往已连接终端的 [**Needs you**](/zh/guide/multi-agent/daemons#daemon-choices) 侧栏，详见[后台外部引擎](/zh/guide/external-harnesses/background)；浏览器中无法审批。外部引擎审批提供 **Deny / Allow once / Full access**，且仅作用于该 Bot 的 daemon 连接。
 - **群聊：** 已列出的引擎 Bot 可在建群时添加（选择器只列出在线 Bot）或通过 **邀请** 加入；在线时接收群消息，并通过该引擎的消息工具回复（Codex 提供 broker 消息工具；Claude Code 与 AGY 视适配器支持而定）。
 - **用量：** 仪表盘与 `/api/usage` 从 daemon 记录中计入引擎 daemon 的 token、请求数与缓存占比；仅当记录的缓存快照覆盖其所统计的输入时才显示缓存占比。
 - **删除：** 删除引擎 Bot 会移除 daemon 记录；本地外部日志仍保留在磁盘上（界面暂不清理）。

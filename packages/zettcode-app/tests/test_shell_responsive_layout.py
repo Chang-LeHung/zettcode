@@ -250,7 +250,7 @@ def _rich_app():
         requests=8,
         context_tokens=128_000,
     )
-    app._operator_pending = 2
+    app._show_inbox_count(2)
     return app
 
 
@@ -274,11 +274,11 @@ def test_header_expands_long_title_on_wide_screens_and_avoids_workspace_stub_on_
     assert "· …" not in header_100
     assert workspace in header_100
 
-    # At 40 columns with pending inbox badge, header keeps badge + model without mid-word effort clipping.
+    # At 40 columns with pending Needs you badge, header keeps badge + model without mid-word effort clipping.
     app.app.resize(40, 24)
     canvas = app.app.render()
     header_40 = "".join(cell.character for cell in canvas.cells[0])
-    assert "/inbox · 2 pending" in header_40
+    assert "Needs you · 2" in header_40
     assert "gpt-5-mini" in header_40
     assert "med…" not in header_40
     assert header_40.endswith("  ")
@@ -325,7 +325,7 @@ def test_header_left_static_cache_invalidates_when_right_badge_changes():
     canvas_with_badge = app.app.render()
     hdr_with_badge = "".join(cell.character for cell in canvas_with_badge.cells[0])
 
-    app._operator_pending = 0
+    app._show_inbox_count(0)
     canvas_without_badge = app.app.render()
     hdr_without_badge = "".join(cell.character for cell in canvas_without_badge.cells[0])
 

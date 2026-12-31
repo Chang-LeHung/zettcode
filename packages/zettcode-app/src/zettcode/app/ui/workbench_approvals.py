@@ -12,6 +12,7 @@ from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.tui import Anchor, Overlay, OverlaySlot, Screen
 
+from .notices import _format_approval_choice, _format_approval_decision, _format_external_question_answers
 from .shell import APPROVAL_ROWS, ASK_SCREEN, PAGE_SCREEN, TOAST_SCREEN
 from .widgets import ApprovalChoice, ApprovalPage, AskUserPage, bottom_panel
 from .workbench_state import WorkbenchStateBase
@@ -231,6 +232,21 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
                     return
                 answered = True
                 self.close_page()
+                ans_text, outcome = _format_approval_decision(decision)
+                ext_req = pending.external_request
+                self._record_reply_history(
+                    dedup_key=f"wb-approval:{session.session_id or session.key}:{pending.call_id}",
+                    kind="approval",
+                    title=(ext_req.action if ext_req is not None and ext_req.action else pending.command)
+                    or "Tool approval",
+                    prompt=pending.command,
+                    answer=ans_text,
+                    outcome=outcome,
+                    session_id=session.session_id or "",
+                    session_title=session.title,
+                    harness=pending.harness_id or session.harness_id or "",
+                    workspace=session.workspace.name or str(session.workspace),
+                )
                 if session.driver is not None:
                     asyncio.ensure_future(
                         session.driver.resolve_approval(
@@ -271,6 +287,20 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
                 if choice is ApprovalChoice.ABORT
                 else (ApprovalDecision.FULL if choice is ApprovalChoice.ALWAYS else ApprovalDecision.ALLOW_ONCE)
             )
+            ans_text, outcome = _format_approval_choice(choice)
+            first_line = pending.command.strip().splitlines()[0] if pending.command.strip() else "Shell command"
+            self._record_reply_history(
+                dedup_key=f"wb-approval:{session.session_id or session.key}:{pending.call_id}",
+                kind="approval",
+                title=first_line,
+                prompt=pending.command,
+                answer=ans_text,
+                outcome=outcome,
+                session_id=session.session_id or "",
+                session_title=session.title,
+                harness=session.harness_id or "",
+                workspace=session.workspace.name or str(session.workspace),
+            )
             asyncio.ensure_future(
                 session.driver.resolve_approval(pending, approve=approve, remember=remember, decision=decision)  # type: ignore[union-attr]
             )
@@ -298,6 +328,19 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
 
         def _answer(text: str | None) -> None:
             self.close_page()
+            first_line = pending.question.strip().splitlines()[0] if pending.question.strip() else "Question"
+            self._record_reply_history(
+                dedup_key=f"wb-question:{session.session_id or session.key}:{pending.call_id}",
+                kind="question",
+                title=first_line,
+                prompt=pending.question,
+                answer=text if text is not None else "Declined",
+                outcome="answered" if text is not None else "cancelled",
+                session_id=session.session_id or "",
+                session_title=session.title,
+                harness=session.harness_id or "",
+                workspace=session.workspace.name or str(session.workspace),
+            )
             asyncio.ensure_future(session.driver.resolve_question(pending, answer=text))  # type: ignore[union-attr]
 
         sdk_event = pending.as_sdk_event(session.session_id or session.key)
@@ -380,7 +423,34 @@ class WorkbenchApprovalsMixin(WorkbenchStateBase):
                 return
             picked = await show(index)
             if picked is None:
+                first_q = request.questions[0] if request.questions else None
+                self._record_reply_history(
+                    dedup_key=f"wb-question:{session.session_id or session.key}:{pending.call_id}",
+                    kind="question",
+                    title=(first_q.title or first_q.text) if first_q is not None else "Question",
+                    prompt="\n\n".join(f"{q.title}\n{q.text}".strip() for q in request.questions),
+                    answer="Declined",
+                    outcome="cancelled",
+                    session_id=session.session_id or "",
+                    session_title=session.title,
+                    harness=harness,
+                    workspace=session.workspace.name or str(session.workspace),
+                )
                 await finish(None)
                 return
             answers.append(picked)
-        await finish(tuple(answers))
+        result = tuple(answers)
+        first_q = request.questions[0] if request.questions else None
+        self._record_reply_history(
+            dedup_key=f"wb-question:{session.session_id or session.key}:{pending.call_id}",
+            kind="question",
+            title=(first_q.title or first_q.text) if first_q is not None else "Question",
+            prompt="\n\n".join(f"{q.title}\n{q.text}".strip() for q in request.questions),
+            answer=_format_external_question_answers(request, result),
+            outcome="answered",
+            session_id=session.session_id or "",
+            session_title=session.title,
+            harness=harness,
+            workspace=session.workspace.name or str(session.workspace),
+        )
+        await finish(result)

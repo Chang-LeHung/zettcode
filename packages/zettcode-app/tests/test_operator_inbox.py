@@ -115,48 +115,50 @@ async def test_operator_inbox_is_a_local_page_with_inert_text_and_choices(tmp_pa
     choice = store.post("Review", "**Pick a time**", markdown=True, options=("Morning", "/permission full"))
     app = build_app()
     permission = app.client.permission
-    harness = Harness(app=app.app, width=72, height=14)
-    app.submit("/inbox")
-    await app.task
-    assert "Pending · Review" in harness.text()
+    harness = Harness(app=app.app)
+    harness.resize(110, 20)
+    app._open_needs_you(tab="pending")
+    await app._read_inbox_notes()
+    app._refresh_inbox_sources()
+    assert "Review" in harness.text()
+    # Open inline detail (no modal popup!)
     harness.press("enter")
+    assert app.app.screens.top is app.app.screens.base
     assert "Pick a time" in harness.text() and "**Pick a time**" not in harness.text()
-    harness.press("enter")
     harness.press("down")
     harness.press("escape")
     assert store.pending_count() == 2
     harness.press("enter")
+    harness.render()
     harness.press("down")
     harness.press("enter")
     await app._operator_inbox_write
-    assert "Handled · Review" not in harness.text()
-    assert "Pending · Literal" in harness.text()
+    assert "Review" not in harness.text()
+    assert "Literal" in harness.text()
     harness.press("tab")
-    assert "History" in harness.text() and "Handled · Review" in harness.text()
-    assert "Pending · Literal" not in harness.text()
-    tab_row = next(i for i, line in enumerate(harness.text().splitlines()) if "Operator inbox" in line)
+    assert "History" in harness.text() and "Review" in harness.text()
+    assert "Literal" not in harness.text()
+    tab_row = next(i for i, line in enumerate(harness.text().splitlines()) if "Pending" in line and "History" in line)
     pending_col = harness.text().splitlines()[tab_row].index("Pending")
     harness.click(pending_col + 1, tab_row)  # Click Pending from History.
-    assert "Pending · Literal" in harness.text() and "Handled · Review" not in harness.text()
+    assert "Literal" in harness.text() and "Review" not in harness.text()
     harness.press("right")
-    assert "Handled · Review" in harness.text()
+    assert "Review" in harness.text()
     harness.press("left")
-    assert "Pending · Literal" in harness.text()
+    assert "Literal" in harness.text()
     harness.press("enter")
     assert "**Not bold**" in harness.text() and "/permission full" in harness.text()
     assert "[2J" not in harness.text()
-    harness.press("enter")
-    harness.press("enter")
+    harness.press("enter")  # 1-step Mark handled inline!
     await app._operator_inbox_write
-    assert "Handled · Literal" not in harness.text()
+    assert "All caught up" in harness.text()
     harness.press("tab")
     harness.press("enter")
     assert "Selected: /permission full" in harness.text()
-    assert "Enter to choose" not in harness.text()
     harness.press("escape")
-    harness.press("escape")
+    app._close_right_panel()
     assert "Pick a time" not in harness.text()
-    assert "/inbox ·" not in harness.text()
+    assert "Needs you ·" not in harness.text()
     assert app.client.permission == permission
     assert app.agent.runtime.client.messages == []
     assert [(row.id, row.selection, row.pending) for row in store.items()] == [(choice, 1, False), (plain, None, False)]
@@ -166,7 +168,7 @@ async def test_pending_stays_usable_while_history_loads(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
     InboxStore().post("Note", "Pending body")
     app = build_app()
-    drive = Harness(app=app.app, width=110, height=14)
+    drive = Harness(app=app.app, width=110, height=18)
     started = threading.Event()
     release = threading.Event()
 
@@ -177,13 +179,14 @@ async def test_pending_stays_usable_while_history_loads(tmp_path, monkeypatch):
 
     monkeypatch.setattr(InboxStore, "approval_receipts", load_history)
     try:
-        assert app.submit("/inbox")
-        await asyncio.wait_for(app.task, 2)
-        assert "Pending · Note" in drive.text() and not started.is_set()
+        app._open_needs_you(tab="pending")
+        await app._read_inbox_notes()
+        app._refresh_inbox_sources()
+        assert "Note" in drive.text() and not started.is_set()
         drive.press("tab")
         read = app._receipt_read
         assert read is not None and await asyncio.to_thread(started.wait, 2)
-        assert "Loading approval history" in drive.text()
+        assert "Loading reply history" in drive.text()
         drive.press("tab")
         drive.press("enter")
         assert "Pending body" in drive.text() and not read.done()
@@ -191,9 +194,9 @@ async def test_pending_stays_usable_while_history_loads(tmp_path, monkeypatch):
         drive.press("tab")
         release.set()
         await read
-        assert "Cannot read approval history." in drive.text()
+        assert "Cannot read reply history." in drive.text()
         drive.press("tab")
-        assert "Cannot read approval history." not in drive.text()
+        assert "Cannot read reply history." not in drive.text()
     finally:
         release.set()
         await app._stop_operator_inbox()
@@ -204,7 +207,7 @@ async def test_the_badge_observes_external_posts_off_the_ui_thread(tmp_path, mon
     monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
     store = InboxStore()
     app = build_app()
-    harness = Harness(app=app.app, width=45, height=12)
+    harness = Harness(app=app.app, width=110, height=16)
     ui_thread = threading.get_ident()
     reads = []
     count = InboxStore.pending_count
@@ -222,17 +225,18 @@ async def test_the_badge_observes_external_posts_off_the_ui_thread(tmp_path, mon
     monkeypatch.setattr(InboxStore, "items", items_on_worker)
     app._start_operator_inbox_watch()
     try:
-        assert "/inbox ·" not in harness.text()
+        assert "Needs you ·" not in harness.text()
         await asyncio.to_thread(store.post, "New", "Note from another producer")
 
         async def wait_for_badge():
-            while "/inbox · 1 pending" not in harness.text().splitlines()[0]:
+            while "Needs you · 1" not in harness.text().splitlines()[0]:
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(wait_for_badge(), timeout=4)
-        app.submit("/inbox")
-        await app.task
-        assert "Pending · New" in harness.text()
+        app._open_needs_you(tab="pending")
+        await app._read_inbox_notes()
+        app._refresh_inbox_sources()
+        assert "New" in harness.text()
         assert len(reads) >= 2 and ui_thread not in reads
     finally:
         await app._stop_operator_inbox()
@@ -249,19 +253,22 @@ async def test_inbox_restores_selection_per_tab_across_non_empty_tabs(tmp_path, 
     store.post("Pending one", "c")
     store.post("Pending two", "d")
     app = build_app()
-    drive = Harness(app=app.app, width=80, height=14)
-    app.submit("/inbox")
-    await app.task
-    page = app.app.screens.top.widget
+    drive = Harness(app=app.app, width=110, height=18)
+    app._open_needs_you(tab="pending")
+    await app._read_inbox_notes()
+    app._refresh_inbox_sources()
+    widget = app._needs_you_widgets[-1]
     drive.press("down")
-    assert page.list.selected == 1
+    pending_selected = widget._selected_id["pending"]
+    assert pending_selected is not None
     drive.press("right")
     drive.press("down")
-    assert page.list.selected == 1
+    history_selected = widget._selected_id["history"]
+    assert history_selected is not None
     drive.press("left")
-    assert page.list.selected == 1
+    assert widget._selected_id["pending"] == pending_selected
     drive.press("right")
-    assert page.list.selected == 1
+    assert widget._selected_id["history"] == history_selected
 
 
 def test_inbox_store_stat_cache_avoids_reopening_unchanged_db_and_invalidates_on_write(tmp_path, monkeypatch):

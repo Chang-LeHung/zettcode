@@ -112,6 +112,7 @@ class WorkbenchStateBase(ShellState):
     _right_panel_container: RightSidebarContainer | None
     _right_panel_modals: list[Screen]
     _right_panel_session_identity: tuple[str, str, str | None] | None
+    _right_panel_pinned_name: str | None
     _right_panel_syncing: bool
     _right_panel_failed_key: tuple[str, str, str, str | None] | None
     _workbench_stopped: bool
@@ -228,6 +229,23 @@ class WorkbenchStateBase(ShellState):
         raise NotImplementedError
 
     def _toggle_right_panel(self) -> None:
+        raise NotImplementedError
+
+    def _close_right_panel(self) -> None:
+        raise NotImplementedError
+
+    def _open_needs_you(
+        self,
+        *,
+        tab: Literal["pending", "history"] | None = None,
+        toggle: bool = False,
+    ) -> None:
+        raise NotImplementedError
+
+    def _needs_you_summary(self) -> Any:
+        raise NotImplementedError
+
+    def _get_needs_you_provider(self) -> RightPanelProvider:
         raise NotImplementedError
 
     def _ensure_right_panel_prefs(self) -> None:

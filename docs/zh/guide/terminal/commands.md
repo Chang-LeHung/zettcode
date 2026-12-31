@@ -11,7 +11,6 @@
 | 命令 | 作用 | 示例 |
 | --- | --- | --- |
 | `/help` | 列出命令和快捷键。 | `/help` |
-| `/inbox` | 在[操作员收件箱](/zh/guide/terminal/approvals#operator-inbox)中查看本地便笺，处理 daemon 实时提问与工具审批。 | `/inbox` |
 | `/new` | 开启新会话；当前会话保留在磁盘上。 | `/new` |
 | `/clear` | 清空可见对话区，不切换当前会话。 | `/clear` |
 | `/resume` | 打开会话选择器，或按 id 直接恢复会话。 | `/resume 01a10b75` |

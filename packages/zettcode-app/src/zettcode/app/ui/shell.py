@@ -87,6 +87,7 @@ MAX_FOLLOW_UPS = 8
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
     import asyncio
     from collections.abc import Sequence
+    from datetime import datetime
 
     from zettcode.daemon.external_usage import ExternalUsage
     from zettcode.harness import HarnessCommand
@@ -110,6 +111,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from ..agent.conversation.shimmer import ShimmerFrame
     from ..agent.conversation.transcript import Transcript
     from ..agent.workbench import WorkbenchState
+    from ..operator_inbox import ReplyKind
     from .followups import FollowUp
     from .foreground import ForegroundChoice
     from .gc_policy import CollectorPolicy
@@ -690,3 +692,34 @@ class ShellState:
     def _active_session_model(self) -> ModelInfo | None:
         """Return the active model for the currently visible session (primary or secondary)."""
         return self.model
+
+    def _needs_you_badge_count(self) -> int:
+        """Return the unified pending count shared by the header badge and left sidebar."""
+        return self._operator_pending
+
+    def _record_reply_history(
+        self,
+        *,
+        dedup_key: str,
+        kind: ReplyKind,
+        title: str,
+        prompt: str,
+        answer: str,
+        outcome: str,
+        session_id: str = "",
+        session_title: str = "",
+        harness: str = "",
+        workspace: str = "",
+        decided_at: datetime | None = None,
+    ) -> None:
+        """Persist one replied message record for the Needs you History tab."""
+        raise NotImplementedError
+
+    def _open_needs_you(
+        self,
+        *,
+        tab: Literal["pending", "history"] | None = None,
+        toggle: bool = False,
+    ) -> None:
+        """Open or toggle the ``Needs you`` panel in the right sidebar."""
+        raise NotImplementedError

@@ -63,14 +63,14 @@ When Claude Code calls `AskUserQuestion` in an interactive session, ZettCode ope
 - For multi-select questions, `Space` toggles options and `Enter` submits.
 - Multiple questions in one call appear sequentially. `Esc` or `Ctrl+C` declines the entire batch even if earlier questions were answered.
 
-Batches are automatically declined if another interactive panel is open or if the batch is not completed within 60 seconds. Answers do not grant tool permissions and are not sent to `/inbox`.
+Batches are automatically declined if another interactive panel is open or if the batch is not completed within 60 seconds. Answers do not grant tool permissions and are not sent to **Needs you**.
 
 ## Operator inbox {#operator-inbox}
 
-Run `/inbox` to inspect local notes and respond to live background daemon questions and tool approvals. When pending items exist, a red dot, `/inbox`, and the pending count appear in native and external conversation headers (and on panels with room). The count combines local SQLite notes and live broker choices; answering in another window clears live choices across windows, and local notes refresh within a few seconds.
+Click **Needs you** in the left sidebar (or press `Ctrl+X y`) to open the right-sidebar panel for pending workbench approvals/questions, live background daemon choices, local notes, and read-only replied history. When pending items exist, a red dot and `Needs you · N` appear in native and external conversation headers, matching the sidebar count. Answering in another window clears live choices across windows, and local notes refresh within a few seconds.
 
-- **Pending** (default tab): Select a local note and press `Enter` to read, `Enter` again to choose an option or mark handled, and `Enter` to record (`Esc` backs out). Opening a note does not clear it.
-- **History** (`Tab` or click): Shows handled notes with recorded choices and the latest 200 read-only tool approval receipts (older receipts remain in SQLite). History items do not count toward the badge.
+- **Pending**: When pending items exist, opens here by default. Select a local note and press `Enter` to read, then choose an option or mark handled inline (`Esc` backs out). Opening a note does not clear it.
+- **History** (`Tab` or click; default when nothing is pending): Shows handled notes, recent answered questions/approvals from `reply_history`, and the latest 200 read-only tool approval receipts (older receipts remain in SQLite). History items do not count toward the badge.
 
 Post notes from a shell or script:
 
@@ -81,6 +81,6 @@ zettcode inbox post 'Review time' '**Which slot works?**' --markdown --option Mo
 
 Pass `-` as the body to read from stdin. The inbox is shared across workspaces per OS account at `~/.zettcode/inbox.sqlite3`; set `ZETTCODE_INBOX_DB` in both the terminal and posting process to override the path.
 
-Stored notes are display-only — selecting an option records a label without running commands or changing permissions. With [messaging](/guide/multi-agent/messaging) enabled, live [daemon choices](/guide/multi-agent/daemons) appear above local notes and update live over the broker without waiting on SQLite. Ordinary choices do not grant permissions; only harness requests marked **Tool approval** (Claude Code, Codex, and AGY escalations) can authorize a call — one exact call for **Allow once**, or later matching calls on that connection for a separately confirmed **Full access**. Native shell approvals stay **Deny / Allow once**. Foreground approvals stay in their own panels.
+Stored notes are display-only — selecting an option records a label without running commands or changing permissions. With [messaging](/guide/multi-agent/messaging) enabled, live [daemon choices](/guide/multi-agent/daemons) and pending workbench approvals/questions appear above local notes in the **Needs you** right-sidebar panel and update live over the broker without waiting on SQLite. Ordinary choices do not grant permissions; only requests marked **APPROVAL** authorize tool execution — **Allow once** for one exact call, **Always this command** (in-process native sessions), **Sandbox (safe)** for native shell sessions/daemons, or separately confirmed **Full access** (connection-scoped for external harnesses, persisted to the daemon record for native daemons, or remembered for native workbench sessions).
 
-When the broker acknowledges a terminal's **Deny**, **Allow once**, or **Full access** response, that terminal writes a local receipt containing only the confirmation timestamp (UTC), requesting session ID, outcome, and deduplication request ID (no prompt, arguments, or answer text). Receipts are shared across terminals using the same inbox DB, are never replayed, do not prove tool execution, and are not a broker-wide audit log.
+When the broker acknowledges a terminal's tool approval response, that terminal writes a minimal immutable receipt in `approval_receipts` containing only the confirmation timestamp (UTC), requesting session ID, `allowed`/`full_access` flags, and deduplication request ID. Alongside it, `reply_history` in the same local SQLite database keeps a bounded, read-only display history (including prompts and reply summaries for **Denied**, **Allowed once**, **Always allow**, **Sandbox (safe)**, **Full access**, and answered questions) so you can review past replies in the **History** tab. History is never replayed, does not prove tool execution, and is not a broker-wide audit log.

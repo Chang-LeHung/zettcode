@@ -14,7 +14,7 @@ from zett_agent.model import ModelUsage
 
 from broker_helpers import eventually
 from sdk_helpers import ScriptedModel, asks_for, call, config_for, models, wire
-from zettcode.broker.choices import MAX_APPROVAL_BODY, Choice
+from zettcode.broker.choices import MAX_APPROVAL_BODY, SHELL_APPROVAL_OPTIONS, Choice
 from zettcode.broker.client import BrokerClient
 from zettcode.broker.hub import Hub
 from zettcode.daemon.run import Daemon, Options
@@ -158,7 +158,7 @@ async def test_native_shell_asks_for_each_exact_call_and_only_runs_the_allowed_o
     work = asyncio.create_task(daemon._once(IncomingMessage("sender", "sender", "run", direct=direct)))
     try:
         first = await eventually(lambda: seen and seen[0])
-        assert first.approval and first.options == ("Deny", "Allow once")
+        assert first.approval and first.options == SHELL_APPROVAL_OPTIONS
         assert not first.allow_text and not first.multiple
         fields = {line.split(": ", 1)[0]: json.loads(line.split(": ", 1)[1]) for line in first.body.splitlines()}
         assert fields == {
@@ -177,6 +177,83 @@ async def test_native_shell_asks_for_each_exact_call_and_only_runs_the_allowed_o
         results = [m for m in model.requests[-1].messages if isinstance(m, ToolMessage)]
         assert [result.success for result in results] == [True, False]
         assert daemon.client.permission == "ask"
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell syntax")
+@pytest.mark.parametrize(("selection", "expected_level"), [(2, "safe"), (3, "full")])
+async def test_native_shell_approval_can_change_daemon_permission_live(world, monkeypatch, selection, expected_level):
+    daemon, reader, _, viewer = world
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+    session_id = daemon.client.session.id
+    task = asyncio.create_task(daemon._approve(ApprovalRequested(session_id, "perm-1", "echo upgraded")))
+    try:
+        pending = await eventually(lambda: seen and seen[0])
+        assert pending.options == SHELL_APPROVAL_OPTIONS
+        assert await reader.answer_choice(pending, selection)
+        assert await asyncio.wait_for(task, 2) is True
+        assert daemon.client.permission == expected_level
+        assert daemon.options.permission == expected_level
+        assert daemon.record.state is not None and daemon.record.state.permission == expected_level
+        saved_rev = daemon.record.state.permission_revision
+        assert saved_rev
+        # Session persisted permission must NOT be polluted by daemon live upgrades (remember=False)!
+        assert daemon.client._agent.runtime.persistence.session_permission(session_id) is None
+        # Subsequent mark("idle") must preserve both upgraded permission AND permission_revision!
+        await daemon.mark("idle")
+        assert daemon.record.state is not None
+        assert daemon.record.state.permission == expected_level
+        assert daemon.record.state.permission_revision == saved_rev
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_live_permission_upgrade_checks_ownership_and_fails_closed_on_errors(world, monkeypatch):
+    daemon, reader, _, viewer = world
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+
+    # 1. Foreign owner token in record -> MUST NOT overwrite foreign record, fails closed, rolls back!
+    foreign_state = replace(daemon.record.state, token="other-launch-token", permission="ask")
+    daemon.record.save(foreign_state)
+    assert await daemon._apply_live_permission("full") is False
+    assert daemon.client.permission == "ask"
+    assert daemon.options.permission == "ask"
+    assert daemon.record.state is not None and daemon.record.state.token == "other-launch-token"
+    assert daemon.record.state.permission == "ask"
+
+    # Restore ownership and clear stopping flag
+    daemon.stopping.clear()
+    daemon.record.save(replace(foreign_state, token=daemon.options.token))
+
+    # 2. use_permission raising fails closed cleanly!
+    monkeypatch.setattr(daemon.client, "use_permission", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("nope")))
+    assert await daemon._apply_live_permission("full") is False
+    assert daemon.options.permission == "ask"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell syntax")
+async def test_parallel_queued_shell_approvals_honor_live_full_upgrade(world, monkeypatch):
+    daemon, reader, _, viewer = world
+    calls = [call("bash", {"command": f"echo {word} > {word}"}, call_id=word) for word in ("p1", "p2")]
+    model = wire(monkeypatch, ScriptedModel(asks_for(*calls), "done"))
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+    work = asyncio.create_task(daemon._once(IncomingMessage("sender", "sender", "run")))
+    try:
+        first = await eventually(lambda: seen and seen[0])
+        assert await reader.answer_choice(first, 3)  # Upgrade to Full access on first call!
+        await asyncio.wait_for(work, 3)
+        results = [m for m in model.requests[-1].messages if isinstance(m, ToolMessage)]
+        assert {m.tool_call_id: m.success for m in results} == {"p1": True, "p2": True}
+        assert Path("p1").exists() and Path("p2").exists()
     finally:
         work.cancel()
         await asyncio.gather(work, return_exceptions=True)
@@ -340,3 +417,40 @@ async def test_native_shell_approval_loss_never_runs_the_command(world, monkeypa
     finally:
         work.cancel()
         await asyncio.gather(work, return_exceptions=True)
+
+
+async def test_live_permission_retries_on_oserror_lock_contention(world, monkeypatch):
+    daemon, _, _, _ = world
+    original_editing = daemon.record.editing
+    attempts = 0
+
+    def flaky_editing(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise OSError("Resource temporarily unavailable")
+        return original_editing(*args, **kwargs)
+
+    monkeypatch.setattr(daemon.record, "editing", flaky_editing)
+    assert await daemon._apply_live_permission("safe") is True
+    assert attempts == 3
+    assert daemon.client.permission == "safe"
+    persisted = daemon.record.state
+    assert persisted is not None and persisted.permission == "safe" and persisted.permission_revision
+
+
+async def test_mark_starting_preserves_permission_revision(world):
+    daemon, _, _, _ = world
+    assert await daemon._apply_live_permission("safe") is True
+    persisted = daemon.record.state
+    assert persisted is not None and persisted.permission_revision
+    saved_rev = persisted.permission_revision
+
+    # Simulate previous daemon stopping cleanly, then a restart/resume marking "starting"
+    daemon.record.save(replace(persisted, status="stopping"))
+    daemon.record.end_beat()
+    daemon._permission_revision = ""
+    await daemon.mark("starting")
+    after = daemon.record.state
+    assert after is not None and after.permission_revision == saved_rev
+    assert daemon._permission_revision == saved_rev

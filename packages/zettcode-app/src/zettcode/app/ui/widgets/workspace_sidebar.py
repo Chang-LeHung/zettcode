@@ -10,7 +10,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic, time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from .needs_you_panel import NeedsYouSummary
 
 from zettcode.app.agent.workbench import (
     DEFAULT_BOTS_SPLIT_RATIO,
@@ -212,6 +215,7 @@ class SidebarRow:
     """One rendered row in the workspace sidebar."""
 
     kind: Literal[
+        "needs_you",
         "section",
         "bot",
         "add_bot",
@@ -273,6 +277,7 @@ class _PaneLayout:
     ws_body_h: int
     split_body_total: int
     custom_panes: tuple[_CustomPaneLayout, ...] = ()
+    needs_you_y: int | None = None
 
 
 def _compact_age(timestamp: float, *, now: float) -> tuple[str, float | None]:
@@ -377,6 +382,8 @@ class WorkspaceSidebar(Widget):
         on_toggle_section: Callable[[Literal["bots", "workspaces"]], None] | None = None,
         on_toggle_pin_bot: Callable[[str], None] | None = None,
         on_section_split_end: Callable[[], None] | None = None,
+        on_open_needs_you: Callable[[], None] | None = None,
+        needs_you_summary: Callable[[], NeedsYouSummary] | None = None,
         section_providers: Sequence[SidebarSectionProvider] | None = None,
         shortcut_hints: Callable[[], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None = None,
         shortcut_index: Callable[[], int] | None = None,
@@ -405,6 +412,8 @@ class WorkspaceSidebar(Widget):
         self._on_toggle_section = on_toggle_section
         self._on_toggle_pin_bot = on_toggle_pin_bot
         self._on_section_split_end = on_section_split_end
+        self._on_open_needs_you = on_open_needs_you
+        self._needs_you_summary = needs_you_summary
         self._explicit_section_providers: tuple[SidebarSectionProvider, ...] | None = (
             tuple(sorted(section_providers, key=lambda provider: provider.priority))
             if section_providers is not None
@@ -751,6 +760,9 @@ class WorkspaceSidebar(Widget):
         custom_providers = self._custom_providers(active_providers)
         rows: list[SidebarRow] = []
 
+        if self._on_open_needs_you is not None:
+            rows.append(SidebarRow("needs_you", session_key="needs_you"))
+
         if bots_provider is not None:
             rows.append(SidebarRow("section", session_key="bots", section_id="bots"))
             if not self.workbench.bots_section_collapsed:
@@ -877,6 +889,10 @@ class WorkspaceSidebar(Widget):
         return 0
 
     @staticmethod
+    def _needs_you_row(rows: Sequence[SidebarRow]) -> SidebarRow | None:
+        return rows[0] if rows and rows[0].kind == "needs_you" else None
+
+    @staticmethod
     def _split_rows(
         rows: Sequence[SidebarRow],
     ) -> tuple[
@@ -895,6 +911,8 @@ class WorkspaceSidebar(Widget):
         section: str = "workspaces"
         current_custom: list[SidebarRow] | None = None
         for row in rows:
+            if row.kind == "needs_you":
+                continue
             if row.kind == "section" and row.session_key == "bots":
                 bots_header = row
                 section = "bots"
@@ -923,8 +941,26 @@ class WorkspaceSidebar(Widget):
         bots_items: Sequence[SidebarRow],
         custom_sections: Sequence[tuple[str, SidebarRow, Sequence[SidebarRow]]],
         ws_items: Sequence[SidebarRow],
+        *,
+        has_needs_you: bool = False,
     ) -> _PaneLayout:
         """Compute VS Code-style stacked pane geometry for plugin sections and WORKSPACES."""
+        if has_needs_you and list_height >= 1:
+            inner = self._pane_layout_inner(
+                list_y + 1, list_height - 1, bots_header, bots_items, custom_sections, ws_items
+            )
+            return replace(inner, needs_you_y=list_y)
+        return self._pane_layout_inner(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+
+    def _pane_layout_inner(
+        self,
+        list_y: int,
+        list_height: int,
+        bots_header: SidebarRow | None,
+        bots_items: Sequence[SidebarRow],
+        custom_sections: Sequence[tuple[str, SidebarRow, Sequence[SidebarRow]]],
+        ws_items: Sequence[SidebarRow],
+    ) -> _PaneLayout:
         del ws_items
         if list_height <= 0:
             return _PaneLayout(None, list_y, 0, None, None, list_y, 0, 0)
@@ -1087,8 +1123,17 @@ class WorkspaceSidebar(Widget):
         """Adjust the horizontal pane splitter by ``delta`` rows using keyboard navigation."""
         list_y, list_height = self._list_bounds()
         rows = self.build_rows()
+        needs_you_row = self._needs_you_row(rows)
         bots_header, bots_items, custom_sections, _, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+        layout = self._pane_layout(
+            list_y,
+            list_height,
+            bots_header,
+            bots_items,
+            custom_sections,
+            ws_items,
+            has_needs_you=needs_you_row is not None,
+        )
         if layout.splitter_y is None or layout.split_body_total < 2:
             return False
         return self._set_split_from_bots_height(layout.bots_body_h + delta, layout.split_body_total)
@@ -1097,8 +1142,19 @@ class WorkspaceSidebar(Widget):
         """Return the screen y-coordinate of ``identity`` if currently visible, else ``None``."""
         list_y, list_height = self._list_bounds()
         rows = self.build_rows()
+        needs_you_row = self._needs_you_row(rows)
         bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+        layout = self._pane_layout(
+            list_y,
+            list_height,
+            bots_header,
+            bots_items,
+            custom_sections,
+            ws_items,
+            has_needs_you=needs_you_row is not None,
+        )
+        if needs_you_row is not None and needs_you_row.identity == identity:
+            return layout.needs_you_y
         if bots_header is not None and bots_header.identity == identity:
             return layout.bots_header_y
         if ws_header is not None and ws_header.identity == identity:
@@ -1132,7 +1188,7 @@ class WorkspaceSidebar(Widget):
         layout: _PaneLayout,
     ) -> None:
         """Scroll whichever pane owns ``row`` so it is visible."""
-        if row.kind == "section":
+        if row.kind in ("needs_you", "section"):
             return
         if row.kind in ("bot", "add_bot"):
             if layout.bots_body_h <= 0:
@@ -1175,6 +1231,8 @@ class WorkspaceSidebar(Widget):
         ws_items: Sequence[SidebarRow],
         layout: _PaneLayout,
     ) -> bool:
+        if row.kind == "needs_you":
+            return layout.needs_you_y is not None
         if row.kind == "section":
             if row.session_key == "bots":
                 return layout.bots_header_y is not None
@@ -1211,9 +1269,16 @@ class WorkspaceSidebar(Widget):
         if not rows or not (0 <= index < len(rows)):
             return
         list_y, list_height = self._list_bounds()
+        needs_you_row = self._needs_you_row(rows)
         bots_header, bots_items, custom_sections, _, ws_items = self._split_rows(rows)
         layout = self._pane_layout(
-            list_y, list_height if list_height > 0 else height, bots_header, bots_items, custom_sections, ws_items
+            list_y,
+            list_height if list_height > 0 else height,
+            bots_header,
+            bots_items,
+            custom_sections,
+            ws_items,
+            has_needs_you=needs_you_row is not None,
         )
         self._ensure_row_visible(rows[index], bots_items, ws_items, layout)
 
@@ -1229,8 +1294,19 @@ class WorkspaceSidebar(Widget):
         if list_height <= 0 or y < list_y or y >= list_y + list_height:
             return None
         rows = self.build_rows()
+        needs_you_row = self._needs_you_row(rows)
         bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+        layout = self._pane_layout(
+            list_y,
+            list_height,
+            bots_header,
+            bots_items,
+            custom_sections,
+            ws_items,
+            has_needs_you=needs_you_row is not None,
+        )
+        if layout.needs_you_y is not None and y == layout.needs_you_y:
+            return needs_you_row
         if layout.splitter_y is not None and y == layout.splitter_y:
             return None
         if layout.bots_header_y is not None and y == layout.bots_header_y:
@@ -1377,8 +1453,17 @@ class WorkspaceSidebar(Widget):
             selected_row = rows[selected_idx]
 
         if list_height > 0:
+            needs_you_row = self._needs_you_row(rows)
             bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
-            layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+            layout = self._pane_layout(
+                list_y,
+                list_height,
+                bots_header,
+                bots_items,
+                custom_sections,
+                ws_items,
+                has_needs_you=needs_you_row is not None,
+            )
             self._splitter_y = layout.splitter_y
             if self._focused and self._follow_selection and selected_row is not None:
                 self._ensure_row_visible(selected_row, bots_items, ws_items, layout)
@@ -1473,6 +1558,20 @@ class WorkspaceSidebar(Widget):
                     model=model,
                     guide_fg=guide_fg,
                     sel_sub=sel_sub,
+                )
+
+            if layout.needs_you_y is not None and needs_you_row is not None:
+                is_ny_sel = (
+                    self._focused and selected_row is not None and needs_you_row.identity == selected_row.identity
+                )
+                is_ny_hov = self._pointer_in(layout.needs_you_y, self.rect.x, self.rect.right)
+                self._paint_needs_you_row(
+                    canvas,
+                    self.rect.x,
+                    layout.needs_you_y,
+                    self.rect.width,
+                    selected=is_ny_sel,
+                    hovered=is_ny_hov,
                 )
 
             if layout.bots_header_y is not None and bots_header is not None:
@@ -2642,11 +2741,14 @@ class WorkspaceSidebar(Widget):
         has_split = self._has_bots_section() and not has_custom
         split_tail: tuple[_HintPair, ...] = (self._split_hint(),) if has_split else ()
         tail_flow: tuple[_HintPair, ...] = (*split_tail, ("[ ]", "size"), ("Drag", "bar"), ("Esc", "back"))
-        if selected_row is not None and selected_row.kind == "section":
+        if selected_row is not None and selected_row.kind == "needs_you":
+            pinned: tuple[_HintPair, ...] = (("Enter", "open"), ("↑↓", "move"), *focus_hint)
+            flow: tuple[_HintPair, ...] = (("→", "panel"), *tail_flow)
+        elif selected_row is not None and selected_row.kind == "section":
             if selected_row.session_key == "bots":
-                pinned: tuple[_HintPair, ...] = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
+                pinned = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
                 new_hint: tuple[_HintPair, ...] = (("n", "new"),) if self._has_new_bot_action() else ()
-                flow: tuple[_HintPair, ...] = (*new_hint, *tail_flow)
+                flow = (*new_hint, *tail_flow)
             elif selected_row.session_key == "workspaces":
                 pinned = (("Enter", "fold"), ("↑↓", "move"), *focus_hint)
                 flow = (("n", "new"), ("a", "all"), *tail_flow)
@@ -3459,6 +3561,110 @@ class WorkspaceSidebar(Widget):
                 max_width=width,
             )
 
+    def _paint_needs_you_row(
+        self,
+        canvas: Canvas,
+        x: int,
+        y: int,
+        width: int,
+        *,
+        selected: bool,
+        hovered: bool,
+    ) -> None:
+        """Paint a calm, Apple-style inset ``Needs you`` row with soft pill highlight and no harsh left bar."""
+        theme = self.theme
+        summary = self._needs_you_summary() if self._needs_you_summary is not None else None
+        total = summary.total if summary is not None else 0
+        approvals = summary.approvals if summary is not None else 0
+        panel_open = summary.panel_open if summary is not None else False
+        urgent_accent = theme.warning if approvals > 0 else theme.accent_bright
+
+        surface = theme.surface
+        canvas.fill(x, y, width, 1, Style(background=surface))
+
+        if selected:
+            pill_fill = theme.selection
+        elif panel_open:
+            pill_fill = blend(surface, theme.accent, 0.16)
+        elif hovered:
+            pill_fill = theme.surface_alt
+        else:
+            pill_fill = surface
+
+        # macOS sidebar inset pill (1-column breathing gutter left & right when highlighted)
+        inset = 1 if width >= 12 else 0
+        px = x + inset
+        pw = max(1, width - inset * 2)
+        if pill_fill != surface:
+            canvas.fill(px, y, pw, 1, Style(background=pill_fill))
+
+        inner_x = px + 1
+        right_end = px + pw - 1
+        chevron = "\u2039" if panel_open else "\u203a"
+        chevron_fg = theme.accent_bright if panel_open else (urgent_accent if total > 0 else theme.muted)
+
+        if total > 0:
+            badge = f" {total} "
+            badge_w = display_width(badge)
+            right_w = badge_w + 2
+            if pw >= right_w + 8:
+                rx = right_end - right_w
+                badge_bg = blend(pill_fill, urgent_accent, 0.22)
+                canvas.draw_spans(
+                    rx,
+                    y,
+                    (
+                        Span(badge, Style(foreground=urgent_accent, background=badge_bg, bold=True)),
+                        Span(f" {chevron}", Style(foreground=chevron_fg, background=pill_fill)),
+                    ),
+                    max_width=right_w,
+                )
+                right_end = rx - 1
+        else:
+            if panel_open and summary is not None and summary.active_tab == "pending":
+                tab_word = "Pending"
+            else:
+                tab_word = "History"
+            right_label = f"{tab_word} {chevron}" if pw >= 23 else chevron
+            rl_w = display_width(right_label)
+            if pw >= rl_w + 8:
+                rx = right_end - rl_w
+                rl_fg = theme.accent_bright if panel_open else (theme.subtle if (hovered or selected) else theme.muted)
+                canvas.draw_text(
+                    rx,
+                    y,
+                    right_label,
+                    Style(foreground=rl_fg, background=pill_fill, bold=panel_open),
+                    max_width=rl_w,
+                )
+                right_end = rx - 1
+
+        if total > 0:
+            glyph = "\u25cf"
+            glyph_fg = urgent_accent
+            label_fg = theme.text
+            label_bold = True
+        else:
+            glyph = "\u25cb"
+            glyph_fg = theme.accent_bright if panel_open else (theme.subtle if (hovered or selected) else theme.muted)
+            label_fg = theme.text if (panel_open or hovered or selected) else theme.subtle
+            label_bold = panel_open or selected
+
+        left_budget = max(1, right_end - inner_x)
+        label_budget = max(1, left_budget - 2)
+        canvas.draw_spans(
+            inner_x,
+            y,
+            (
+                Span(f"{glyph} ", Style(foreground=glyph_fg, background=pill_fill, bold=total > 0 or panel_open)),
+                Span(
+                    truncate("Needs you", label_budget, ellipsis=ELLIPSIS),
+                    Style(foreground=label_fg, background=pill_fill, bold=label_bold),
+                ),
+            ),
+            max_width=left_budget,
+        )
+
     def _paint_plugin_item_row(
         self,
         canvas: Canvas,
@@ -3833,8 +4039,17 @@ class WorkspaceSidebar(Widget):
         inside = self.rect.contains(event.x, event.y)
         list_y, list_height = self._list_bounds()
         rows = self.build_rows()
+        needs_you_row = self._needs_you_row(rows)
         bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+        layout = self._pane_layout(
+            list_y,
+            list_height,
+            bots_header,
+            bots_items,
+            custom_sections,
+            ws_items,
+            has_needs_you=needs_you_row is not None,
+        )
 
         if self._splitter_grab:
             if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
@@ -3883,23 +4098,29 @@ class WorkspaceSidebar(Widget):
                 self._pointer = pointer
                 now_footer_hovered = self._footer_hovered()
                 now_splitter_hovered = inside and layout.splitter_y is not None and event.y == layout.splitter_y
+                now_needs_you_hovered = inside and layout.needs_you_y is not None and event.y == layout.needs_you_y
                 hover_changed = self._hovered != inside
                 if hover_changed:
                     self._hovered = inside
                 want_shape = (
                     "ns-resize"
                     if now_splitter_hovered
-                    else ("pointer" if self._pointer_over_clickable_footer() else None)
+                    else ("pointer" if (now_needs_you_hovered or self._pointer_over_clickable_footer()) else None)
                 )
                 self._set_cursor_shape(want_shape, host)
                 row_switched = now_footer_hovered and (prev_pointer is None or prev_pointer[1] != event.y)
+                needs_you_switched = layout.needs_you_y is not None and (
+                    (prev_pointer is not None and prev_pointer[1] == layout.needs_you_y) != now_needs_you_hovered
+                )
                 if now_footer_hovered != was_footer_hovered:
                     if now_footer_hovered:
                         self._pause_hint_cycle(snap=True)
                     else:
                         self._resume_hint_cycle()
                     host.invalidate()
-                elif row_switched or hover_changed or now_splitter_hovered != was_splitter_hovered:
+                elif (
+                    row_switched or hover_changed or now_splitter_hovered != was_splitter_hovered or needs_you_switched
+                ):
                     host.invalidate()
                 self._sync_freeze(prefer_hover=True)
         if self._scrollbar_grab is not None:
@@ -4021,7 +4242,9 @@ class WorkspaceSidebar(Widget):
                     self._on_new_session(ws)
                     return True
             clicked_row: SidebarRow | None = None
-            if layout.bots_header_y is not None and event.y == layout.bots_header_y:
+            if layout.needs_you_y is not None and event.y == layout.needs_you_y:
+                clicked_row = needs_you_row
+            elif layout.bots_header_y is not None and event.y == layout.bots_header_y:
                 clicked_row = bots_header
             elif layout.ws_header_y is not None and event.y == layout.ws_header_y:
                 clicked_row = ws_header
@@ -4048,7 +4271,7 @@ class WorkspaceSidebar(Widget):
             if clicked_row is not None:
                 self._selected = clicked_row.identity
                 self._follow_selection = True
-                if clicked_row.kind not in ("session", "bot", "plugin_item"):
+                if clicked_row.kind not in ("needs_you", "session", "bot", "plugin_item"):
                     host.focus(self)
                 self._sync_freeze()
                 self._trigger_row(clicked_row)
@@ -4077,8 +4300,17 @@ class WorkspaceSidebar(Widget):
         idx = self._selected_index(rows)
         row = rows[idx]
         list_y, list_height = self._list_bounds()
+        needs_you_row = self._needs_you_row(rows)
         bots_header, bots_items, custom_sections, _, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(list_y, list_height, bots_header, bots_items, custom_sections, ws_items)
+        layout = self._pane_layout(
+            list_y,
+            list_height,
+            bots_header,
+            bots_items,
+            custom_sections,
+            ws_items,
+            has_needs_you=needs_you_row is not None,
+        )
         if (
             key in ("enter", "i", "p", "x", "d", "delete", "backspace", "e", "n", "c", "left", "h", "right", "l")
             and list_height > 0
@@ -4145,6 +4377,10 @@ class WorkspaceSidebar(Widget):
             host.invalidate()
             return True
         if key in ("right", "l"):
+            if row.kind == "needs_you":
+                self._trigger_row(row)
+                host.invalidate()
+                return True
             if row.kind == "section" and row.session_key is not None:
                 sec_id = row.session_key
                 if sec_id == "bots":
@@ -4189,7 +4425,7 @@ class WorkspaceSidebar(Widget):
                 host.invalidate()
                 return True
         if key in ("a", "shift_c") and self._on_collapse_all is not None:
-            if row.kind in ("bot", "add_bot", "plugin_item", "plugin_add") or (
+            if row.kind in ("needs_you", "bot", "add_bot", "plugin_item", "plugin_add") or (
                 row.kind == "section" and row.session_key != "workspaces"
             ):
                 return False
@@ -4309,7 +4545,10 @@ class WorkspaceSidebar(Widget):
         self._built_rows_cache = None
 
     def _trigger_row(self, row: SidebarRow) -> None:
-        if row.kind == "section" and row.session_key is not None:
+        if row.kind == "needs_you":
+            if self._on_open_needs_you is not None:
+                self._on_open_needs_you()
+        elif row.kind == "section" and row.session_key is not None:
             self._toggle_section(row.session_key)
         elif row.kind == "bot" and row.session_key is not None:
             self._invoke_activate_bot(row.session_key)

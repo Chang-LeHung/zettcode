@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from uuid import uuid4
 
 import pytest
 
-from zettcode.app.operator_inbox import ApprovalReceipt, InboxItem
-from zettcode.app.ui.inbox import _InboxPage, _receipt_row
 from zettcode.app.ui.widgets.approval_page import ApprovalChoice, ApprovalPage
 from zettcode.app.ui.widgets.ask_page import AskUserPage
 from zettcode.app.ui.widgets.chrome import DetailPage
@@ -16,10 +13,15 @@ from zettcode.app.ui.widgets.document_page import DocumentPage
 from zettcode.app.ui.widgets.form_page import Field, FormPage, LineArea, SecretLine
 from zettcode.app.ui.widgets.harness_approval_page import HarnessApprovalPage
 from zettcode.app.ui.widgets.live_question_page import LiveQuestionPage
+from zettcode.app.ui.widgets.needs_you_panel import (
+    HistoryRecord,
+    NeedsYouItem,
+    NeedsYouSnapshot,
+    NeedsYouWidget,
+)
 from zettcode.app.ui.widgets.pet_page import PetPage
 from zettcode.app.ui.widgets.search_field import draw_search
 from zettcode.app.ui.widgets.side_answer import SideAnswer, SideAnswerPanel
-from zettcode.broker.choices import HARNESS_APPROVAL_OPTIONS, Choice
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.pets import PetCatalog, PetSource, bundled_pets
 from zettcode.sdk.events import QuestionAsked
@@ -279,72 +281,77 @@ def test_pet_page_shows_long_plugin_pet_name_without_dot_collision(width: int):
         assert "super-long-dragon" in row
 
 
-@pytest.mark.parametrize("width", [160, 120, 80, 60, 40])
-def test_inbox_page_renders_balanced_columns_wrapped_warnings_and_request_ids(width: int):
-    inbox = _InboxPage(
-        lambda sid: (f"Session: {sid}", "Model: claude-opus-4-6", "Harness: claude"),
-        lambda _: None,
-        lambda: None,
-        lambda: None,
+@pytest.mark.parametrize("width", [64, 48, 34, 24])
+def test_needs_you_panel_renders_balanced_cards_warnings_and_history_across_widths(width: int):
+    pending_items = (
+        NeedsYouItem(
+            id="choice:daemon-01:req-1",
+            kind="approval",
+            source_kind="broker",
+            title="Run pytest packages/zettcode-tui/tests/test_widgets.py -k responsive",
+            body="body",
+            source_label="daemon-01",
+            harness_id="claude-code",
+            waiting_since=100.0,
+            urgency=0,
+            badge="full",
+        ),
+        *(
+            NeedsYouItem(
+                id=f"note:{i}",
+                kind="choice",
+                source_kind="local",
+                title=f"中文审批事项 {i}：确认部署" if i % 2 else f"Pending note {i}",
+                body="details",
+                source_label="Local note",
+                urgency=2,
+                badge="2 opts",
+            )
+            for i in range(6)
+        ),
     )
-    inbox.receipt_warning = "An approval receipt could not be saved due to a database lock timeout."
-    inbox.notes = tuple(
-        InboxItem(
-            id=i,
-            title=f"中文审批事项 {i}：确认部署" if i % 2 else f"Pending note {i}",
-            body="details",
-            markdown=False,
-            options=("Approve", "Reject"),
-            pending=(i < 12),
-            selection=None if i < 12 else 0,
-        )
-        for i in range(18)
-    )
-    inbox.receipts = tuple(
-        ApprovalReceipt(
-            f"session-{i:03d}",
-            f"req-id-{i:04d}",
-            datetime(2026, 12, 26, 1, 30, i % 60, tzinfo=timezone.utc),
-            allowed=True,
-            full_access=(i == 0),
+    history_items = tuple(
+        HistoryRecord(
+            id=f"receipt:session-{i:03d}:req-id-{i:04d}",
+            kind="approval",
+            title="Tool approval",
+            prompt="pytest -q",
+            answer="Full access" if i == 0 else "Allowed once",
+            outcome="full_access" if i == 0 else "allowed",
+            decided_at=datetime(2026, 12, 26, 1, 30, i % 60, tzinfo=timezone.utc),
+            session_id=f"session-{i:03d}",
+            session_title=f"session-{i:03d}",
+            harness_id="claude-code" if i == 0 else "",
+            request_id=f"req-id-{i:04d}",
         )
         for i in range(12)
     )
-    inbox._history_loaded = True
-    choice = Choice(
-        "daemon-01",
-        str(uuid4()),
-        "Run pytest packages/zettcode-tui/tests/test_widgets.py -k responsive",
-        "body",
-        HARNESS_APPROVAL_OPTIONS,
-        approval=True,
+    snapshot = NeedsYouSnapshot(
+        pending=pending_items,
+        history=history_items,
+        history_loaded=True,
+        warning_message="An approval receipt could not be saved due to a database lock timeout.",
     )
-    inbox.show((choice,), "Connected to broker")
+    panel = NeedsYouWidget(
+        snapshot_provider=lambda: snapshot,
+        on_submit_inline=lambda _: True,
+        initial_tab="pending",
+        clock=lambda: 160.0,
+    )
 
-    harness = Harness(inbox, width=width, height=20)
+    harness = Harness(panel, width=width, height=20)
     canvas = harness.app.render()
     _assert_wide_cells_clean(canvas)
     pending_text = harness.render().text
-    if width >= 60:
-        assert "Session: daemon-01" in pending_text
-    else:
-        assert "Session:" in pending_text
+    assert "Run pytest" in pending_text
+    assert "Approval" in pending_text
 
-    # Switch to History tab and confirm Request ID is surfaced on wide widths.
-    inbox.history_active = True
-    inbox.show(inbox._choices, inbox._status)
+    panel.set_tab("history")
     history_canvas = harness.app.render()
     _assert_wide_cells_clean(history_canvas)
     history_text = harness.render().text
-    if width >= 60:
-        assert "Full access" in history_text
-    else:
-        assert "Tool approval" in history_text
-    if width >= 120:
-        assert "Request: req-id-0000" in history_text
-
-    row = _receipt_row(inbox.receipts[0])
-    assert "Request: req-id-0000" in row.description
+    assert "Full access" in history_text
+    assert "session-000" in history_text
 
 
 def test_form_page_windows_many_fields_so_focused_field_and_keys_stay_visible():
@@ -407,19 +414,22 @@ def test_short_approval_document_and_inbox_empty_loading_states():
     doc_text = Harness(doc, width=40, height=5).render().text
     assert "Line one with words" in doc_text and "1–3/" in doc_text
 
-    # Empty Inbox drops Enter open from footer; loading History suppresses contradictory empty message.
-    inbox = _InboxPage(lambda sid: (f"Session: {sid}",), lambda _: None, lambda: None, lambda: None)
-    inbox.show((), "")
-    empty_text = Harness(inbox, width=60, height=10).render().text
-    assert "Nothing pending right now." in empty_text
+    # Empty NeedsYou drops Enter open from footer; loading History suppresses contradictory empty message.
+    snap_state = [NeedsYouSnapshot(pending=(), history=(), history_loaded=True, history_loading=False)]
+    panel = NeedsYouWidget(
+        snapshot_provider=lambda: snap_state[0],
+        on_submit_inline=lambda _: True,
+        initial_tab="pending",
+    )
+    empty_text = Harness(panel, width=60, height=10).render().text
+    assert "All caught up" in empty_text
     assert "Enter open" not in empty_text
 
-    inbox.history_active = True
-    inbox.history_status = "Loading approval history…"
-    inbox.show((), "")
-    loading_text = Harness(inbox, width=60, height=10).render().text
-    assert "Loading approval history…" in loading_text
-    assert "No approval receipts" not in loading_text
+    snap_state[0] = NeedsYouSnapshot(pending=(), history=(), history_loaded=False, history_loading=True)
+    panel.set_tab("history")
+    loading_text = Harness(panel, width=60, height=10).render().text
+    assert "Loading reply history…" in loading_text
+    assert "No reply history yet" not in loading_text
 
 
 @pytest.mark.parametrize("height", [8, 9])

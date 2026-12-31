@@ -833,7 +833,7 @@ class KeysMixin(ShellState):
         self._workbench_chord = True
         prefix = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
         self.flash(
-            f"{prefix}: s/\\ sidebar · f focus · r right · i focus right · k switch · n new · ! alert · [/] step · c fold · 1-9",
+            f"{prefix}: s/\\ sidebar · f focus · r right · y needs you · i focus right · k switch · n new · ! alert · [/] step · c fold · 1-9",
             level="info",
         )
         host.invalidate()
@@ -859,6 +859,8 @@ class KeysMixin(ShellState):
             self._focus_right_panel()
         elif key == "r":
             self._toggle_right_panel()
+        elif key == "y":
+            self._open_needs_you(toggle=True)
         elif key in ("k", "w"):
             self._workbench_quick_palette()
         elif key == "n":
@@ -1165,6 +1167,11 @@ class KeysMixin(ShellState):
                 return True
             if page.name == PAGE_SCREEN:
                 self.close_page()
+                host.invalidate()
+                return True
+        if self._right_panel_focused():
+            focused = self.app.focused_widget()
+            if focused is not None and focused.interrupt():
                 host.invalidate()
                 return True
         if self._workbench_cancel_active():

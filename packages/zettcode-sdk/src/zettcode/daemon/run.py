@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from zettcode.broker.choices import APPROVAL_OPTIONS, MAX_QUESTION_BODY, Choice, ChoiceAnswer
+from zettcode.broker.choices import MAX_QUESTION_BODY, SHELL_APPROVAL_OPTIONS, Choice, ChoiceAnswer
 from zettcode.error_text import may_pass
 from zettcode.messaging.relayed import batch_size
 from zettcode.sdk.events import ApprovalRequested, QuestionAsked
@@ -235,6 +235,7 @@ class Daemon:
         self._calls: dict[str, float] = {}
         self._choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
         self._approval_revoked = False
+        self._permission_revision = ""
 
     # -- the life of the process -------------------------------------------------------------------
     def take(self, message: IncomingMessage) -> Receipt:
@@ -558,14 +559,69 @@ class Daemon:
         self._write_result("completed", text, message)
         await self._tell(message, text, what="how the turn ended")
 
+    async def _apply_live_permission(self, level: str) -> bool:
+        """Apply a live shell permission upgrade (``safe`` or ``full``) without polluting session metadata.
+
+        Verifies daemon record ownership under a non-blocking lock before persisting so a displaced launch can
+        never overwrite a newer owner's permission. Fails closed and rolls back on any error.
+        """
+        if self.stopping.is_set():
+            return False
+        previous_level = self.options.permission
+        try:
+            self.client.use_permission(level, remember=False)
+        except Exception as error:  # noqa: BLE001
+            self.record.log(f"could not switch live shell permission to {level}: {error}")
+            return False
+
+        new_rev = str(uuid4())
+        saved = False
+        last_error: OSError | None = None
+        for attempt in range(3):
+            if self.stopping.is_set():
+                break
+            try:
+                with self.record.editing(wait=0) as current:
+                    if current is None or not self._owns(current) or current.status == "stopping":
+                        self.stopping.set()
+                        break
+                    self.record.save(replace(current, permission=level, permission_revision=new_rev))
+                    saved = True
+                    break
+            except OSError as error:
+                last_error = error
+                if attempt < 2:
+                    await asyncio.sleep(0.05)
+                    continue
+        if not saved and last_error is not None:
+            self.record.log(f"could not persist live shell permission {level} to daemon record: {last_error}")
+
+        if not saved:
+            with contextlib.suppress(Exception):
+                self.client.use_permission(previous_level, remember=False)
+            self.record.log(
+                f"rolled back live shell permission upgrade to {level} (daemon record unavailable or unowned)"
+            )
+            return False
+
+        self.options = replace(self.options, permission=level)
+        self._permission_revision = new_rev
+        return True
+
     async def _approve(self, event: ApprovalRequested) -> bool:
-        """Offer the exact native shell call in the live inbox; the SDK applies a one-shot decision."""
-        if (
-            self.options.permission != "ask"
-            or self._approval_revoked
-            or self.stopping.is_set()
-            or not event.command.strip()
-        ):
+        """Offer the exact native shell call in the live inbox; supports one-shot or live permission upgrade."""
+        if self._approval_revoked or self.stopping.is_set() or not event.command.strip():
+            return False
+        if self.options.permission == "full":
+            return True
+        if self.options.permission == "safe":
+            agent = getattr(self.client, "_agent", None)
+            runtime = getattr(agent, "runtime", None)
+            policy = getattr(runtime, "policy", None)
+            if policy is not None and policy.allows_unasked(event.command):
+                return True
+            return False
+        if self.options.permission != "ask":
             return False
         # Quote each value losslessly, including whitespace and control characters. A relative directory
         # is resolved by the shell tool from this workspace; show both, not an unanchored relative path.
@@ -576,12 +632,25 @@ class Daemon:
         # The daemon owns the broker connection even when the approval came from its subagent. The SDK
         # still delivers the answer to the original tool call, with its original owner, exactly once.
         choice = Choice(
-            self.client.session.id, str(uuid4()), "ZettCode: shell command", body, APPROVAL_OPTIONS, approval=True
+            self.client.session.id,
+            str(uuid4()),
+            "ZettCode: shell command",
+            body,
+            SHELL_APPROVAL_OPTIONS,
+            approval=True,
         )
         if Choice.parse(choice.session_id, choice.line()) != choice:
             return False  # Never offer approval for a truncated scope.
         answer = await self._request_choice(choice, kind="approval")
-        return type(answer) is int and answer == 1
+        if type(answer) is not int:
+            return False
+        if answer == 1:
+            return True
+        if answer == 2:
+            return await self._apply_live_permission("safe")
+        if answer == 3:
+            return await self._apply_live_permission("full")
+        return False
 
     async def _question(self, event: QuestionAsked) -> None:
         """Ask through the existing session connection, without changing tool approval policy."""
@@ -785,6 +854,8 @@ class Daemon:
                         self._displaced = current
                         if current is not None:
                             current.save(self.record.startup_backup(self.options.token))
+                            if current.permission_revision and not self._permission_revision:
+                                self._permission_revision = current.permission_revision
                     elif status != "stopping" and self.stopping.is_set():
                         return
                     elif current is None or not self._owns(current):
@@ -804,6 +875,14 @@ class Daemon:
                             requested_effort=current.requested_effort if current is not None else None,
                             requested_error=current.requested_error if current is not None else None,
                             keep=self._asked_to_keep(current),
+                            permission_revision=(
+                                self._permission_revision
+                                or (
+                                    current.permission_revision
+                                    if current is not None and (status == "starting" or state.same_owner(current))
+                                    else ""
+                                )
+                            ),
                             remove=self._asked_to_remove(current),
                         )
                     )

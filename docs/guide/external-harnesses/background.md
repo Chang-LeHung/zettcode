@@ -44,7 +44,7 @@ All external daemons register with the same local broker as native sessions:
 ### Codex (`--harness codex`)
 
 - **Platform**: Supported on macOS and Linux (Windows Codex is interactive-only for now).
-- **Permissions & Plan mode**: Defaults to `workspace-write` with Codex's **Approve for me** reviewer (`approvalPolicy="on-request"`, `approvalsReviewer="auto_review"`); residual command escalations and Plan questions route to `/inbox`. Pass `--permission read-only` to disallow writes and escalations (`approvalPolicy="never"`). Pass `--collaboration-mode plan` (independent of sandbox) to route blocking questions to `/inbox`. Stop and resume to change either setting.
+- **Permissions & Plan mode**: Defaults to `workspace-write` with Codex's **Approve for me** reviewer (`approvalPolicy="on-request"`, `approvalsReviewer="auto_review"`); residual command escalations and Plan questions route to **Needs you**. Pass `--permission read-only` to disallow writes and escalations (`approvalPolicy="never"`). Pass `--collaboration-mode plan` (independent of sandbox) to route blocking questions to **Needs you**. Stop and resume to change either setting.
 - **Model & effort**: Pass `--model <id>` from `zettcode daemon model --harness codex` and optionally `--effort <level>` from Codex's catalog.
 - **Messaging**: New Codex daemons can call `list_sessions`, `list_groups`, and `send_message` to reach `@session` or groups they belong to.
 - **Rules safety**: Refuses `workspace-write` if an active Codex config layer contains `.rules` files.
@@ -56,15 +56,15 @@ All external daemons register with the same local broker as native sessions:
 - **Model, effort & role**: Pass `--model` from `zettcode daemon model --harness agy`, optional `--effort`, and `--system` (fixed at creation; start a new daemon to change the role).
 - **Resume**: `zettcode daemon spawn --resume <id>` reopens the exact saved AGY conversation and fails instead of silently starting fresh if missing.
 
-## Handling live approvals & questions (`/inbox`)
+## Handling live approvals & questions (Needs you)
 
-When an external daemon needs a tool escalation or asks a blocking question (Claude Code Auto approvals/questions, Codex `workspace-write` escalations or Plan questions, AGY approvals/questions), open `/inbox` in any ZettCode terminal connected to the same broker:
+When an external daemon needs a tool escalation or asks a blocking question (Claude Code Auto approvals/questions, Codex `workspace-write` escalations or Plan questions, AGY approvals/questions), open **Needs you** from the left sidebar (or press `Ctrl+X y`) in any ZettCode terminal connected to the same broker:
 
-- Press <kbd>Enter</kbd> on an item to review the full command, working directory, or question.
-- Choose **Deny**, **Allow once**, or **Full access** when offered (harness approvals advertise it; native shell approvals stay **Deny / Allow once**). **Allow once** never changes the daemon's mode or saves a rule. **Full access** requires a separate confirmation, applies only to that daemon's active vendor connection until it stops or is resumed, is never saved to vendor settings, and is never carried across a daemon restart.
+- Press <kbd>Enter</kbd> on an item to review the full command, working directory, or question inline inside the right sidebar (no stacked popup).
+- Choose **Deny**, **Allow once**, or **Full access** when offered (native shell approvals also offer **Sandbox (safe)** and confirmed **Full access**, which upgrade the live daemon's shell permission and persist to its daemon record; external harness **Full access** requires a separate confirmation, applies only to that daemon's active vendor connection, is never saved to vendor settings, and is never carried across a daemon restart). **Allow once** never changes the daemon's mode or saves a rule.
 - If no terminal is connected to the broker, or the daemon accepts a new message while waiting, the request is withdrawn/denied.
 
-See [Approvals & sandbox](/guide/terminal/approvals) for full `/inbox` keyboard controls.
+See [Approvals & sandbox](/guide/terminal/approvals) for full **Needs you** keyboard controls.
 
 ## Gateway bots
 

@@ -217,6 +217,15 @@ class WorkbenchRightPanelMixin(WorkbenchStateBase):
         )
 
     def _match_right_panel(self, context: RightPanelContext) -> RightPanelProvider | None:
+        pinned = getattr(self, "_right_panel_pinned_name", None)
+        if pinned is not None:
+            from .inbox import NEEDS_YOU_PANEL_NAME
+
+            if pinned == NEEDS_YOU_PANEL_NAME:
+                return self._get_needs_you_provider()
+            for provider in self._registered_right_panels():
+                if provider.name == pinned:
+                    return provider
         for provider in self._registered_right_panels():
             try:
                 if provider.matches(context):
@@ -244,6 +253,7 @@ class WorkbenchRightPanelMixin(WorkbenchStateBase):
         self._dual_split_widths = None
         if clear_override:
             self._right_panel_user_override = None
+            self._right_panel_pinned_name = None
             self._right_panel_failed_key = None
         self._right_panel_slot.set_child(None)
         self._right_vrule.set_child(None)
@@ -276,7 +286,11 @@ class WorkbenchRightPanelMixin(WorkbenchStateBase):
             identity = (context.session_id, context.mode, context.bot_id)
             if reset_override or identity != self._right_panel_session_identity:
                 self._right_panel_session_identity = identity
-                self._right_panel_user_override = None
+                if reset_override:
+                    self._right_panel_pinned_name = None
+                    self._right_panel_user_override = None
+                elif getattr(self, "_right_panel_pinned_name", None) is None:
+                    self._right_panel_user_override = None
                 self._right_panel_failed_key = None
 
             matched = self._match_right_panel(context)
@@ -360,9 +374,18 @@ class WorkbenchRightPanelMixin(WorkbenchStateBase):
             self._right_panel_syncing = False
 
     def _close_right_panel(self) -> None:
-        """Close the right sidebar for the current session until toggled or switching sessions."""
-        self._right_panel_user_override = False
-        self._teardown_right_panel()
+        """Close the right sidebar, restoring any session auto-open panel if Needs you was pinned over it."""
+        was_pinned = self._right_panel_pinned_name is not None
+        self._right_panel_pinned_name = None
+        if was_pinned:
+            self._right_panel_user_override = None
+            self._teardown_right_panel()
+            self._sync_right_panel()
+        else:
+            self._right_panel_user_override = False
+            self._teardown_right_panel()
+        if self._sidebar is not None:
+            self._sidebar.invalidate()
 
     def _toggle_right_panel(self) -> None:
         """Toggle the plugin-supplied right sidebar panel (``Ctrl+X r`` or ``/sidebar right``)."""

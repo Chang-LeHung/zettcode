@@ -17,7 +17,7 @@
 | 命令 / 引用 | 外部引擎中的行为 |
 | --- | --- |
 | **宿主会话命令**（`/model`、`/new`、`/resume`） | 始终由 ZettCode 处理，随时切换模型、新建或恢复任意会话。 |
-| **宿主界面命令**（`/codex`、`/effort`、`/help`、`/hub`、`/inbox`、`/tree`、`/theme`、`/pet`、`/statusline`、`/quit`、`/exit`） | 始终由 ZettCode 终端外壳处理。 |
+| **宿主界面命令**（`/codex`、`/effort`、`/help`、`/hub`、`/tree`、`/theme`、`/pet`、`/statusline`、`/quit`、`/exit`） | 始终由 ZettCode 终端外壳处理。 |
 | **引擎原生斜杠命令** | 键入 `/` 时按需发现（并在连接后实时更新），直接交由对应引擎执行——如 Codex `/compact`、Claude Code 斜杠命令/Skills、AGY ACP 命令。 |
 | **`/clear`** | 在外部引擎中被拦截，避免本地与远端状态失步——请改用 `/new`。 |
 | **`@` 引用** | 提供工作区 `@file` 文件路径与引擎发现的引用（如 Codex `@skill`），关闭原生 `@session` 与宿主提示展开。 |

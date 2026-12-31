@@ -149,16 +149,16 @@ Open `/tree` in the terminal or run `zettcode daemon tree` from the shell to ins
 
 ## Live inbox choices {#daemon-choices}
 
-When a native daemon (`--permission ask`), Claude Code, Codex (Plan mode or `workspace-write` command escalation), or Antigravity CLI sends a blocking question or tool approval request, open `/inbox` in any ZettCode terminal connected to the same session broker.
+When a native daemon (`--permission ask`), Claude Code, Codex (Plan mode or `workspace-write` command escalation), or Antigravity CLI sends a blocking question or tool approval request, open **Needs you** from the left sidebar (or press `Ctrl+X y`) in any ZettCode terminal connected to the same session broker.
 
 Any interactive `zettcode` terminal with messaging enabled shares the per-user broker by default, even from a different workspace. If you set `ZETTCODE_BROKER_DIR`, use the same value in both processes.
 
 ### Answering questions
 
-1. Select the live question in `/inbox` and press `Enter`.
+1. Select the live question in **Needs you** and press `Enter`.
 2. Read long prompts with `PgUp` / `PgDn`.
 3. Select an option with `↑` / `↓`, or press `Tab` to switch to the custom answer field. For multi-select questions, toggle options with `Space` and press `Enter` to submit.
-4. Press `Esc` to return to `/inbox` without answering.
+4. Press `Esc` to return to the **Needs you** list without answering.
 
 The first valid answer accepted by the broker clears the question. Typing in chat does not answer an inbox request. If no listener is connected, the last listener disconnects, or the daemon accepts a new message while waiting, the request ends unanswered.
 
@@ -168,9 +168,9 @@ Shell commands under native `--permission ask` and eligible external tool reques
 
 1. Press `Enter` to open the full command, working directory, and vendor-reported scope.
 2. Page through the entire request with `PgUp` / `PgDn` (every part must be viewed before approving).
-3. Choose **Deny**, **Allow once**, or **Full access** (harness approvals offer Full access; native shell approvals offer only **Deny / Allow once**).
+3. Choose **Deny**, **Allow once**, or — when offered — **Sandbox (safe)** / **Full access** (native shell approvals offer **Deny / Allow once / Sandbox (safe) / Full access**; external harness approvals offer **Deny / Allow once / Full access**).
 
-**Allow once** runs that single command without a sandbox and does not change the daemon's permission level or approve future calls. **Full access** requires a separate confirmation and applies only to that daemon's active vendor connection: it is never written to vendor settings and never carried across daemon stop/resume or restart. Native daemons review one command at a time even when requested in parallel. A new incoming message (including `followup`) withdraws pending choices and denies further shell approvals in that turn.
+**Allow once** runs that single command without a sandbox and does not change the daemon's permission level or approve future calls. For native shell approvals, **Sandbox (safe)** and separately confirmed **Full access** upgrade the live daemon's shell permission and persist it to the daemon record (without changing session resume metadata). For external harnesses, separately confirmed **Full access** applies only to that daemon's active vendor connection: it is never written to vendor settings and never carried across daemon stop/resume or restart. Native daemons review one command at a time until upgraded. A new incoming message (including `followup`) withdraws pending choices and denies further shell approvals in that turn.
 
 > Direct protocol clients holding the broker token can also view and answer inbox requests; a submitted choice does not prove human input.
 

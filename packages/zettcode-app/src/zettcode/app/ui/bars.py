@@ -655,13 +655,14 @@ class BarsMixin(ShellState):
 
     def _inbox_badge(self) -> TextLine:
         """One badge shared by the conversation header and the frame above panels."""
-        if not self._operator_pending:
+        count = self._needs_you_badge_count()
+        if not count:
             return TextLine(())
         theme = self.app.theme
         return TextLine(
             (
                 Span("●", Style(foreground=theme.error, bold=True)),
-                Span(f" /inbox · {self._operator_pending} pending", Style(foreground=theme.text, bold=True)),
+                Span(f" Needs you · {count}", Style(foreground=theme.text, bold=True)),
             )
         )
 

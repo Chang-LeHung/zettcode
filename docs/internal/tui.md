@@ -84,10 +84,12 @@ Layout (paths under `packages/<distribution>/src/zettcode/`):
                      shell), completion.py and arguments.py (Tab: programs,
                      paths, git, the words typed before), runner.py (the
                      process behind /bash, and how each shell is launched)
-    ui/              app.py (shell, keymap, commands), transcript.py (the
-                     virtualized view over the model), clipboard.py (reading a
-                     desktop image), widgets/ (shell-specific widgets such as
-                     the Composer)
+    ui/              app.py (shell, keymap, commands), inbox.py
+                     (OperatorInboxMixin & NeedsYouRightPanelProvider),
+                     transcript.py (the virtualized view over the model),
+                     clipboard.py (reading a desktop image), widgets/
+                     (shell-specific widgets such as the Composer,
+                     WorkspaceSidebar, and NeedsYouWidget in needs_you_panel.py)
   tui/               the reusable, agent-agnostic framework (in `zettcode-tui`)
 ```
 

@@ -52,4 +52,4 @@ ZettCode 不会代为登录第三方引擎，也不会把你的 ZettCode API Key
 - [前台会话与命令适配](/zh/guide/external-harnesses/foreground) — 在 `/model` 中切换引擎、使用各自 `/` 与 `@` 补全及模式控制。
 - [后台托管与网关 Bot](/zh/guide/external-harnesses/background) — 启动外部引擎 daemon 与网页网关 Bot。
 - [上下文与用量](/zh/guide/config/context-and-usage#external-harnesses) — 各引擎上报的 token、缓存、速度与调用次数的口径。
-- [审批与安全沙箱](/zh/guide/terminal/approvals) — 了解前台审批面板与后台 `/inbox` 审批机制。
+- [审批与安全沙箱](/zh/guide/terminal/approvals) — 了解前台审批面板与后台 **Needs you** 审批机制。

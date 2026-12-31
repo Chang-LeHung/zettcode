@@ -1890,7 +1890,7 @@ class ZettCodeApp(
         if (handled := self._workbench_submit(value, command=command)) is not None:
             return handled
         if command and not self._visible_is_primary():
-            # Shell-global commands (/quit, /keybinds, /theme, /sidebar, /config, /statusline, /pet, /inbox)
+            # Shell-global commands (/quit, /keybinds, /theme, /sidebar, /config, /statusline, /pet)
             # must stay available even while a secondary session is busy.
             chosen, argument = self._lookup(value)
             if chosen is not None:

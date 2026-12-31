@@ -160,7 +160,7 @@ Merge fragments into existing sections rather than repeating a table heading.
 | `ZETTCODE_REDUCED_MOTION` | Set to `1` to disable decorative sweep animations. |
 | `ZETTCODE_BROKER_DIR` | Session broker state directory (default: `~/.zettcode/broker`). |
 | `ZETTCODE_BROKER_IDLE` | Seconds the broker stays alive after the last session disconnects (default: `30`). |
-| `ZETTCODE_INBOX_DB` | SQLite path for operator inbox notes and approval receipts (default: `~/.zettcode/inbox.sqlite3`). |
+| `ZETTCODE_INBOX_DB` | SQLite path for operator inbox notes, approval receipts, and bounded local reply history (default: `~/.zettcode/inbox.sqlite3`). |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | Standard proxy settings honored by the HTTP client. |
 
 ### Unsupported keys
