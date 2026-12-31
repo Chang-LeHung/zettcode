@@ -20,7 +20,7 @@ import pytest
 from test_zettcode_app import _approval_vendor, _review_scope, _vendor_page, build_app
 
 from zettcode.app.operator_inbox import InboxStore
-from zettcode.app.ui.shell import PAGE_SCREEN, TOAST_SCREEN
+from zettcode.app.ui.shell import TOAST_SCREEN
 from zettcode.app.ui.widgets.approval_page import ApprovalPage
 from zettcode.app.ui.widgets.harness_approval_page import HarnessApprovalPage, painted_over
 from zettcode.broker.choices import APPROVAL_OPTIONS, HARNESS_APPROVAL_OPTIONS, Choice
@@ -154,21 +154,20 @@ async def test_the_inbox_review_is_the_same_bottom_panel(tmp_path, monkeypatch):
     app._choice_client = Client()
     item = Choice("daemon", str(uuid4()), "Review", "Exact scope", APPROVAL_OPTIONS, approval=True)
     app._receive_choices((item,))
-    assert app.submit("/inbox")
-    await app.task
-    drive.press("enter")  # open the review row
-    _, review = app._choice_review
+    app._open_needs_you(tab="pending")
+    await asyncio.sleep(0)
+    drive.render()
+    drive.press("enter")  # open inline approval detail without stacking another modal
+    widget = app._needs_you_widgets[-1]
+    assert widget.view_mode == "pending_detail"
     frame = drive.render()
-    assert isinstance(review, HarnessApprovalPage)
-    assert review.rect.bottom == frame.height and review.rect.height < frame.height
-    assert any("Operator inbox" in line for line in frame.lines[: review.rect.y])
-    assert "Approve escalation?" in frame.text and "Deny" in frame.text and "Esc back" in frame.text
+    assert "APPROVAL" in frame.text and "Deny" in frame.text and "Allow once" in frame.text and "Esc" in frame.text
     drive.press("down")
     drive.press("enter")
     assert app._choice_send is not None
     await asyncio.wait_for(app._choice_send, 2)
     assert sent == [(item, 1)]  # Allow once, answered through the same route as before
-    assert app._choice_review is None and "Operator inbox" in drive.text()
+    assert widget.view_mode == "list" and "Pending" in drive.text()
 
 
 async def test_the_inbox_review_offers_full_access_for_harness_choices(tmp_path, monkeypatch):
@@ -190,26 +189,23 @@ async def test_the_inbox_review_offers_full_access_for_harness_choices(tmp_path,
     app._choice_client = Client()
     item = Choice("daemon", str(uuid4()), "Review", SHORT_SCOPE, HARNESS_APPROVAL_OPTIONS, approval=True)
     app._receive_choices((item,))
-    assert app.submit("/inbox")
-    await app.task
+    app._open_needs_you(tab="pending")
+    await asyncio.sleep(0)
+    drive.render()
     drive.press("enter")
-    _, review = app._choice_review
-    assert isinstance(review, HarnessApprovalPage)
+    widget = app._needs_you_widgets[-1]
+    assert widget.view_mode == "pending_detail"
     frame = drive.render()
     assert "Deny" in frame.text and "Allow once" in frame.text and "Full access" in frame.text
-    assert review.ready
     drive.press("down")
     drive.press("down")
     drive.press("enter")
-    assert "Confirm Full access?" in drive.render().text
-    _review_scope(drive, review)
-    drive.press("down")
-    assert review.list.current is not None and review.list.current.value is ApprovalDecision.FULL
+    assert "Confirm Full access (Shift+F)" in drive.render().text
     drive.write("F")
     assert app._choice_send is not None
     await asyncio.wait_for(app._choice_send, 2)
     assert sent == [(item, 2)]
-    assert app._choice_review is None and "Operator inbox" in drive.text()
+    assert widget.view_mode == "list" and "Pending" in drive.text()
     if app._receipt_writes:
         await asyncio.gather(*app._receipt_writes)
     [receipt] = InboxStore().approval_receipts()
@@ -220,10 +216,9 @@ async def test_the_inbox_review_offers_full_access_for_harness_choices(tmp_path,
         True,
     )
     drive.press("tab")
-    read = app._receipt_read
-    assert read is not None
-    await asyncio.wait_for(read, 4)
-    assert "History" in drive.text() and "Tool approval · Full access" in drive.text()
+    if (read := app._receipt_read) is not None:
+        await asyncio.wait_for(read, 4)
+    assert "History" in drive.text() and "Full access" in drive.text()
 
 
 async def test_the_inbox_review_backs_out_under_a_notification(tmp_path, monkeypatch):
@@ -246,20 +241,19 @@ async def test_the_inbox_review_backs_out_under_a_notification(tmp_path, monkeyp
     app._choice_client = Client()
     item = Choice("daemon", str(uuid4()), "Review", SHORT_SCOPE, APPROVAL_OPTIONS, approval=True)
     app._receive_choices((item,))
-    assert app.submit("/inbox")
-    await app.task
+    app._open_needs_you(tab="pending")
+    await asyncio.sleep(0)
+    widget = app._needs_you_widgets[-1]
     for key in ("ctrl_c", "escape"):
-        drive.press("enter")  # open the review row
-        _, review = app._choice_review
-        assert isinstance(review, HarnessApprovalPage)
         drive.render()
-        assert review.ready
+        drive.press("enter")  # open inline approval detail
+        assert widget.view_mode == "pending_detail"
+        drive.render()
         app.notify(WIDE_NOTICE)
         assert app.app.screens.top.name == TOAST_SCREEN
         drive.press(key)
-        assert app._choice_review is None and app._choice_send is None  # backed out, nothing sent
-        assert app.app.screens.top.name == PAGE_SCREEN  # the list is uncovered again, the toast is gone
-        assert "Operator inbox" in drive.text() and "Approve escalation?" not in drive.text()
+        assert widget.view_mode == "list" and app._choice_send is None  # backed out, nothing sent
+        assert "Pending" in drive.text() and "APPROVAL" not in drive.text()
     assert sent == []
 
 

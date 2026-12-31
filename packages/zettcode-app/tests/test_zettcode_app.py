@@ -8128,11 +8128,11 @@ async def test_inbox_opens_during_foreground_turn_and_approval_cannot_displace_i
     await _approval_vendor(app, tmp_path, monkeypatch, ApprovalCapability.ONCE, script)
     assert app.submit("request a synthetic action")
     turn = app.task
-    assert app.submit("/inbox")
-    await asyncio.wait_for(asyncio.gather(*app._now_tasks), 2)
+    app._open_needs_you(tab="pending")
+    await asyncio.sleep(0)
     assert app.task is turn and not turn.done()
     inbox = app.app.screens.top.widget
-    assert "Operator inbox" in drive.render().text
+    assert "Pending" in drive.render().text and "History" in drive.render().text
 
     ready.set()
     await asyncio.wait_for(turn, 2)
@@ -8342,8 +8342,9 @@ async def test_foreground_harness_question_batch_stays_local(tmp_path, monkeypat
         monkeypatch.setattr(external_session, "_QUESTION_TIMEOUT", 0.05)
     assert app.submit("ask the vendor")
     if outcome == "busy":
-        assert app.submit("/inbox")
-        await asyncio.wait_for(asyncio.gather(*app._now_tasks), 2)
+        drive.resize(72, 18)
+        app._open_needs_you(tab="pending")
+        await asyncio.sleep(0)
         inbox = app.app.screens.top.widget
     gate.set()
     if outcome not in {"headless", "busy"}:
@@ -8359,7 +8360,7 @@ async def test_foreground_harness_question_batch_stays_local(tmp_path, monkeypat
             drive.press("page_down")
         assert "End of question." in drive.render().text
         assert "Exact second option" in drive.render().text
-        assert app.submit("/inbox") is False
+        assert app.submit("/help") is False
         assert not app._choices and not inbox_db.exists()
         if outcome != "timeout":
             drive.press("down")
@@ -12285,7 +12286,6 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/harness",
         "/help",
         "/hub",
-        "/inbox",
         "/keybinds",
         "/model",
         "/permission",

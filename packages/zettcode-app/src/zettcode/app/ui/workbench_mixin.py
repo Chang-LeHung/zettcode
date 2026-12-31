@@ -149,6 +149,7 @@ class WorkbenchMixin(
         self._right_panel_container = None
         self._right_panel_modals = []
         self._right_panel_session_identity = None
+        self._right_panel_pinned_name = None
         self._right_panel_syncing = False
         self._right_panel_failed_key = None
         self._workbench_stopped = False

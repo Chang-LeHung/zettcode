@@ -17,7 +17,7 @@ When an external harness is active, ZettCode adapts completion and submission to
 | Command / mention | Behavior in external harnesses |
 | --- | --- |
 | **Host session commands** (`/model`, `/new`, `/resume`) | Always handled by ZettCode so you can switch models, start fresh, or resume any session. |
-| **Host shell commands** (`/codex`, `/effort`, `/help`, `/hub`, `/inbox`, `/tree`, `/theme`, `/pet`, `/statusline`, `/quit`, `/exit`) | Always handled by ZettCode's terminal shell. |
+| **Host shell commands** (`/codex`, `/effort`, `/help`, `/hub`, `/tree`, `/theme`, `/pet`, `/statusline`, `/quit`, `/exit`) | Always handled by ZettCode's terminal shell. |
 | **Harness slash commands** | Discovered on demand when you type `/` (and updated live once connected), then forwarded to the harness — for example Codex `/compact`, Claude Code's slash commands/skills, and AGY ACP commands. |
 | **`/clear`** | Blocked in external harnesses to avoid desyncing local and vendor state — use `/new` instead. |
 | **`@` mentions** | Offers workspace `@file` paths plus harness-discovered mentions (such as Codex `@skill`). Native `@session` chips and host prompt expansion are disabled. |

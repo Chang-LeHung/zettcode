@@ -11,7 +11,6 @@ Commands with a fixed first argument list their options after a trailing space (
 | Command | Description | Example |
 | --- | --- | --- |
 | `/help` | List commands and shortcuts. | `/help` |
-| `/inbox` | Read local notes and handle live daemon questions and tool approvals in the [operator inbox](/guide/terminal/approvals#operator-inbox). | `/inbox` |
 | `/new` | Start a new session; the current session stays on disk. | `/new` |
 | `/clear` | Clear the visible transcript without starting a new session. | `/clear` |
 | `/resume` | Open the session picker, or resume a session by id. | `/resume 01a10b75` |

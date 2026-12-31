@@ -9,10 +9,12 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+ReplyKind = Literal["approval", "question", "choice", "note"]
 
 _NOTES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS inbox (
@@ -22,10 +24,12 @@ CREATE TABLE IF NOT EXISTS inbox (
     markdown INTEGER NOT NULL,
     options TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'handled')),
-    selection INTEGER CHECK (status = 'handled' OR selection IS NULL)
+    selection INTEGER CHECK (status = 'handled' OR selection IS NULL),
+    handled_at TEXT
 )
 """
 APPROVAL_HISTORY_LIMIT = 200
+REPLY_HISTORY_LIMIT = 200
 _RECENT_RECEIPTS_INDEX = """
 CREATE INDEX IF NOT EXISTS approval_receipts_recent ON approval_receipts (decided_at DESC, session_id, request_id)
 """
@@ -38,6 +42,25 @@ CREATE TABLE IF NOT EXISTS approval_receipts (
     full_access INTEGER NOT NULL DEFAULT 0 CHECK (full_access IN (0, 1)),
     PRIMARY KEY (session_id, request_id)
 )
+"""
+_REPLY_HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS reply_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('approval', 'question', 'choice', 'note')),
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'answered',
+    session_id TEXT NOT NULL DEFAULT '',
+    session_title TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT '',
+    workspace TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL
+)
+"""
+_RECENT_REPLIES_INDEX = """
+CREATE INDEX IF NOT EXISTS reply_history_recent ON reply_history (decided_at DESC, id DESC)
 """
 
 
@@ -52,6 +75,7 @@ class InboxItem:
     options: tuple[str, ...]
     pending: bool
     selection: int | None
+    handled_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +92,24 @@ class ApprovalReceipt:
     decided_at: datetime
     allowed: bool
     full_access: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyHistoryEntry:
+    """Read-only record of an operator reply (approval, question, live choice, or local note)."""
+
+    dedup_key: str
+    kind: ReplyKind
+    title: str
+    prompt: str
+    answer: str
+    outcome: str
+    decided_at: datetime
+    session_id: str = ""
+    session_title: str = ""
+    harness: str = ""
+    workspace: str = ""
+    id: int = 0
 
 
 class InboxStore:
@@ -141,18 +183,109 @@ class InboxStore:
         self._pending_cache = (key, count)
         return count
 
-    def items(self) -> tuple[InboxItem, ...]:
-        """Read pending first, newest first within each status."""
+    def items(self, *, handled_limit: int = REPLY_HISTORY_LIMIT + 1) -> tuple[InboxItem, ...]:
+        """Read all pending items plus up to ``handled_limit`` handled notes (newest ID first within each status)."""
         with self._read("inbox") as db:
             if db is None:
                 return ()
-            rows = db.execute(
-                "SELECT id, title, body, markdown, options, status, selection "
-                "FROM inbox ORDER BY status = 'pending' DESC, id DESC"
+            columns = {column[1] for column in db.execute("PRAGMA table_info(inbox)")}
+            handled_col = "handled_at" if "handled_at" in columns else "NULL AS handled_at"
+            pending_rows = list(
+                db.execute(
+                    f"SELECT id, title, body, markdown, options, status, selection, {handled_col} "
+                    "FROM inbox WHERE status = 'pending' ORDER BY id DESC"
+                )
+            )
+            handled_rows = list(
+                db.execute(
+                    f"SELECT id, title, body, markdown, options, status, selection, {handled_col} "
+                    "FROM inbox WHERE status != 'pending' ORDER BY id DESC LIMIT ?",
+                    (handled_limit,),
+                )
             )
             return tuple(
-                InboxItem(id_, title, body, bool(markdown), tuple(json.loads(options)), status == "pending", choice)
-                for id_, title, body, markdown, options, status, choice in rows
+                InboxItem(
+                    id_,
+                    title,
+                    body,
+                    bool(markdown),
+                    tuple(json.loads(options)),
+                    status == "pending",
+                    choice,
+                    datetime.fromisoformat(handled_at) if handled_at else None,
+                )
+                for id_, title, body, markdown, options, status, choice, handled_at in (*pending_rows, *handled_rows)
+            )
+
+    def reply_history(self, limit: int = REPLY_HISTORY_LIMIT + 1) -> tuple[ReplyHistoryEntry, ...]:
+        """Read up to ``limit`` recent replied messages without creating a table or database."""
+        with self._read("reply_history") as db:
+            if db is None:
+                return ()
+            rows = db.execute(
+                "SELECT id, dedup_key, kind, title, prompt, answer, outcome, "
+                "session_id, session_title, harness, workspace, decided_at "
+                "FROM reply_history ORDER BY decided_at DESC, id DESC LIMIT ?",
+                (limit,),
+            )
+            return tuple(
+                ReplyHistoryEntry(
+                    dedup_key=dedup_key or f"reply:{row_id}",
+                    kind=kind,
+                    title=title,
+                    prompt=prompt,
+                    answer=answer,
+                    outcome=outcome,
+                    decided_at=datetime.fromisoformat(decided_at),
+                    session_id=session_id,
+                    session_title=session_title,
+                    harness=harness,
+                    workspace=workspace,
+                    id=row_id,
+                )
+                for (
+                    row_id,
+                    dedup_key,
+                    kind,
+                    title,
+                    prompt,
+                    answer,
+                    outcome,
+                    session_id,
+                    session_title,
+                    harness,
+                    workspace,
+                    decided_at,
+                ) in rows
+            )
+
+    def record_reply(self, entry: ReplyHistoryEntry) -> None:
+        """Persist one replied message record (deduplicated by ``dedup_key`` and bounded to recent rows)."""
+        with self._write() as db:
+            db.execute(_REPLY_HISTORY_SCHEMA)
+            db.execute(_RECENT_REPLIES_INDEX)
+            db.execute(
+                "INSERT INTO reply_history "
+                "(dedup_key, kind, title, prompt, answer, outcome, session_id, session_title, harness, workspace, decided_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dedup_key) DO NOTHING",
+                (
+                    entry.dedup_key,
+                    entry.kind,
+                    entry.title[:240],
+                    entry.prompt[:8_000],
+                    entry.answer[:2_000],
+                    entry.outcome[:40],
+                    entry.session_id[:160],
+                    entry.session_title[:200],
+                    entry.harness[:64],
+                    entry.workspace[:240],
+                    entry.decided_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                ),
+            )
+            db.execute(
+                "DELETE FROM reply_history WHERE id NOT IN "
+                "(SELECT id FROM reply_history ORDER BY decided_at DESC, id DESC LIMIT ?)",
+                (REPLY_HISTORY_LIMIT * 2,),
             )
 
     def approval_receipts(self) -> tuple[ApprovalReceipt, ...]:
@@ -171,6 +304,13 @@ class InboxStore:
                 ApprovalReceipt(session_id, request_id, datetime.fromisoformat(decided_at), bool(allowed), bool(full))
                 for session_id, request_id, decided_at, allowed, full in rows
             )
+
+    def has_more_receipts(self, limit: int = APPROVAL_HISTORY_LIMIT) -> bool:
+        """Return whether more than ``limit`` approval receipts exist on disk without reading them all."""
+        with self._read("approval_receipts") as db:
+            if db is None:
+                return False
+            return db.execute("SELECT 1 FROM approval_receipts LIMIT 1 OFFSET ?", (limit,)).fetchone() is not None
 
     def record_approval(self, receipt: ApprovalReceipt) -> None:
         """Keep the first receipt for an exact session/request pair across writers."""
@@ -225,8 +365,12 @@ class InboxStore:
             options = json.loads(row[0])
             if selection is None and options or selection is not None and not 0 <= selection < len(options):
                 raise ValueError("Choose one of the item's options, or mark a note without options handled.")
+            columns = {column[1] for column in db.execute("PRAGMA table_info(inbox)")}
+            if "handled_at" not in columns:
+                db.execute("ALTER TABLE inbox ADD COLUMN handled_at TEXT")
+            now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
             updated = db.execute(
-                "UPDATE inbox SET status = 'handled', selection = ? WHERE id = ? AND status = 'pending'",
-                (selection, item_id),
+                "UPDATE inbox SET status = 'handled', selection = ?, handled_at = ? WHERE id = ? AND status = 'pending'",
+                (selection, now, item_id),
             )
             return updated.rowcount == 1

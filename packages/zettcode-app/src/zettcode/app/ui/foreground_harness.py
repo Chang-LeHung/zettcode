@@ -618,7 +618,7 @@ class ForegroundHarnessController:
                 chosen, argument = host._lookup(value)
                 if (
                     chosen is not None
-                    and chosen.name in ("/inbox", "/tree", "/bash", "/usage")
+                    and chosen.name in ("/tree", "/bash", "/usage")
                     and chosen.busy_policy(argument) == "now"
                 ):
                     from .widgets.harness_approval_page import HarnessApprovalPage
@@ -913,7 +913,7 @@ class ForegroundHarnessController:
                 )
 
             async def ask(request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
-                # A busy /inbox command may be loading its page off-thread. Do not open a
+                # A busy command or open Needs you modal may already own the screen. Do not open a
                 # question underneath a panel that is already on its way.
                 if any(not active_task.done() for active_task in host._now_tasks):
                     host._primary_transcript.notice("External question declined because another panel is opening.")

@@ -149,13 +149,13 @@ daemon 一次处理一条消息。忙碌时最多 64 条消息合并为下一轮
 
 ## 实时收件箱选项与审批 {#daemon-choices}
 
-当原生 daemon（`--permission ask`）、Claude Code、Codex（Plan 模式或 `workspace-write` 命令升级）或 Antigravity CLI 发出阻塞式提问或工具审批请求时，在连接到同一 session broker 的任意 ZettCode 终端打开 `/inbox`。
+当原生 daemon（`--permission ask`）、Claude Code、Codex（Plan 模式或 `workspace-write` 命令升级）或 Antigravity CLI 发出阻塞式提问或工具审批请求时，在连接到同一 session broker 的任意 ZettCode 终端点击左侧栏 **Needs you**（或按 `Ctrl+X y`）。
 
 启用了消息功能的普通 `zettcode` 交互终端默认与 daemon 共用同用户的 broker（不同工作区亦可）。若设置了 `ZETTCODE_BROKER_DIR`，两端必须使用相同路径。
 
 ### 回答提问
 
-1. 在 `/inbox` 中选中实时问题并按 `Enter`。
+1. 在 **Needs you** 中选中实时问题并按 `Enter`。
 2. 长文本用 `PgUp` / `PgDn` 翻页。
 3. 用 `↑` / `↓` 选择选项，或按 `Tab` 切到自定义输入框。多选题用 `Space` 勾选/取消，按 `Enter` 提交。
 4. 按 `Esc` 返回收件箱而不提交。
@@ -168,9 +168,9 @@ broker 收到第一份有效答复即关闭该题；在聊天区打字不会作�
 
 1. 按 `Enter` 查看完整命令、工作目录及厂商上报范围。
 2. 用 `PgUp` / `PgDn` 读完整个请求（完整显示后才允许批准）。
-3. 选择 **Deny**、**Allow once**，或在提供时选择 **Full access**（外部引擎审批提供 Full access；原生 shell 审批仍只有 **Deny / Allow once**）。
+3. 选择 **Deny**、**Allow once**，或在提供时选择 **Sandbox (safe)** / **Full access**（原生 shell 审批提供 **Deny / Allow once / Sandbox (safe) / Full access**；外部引擎审批提供 **Deny / Allow once / Full access**）。
 
-**Allow once** 仅无沙箱执行这一次命令，不改变 daemon 的权限级别，也不批准后续调用。**Full access** 需要二次确认，仅作用于该 daemon 当前引擎连接，不会写入厂商设置，也不会随 daemon 停止/恢复或重启沿用。原生 daemon 即使并行请求多条命令也逐条审批。等待期间收到新消息（含 `followup`）会撤回待答请求并拒绝该回合后续审批。
+**Allow once** 仅无沙箱执行这一次命令，不改变 daemon 的权限级别，也不批准后续调用。对于原生 shell 审批，**Sandbox (safe)** 与经二次确认的 **Full access** 会直接升级该 daemon 的实时 shell 权限并持久化到 daemon 记录（不改写会话的 resume 元数据）。对于外部引擎，经二次确认的 **Full access** 仅作用于该 daemon 当前引擎连接，不会写入厂商设置，也不会随 daemon 停止/恢复或重启沿用。原生 daemon 升级前逐条审批；等待期间收到新消息（含 `followup`）会撤回待答请求并拒绝该回合后续审批。
 
 > 持有 broker token 的直连协议客户端也能查看并回答收件箱请求；已提交的选项不代表必然由人工输入。
 

@@ -52,4 +52,4 @@ Compatibility is negotiated by protocol and capability, not by pinning an exact 
 - [Foreground sessions](/guide/external-harnesses/foreground) — switch harnesses in `/model`, use native `/` and `@` completion, and configure modes.
 - [Background daemons & gateway bots](/guide/external-harnesses/background) — run external harnesses as persistent daemons or gateway bots.
 - [Context and usage](/guide/config/context-and-usage#external-harnesses) — what each vendor reports for tokens, cache, speed, and model calls.
-- [Approvals & sandbox](/guide/terminal/approvals) — how approval panels and `/inbox` work across harnesses.
+- [Approvals & sandbox](/guide/terminal/approvals) — how approval panels and **Needs you** work across harnesses.

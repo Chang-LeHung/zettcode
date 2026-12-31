@@ -63,14 +63,14 @@ Windows 以及未安装 `bwrap` 的 Linux 无系统级沙箱：`safe` 仅对所�
 - 多选题使用 `Space` 勾选，`Enter` 提交。
 - 单次调用包含多个问题时依次展示；按 `Esc` 或 `Ctrl+C` 会取消整批问题（即使前面已有回答）。
 
-若已有其他交互面板打开，或 60 秒内未答完整批问题，请求自动取消。回答不授予工具权限，也不进入 `/inbox`。
+若已有其他交互面板打开，或 60 秒内未答完整批问题，请求自动取消。回答不授予工具权限，也不进入 **Needs you**。
 
 ## 操作员收件箱 {#operator-inbox}
 
-运行 `/inbox` 查看本地便笺，并响应后台 daemon 的实时提问与工具审批。存在待处理项时，原生与外部会话头部（及空间充足的面板）会显示红点、`/inbox` 及待处理总数。该计数汇总本地 SQLite 便笺与已连接 broker 的实时选项；在其他窗口回答后实时选项会同步消失，本地便笺数秒内刷新。
+点击左侧栏 **Needs you**（或按 `Ctrl+X y`）即可在右侧栏查看待处理的工作台审批/提问、后台 daemon 实时选项、本地便笺以及历史回复记录。存在待处理项时，原生与外部会话头部会显示红点与 `Needs you · N`，与左侧栏计数保持一致；在其他窗口回答后实时选项会同步消失，本地便笺数秒内刷新。
 
-- **Pending**（默认页）：选中本地便笺按 `Enter` 阅读，再按 `Enter` 选择选项或标记已处理，按 `Enter` 保存（`Esc` 返回）。仅打开阅读不会清除状态。
-- **History**（按 `Tab` 或点击）：查看已处理便笺及其选项记录，以及最近 200 条只读工具审批回执（更早回执保留在 SQLite 中）。历史项不计入红点计数。
+- **Pending**：存在待处理项时默认打开此页。选中本地便笺按 `Enter` 原地展开阅读并直接选择选项或标记已处理（`Esc` 返回）。仅打开阅读不会清除状态。
+- **History**（按 `Tab` 或点击；无待处理项时默认打开）：查看已处理便笺、`reply_history` 中的历史问答/审批回复，以及最近 200 条只读工具审批回执（更早回执保留在 SQLite 中）。历史项不计入红点计数。
 
 从 shell 或脚本投递便笺：
 
@@ -81,6 +81,6 @@ zettcode inbox post '评审时间' '**哪个时段合适？**' --markdown --opti
 
 正文传入 `-` 可从标准输入读取。收件箱在当前系统账号的所有工作区间共享，存储于 `~/.zettcode/inbox.sqlite3`；在终端和投递进程中同时设置 `ZETTCODE_INBOX_DB` 可指定其他 SQLite 文件。
 
-本地便笺仅作展示——选择选项仅记录标签，不执行命令或变更权限。启用[会话消息](/zh/guide/multi-agent/messaging)后，实时[daemon 选项](/zh/guide/multi-agent/daemons)会显示在本地便笺上方，经由 broker 实时同步而无需等待 SQLite。普通选项不授予工具权限；仅标为 **Tool approval** 的外部引擎请求（Claude Code、Codex 与 AGY 提权）可授权调用——**Allow once** 仅放行一次精确调用，经二次确认的 **Full access** 则作用于该连接的后续匹配调用。原生 shell 审批仍只有 **Deny / Allow once**。前台审批仍在各自面板中处理。
+本地便笺仅作展示——选择选项仅记录标签，不执行命令或变更权限。启用[会话消息](/zh/guide/multi-agent/messaging)后，实时[daemon 选项](/zh/guide/multi-agent/daemons)与工作台待处理审批/提问会显示在 **Needs you** 右侧栏的本地便笺上方，经由 broker 实时同步而无需等待 SQLite。普通选项不授予工具权限；仅标为 **APPROVAL** 的请求可授权工具执行——**Allow once** 仅放行一次精确调用，原生会话支持 **Always this command**，原生 shell 会话/daemon 支持 **Sandbox (safe)**，经二次确认的 **Full access** 则按场景生效（外部引擎仅作用于当前连接；原生 daemon 持久化到 daemon 记录；原生工作台会话记入该会话）。
 
-当 broker 确认终端提交的 **Deny**、**Allow once** 或 **Full access** 响应后，该终端会写入一条本地回执，仅记录确认时间（UTC）、请求方会话 ID、审批结果及去重请求 ID（不含提示词、参数或回答内容）。共用同一收件箱文件的终端可查看相同回执；回执不会重放，不证明工具已执行，也不构成 broker 级全量审计日志。
+当 broker 确认终端提交的工具审批响应后，该终端会向 `approval_receipts` 写入一条最小化不可变回执（仅含确认时间 UTC、请求方会话 ID、`allowed`/`full_access` 标志及去重请求 ID）；同时在同一本地 SQLite 数据库的 `reply_history` 表中保留有上限的只读回复展示历史（包含 **Denied**、**Allowed once**、**Always allow**、**Sandbox (safe)**、**Full access** 与问答回复内容），供 **History** 标签查看。历史记录不会重放，不证明工具已执行，也不构成 broker 级全量审计日志。

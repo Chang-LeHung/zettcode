@@ -495,8 +495,8 @@ export const ZH: Record<string, string> = {
   "It will run commands as you in {folder}, with no sandbox and nobody to approve them. Model: {model}.":
     "它会以你的身份在 {folder} 中运行命令,没有沙箱,也没有人审批。模型:{model}。",
   "Ask first": "先审批",
-  "Approve each command in /inbox in a terminal on the same broker, not in the Gateway. An approved command runs once without a sandbox. Without an eligible listener, it is denied.":
-    "请在连接到同一 broker 的终端 /inbox 中逐条审批，网关不能审批。批准的命令只运行一次，不经过沙箱。没有符合条件的审批端时，命令会被拒绝。",
+  "Approve each command in Needs you in a terminal on the same broker, not in the Gateway. You can allow once or upgrade shell permission there; without an eligible listener, it is denied.":
+    "请在连接到同一 broker 的终端 Needs you 侧栏中逐条审批，网关不能审批。可单次放行或直接调整 shell 权限；没有符合条件的审批端时，命令会被拒绝。",
   Sandboxed: "沙箱",
   Full: "完全",
   "No shell": "无 Shell",

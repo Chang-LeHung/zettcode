@@ -187,6 +187,8 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
                 on_toggle_section=self._workbench_toggle_section,
                 on_toggle_pin_bot=self._workbench_toggle_pin_bot,
                 on_section_split_end=self._save_workbench,
+                on_open_needs_you=lambda: self._open_needs_you(toggle=True),
+                needs_you_summary=self._needs_you_summary,
                 shortcut_hints=getattr(self, "_sidebar_shortcut_hints", None),
                 shortcut_index=lambda: getattr(getattr(self, "root", None), "shortcut_index", 0),
             )
@@ -543,6 +545,10 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
         workbench = self._ensure_workbench()
         target = workbench.next_attention_or_unread()
         if target is None:
+            summary = self._needs_you_summary()
+            if summary.total > 0:
+                self._open_needs_you(tab="pending")
+                return
             self.flash("No background sessions waiting or unread", level="info")
             return
         asyncio.ensure_future(self._workbench_activate(target.key))

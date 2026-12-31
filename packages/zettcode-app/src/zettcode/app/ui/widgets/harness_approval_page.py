@@ -365,7 +365,7 @@ class HarnessApprovalPage(ListPage):
     def _footer_rows(self, *, scrolling: bool) -> tuple[str, ...]:
         """Return footer candidates from richest to narrowest, always keeping the key actions."""
         if self.expired:
-            return ("Esc back to inbox", "Esc back", "Esc")
+            return ("Esc back to panel", "Esc back", "Esc")
         if self.confirming:
             return (
                 f"Select Full, then press Shift-F · {self._escape_hint}",

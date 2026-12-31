@@ -55,7 +55,7 @@ test("the native New form can opt into Ask first without changing its default or
   await nextTick();
   assert.equal(ask.getAttribute("aria-checked"), "true");
   const hint = host.querySelector(`#${group.getAttribute("aria-describedby")}`);
-  assert.match(hint?.textContent ?? "", /\/inbox.*same broker.*not in the Gateway.*once without a sandbox.*it is denied/);
+  assert.match(hint?.textContent ?? "", /Needs you.*same broker.*not in the Gateway.*it is denied/);
   assert.equal(rolePayload(draft)?.permission, "ask");
 });
 

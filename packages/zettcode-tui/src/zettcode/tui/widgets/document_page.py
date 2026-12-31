@@ -209,7 +209,7 @@ class DocumentPage(Widget):
 
 
 class DetailPage(DocumentPage):
-    """Grouped key-value detail viewer shared by ``/hub``, ``/tree``, ``/inbox``, and plugins."""
+    """Grouped key-value detail viewer shared by ``/hub``, ``/tree``, and plugins."""
 
     def __init__(
         self,

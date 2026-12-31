@@ -160,7 +160,7 @@ enabled = false
 | `ZETTCODE_REDUCED_MOTION` | 设为 `1` 以关闭装饰性扫描动画。 |
 | `ZETTCODE_BROKER_DIR` | 会话代理状态目录（默认 `~/.zettcode/broker`）。 |
 | `ZETTCODE_BROKER_IDLE` | 最后一个会话断开后代理保持运行的秒数（默认 `30`）。 |
-| `ZETTCODE_INBOX_DB` | 操作员收件箱与审批回执的 SQLite 路径（默认 `~/.zettcode/inbox.sqlite3`）。 |
+| `ZETTCODE_INBOX_DB` | 操作员收件箱便笺、审批回执与有上限本地回复历史的 SQLite 路径（默认 `~/.zettcode/inbox.sqlite3`）。 |
 | `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` | 模型 HTTP 客户端遵循的标准代理环境变量。 |
 
 ### 不支持的键

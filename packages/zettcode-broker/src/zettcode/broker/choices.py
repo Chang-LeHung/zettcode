@@ -25,10 +25,12 @@ MAX_QUESTION_BODY = 4096
 # An approval includes up to 4096 characters of literal scope plus a JSON-escaped working directory.
 # Even 4096 non-BMP path characters (12 characters each) and the prefix fit without truncation.
 MAX_APPROVAL_BODY = 56 * 1024
-# Wire contract: index 0 denies; index 1 allows the exact call once; index 2 is Full access for this connection.
-# The two-option form stays the native shell approval contract; harness approvals may offer Full access.
+# Wire contract: index 0 denies; index 1 allows the exact call once;
+# for HARNESS_APPROVAL_OPTIONS, index 2 is Full access for this connection;
+# for SHELL_APPROVAL_OPTIONS, index 2 switches shell permission to Sandbox (safe) and index 3 to Full access.
 APPROVAL_OPTIONS = ("Deny", "Allow once")
 HARNESS_APPROVAL_OPTIONS = ("Deny", "Allow once", "Full access")
+SHELL_APPROVAL_OPTIONS = ("Deny", "Allow once", "Sandbox (safe)", "Full access")
 
 
 def valid_answer_text(value: object) -> bool:
@@ -104,7 +106,11 @@ class Choice:
             or type(multiple) is not bool
             or (
                 approval
-                and (allow_text or multiple or tuple(options) not in (APPROVAL_OPTIONS, HARNESS_APPROVAL_OPTIONS))
+                and (
+                    allow_text
+                    or multiple
+                    or tuple(options) not in (APPROVAL_OPTIONS, HARNESS_APPROVAL_OPTIONS, SHELL_APPROVAL_OPTIONS)
+                )
             )
             or len(options) > 12
             or (not options and (multiple or not allow_text))

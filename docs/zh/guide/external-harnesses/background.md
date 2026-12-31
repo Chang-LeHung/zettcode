@@ -44,7 +44,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 ### Codex（`--harness codex`）
 
 - **平台支持**：支持 macOS 与 Linux（Windows 目前仅支持前台终端 Codex）。
-- **权限与 Plan 模式**：默认 `workspace-write`，并使用 Codex 的 **Approve for me** 审阅器（`approvalPolicy="on-request"`、`approvalsReviewer="auto_review"`）；剩余命令提权与 Plan 提问会发往 `/inbox`。传 `--permission read-only` 可禁止写入与提权（`approvalPolicy="never"`）。`--collaboration-mode plan` 与沙箱独立，会将阻塞式提问发往 `/inbox`。停止后恢复可更改两项设置。
+- **权限与 Plan 模式**：默认 `workspace-write`，并使用 Codex 的 **Approve for me** 审阅器（`approvalPolicy="on-request"`、`approvalsReviewer="auto_review"`）；剩余命令提权与 Plan 提问会发往 **Needs you**。传 `--permission read-only` 可禁止写入与提权（`approvalPolicy="never"`）。`--collaboration-mode plan` 与沙箱独立，会将阻塞式提问发往 **Needs you**。停止后恢复可更改两项设置。
 - **模型与推理强度**：传入 `zettcode daemon model --harness codex` 列出的 `--model <id>` 及可选 `--effort <档位>`。
 - **消息工具**：新建 Codex daemon 可调用 `list_sessions`、`list_groups` 与 `send_message` 与 `@会话` 或所属群组通信。
 - **规则安全检查**：若生效的 Codex 配置层包含 `.rules` 文件，将拒绝以 `workspace-write` 启动。
@@ -56,15 +56,15 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 - **模型、推理强度与角色**：支持来自 `zettcode daemon model --harness agy` 的 `--model`、可选 `--effort` 及 `--system`（角色在创建时固定，更换需新建 daemon）。
 - **精确恢复**：`zettcode daemon spawn --resume <id>` 严格恢复原 AGY 会话，若远端记录缺失会报错而不会静默另起新会话。
 
-## 在 `/inbox` 处理后台审批与提问
+## 在 Needs you 处理后台审批与提问
 
-当外部 daemon 需要提权审批或发起阻塞式提问（Claude Code Auto 审批/提问、Codex `workspace-write` 提权或 Plan 提问、AGY 审批/提问）时，在任意连入同一 broker 的终端打开 `/inbox`：
+当外部 daemon 需要提权审批或发起阻塞式提问（Claude Code Auto 审批/提问、Codex `workspace-write` 提权或 Plan 提问、AGY 审批/提问）时，在任意连入同一 broker 的终端点击左侧栏 **Needs you**（或按 `Ctrl+X y`）：
 
-- 按 <kbd>Enter</kbd> 查看完整命令、工作目录或问题内容。
-- 选择 **Deny**、**Allow once**，或在提供时选择 **Full access**（外部引擎审批会提供；原生 shell 审批仍只有 **Deny / Allow once**）。**Allow once** 不会更改 daemon 模式，也不会保存规则。**Full access** 需要二次确认，仅作用于该 daemon 当前引擎连接，直到停止或恢复；不会写入厂商设置，也不会随 daemon 重启沿用。
+- 按 <kbd>Enter</kbd> 在右侧栏原地展开完整命令、工作目录或问题内容（不叠加弹窗）。
+- 选择 **Deny**、**Allow once**，原生 shell 审批还可直接切换 **Sandbox (safe)** 或二次确认 **Full access**；外部引擎审批在支持时提供 **Full access**（需二次确认，仅作用于该 daemon 当前引擎连接，不会写入厂商设置，也不会随 daemon 重启沿用）。
 - 若无终端监听 broker，或等待期间 daemon 收到新消息，当前请求会自动撤回或拒绝。
 
-完整 `/inbox` 按键操作见 [审批与安全沙箱](/zh/guide/terminal/approvals)。
+完整 **Needs you** 按键操作见 [审批与安全沙箱](/zh/guide/terminal/approvals)。
 
 ## 网页网关 Bot
 

@@ -59,6 +59,49 @@ def _corner(offset_y: int | None = None) -> Anchor:
     return Anchor(horizontal="end", vertical="end", offset_x=-1, offset_y=-1 if offset_y is None else offset_y)
 
 
+def _format_approval_choice(choice: ApprovalChoice) -> tuple[str, str]:
+    """Return ``(answer_text, outcome)`` for one native shell approval choice."""
+    if choice is ApprovalChoice.ABORT:
+        return "Denied", "denied"
+    if choice is ApprovalChoice.ALWAYS:
+        return "Always allow", "allowed_remembered"
+    if choice is ApprovalChoice.RUN_SAFE:
+        return "Sandbox (safe)", "allowed_safe"
+    if choice is ApprovalChoice.RUN_AUTO:
+        return "Full access", "full_access"
+    return "Allowed once", "allowed"
+
+
+def _format_approval_decision(decision: ApprovalDecision) -> tuple[str, str]:
+    """Return ``(answer_text, outcome)`` for one external harness approval decision."""
+    if decision is ApprovalDecision.DENY:
+        return "Denied", "denied"
+    if decision is ApprovalDecision.FULL:
+        return "Full access", "full_access"
+    return "Allowed once", "allowed"
+
+
+def _format_external_question_answers(request: QuestionRequest, answers: tuple[QuestionAnswer, ...]) -> str:
+    """Render one or more external harness question answers into a readable summary string."""
+    parts: list[str] = []
+    for question, ans in zip(request.questions, answers, strict=False):
+        if isinstance(ans, str):
+            text = terminal_safe(ans).strip() or "(empty)"
+        else:
+            labels = [
+                terminal_safe(question.options[idx].label).strip()
+                if 0 <= idx < len(question.options)
+                else f"#{idx + 1}"
+                for idx in ans
+            ]
+            text = ", ".join(labels) if labels else "(no selection)"
+        if len(request.questions) > 1 and question.title:
+            parts.append(f"{terminal_safe(question.title).strip()}: {text}")
+        else:
+            parts.append(text)
+    return " · ".join(parts) if parts else "(answered)"
+
+
 class NoticesMixin(CommandUi, ShellState):
     """Show approvals, toasts, and the usage counters."""
 
@@ -129,6 +172,19 @@ class NoticesMixin(CommandUi, ShellState):
                 self.change_permission("safe")
             elif choice is ApprovalChoice.RUN_AUTO:
                 self.change_permission("full")
+            answer_text, outcome = _format_approval_choice(choice)
+            first_line = event.command.strip().splitlines()[0] if event.command.strip() else "Shell command"
+            self._record_reply_history(
+                dedup_key=f"wb-approval:{event.session_id}:{event.call_id}",
+                kind="approval",
+                title=first_line,
+                prompt=event.command,
+                answer=answer_text,
+                outcome=outcome,
+                session_id=event.session_id,
+                session_title=self._session_title or "",
+                workspace=self.client.workspace.name or str(self.client.workspace),
+            )
         self.app.invalidate()
 
     async def _foreground_approval(
@@ -189,7 +245,21 @@ class NoticesMixin(CommandUi, ShellState):
         try:
             tui.push_screen(screen)
             decision = await answer
-            return decision if not dismissed and live() and top_interactive() is screen else ApprovalDecision.DENY
+            resolved = decision if not dismissed and live() and top_interactive() is screen else ApprovalDecision.DENY
+            answer_text, outcome = _format_approval_decision(resolved)
+            self._record_reply_history(
+                dedup_key=f"wb-approval:{request.session_id}:{request.request_id}",
+                kind="approval",
+                title=request.action or (request.details.splitlines()[0] if request.details else "Tool approval"),
+                prompt=request.details,
+                answer=answer_text,
+                outcome=outcome,
+                session_id=request.session_id,
+                session_title=self._session_title or "",
+                harness=harness,
+                workspace=self.client.workspace.name or str(self.client.workspace),
+            )
+            return resolved
         finally:
             answer.cancel()
             if top_interactive() is screen:
@@ -275,9 +345,36 @@ class NoticesMixin(CommandUi, ShellState):
                 return None
             answer = await show(index)
             if answer is None:
+                first_q = request.questions[0] if request.questions else None
+                self._record_reply_history(
+                    dedup_key=f"wb-question:{request.session_id}:{request.request_id}",
+                    kind="question",
+                    title=(first_q.title or first_q.text) if first_q is not None else "Question",
+                    prompt="\n\n".join(f"{q.title}\n{q.text}".strip() for q in request.questions),
+                    answer="Declined",
+                    outcome="cancelled",
+                    session_id=request.session_id,
+                    session_title=self._session_title or "",
+                    harness=harness,
+                    workspace=self.client.workspace.name or str(self.client.workspace),
+                )
                 return None
             answers.append(answer)
-        return tuple(answers)
+        result = tuple(answers)
+        first_q = request.questions[0] if request.questions else None
+        self._record_reply_history(
+            dedup_key=f"wb-question:{request.session_id}:{request.request_id}",
+            kind="question",
+            title=(first_q.title or first_q.text) if first_q is not None else "Question",
+            prompt="\n\n".join(f"{q.title}\n{q.text}".strip() for q in request.questions),
+            answer=_format_external_question_answers(request, result),
+            outcome="answered",
+            session_id=request.session_id,
+            session_title=self._session_title or "",
+            harness=harness,
+            workspace=self.client.workspace.name or str(self.client.workspace),
+        )
+        return result
 
     # -- questions from the model -------------------------------------------
     def _ask_requested(self, question: QuestionAsked) -> None:
@@ -327,6 +424,19 @@ class NoticesMixin(CommandUi, ShellState):
             question.answer(answer)
         except Exception as error:
             self.transcript.error(f"answer failed: {error}")
+        else:
+            first_line = question.question.strip().splitlines()[0] if question.question.strip() else "Question"
+            self._record_reply_history(
+                dedup_key=f"wb-question:{question.session_id}:{question.call_id}",
+                kind="question",
+                title=first_line,
+                prompt=question.question,
+                answer=answer,
+                outcome="answered",
+                session_id=question.session_id,
+                session_title=self._session_title or "",
+                workspace=self.client.workspace.name or str(self.client.workspace),
+            )
         self._next_ask()
 
     def _cancel_ask(self, question: QuestionAsked) -> None:
@@ -340,6 +450,18 @@ class NoticesMixin(CommandUi, ShellState):
             self.transcript.error(f"cancel failed: {error}")
         else:
             self.transcript.notice("question declined; the model was told")
+            first_line = question.question.strip().splitlines()[0] if question.question.strip() else "Question"
+            self._record_reply_history(
+                dedup_key=f"wb-question:{question.session_id}:{question.call_id}",
+                kind="question",
+                title=first_line,
+                prompt=question.question,
+                answer="Declined",
+                outcome="cancelled",
+                session_id=question.session_id,
+                session_title=self._session_title or "",
+                workspace=self.client.workspace.name or str(self.client.workspace),
+            )
         self._next_ask()
 
     def _forget_ask(self, question: QuestionAsked) -> None:

@@ -37,7 +37,6 @@ _SHELL_GLOBAL_COMMANDS = frozenset(
         "/config",
         "/plugins",
         "/sidebar",
-        "/inbox",
         "/quit",
         "/exit",
     }

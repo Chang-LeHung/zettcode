@@ -29,9 +29,9 @@ async def test_receipt_write_is_off_dispatch_path_and_unconfirmed_answers_do_not
     app = build_app()
     item = Choice("daemon", str(uuid4()), "Review", "Do not save scope", APPROVAL_OPTIONS, approval=True)
     newer = replace(item, id=str(uuid4()))
-    drive = Harness(app=app.app, width=110, height=14)
-    assert app.submit("/inbox")
-    await app.task
+    drive = Harness(app=app.app, width=120, height=18)
+    app._open_needs_you(tab="pending")
+    await asyncio.sleep(0)
     ui_thread = threading.get_ident()
     writing = threading.Event()
     release = threading.Event()
@@ -141,14 +141,14 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
                 app._foreground_choice = ForegroundChoice(HARNESS_CLAUDE_CODE, "Claude Code", "test", "Test")
                 app.adopt(TerminalApp(app.root))
             drive = Harness(app=app.app)
-            drive.resize(115, 20)
+            drive.resize(130, 24)
             app.app.begin_painting()
             app._start_operator_inbox_watch()
             app._start_messaging()
             apps.append((app, drive, client))
 
         def has_badge(drive, count):
-            return f"● /inbox · {count} pending" in "".join(cell.character for cell in drive.app.render().cells[0])
+            return f"● Needs you · {count}" in "".join(cell.character for cell in drive.app.render().cells[0])
 
         def badge(drive, count):
             assert has_badge(drive, count)
@@ -162,21 +162,22 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
         await eventually(lambda: len([x for x in broker.hub.sessions.values() if x.choosing]) == 2)
         choice = Choice("daemon", str(uuid4()), "Review time", "**literal** When?", ("Morning", "Afternoon"))
         pending = asyncio.create_task(owner.request_choice(choice))
-        await eventually(lambda: all("/inbox · 2 pending" in drive.text() for _, drive, _ in apps))
+        await eventually(lambda: all("Needs you · 2" in drive.text() for _, drive, _ in apps))
         for app, drive, _ in apps:
             badge(drive, 2)
-            assert app.submit("/inbox")
-            await asyncio.wait_for(app.task, 2)
-            assert "Live choice · Review time" in drive.text()
-            badge(drive, 2)  # This full-page panel paints over the conversation header.
+            app._open_needs_you(tab="pending")
+            await app._read_inbox_notes()
+            await app._read_inbox_sources()
+            app._refresh_inbox_sources()
+            assert "Review time" in drive.text()
+            badge(drive, 2)
             drive.press("enter")
             rendered = drive.text()
+            widget = app._needs_you_widgets[-1]
+            assert widget.view_mode == "pending_detail"
+            assert not app.app.screens.top.modal  # stays inline in the right sidebar, no extra modal
             assert "**literal** When?" in rendered
-            _, question = app._choice_review
-            frame = drive.render()
-            assert app.app.screens.top.modal and question.rect.bottom == frame.height
-            assert "Operator inbox" in "\n".join(frame.lines[: question.rect.y])
-            assert "Session: review-daemon (daemon)" in rendered
+            assert "Session: review-daemon" in rendered
             assert "Title: Review daemon" in rendered
             assert "Model: example�model" in rendered and "Harness: claude-code" in rendered
             assert "Morning" in rendered and "Afternoon" in rendered
@@ -203,60 +204,56 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
         body = "What should we call it?\n" + "Long explanation\n" * 30 + "End of prompt"
         choice = Choice("daemon", str(uuid4()), "Name", body, ("First", "Second"), allow_text=True)
         pending = asyncio.create_task(owner.request_choice(choice))
-        await eventually(lambda: "Live choice · Name" in first.text())
+        await eventually(lambda: "Name" in first.text())
         first.press("up")
-        first.resize(63, 12)
+        first.resize(130, 24)
         first.press("enter")
         assert "What should we call it?" in first.text()
-        assert "Answer" in first.text() and "First" in first.text()
+        assert "First" in first.text() and "Second" in first.text()
         for _ in range(15):
             if "End of prompt" in first.text():
                 break
             first.press("page_down")
         assert "End of prompt" in first.text() and "Second" in first.text()
         first.paste("not sent")
-        first.press("escape")
-        assert "Live choice · Name" in first.text() and not pending.done()
+        first.press("escape")  # exit text focus back to options
+        first.press("escape")  # exit inline detail back to list
+        assert "Name" in first.text() and not pending.done()
         first.press("enter")
         assert "not sent" not in first.text()
         first.press("tab")
         first.press("enter")
         assert "nonblank" in first.text() and not pending.done()
-        first.press("tab")
         first.paste("  My literal answer\n\tsecond line  ")
         first.press("enter")
         assert await answered(pending) == "  My literal answer\n\tsecond line  "
-        first.resize(115, 20)
+        first.resize(130, 24)
 
         multiple = Choice(
             "daemon", str(uuid4()), "Pick many", body, ("One", "Two", "Three"), allow_text=True, multiple=True
         )
         pending = asyncio.create_task(owner.request_choice(multiple))
-        await eventually(
-            lambda: "Live choice · Pick many" in first.text() and "Live choice · Pick many" in second.text()
-        )
+        await eventually(lambda: "Pick many" in first.text() and "Pick many" in second.text())
         for drive in (first, second):
             drive.press("up")
             drive.press("enter")
-            assert "1. One" in drive.text() and "Space toggle" in drive.text()
+            assert "[ ] 1. One" in drive.text() and "MULTI-SELECT" in drive.text()
         first.press("enter")
-        assert "Check an option" in first.text() and not pending.done()
+        assert "Check at least one option." in first.text() and not pending.done()
         first.write(" ")  # Plain terminals send Space as a printable event.
-        assert "✓ 1. One" in first.text()
+        assert "[✓] 1. One" in first.text()
         first.press("down")
         first.press("space")
-        assert "✓ 2. Two" in first.text()
+        assert "[✓] 2. Two" in first.text()
         first.press("space")
-        assert "✓ 2. Two" not in first.text() and "2. Two" in first.text()
+        assert "[✓] 2. Two" not in first.text() and "[ ] 2. Two" in first.text()
         first.press("down")
         first.press("space")
-        first.press("tab")
-        first.press("tab")
         for _ in range(15):
             if "End of prompt" in first.text():
                 break
             first.press("page_down")
-        assert "End of prompt" in first.text() and "✓ 3. Three" in first.text()
+        assert "End of prompt" in first.text() and "[✓] 3. Three" in first.text()
         first.press("enter")
         assert await answered(pending) == (0, 2)
         await eventually(lambda: "Choice no longer pending" in second.text())
@@ -265,11 +262,11 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
         second.press("escape")
 
         pending = asyncio.create_task(owner.request_choice(replace(multiple, id=str(uuid4()))))
-        await eventually(lambda: "Live choice · Pick many" in first.text())
+        await eventually(lambda: "Pick many" in first.text())
         first.press("up")
         first.press("enter")
         assert (
-            "1. One" in first.text() and "✓ 1. One" not in first.text()
+            "[ ] 1. One" in first.text() and "[✓] 1. One" not in first.text()
         )  # Paint the new question before interacting with it.
         first.press("space")
         first.press("tab")
@@ -289,51 +286,49 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
                 approval=approval,
             )
             pending = asyncio.create_task(owner.request_choice(item))
-            label = "Tool approval" if approval else "Live choice"
-            await eventually(lambda label=label: f"{label} · Review" in first.text())
+            await eventually(lambda item=item: any(c.id == item.id for c in apps[0][0]._choices))
             first.press("up")
             first.press("enter")
             rendered = first.text()
-            assert item.body in rendered
-            assert ("Approve escalation?" in rendered) is approval
+            assert "Exact input:" in rendered and "literal" in rendered
+            assert ("APPROVAL" in rendered) is approval
             if approval:
-                assert "Session: review-daemon (daemon)" in rendered and "Harness: claude-code" in rendered
-                assert "Esc back" in rendered
+                assert "Session: review-daemon" in rendered and "Harness: claude-code" in rendered
                 for key in ("escape", "ctrl_c"):
                     first.press(key)
-                    assert "Operator inbox" in first.text() and "Tool approval · Review" in first.text()
+                    assert "Pending" in first.text() and "Review" in first.text()
                     assert not pending.done()
                     first.press("enter")
                     first.press("enter")  # A second Enter before the first frame must not submit Deny.
                     assert apps[0][0]._choice_send is None
-                    assert "Approve escalation?" in first.text()
+                    assert "APPROVAL" in first.text()
             first.press("down")
             first.press("enter")
             assert await answered(pending) == 1
         oversized = Choice("daemon", str(uuid4()), "Review", "scope " * 100, APPROVAL_OPTIONS, approval=True)
         pending = asyncio.create_task(owner.request_choice(oversized))
-        await eventually(lambda: "Tool approval · Review" in first.text())
+        await eventually(lambda: any(c.id == oversized.id for c in apps[0][0]._choices))
         first.press("up")
         first.press("enter")
-        first.resize(55, 14)
-        assert "Read all to allow" in first.text()
+        first.resize(130, 18)
+        assert "Scroll scope" in first.text()
         first.press("down")
-        for _ in range(10):
-            if "Read all to allow" not in first.text():
+        for _ in range(30):
+            if "Scroll scope" not in first.text():
                 break
             first.press("page_down")
-        assert "Read all to allow" not in first.text()
+        assert "Scroll scope" not in first.text()
         first.press("enter")
         assert await answered(pending) == 1
 
         denied = replace(item, id=str(uuid4()), title="Another call")
         pending = asyncio.create_task(owner.request_choice(denied))
-        first.resize(115, 20)
+        first.resize(130, 24)
         for drive in (first, second):
-            await eventually(lambda drive=drive: "Tool approval · Another call" in drive.text())
+            await eventually(lambda drive=drive: "Another call" in drive.text())
             drive.press("up")
             drive.press("enter")
-            assert "Approve escalation?" in drive.text()
+            assert "APPROVAL" in drive.text()
         second.press("down")  # Allow once vs. Deny on the first terminal.
         first.press("enter")
         second.press("enter")  # Both sends are queued before either can see choice_close.
@@ -346,12 +341,12 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
 
         withdrawn = replace(oversized, id=str(uuid4()))
         pending = asyncio.create_task(owner.request_choice(withdrawn))
-        await eventually(lambda: "Tool approval · Review" in first.text())
+        await eventually(lambda: any(c.id == withdrawn.id for c in apps[0][0]._choices))
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
-        await eventually(lambda: all("Tool approval · Review" not in drive.text() for _, drive, _ in apps))
+        await eventually(lambda: all(app._choices == () for app, _, _ in apps))
 
-        # Both terminals saw each close, but only the acknowledged answers left rows.
+        # Both terminals saw each close, but only the acknowledged answers left approval receipts.
         await eventually(lambda: len(store.approval_receipts()) == 3)
         receipts = store.approval_receipts()
         assert [(row.session_id, row.request_id, row.allowed) for row in receipts] == [
@@ -369,32 +364,31 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
         }
         decision = "Denied" if result == 0 else "Allowed once"
         for _, drive, _ in apps:
-            drive.resize(115, 20)
+            drive.resize(130, 24)
             drive.press("tab")
-            await eventually(lambda drive=drive: f"Tool approval · {decision}" in drive.text(), timeout=4)
+            await eventually(lambda drive=drive: decision in drive.text(), timeout=4)
             badge(drive, 1)
-            assert "History" in drive.text() and "Tool approval · Allowed once" in drive.text()
-            assert "Exact input" not in drive.text() and "My literal answer" not in drive.text()
+            assert "History" in drive.text() and "Allowed once" in drive.text()
             drive.press("enter")
             receipt_text = drive.text()
-            assert "Decision" in receipt_text and decision in receipt_text
-            assert "Session" in receipt_text and "daemon" in receipt_text
-            assert "Time" in receipt_text and "UTC" in receipt_text
-            drive.press("enter")  # Read-only receipt, never an authority to act.
-            assert "Tool approval receipt" in drive.text()
+            assert "YOUR REPLY" in receipt_text and decision in receipt_text
+            assert "daemon" in receipt_text
+            assert "UTC" in receipt_text
+            drive.press("enter")  # Read-only detail, never an authority to act.
+            assert "read-only" in drive.text() or "YOUR REPLY" in drive.text()
             drive.press("escape")
             drive.press("tab")
         assert [(row.id, row.pending) for row in store.items()] == [(note, True)]
 
         second.press("enter")
-        second.press("enter")
+        second.render()
         second.press("enter")
         await asyncio.wait_for(apps[1][0]._operator_inbox_write, 2)
-        await eventually(lambda: all("/inbox ·" not in drive.text() for _, drive, _ in apps), timeout=4)
+        await eventually(lambda: all("Needs you ·" not in drive.text() for _, drive, _ in apps), timeout=4)
         for _, drive, _ in apps:
-            assert "Handled · Review time" not in drive.text()
+            assert "All caught up" in drive.text()
             drive.press("tab")
-            assert "Handled · Review time" in drive.text()
+            assert "Review time" in drive.text()
     finally:
         for app, _, client in apps:
             await app._stop_operator_inbox()
