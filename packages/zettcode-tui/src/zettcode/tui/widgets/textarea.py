@@ -11,7 +11,7 @@ from ..core.events import KeyEvent, MouseAction, MouseEvent, PasteEvent, TextEve
 from ..core.geometry import Constraints, Point, Size
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, Span, Style, truncate
+from ..render import Canvas, Cell, Span, Style, truncate
 from ..render.text import character_width, display_width
 from .completion import Completer, CompletionItem
 
@@ -96,6 +96,8 @@ class TextArea(Widget):
         self._history_draft = ""
         self._completion_state: tuple[str, tuple[CompletionItem, ...], int] | None = None
         self._layout_cache: tuple[tuple[str, int, int, int], tuple[list[str], tuple[int, int]]] | None = None
+        self._prompt_width_cache: tuple[str, int] | None = None
+        self._render_cache: tuple[tuple[object, ...], list[list[Cell]], Point | None] | None = None
 
     @property
     def focusable(self) -> bool:
@@ -249,7 +251,13 @@ class TextArea(Widget):
     @property
     def prompt_width(self) -> int:
         """Return the columns the prompt reserves on the first row."""
-        return display_width(self.prompt)
+        prompt = self.prompt
+        cached = self._prompt_width_cache
+        if cached is not None and cached[0] == prompt:
+            return cached[1]
+        w = display_width(prompt)
+        self._prompt_width_cache = (prompt, w)
+        return w
 
     def measure(self, constraints: Constraints) -> Size:
         """Claim the full offered width and the draft's height."""
@@ -257,8 +265,46 @@ class TextArea(Widget):
         height = self.preferred_height(max(1, width))
         return constraints.constrain(Size(width, height))
 
+    def _render_cache_key(self) -> tuple[object, ...] | None:
+        """Return a fingerprint of rendered editor state, or ``None`` to opt out of caching."""
+        if type(self) is not TextArea:
+            return None
+        return (
+            self.rect,
+            self.theme,
+            self.focused,
+            self.text,
+            self.position,
+            self.prompt,
+            self.placeholder,
+            self.surface,
+            self.expand_tabs,
+        )
+
     def render(self, canvas: Canvas) -> None:
         """Paint the visible rows and remember the cell the cursor belongs on."""
+        rx = self.rect.x
+        ry = self.rect.y
+        rx1 = rx + self.rect.width
+        ry1 = ry + self.rect.height
+        cache_key = self._render_cache_key() if not self.rect.empty else None
+        can_cache = (
+            cache_key is not None
+            and self.surface
+            and not canvas.uses_rust
+            and canvas._cells is not None
+            and 0 <= rx
+            and rx1 <= canvas.width
+            and 0 <= ry
+            and ry1 <= canvas.height
+        )
+        if can_cache:
+            cached = self._render_cache
+            if cached is not None and cached[0] == cache_key:
+                for off, snap_row in enumerate(cached[1]):
+                    canvas.blit_cells(ry + off, rx, snap_row)
+                self._cursor_screen = cached[2]
+                return
         theme = self.theme
         inner_width = max(1, self.rect.width)
         inner_height = max(1, self.rect.height - (2 if self.surface and self.rect.height >= 3 else 0))
@@ -314,6 +360,13 @@ class TextArea(Widget):
             )
         cursor_x = self.rect.x + (self.prompt_width if cursor_row == 0 else 0) + cursor_column
         self._cursor_screen = Point(cursor_x, self.rect.y + top + cursor_row - first_visible)
+        if can_cache and cache_key is not None and canvas._cells is not None:
+            cells = canvas._cells
+            self._render_cache = (
+                cache_key,
+                [list(cells[y][rx:rx1]) for y in range(ry, ry1)],
+                self._cursor_screen,
+            )
 
     def _row_starts(self, lines: Sequence[str]) -> list[int]:
         """Return the draft index each wrapped row begins at.
@@ -673,6 +726,48 @@ def layout_input(text: str, position: int, width: int, prompt_width: int) -> tup
         The wrapped rows and the cursor as ``(row, column)`` in cell coordinates.
     """
     width = max(1, width)
+    if not text:
+        return [""], (0, 0)
+    if text.isascii():
+        # Fast path when every non-newline character is printable ASCII (width == 1).
+        segments = text.split("\n")
+        if all(seg.isprintable() for seg in segments):
+            rows: list[str] = []
+            cursor = (0, 0)
+            offset = 0
+            first_avail = max(1, width - prompt_width)
+            for seg_idx, seg in enumerate(segments):
+                seg_len = len(seg)
+                pos_in_seg = position - offset
+                if not seg:
+                    row_idx = len(rows)
+                    rows.append("")
+                    if pos_in_seg == 0:
+                        cursor = (row_idx, 0)
+                else:
+                    seg_pos = 0
+                    while seg_pos < seg_len:
+                        row_idx = len(rows)
+                        avail = first_avail if row_idx == 0 else width
+                        chunk_end = seg_pos + avail
+                        if chunk_end > seg_len:
+                            chunk_end = seg_len
+                        rows.append(seg[seg_pos:chunk_end])
+                        if seg_pos <= pos_in_seg < chunk_end:
+                            cursor = (row_idx, pos_in_seg - seg_pos)
+                        seg_pos = chunk_end
+                    if pos_in_seg == seg_len:
+                        last_row = len(rows) - 1
+                        last_avail = first_avail if last_row == 0 else width
+                        last_col = len(rows[last_row])
+                        if last_col >= last_avail:
+                            if seg_idx == len(segments) - 1:
+                                rows.append("")
+                            cursor = (last_row + 1, 0)
+                        else:
+                            cursor = (last_row, last_col)
+                offset += seg_len + 1
+            return rows, cursor
     rows = [""]
     row = 0
     column = 0

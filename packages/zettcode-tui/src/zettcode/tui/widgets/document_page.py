@@ -47,6 +47,7 @@ class DocumentPage(Widget):
         self.scroll_hint = scroll_hint
         self.document = Markdown(markdown) if not plain else None
         self._plain = tuple(markdown.split("\n")) if plain else ()
+        self._plain_cache: tuple[int, object, tuple[TextLine, ...]] | None = None
         self.offset = 0
         self._body_rows = 0
 
@@ -127,10 +128,16 @@ class DocumentPage(Widget):
         if self.document is not None:
             self.document.theme = self.theme
             return self.document.lines(width)
+        cached = self._plain_cache
+        if cached is not None and cached[0] == width and cached[1] == self.theme:
+            return cached[2]
         style = Style(foreground=self.theme.text)
         if width >= 24:
-            return tuple(TextLine((Span(row, style),)) for line in self._plain for row in wrap_words(line, width))
-        return layout_rich_lines([TextLine((Span(line, style),)) for line in self._plain], width)
+            result = tuple(TextLine((Span(row, style),)) for line in self._plain for row in wrap_words(line, width))
+        else:
+            result = layout_rich_lines([TextLine((Span(line, style),)) for line in self._plain], width)
+        self._plain_cache = (width, self.theme, result)
+        return result
 
     def render(self, canvas) -> None:
         """Fill the page, then draw the title, the document, and the footer."""
@@ -147,8 +154,13 @@ class DocumentPage(Widget):
         top = (rect.y + 1 if self.title else rect.y) if compact else (rect.y + 3 if self.title else rect.y + 1)
         footer_reserve = 1 if compact else 2
         self._body_rows = max(0, rect.bottom - footer_reserve - top)
-        lines = self._lines(room)
-        total = len(lines)
+        if self.document is not None:
+            self.document.theme = theme
+            total = self.document.line_count(room)
+            lines: Sequence[TextLine] | None = None
+        else:
+            lines = self._lines(room)
+            total = len(lines)
         self.offset = min(self.offset, max(0, total - self._body_rows))
         scrollable = total > self._body_rows > 0
         pos_tag = f"{self.offset + 1}\u2013{min(total, self.offset + self._body_rows)}/{total}" if scrollable else ""
@@ -180,8 +192,15 @@ class DocumentPage(Widget):
             if not compact and rect.height >= 7 and rect.y + 2 < rect.bottom - 2:
                 draw_rule(canvas, theme, x, rect.y + 2, room, background=bg)
 
-        for row, line in enumerate(lines[self.offset : self.offset + self._body_rows]):
-            canvas.draw_spans(x, top + row, line.spans, max_width=room)
+        if lines is None:
+            assert self.document is not None
+            visible = min(self._body_rows, max(0, total - self.offset))
+            for row in range(visible):
+                line = self.document.line_at(self.offset + row, room)
+                canvas.draw_spans(x, top + row, line.spans, max_width=room)
+        else:
+            for row, line in enumerate(lines[self.offset : self.offset + self._body_rows]):
+                canvas.draw_spans(x, top + row, line.spans, max_width=room)
 
         if not compact and rect.height >= 7 and rect.bottom - 2 >= top:
             draw_rule(canvas, theme, x, rect.bottom - 2, room, background=bg)
@@ -225,6 +244,7 @@ class DetailPage(DocumentPage):
             (heading, tuple((label, value) for label, value in pairs)) for heading, pairs in sections if pairs
         )
         self._note = note
+        self._detail_cache: tuple[int, object, tuple[TextLine, ...]] | None = None
 
     def layout(self, rect: Rect) -> None:
         super().layout(rect)
@@ -232,6 +252,9 @@ class DetailPage(DocumentPage):
 
     def _lines(self, width: int) -> Sequence[TextLine]:
         theme = self.theme
+        cached = self._detail_cache
+        if cached is not None and cached[0] == width and cached[1] == theme:
+            return cached[2]
         heading_style = Style(foreground=theme.accent_bright, bold=True)
         rule_style = Style(foreground=theme.border)
         label_style = Style(foreground=theme.muted)
@@ -261,7 +284,9 @@ class DetailPage(DocumentPage):
         if self._note:
             lines.append(TextLine(()))
             lines.extend(TextLine((Span(row, label_style),)) for row in wrap_words(self._note, width))
-        return lines
+        result = tuple(lines)
+        self._detail_cache = (width, theme, result)
+        return result
 
 
 __all__ = ["DetailPage", "DocumentPage", "SCROLL_HINT", "SHORT_HINT", "WHEEL_ROWS"]

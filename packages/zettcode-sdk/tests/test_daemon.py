@@ -3897,3 +3897,148 @@ def test_legacy_working_record_does_not_infer_a_turn_from_process_birth(home):
     record = Record(record.folder)
     assert record.state is not None and record.state.work_started_at is None
     assert _info(record).work_started_at is None
+
+
+async def test_native_daemon_waits_for_broker_registration_before_marking_idle(home, monkeypatch):
+    """Regression for ``no active session is called '<uuid>'``: a native daemon stays ``starting`` until registered."""
+    from broker_helpers import eventually
+    from zettcode.daemon import run
+
+    monkeypatch.setattr(run, "_stop_on_signals", lambda _event: None)
+    options = Options(workspace=home, token="reg-wait", permission="deny")
+    gate = asyncio.Event()
+    registered = asyncio.Event()
+    async with _client(options) as client:
+        daemon = run.Daemon(client, options)
+        link = client._link.client
+        assert link is not None
+
+        async def blocked_tell(line):
+            if line.get("op") == "session":
+                await gate.wait()
+                registered.set()
+            return {"op": "done", "handle": "worker"}
+
+        async def fake_start():
+            link._connected = True
+            link._schedule_push()
+
+        monkeypatch.setattr(link, "start", fake_start)
+        monkeypatch.setattr(link, "_tell", blocked_tell)
+        worker = asyncio.create_task(daemon.serve())
+        try:
+            await eventually(lambda: State.load(daemon.record.folder) is not None)
+            # Even after yielding several loop ticks, status MUST remain "starting" while broker ack is blocked.
+            for _ in range(5):
+                await asyncio.sleep(0.02)
+            assert State.load(daemon.record.folder).status == "starting"
+            assert not registered.is_set()
+
+            gate.set()
+            await eventually(lambda: State.load(daemon.record.folder).status == "idle")
+            assert registered.is_set()
+            assert State.load(daemon.record.folder).broker is True
+        finally:
+            gate.set()
+            daemon.stopping.set()
+            await asyncio.wait_for(worker, 2)
+
+
+async def test_native_daemon_fails_startup_when_broker_registration_conflicts_or_times_out(home, monkeypatch):
+    """A daemon that cannot register on the broker fails startup cleanly instead of marking ``idle`` with broker=False."""
+    from zettcode.broker.protocol import Refused
+    from zettcode.daemon import run
+
+    monkeypatch.setattr(run, "_stop_on_signals", lambda _event: None)
+    monkeypatch.setattr(run, "BROKER_READY_SECONDS", 0.3)
+
+    # 1. Duplicate conflict fails startup immediately and removes the starting record.
+    options = Options(workspace=home, token="dup-token", permission="deny")
+    async with _client(options) as client:
+        daemon = run.Daemon(client, options)
+        link = client._link.client
+        assert link is not None
+
+        async def conflict_tell(_line):
+            raise Refused("duplicate", "this session is already registered by another process")
+
+        async def fake_start():
+            link._connected = True
+            link._schedule_push()
+
+        monkeypatch.setattr(link, "start", fake_start)
+        monkeypatch.setattr(link, "_tell", conflict_tell)
+        code = await daemon.serve()
+        assert code == run.EXIT_UNUSABLE
+        assert Registry().find(client.session.id) is None
+
+    # 2. Unreachable broker times out startup cleanly without leaving an idle daemon behind.
+    options2 = Options(workspace=home, token="timeout-token", permission="deny")
+    async with _client(options2) as client2:
+        daemon2 = run.Daemon(client2, options2)
+        link2 = client2._link.client
+        assert link2 is not None
+
+        async def never_connect():
+            link2._finder.last_error = "no session broker answered"
+            link2._supervisor = asyncio.create_task(asyncio.sleep(10))
+
+        monkeypatch.setattr(link2, "start", never_connect)
+        try:
+            code2 = await daemon2.serve()
+            assert code2 == run.EXIT_UNUSABLE
+            assert Registry().find(client2.session.id) is None
+        finally:
+            if link2._supervisor is not None and not link2._supervisor.done():
+                link2._supervisor.cancel()
+                await asyncio.gather(link2._supervisor, return_exceptions=True)
+
+
+def test_daemons_await_ignores_idle_record_while_broker_is_explicitly_false(home):
+    """``Daemons._await`` waits past ``status='idle'`` if ``broker=False`` and accepts once ``broker=True``."""
+
+    class Running:
+        def exited(self) -> bool:
+            return False
+
+    record = Registry().record(home, "01broker-wait", create=True)
+    record.save(replace(state_for(home, status="idle"), session_id="01broker-wait", token="tok-wait", broker=False))
+    record.beat()
+    assert process.Daemons()._await(Running(), "tok-wait", 0.15) is None
+
+    record.save(replace(state_for(home, status="idle"), session_id="01broker-wait", token="tok-wait", broker=True))
+    record.beat()
+    found = process.Daemons()._await(Running(), "tok-wait", 0.5)
+    assert found is not None and found.session_id == "01broker-wait"
+
+
+async def test_spawned_native_daemon_is_immediately_messageable_on_broker_without_race(home):
+    """End-to-end: once ``Daemons().start()`` returns, sending to its UUID succeeds on the very first attempt."""
+    from broker_helpers import Host, client_for, session
+    from zettcode.broker.files import broker_dir
+
+    host = Host(broker_dir())
+    await host.start()
+    sender = client_for(broker_dir())
+    sender.set_session(session("bot-caller", "Bot Caller"))
+    record = None
+    try:
+        await sender.start()
+        assert await sender.wait_connected(3) and await sender.wait_registered(3)
+
+        record = await asyncio.to_thread(process.Daemons().start, home, parent_session_id="bot-caller")
+        assert record.state is not None and record.state.broker is True
+        # No sleep or polling: the worker MUST already be on the broker roster and accepting immediately.
+        from zettcode.broker.protocol import VIA_USER
+
+        delivered = await sender.send(record.session_id, "ping", via=VIA_USER, direct=True, mode="followup", exact=True)
+        assert delivered.to.session_id == record.session_id
+        assert delivered.disposition == "started"
+        assert delivered.direct is True
+    finally:
+        if record is not None:
+            found = Registry().find(record.session_id)
+            if found is not None:
+                await asyncio.to_thread(process.Daemons().stop, found, force=True)
+        await sender.close()
+        await host.stop()

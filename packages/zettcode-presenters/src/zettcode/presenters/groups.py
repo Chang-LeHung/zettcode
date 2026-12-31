@@ -77,6 +77,11 @@ class ToolGroup:
         return EntryStatus.COMPLETED
 
 
+def _is_explore_search(tool: str) -> bool:
+    """Return whether ``tool`` is a search tool (including provider-suffixed ``web_search_*`` variants)."""
+    return tool in _EXPLORE_SEARCHES or tool.startswith("web_search_")
+
+
 def _structural_group_key(entry: ToolEntry) -> str | None:
     """Return the workflow group key for a completed tool entry, ignoring per-entry expansion."""
     if entry.running or entry.status is not EntryStatus.COMPLETED:
@@ -84,7 +89,7 @@ def _structural_group_key(entry: ToolEntry) -> str | None:
     tool = entry.presentation_tool
     if tool in _UNGROUPED_TOOLS:
         return None
-    if tool in _EXPLORE_TOOLS:
+    if tool in _EXPLORE_READS or _is_explore_search(tool):
         return "explore"
     if tool in _CHANGE_TOOLS:
         return "change"
@@ -245,7 +250,7 @@ def _entry_subject(entry: ToolEntry) -> str:
     if tool in _EXPLORE_READS:
         head = rest.split(" ", 1)[0]
         return _basename(head)
-    if tool in _EXPLORE_SEARCHES:
+    if _is_explore_search(tool):
         for prefix in ("the web for ",):
             if rest.startswith(prefix):
                 rest = rest[len(prefix) :]

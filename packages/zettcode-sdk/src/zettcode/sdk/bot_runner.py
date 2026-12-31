@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -57,6 +59,53 @@ __all__ = [
 ]
 
 logger = logging.getLogger("zettcode.sdk.bots")
+
+#: Seconds ``dispatch_task`` waits for the hosting Bot session's own broker connection to finish registering.
+_BOT_BROKER_READY_TIMEOUT = 5.0
+#: Seconds ``dispatch_task`` retries pre-delivery broker registration races (``unknown`` / ``not_registered``).
+_DISPATCH_SEND_TIMEOUT = 3.0
+_DISPATCH_RETRY_DELAYS = (0.1, 0.2, 0.3, 0.5, 0.5, 0.7, 0.7)
+
+
+def _broker_client_of(client: Any) -> Any | None:
+    """Return the underlying ``BrokerClient`` of a real SDK ``Client``, or ``None`` for test doubles."""
+    link = getattr(client, "_link", None)
+    return getattr(link, "client", None)
+
+
+def _supports_exact_send(client: Any) -> bool:
+    """Return whether ``client.send`` accepts the ``exact`` keyword argument."""
+    send = getattr(client, "send", None)
+    if not callable(send):
+        return False
+    try:
+        params = inspect.signature(send).parameters
+    except (TypeError, ValueError):
+        return False
+    return "exact" in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
+def _can_retry_offline(broker_client: Any | None) -> bool:
+    """Return whether ``broker_client`` may recover from a transient pre-delivery ``offline`` error."""
+    if broker_client is None or getattr(broker_client, "_closing", False) or getattr(broker_client, "conflict", None):
+        return False
+    finder = getattr(broker_client, "_finder", None)
+    return not (finder is not None and getattr(finder, "incompatible", False))
+
+
+def _is_pre_delivery_retryable(error: SendError, broker_client: Any | None = None) -> bool:
+    """Return whether ``error`` is guaranteed to have occurred before the broker handed the message to the worker.
+
+    Only pre-delivery registration races and pre-request ``offline`` disconnects on a live broker client are safe to
+    retry: ``timeout``, ``lost``, or mid-delivery ``gone`` mean the broker may already have pushed the message to the
+    worker and must never be sent twice.
+    """
+    if error.reason in ("unknown", "not_registered"):
+        return True
+    if error.reason == "offline":
+        return _can_retry_offline(broker_client)
+    return error.reason == "gone" and "no longer registered" in str(error).lower()
+
 
 SpawnWorker = Callable[..., Awaitable[DaemonInfo]]
 StopWorker = Callable[..., Awaitable[str]]
@@ -397,6 +446,9 @@ class BotCoordinator:
         if on_change is not None:
             self._listeners.append((on_change, self._main_loop, threading.get_ident()))
         self._bot_locks: dict[str, asyncio.Lock] = {}
+        self._bot_broker_ready_timeout = _BOT_BROKER_READY_TIMEOUT
+        self._dispatch_send_timeout = _DISPATCH_SEND_TIMEOUT
+        self._dispatch_retry_delays = _DISPATCH_RETRY_DELAYS
 
     @property
     def store_root(self) -> Path | None:
@@ -655,6 +707,173 @@ class BotCoordinator:
         self.registry.get(bot_id)
         return self.tasks.get_task(bot_id, task_id)
 
+    async def _ensure_client_registered(self, client: Client, bot: BotRecord) -> None:
+        """Wait briefly for the hosting Bot session's own broker registration before spawning a worker.
+
+        A server-hosted or freshly opened Bot session calls ``join_sessions`` asynchronously; waiting here prevents
+        ``spawn_daemon(..., parent_session_id=bot.session_id)`` from failing ``_check_live_parent`` or creating a
+        worktree only to fail on a disconnected Bot broker line.
+        """
+        broker_client = _broker_client_of(client)
+        if broker_client is None:
+            return
+        closing = bool(getattr(broker_client, "_closing", False))
+        if (
+            getattr(broker_client, "_supervisor", None) is None
+            and not broker_client.connected
+            and getattr(broker_client, "_pusher", None) is None
+            and not closing
+        ):
+            return
+        if not closing:
+            deadline = time.monotonic() + max(0.0, self._bot_broker_ready_timeout)
+            while True:
+                if getattr(broker_client, "_closing", False):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if not broker_client.connected:
+                    if not await broker_client.wait_connected(remaining):
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                if await broker_client.wait_registered(remaining):
+                    return
+                if broker_client.conflict:
+                    break
+                finder = getattr(broker_client, "_finder", None)
+                if finder is not None and getattr(finder, "incompatible", False):
+                    break
+                sleep_for = min(0.05, max(0.0, deadline - time.monotonic()))
+                if sleep_for <= 0:
+                    break
+                await asyncio.sleep(sleep_for)
+        detail = (
+            broker_client.conflict
+            or broker_client.last_error
+            or (
+                "session broker client is closed"
+                if getattr(broker_client, "_closing", False)
+                else "session broker is not connected"
+            )
+        )
+        raise SendError(
+            "offline",
+            f"Bot session {bot.session_id!r} is not registered on the session broker ({detail}); "
+            "wait for the broker connection before dispatching a task",
+        )
+
+    def _worker_status(self, session_id: str) -> str | None:
+        """Return the worker daemon's current recorded status, or ``None`` when unknown."""
+        with contextlib.suppress(Exception):
+            for info in self._list_workers():
+                if info.session_id == session_id:
+                    return info.status
+        return None
+
+    async def _wait_for_peer_or_delay(self, broker_client: Any | None, session_id: str, delay: float) -> None:
+        """Sleep up to ``delay`` seconds, waking early only on an absent -> present roster transition."""
+        if delay <= 0:
+            return
+        if broker_client is None:
+            await asyncio.sleep(delay)
+            return
+        roster = getattr(broker_client, "roster", ())
+        already_present = any(getattr(peer, "session_id", None) == session_id for peer in roster)
+        if already_present:
+            # The local roster snapshot is stale relative to the broker HTTP error that just rejected
+            # ``session_id``; sleeping the full delay avoids a zero-delay spin loop.
+            await asyncio.sleep(delay)
+            return
+        subscribe = getattr(broker_client, "subscribe_roster", None)
+        if callable(subscribe):
+            appeared = asyncio.Event()
+
+            def _on_roster(entries: Any) -> None:
+                if any(getattr(peer, "session_id", None) == session_id for peer in entries):
+                    appeared.set()
+
+            unsubscribe = subscribe(_on_roster)
+            try:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(appeared.wait(), delay)
+            finally:
+                if callable(unsubscribe):
+                    unsubscribe()
+            return
+        deadline = time.monotonic() + delay
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.05, remaining))
+            roster = getattr(broker_client, "roster", ())
+            if any(getattr(peer, "session_id", None) == session_id for peer in roster):
+                return
+
+    async def _send_worker_brief(self, client: Client, daemon: DaemonInfo, brief: str) -> Any:
+        """Send the initial execution brief to ``daemon``, tolerating brief pre-delivery broker registration races."""
+        from zettcode.modes import MODE_FOLLOWUP
+
+        use_exact = _supports_exact_send(client)
+        broker_client = _broker_client_of(client)
+        deadline = time.monotonic() + max(0.0, self._dispatch_send_timeout)
+        attempt = 0
+        while True:
+            try:
+                if use_exact:
+                    return await client.send(daemon.session_id, brief, direct=True, mode=MODE_FOLLOWUP, exact=True)
+                return await client.send(daemon.session_id, brief, direct=True, mode=MODE_FOLLOWUP)
+            except SendError as error:
+                if use_exact and error.reason == "protocol":
+                    # Older broker lacks ``POST /messages/exact``; fall back to ordinary send without counting a retry.
+                    use_exact = False
+                    continue
+                if not _is_pre_delivery_retryable(error, broker_client):
+                    raise
+                status = await asyncio.to_thread(self._worker_status, daemon.session_id)
+                if status == "dead":
+                    raise SendError(
+                        error.reason,
+                        f"Worker daemon {daemon.session_id} exited before receiving the task brief: {error}",
+                    ) from error
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SendError(
+                        error.reason,
+                        f"Worker daemon {daemon.session_id} did not become reachable on the session broker: {error}",
+                    ) from error
+                delay = (
+                    self._dispatch_retry_delays[min(attempt, len(self._dispatch_retry_delays) - 1)]
+                    if self._dispatch_retry_delays
+                    else 0.1
+                )
+                attempt += 1
+                wait = min(delay, remaining)
+                if error.reason in ("not_registered", "offline") and broker_client is not None:
+                    started = time.monotonic()
+                    if not getattr(broker_client, "connected", False):
+                        wait_connected = getattr(broker_client, "wait_connected", None)
+                        if callable(wait_connected):
+                            await wait_connected(wait)
+                    left = wait - (time.monotonic() - started)
+                    registered = False
+                    if getattr(broker_client, "connected", False) and left > 0:
+                        wait_registered = getattr(broker_client, "wait_registered", None)
+                        if callable(wait_registered):
+                            registered = bool(await wait_registered(left))
+                    if error.reason == "offline" and not _can_retry_offline(broker_client):
+                        raise
+                    elapsed = time.monotonic() - started
+                    if not registered or elapsed < 0.001:
+                        left = wait - elapsed
+                        if left > 0:
+                            await asyncio.sleep(left)
+                else:
+                    await self._wait_for_peer_or_delay(broker_client, daemon.session_id, wait)
+
     async def dispatch_task(
         self,
         bot_id: str,
@@ -696,6 +915,7 @@ class BotCoordinator:
                 raise ConfigurationError("Task title must not be empty")
             if not cleaned_prompt:
                 raise ConfigurationError("Task prompt must not be empty")
+            await self._ensure_client_registered(client, bot)
             task_id = await asyncio.to_thread(self.tasks.allocate_task_id, bot.bot_id)
             worktree: WorktreeInfo | None = None
             daemon: DaemonInfo | None = None
@@ -751,9 +971,7 @@ class BotCoordinator:
                     harness=resolved_harness,
                 )
                 brief = format_worker_prompt(bot, task, worktree)
-                from zettcode.modes import MODE_FOLLOWUP
-
-                delivered = await client.send(daemon.session_id, brief, direct=True, mode=MODE_FOLLOWUP)
+                delivered = await self._send_worker_brief(client, daemon, brief)
                 if not delivered.direct:
                     raise SendError(
                         "rejected",
@@ -763,6 +981,8 @@ class BotCoordinator:
                 if daemon is not None:
                     try:
                         await self._stop_worker(daemon.session_id, force=True, keep=False)
+                    except SessionNotFoundError:
+                        pass
                     except Exception as cleanup_error:  # noqa: BLE001 - keep cleaning up the rest
                         logger.warning(
                             "bot_coordinator.dispatch_cleanup_worker_failed",

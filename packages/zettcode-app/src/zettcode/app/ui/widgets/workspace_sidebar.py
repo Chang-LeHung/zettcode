@@ -49,7 +49,7 @@ from zettcode.tui import (
     current_icons,
     event_key,
 )
-from zettcode.tui.render import blend, display_width, truncate
+from zettcode.tui.render import Cell, blend, display_width, truncate
 from zettcode.wording import UNTITLED_SESSION
 
 #: Compact harness badges so mixed sessions stay legible in a narrow sidebar.
@@ -473,7 +473,7 @@ class WorkspaceSidebar(Widget):
         #: or the score clock moved past ``_ROWS_MODEL_TTL``.
         self._rows_model_cache: WorkbenchRows | None = None
         #: Rows built from the cached model, together with the exact model instance they belong to.
-        self._built_rows_cache: tuple[WorkbenchRows, tuple[SidebarRow, ...]] | None = None
+        self._built_rows_cache: tuple[WorkbenchRows, list[SidebarRow]] | None = None
         #: Off-screen canvases for session rows keyed by every painted value; cleared at the limit.
         self._row_canvas_cache: dict[tuple[object, ...], Canvas] | None = {}
         self._row_canvas_palette: tuple[Theme, IconSet] | None = None
@@ -481,6 +481,42 @@ class WorkspaceSidebar(Widget):
         self._inactive_hint_cache: (
             tuple[tuple[object, ...], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None
         ) = None
+        #: Cached row partition & pane layout for repeated hover/render frames.
+        self._pane_layout_cache: (
+            tuple[
+                object,
+                tuple[object, ...],
+                tuple[
+                    SidebarRow | None,
+                    SidebarRow | None,
+                    list[SidebarRow],
+                    list[tuple[str, SidebarRow, list[SidebarRow]]],
+                    SidebarRow | None,
+                    list[SidebarRow],
+                    _PaneLayout,
+                ],
+            ]
+            | None
+        ) = None
+        #: Snapshot of header+body cells & hitboxes when unchanged on pure-Python canvases.
+        self._body_canvas_cache: (
+            tuple[
+                Theme,
+                IconSet,
+                WorkbenchRows,
+                tuple[object, ...],
+                Canvas,
+                dict[int, tuple[int, int, Path]],
+                dict[int, tuple[int, int, str]],
+                tuple[int, int, int] | None,
+                bool,
+                bool,
+                int | None,
+            ]
+            | None
+        ) = None
+        #: Snapshot of footer cells during calm hold / static states on pure-Python canvases.
+        self._footer_canvas_cache: tuple[Theme, IconSet, tuple[object, ...], int, list[list[Cell]]] | None = None
 
     @property
     def is_renaming(self) -> bool:
@@ -830,9 +866,9 @@ class WorkspaceSidebar(Widget):
             return self._build_rows_from(model)
         cached = self._built_rows_cache
         if cached is not None and cached[0] is model:
-            return list(cached[1])
+            return cached[1]
         rows = self._build_rows_from(model)
-        self._built_rows_cache = (model, tuple(rows))
+        self._built_rows_cache = (model, rows)
         return rows
 
     def build_rows(self) -> list[SidebarRow]:
@@ -1424,6 +1460,47 @@ class WorkspaceSidebar(Widget):
         footer_rows = self._footer_rows(height)
         return self.rect.y + header_rows, max(0, height - header_rows - footer_rows)
 
+    def _resolve_panes(
+        self,
+        rows: list[SidebarRow],
+        list_y: int,
+        list_height: int,
+    ) -> tuple[
+        SidebarRow | None,
+        SidebarRow | None,
+        list[SidebarRow],
+        list[tuple[str, SidebarRow, list[SidebarRow]]],
+        SidebarRow | None,
+        list[SidebarRow],
+        _PaneLayout,
+    ]:
+        """Partition ``rows`` and compute ``_PaneLayout``, reusing the last result when unchanged."""
+        cached_rows = self._built_rows_cache
+        rows_ref: object | None = cached_rows[1] if (cached_rows is not None and cached_rows[1] is rows) else None
+        key: tuple[object, ...] | None = (
+            (list_y, list_height, self.workbench.bots_section_ratio, self.workbench.revision)
+            if rows_ref is not None and not self._custom_items_cache
+            else None
+        )
+        cached = self._pane_layout_cache
+        if key is not None and cached is not None and cached[0] is rows and cached[1] == key:
+            return cached[2]
+        needs_you_row = self._needs_you_row(rows)
+        bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
+        layout = self._pane_layout(
+            list_y,
+            list_height,
+            bots_header,
+            bots_items,
+            custom_sections,
+            ws_items,
+            has_needs_you=needs_you_row is not None,
+        )
+        result = (needs_you_row, bots_header, bots_items, custom_sections, ws_header, ws_items, layout)
+        if key is not None and rows_ref is not None:
+            self._pane_layout_cache = (rows_ref, key, result)
+        return result
+
     def render(self, canvas: Canvas) -> None:
         self._new_hitboxes.clear()
         self._section_action_hitboxes.clear()
@@ -1435,6 +1512,7 @@ class WorkspaceSidebar(Widget):
             self._release_hint_animation()
             return
         theme = self.theme
+        icons = self.icons
         model = self._rows_model()
         rows = self._rows_for_model(model)
         bot_sessions = model.bot_sessions
@@ -1444,25 +1522,22 @@ class WorkspaceSidebar(Widget):
         list_y = self.rect.y + header_rows
         list_height = max(0, height - header_rows - footer_rows)
 
-        if header_rows:
-            self._paint_header(canvas, self.rect.y, model)
-
         selected_row: SidebarRow | None = None
         if rows:
             selected_idx = self._selected_index(rows, bot_sessions=bot_sessions)
             selected_row = rows[selected_idx]
 
+        needs_you_row: SidebarRow | None = None
+        bots_header: SidebarRow | None = None
+        bots_items: list[SidebarRow] = []
+        custom_sections: list[tuple[str, SidebarRow, list[SidebarRow]]] = []
+        ws_header: SidebarRow | None = None
+        ws_items: list[SidebarRow] = []
+        layout: _PaneLayout | None = None
+
         if list_height > 0:
-            needs_you_row = self._needs_you_row(rows)
-            bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
-            layout = self._pane_layout(
-                list_y,
-                list_height,
-                bots_header,
-                bots_items,
-                custom_sections,
-                ws_items,
-                has_needs_you=needs_you_row is not None,
+            needs_you_row, bots_header, bots_items, custom_sections, ws_header, ws_items, layout = self._resolve_panes(
+                rows, list_y, list_height
             )
             self._splitter_y = layout.splitter_y
             if self._focused and self._follow_selection and selected_row is not None:
@@ -1477,6 +1552,101 @@ class WorkspaceSidebar(Widget):
                 cur = self._custom_scroll_tops.get(pane.provider_id, 0)
                 self._custom_scroll_tops[pane.provider_id] = max(0, min(cur, max_custom_scroll))
 
+        rx = self.rect.x
+        ry = self.rect.y
+        rw = self.rect.width
+        body_h = header_rows + list_height
+        rx1 = rx + rw
+        ry1 = ry + body_h
+        now = self._clock()
+        can_cache_body = (
+            body_h > 0
+            and not custom_sections
+            and self._row_canvas_cache is not None
+            and not canvas.uses_rust
+            and canvas._cells is not None
+            and 0 <= rx
+            and rx1 <= canvas.width
+            and 0 <= ry
+            and ry1 <= canvas.height
+        )
+        body_key: tuple[object, ...] | None = None
+        if can_cache_body:
+            assert canvas._cells is not None
+            cells = canvas._cells
+            row_uniform = canvas._row_uniform
+            clean_from = canvas._row_clean_from
+            base_cell = cells[ry][rx]
+            uniform_bg = (
+                base_cell.character == " "
+                and base_cell.style == Style(background=base_cell.style.background)
+                and all(
+                    cells[y][rx] is base_cell
+                    and (
+                        (row_uniform is not None and row_uniform[y]) or (clean_from is not None and rx >= clean_from[y])
+                    )
+                    for y in range(ry, ry1)
+                )
+            )
+            if uniform_bg:
+                ptr = self._pointer
+                body_ptr = ptr if (ptr is not None and ry <= ptr[1] < ry1) else None
+                ny_summary = (
+                    self._needs_you_summary()
+                    if (needs_you_row is not None and self._needs_you_summary is not None)
+                    else None
+                )
+                body_key = (
+                    rx,
+                    ry,
+                    rw,
+                    body_h,
+                    base_cell.style.background,
+                    self.workbench.active_session_key,
+                    selected_row.identity if (self._focused and selected_row is not None) else None,
+                    self._bots_scroll_top,
+                    self._scroll_top,
+                    self._focused,
+                    self._hovered,
+                    body_ptr,
+                    self._splitter_grab,
+                    self.workbench.bots_section_ratio,
+                    self._spinner_index if model.spinning else -1,
+                    self._reduced_motion(),
+                    self._renaming_key,
+                    self._rename_text,
+                    self._rename_cursor,
+                    int(now) if rw >= _TIME_MIN_WIDTH else 0,
+                    ny_summary,
+                    self._on_collapse_all is not None,
+                    self._has_new_bot_action(),
+                    self._last_provider_signature,
+                )
+                cached_body = self._body_canvas_cache
+                if (
+                    cached_body is not None
+                    and cached_body[0] is theme
+                    and cached_body[1] is icons
+                    and cached_body[2] is model
+                    and cached_body[3] == body_key
+                ):
+                    canvas.blit_rect(cached_body[4], rx, ry)
+                    self._new_hitboxes.update(cached_body[5])
+                    self._section_action_hitboxes.update(cached_body[6])
+                    self._fold_all_hitbox = cached_body[7]
+                    self._bots_scrollbar_visible = cached_body[8]
+                    self._scrollbar_visible = cached_body[9]
+                    self._splitter_y = cached_body[10]
+                    if footer_rows:
+                        self._paint_footer(canvas, footer_rows, selected_row=selected_row)
+                    else:
+                        self._release_hint_animation()
+                    return
+
+        if header_rows:
+            self._paint_header(canvas, self.rect.y, model)
+
+        if list_height > 0 and layout is not None:
             show_bots_bar = layout.bots_body_h > 0 and len(bots_items) > layout.bots_body_h and self.rect.width >= 18
             show_ws_bar = layout.ws_body_h > 0 and len(ws_items) > layout.ws_body_h and self.rect.width >= 18
             self._bots_scrollbar_visible = show_bots_bar
@@ -1484,7 +1654,6 @@ class WorkspaceSidebar(Widget):
 
             labels = model.labels
             scores = model.scores
-            now = self._clock()
             guide_fg = blend(theme.border, theme.muted, 0.55)
             sel_sub = blend(theme.subtle, theme.text, 0.65)
             section_bg = blend(theme.surface, theme.surface_alt, 0.45)
@@ -1641,6 +1810,26 @@ class WorkspaceSidebar(Widget):
                         len(ws_items),
                         scroll_top=self._scroll_top,
                     )
+
+        if body_key is not None and canvas._cells is not None:
+            cells = canvas._cells
+            snap_canvas = Canvas(rw, body_h, _use_rust=False)
+            snap_canvas._cells = [list(cells[y][rx:rx1]) for y in range(ry, ry1)]
+            snap_canvas._row_uniform = [False] * body_h
+            snap_canvas._row_clean_from = [rw] * body_h
+            self._body_canvas_cache = (
+                theme,
+                icons,
+                model,
+                body_key,
+                snap_canvas,
+                dict(self._new_hitboxes),
+                dict(self._section_action_hitboxes),
+                self._fold_all_hitbox,
+                self._bots_scrollbar_visible,
+                self._scrollbar_visible,
+                self._splitter_y,
+            )
 
         if footer_rows:
             self._paint_footer(canvas, footer_rows, selected_row=selected_row)
@@ -2799,9 +2988,134 @@ class WorkspaceSidebar(Widget):
 
     def _paint_footer(self, canvas: Canvas, footer_rows: int, *, selected_row: SidebarRow | None = None) -> None:
         theme = self.theme
+        icons = self.icons
         x = self.rect.x
         width = self.rect.width
         start_y, content_rows, divider_y = self._footer_bounds()
+        if content_rows <= 0:
+            if divider_y >= 0:
+                canvas.draw_spans(
+                    x,
+                    divider_y,
+                    (Span("─" * width, Style(foreground=theme.accent if self._focused else theme.border)),),
+                    max_width=width,
+                )
+            self._release_hint_animation()
+            return
+        fy0 = divider_y if divider_y >= 0 else start_y
+        fy1 = start_y + content_rows
+        fx1 = x + width
+        can_cache_footer = (
+            not self._hint_animating
+            and not self.is_renaming
+            and not canvas.uses_rust
+            and canvas._cells is not None
+            and 0 <= x
+            and fx1 <= canvas.width
+            and 0 <= fy0
+            and fy1 <= canvas.height
+        )
+        footer_key: tuple[object, ...] | None = None
+        if can_cache_footer:
+            on_screen = self._footer_on_screen()
+            ptr = self._pointer
+            footer_ptr = ptr if (ptr is not None and fy0 <= ptr[1] < fy1) else None
+            slides = self._slides_hints()
+            step_token: int | None = None
+            cacheable_phase = True
+            if slides and content_rows >= 2:
+                now_anim = self._animation_now()
+                if self._hint_urgent_active:
+                    cacheable_phase = False
+                elif self._hint_scroll_start is None:
+                    cacheable_phase = False
+                elif (
+                    on_screen
+                    and self._hint_pause_at is None
+                    and len(self._hint_scroll_hints) > 1
+                    and self._hint_timer is None
+                ):
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        pass
+                    else:
+                        cacheable_phase = False
+                if cacheable_phase and self._hint_timer_deadline is not None and now_anim >= self._hint_timer_deadline:
+                    cacheable_phase = False
+                if cacheable_phase:
+                    elapsed = self._effective_hint_elapsed(now_anim) + _HINT_EPSILON
+                    phase = elapsed % _HINT_CYCLE_SECONDS
+                    if phase >= _HINT_HOLD_SECONDS - 0.02:
+                        cacheable_phase = False
+                    else:
+                        step_token = int(elapsed // _HINT_CYCLE_SECONDS)
+            if cacheable_phase:
+                if self._focused:
+                    row_kind: object = (
+                        f"{selected_row.kind}:{selected_row.session_key}"
+                        if selected_row is not None and selected_row.kind == "section"
+                        else (selected_row.kind if selected_row is not None else None)
+                    )
+                    hint_state: object = (row_kind, self._focused_footer_pairs(selected_row))
+                else:
+                    hint_state = self._inactive_hint_groups()
+                footer_key = (
+                    x,
+                    fy0,
+                    fy1,
+                    width,
+                    divider_y,
+                    self._focused,
+                    on_screen,
+                    footer_ptr,
+                    slides,
+                    step_token,
+                    self._hint_manual_step,
+                    self._hint_urgent_manual_step,
+                    self._shortcut_index() if not slides else 0,
+                    self._hint_focus,
+                    self._hint_toggle,
+                    self._hint_chord,
+                    hint_state,
+                )
+                cached_f = self._footer_canvas_cache
+                if cached_f is not None and cached_f[0] is theme and cached_f[1] is icons and cached_f[2] == footer_key:
+                    base_y = cached_f[3]
+                    for off, snap_row in enumerate(cached_f[4]):
+                        canvas.blit_cells(base_y + off, x, snap_row)
+                    return
+
+        self._paint_footer_uncached(canvas, footer_rows, start_y, content_rows, divider_y, selected_row=selected_row)
+        if (
+            can_cache_footer
+            and footer_key is not None
+            and not self._hint_animating
+            and not self._hint_urgent_active
+            and canvas._cells is not None
+        ):
+            cells = canvas._cells
+            self._footer_canvas_cache = (
+                theme,
+                icons,
+                footer_key,
+                fy0,
+                [list(cells[y][x:fx1]) for y in range(fy0, fy1)],
+            )
+
+    def _paint_footer_uncached(
+        self,
+        canvas: Canvas,
+        footer_rows: int,
+        start_y: int,
+        content_rows: int,
+        divider_y: int,
+        *,
+        selected_row: SidebarRow | None = None,
+    ) -> None:
+        theme = self.theme
+        x = self.rect.x
+        width = self.rect.width
         footer_bg = theme.surface
         if divider_y >= 0:
             canvas.draw_spans(
@@ -2810,9 +3124,6 @@ class WorkspaceSidebar(Widget):
                 (Span("─" * width, Style(foreground=theme.accent if self._focused else theme.border)),),
                 max_width=width,
             )
-        if content_rows <= 0:
-            self._release_hint_animation()
-            return
         # Always paint the full footer dock background so empty rows never leave an unstyled strip.
         canvas.fill(x, start_y, width, content_rows, Style(background=footer_bg))
         if self.is_renaming:
@@ -4037,18 +4348,18 @@ class WorkspaceSidebar(Widget):
 
     def _handle_mouse(self, event: MouseEvent, host: Host) -> bool:
         inside = self.rect.contains(event.x, event.y)
+        if (
+            event.action is MouseAction.MOVE
+            and event.button == 3
+            and not self._splitter_grab
+            and self._scrollbar_grab is None
+            and ((event.x, event.y) if inside else None) == self._pointer
+        ):
+            return False
         list_y, list_height = self._list_bounds()
         rows = self.build_rows()
-        needs_you_row = self._needs_you_row(rows)
-        bots_header, bots_items, custom_sections, ws_header, ws_items = self._split_rows(rows)
-        layout = self._pane_layout(
-            list_y,
-            list_height,
-            bots_header,
-            bots_items,
-            custom_sections,
-            ws_items,
-            has_needs_you=needs_you_row is not None,
+        needs_you_row, bots_header, bots_items, custom_sections, ws_header, ws_items, layout = self._resolve_panes(
+            rows, list_y, list_height
         )
 
         if self._splitter_grab:

@@ -112,7 +112,7 @@ def describe_output(run: ServerToolRun) -> str:
         return run.error
     if not_reported(run.output):
         return "The provider did not report what this call returned"
-    if run.name == "web_search" or _results_in(run.output):
+    if run.name == "web_search" or run.name.startswith("web_search_") or _results_in(run.output):
         return describe_search(run.output)
     # Another provider's hosted tool: its payload is already text or a plain structure.
     return run.output if isinstance(run.output, str) else ""

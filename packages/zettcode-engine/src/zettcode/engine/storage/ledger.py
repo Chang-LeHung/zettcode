@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import os
@@ -1718,16 +1719,21 @@ def _stats_of(row: SessionUsage) -> SessionStats:
 
 def _write_json(path: Path, payload: dict[str, object]) -> bool:
     """Write a cache file whole and atomically; return whether it was written."""
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    replaced = False
     try:
-        temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        with temporary.open("wb") as handle:
+            handle.write(encoded)
+            handle.flush()
         os.replace(temporary, path)
+        replaced = True
     except OSError:
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
         return False
+    finally:
+        if not replaced:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
     return True
 
 

@@ -56,6 +56,9 @@ RETRY_DELAYS = (1.0, 2.0, 4.0)
 #: :data:`~.state.STALE_SECONDS`, so a missed beat or two is tolerated.
 BEAT_SECONDS = 5.0
 
+#: How long a starting daemon waits for the session broker to connect and register its session before failing start.
+BROKER_READY_SECONDS = 8.0
+
 #: Exit statuses, as the daemon's own process reports them.
 EXIT_OK = 0
 EXIT_UNUSABLE = 2
@@ -293,6 +296,77 @@ class Daemon:
             task, self._choice_task = self._choice_task, None
             task.cancel()
 
+    async def _race_stopping(self, coro: Any) -> Any:
+        """Await ``coro`` unless ``self.stopping`` fires first, cancelling ``coro`` cleanly on stop."""
+        if self.stopping.is_set():
+            coro.close()
+            return False
+        work = asyncio.ensure_future(coro)
+        stop = asyncio.ensure_future(self.stopping.wait())
+        try:
+            done, _ = await asyncio.wait((work, stop), return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                return work.result()
+            return False
+        finally:
+            for task in (work, stop):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, stop, return_exceptions=True)
+
+    async def _wait_broker_registered(self, timeout: float = BROKER_READY_SECONDS) -> tuple[bool, str]:
+        """Wait until this daemon's session is connected and registered on the broker roster.
+
+        Marking ``idle`` before the broker acknowledges ``op="session"`` races callers (such as ``dispatch_task`` or
+        ``daemon spawn`` followed by ``send_message``) that immediately address the returned session id.
+        """
+        link = getattr(self.client, "_link", None)
+        broker_client = getattr(link, "client", None)
+        if broker_client is None:
+            return True, ""
+        if (
+            getattr(broker_client, "_supervisor", None) is None
+            and not broker_client.connected
+            and getattr(broker_client, "_pusher", None) is None
+        ):
+            return True, ""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not self.stopping.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not broker_client.connected:
+                connected = await self._race_stopping(broker_client.wait_connected(remaining))
+                if self.stopping.is_set():
+                    return False, ""
+                if not connected:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+            registered = await self._race_stopping(broker_client.wait_registered(remaining))
+            if self.stopping.is_set():
+                return False, ""
+            if registered:
+                return True, ""
+            if broker_client.conflict:
+                return False, f"the session broker refused registration: {broker_client.conflict}"
+            finder = getattr(broker_client, "_finder", None)
+            if finder is not None and getattr(finder, "incompatible", False):
+                return False, broker_client.last_error or "the session broker speaks an incompatible protocol"
+            sleep_for = min(0.05, max(0.0, deadline - time.monotonic()))
+            if sleep_for <= 0:
+                break
+            await self._race_stopping(asyncio.sleep(sleep_for))
+        if self.stopping.is_set():
+            return False, ""
+        reason = (
+            broker_client.conflict
+            or broker_client.last_error
+            or "the session broker did not register this daemon in time"
+        )
+        return False, reason
+
     async def serve(self) -> int:
         """Answer messages until the process is asked to stop; return the exit status."""
         _stop_on_signals(self.stopping)
@@ -311,6 +385,12 @@ class Daemon:
             except (OSError, ValueError, SessionLockedError) as error:
                 if self.options.parent_session_id is not None:
                     return _failed(str(error))
+            registered, why = await self._wait_broker_registered()
+            if self.stopping.is_set():
+                return EXIT_OK
+            if not registered:
+                self.record.log(why)
+                return _failed(why)
             await self.mark("idle")
             ready = True
         finally:

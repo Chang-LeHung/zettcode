@@ -1362,6 +1362,15 @@ class Markdown:
         source text and theme, never on width, so a width change only rewraps the cached
         parsed blocks instead of re-parsing the entire document.
         """
+        tail_key = self._tail_key
+        if (
+            tail_key is not None
+            and width == self._width
+            and self.theme is self._theme
+            and len(self._text) == tail_key[0]
+            and self._stable_source == tail_key[1]
+        ):
+            return
         if self.theme != self._theme:
             self._theme = self.theme
             self._stable_source = 0
@@ -1537,7 +1546,13 @@ class MarkdownView(ScrollView):
         """
         self.markdown = Markdown(text)
         self.markdown_source = MarkdownSource(self.markdown)
-        super().__init__(self.markdown_source, follow_tail=follow_tail, focusable=focusable, selectable=True)
+        super().__init__(
+            self.markdown_source,
+            follow_tail=follow_tail,
+            focusable=focusable,
+            selectable=True,
+            cache_rows=True,
+        )
 
     def set_text(self, text: str) -> None:
         """Replace the document and repaint."""

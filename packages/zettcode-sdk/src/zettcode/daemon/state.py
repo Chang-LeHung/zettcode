@@ -42,7 +42,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 PROTOCOL = 1
 
 #: How long a start may take before a state file that never appeared counts as a failed spawn.
-START_SECONDS = 10.0
+START_SECONDS = 15.0
 
 #: What a daemon is doing, as ``list`` words it. ``starting`` is a spawn the broker has not answered yet;
 #: ``stopping`` is a kill that has been asked for and not yet landed.

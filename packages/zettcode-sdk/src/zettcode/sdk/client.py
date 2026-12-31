@@ -1218,7 +1218,14 @@ class Client:
         return SendLimits(limits.max_text, limits.rate_limit, limits.rate_window, limits.max_hops)
 
     async def send(
-        self, to: str, text: str, *, direct: bool = False, mode: str = MODE_STEER, images: Sequence[Image] = ()
+        self,
+        to: str,
+        text: str,
+        *,
+        direct: bool = False,
+        mode: str = MODE_STEER,
+        images: Sequence[Image] = (),
+        exact: bool = False,
     ) -> Delivered:
         """Send a message to another ZettCode session without going through this session's model.
 
@@ -1237,6 +1244,8 @@ class Client:
                 target is refused ``invalid``. On a direct turn, or on daemon/external front ends, a non-multimodal
                 model/harness refuses them; on a native relayed or steered turn, ``Session.relay``/``_steer_incoming``
                 omits them with a model-only note.
+            exact: Treat ``to`` only as an exact registered session ID, never falling back to handles, prefixes, or
+                titles.
 
         Returns:
             What the receiving session answered: who took it, and whether the turn started, was steered into the
@@ -1256,15 +1265,16 @@ class Client:
             )
         from zettcode.broker.models import SendError as BrokerSendError
 
+        send_kwargs: dict[str, Any] = {
+            "via": VIA_USER,
+            "direct": direct,
+            "mode": mode,
+            "images": [ImageData(item.media_type, bytes(item.data)) for item in images],
+        }
+        if exact:
+            send_kwargs["exact"] = True
         try:
-            delivered = await messenger.send(
-                to,
-                text,
-                via=VIA_USER,
-                direct=direct,
-                mode=mode,
-                images=[ImageData(item.media_type, bytes(item.data)) for item in images],
-            )
+            delivered = await messenger.send(to, text, **send_kwargs)
         except BrokerSendError as error:
             raise SendError(error.reason, str(error)) from error
         return Delivered(delivered.to.handle, delivered.disposition, delivered.direct)

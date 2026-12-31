@@ -117,6 +117,7 @@ class VRule(Widget):
     def __init__(self, character: str = "\u2502") -> None:
         super().__init__()
         self.character = character
+        self._single_col_cache: tuple[str, bool] = (character, len(character) == 1 and display_width(character) == 1)
 
     def measure(self, constraints: Constraints) -> Size:
         """Claim a single cell; the parent box supplies the full height."""
@@ -130,7 +131,38 @@ class VRule(Widget):
         x = self.rect.x
         y0 = self.rect.y
         ch = self.character
-        if len(ch) == 1 and display_width(ch) == 1:
+        cached_ch, single_col = self._single_col_cache
+        if cached_ch != ch:
+            single_col = len(ch) == 1 and display_width(ch) == 1
+            self._single_col_cache = (ch, single_col)
+        if single_col:
+            if not canvas.uses_rust and canvas._cells is not None and 0 <= x < canvas.width:
+                from ..render.canvas import _shared_cell, _with_background
+
+                cells = canvas._cells
+                row_uniform = canvas._row_uniform
+                clean_from = canvas._row_clean_from
+                y1 = min(canvas.height, y0 + self.rect.height)
+                y_start = max(0, y0)
+                last_bg: str | None = None
+                cell = _shared_cell(ch, style)
+                x_next = x + 1
+                width = canvas.width
+                for y in range(y_start, y1):
+                    row = cells[y]
+                    if clean_from is None or x < clean_from[y]:
+                        if row[x].continuation or (x_next < width and row[x_next].continuation):
+                            canvas._clear_glyph_at(row, x)
+                    existing_bg = row[x].style.background
+                    if existing_bg != last_bg:
+                        last_bg = existing_bg
+                        cell = _shared_cell(ch, style if existing_bg is None else _with_background(style, existing_bg))
+                    row[x] = cell
+                    if row_uniform is not None:
+                        row_uniform[y] = False
+                    if clean_from is not None and x_next > clean_from[y]:
+                        clean_from[y] = x_next
+                return
             for offset in range(self.rect.height):
                 canvas.set_cell(x, y0 + offset, ch, style)
             return

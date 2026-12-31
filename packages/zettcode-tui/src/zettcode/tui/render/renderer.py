@@ -28,7 +28,12 @@ SHOW_CURSOR = "\x1b[?25h"
 #: Stands for "no frame has been written yet", which no cursor position equals.
 _UNKNOWN = object()
 
-_SGR_CACHE: dict[tuple[Style, ColorDepth], str] = {}
+_SGR_BY_DEPTH: dict[ColorDepth, dict[Style, str]] = {
+    ColorDepth.MONO: {},
+    ColorDepth.ANSI16: {},
+    ColorDepth.ANSI256: {},
+    ColorDepth.TRUECOLOR: {},
+}
 _SGR_CACHE_LIMIT = 16384
 #: Maximum Kitty uploaded image IDs kept in terminal GPU memory before evicting oldest.
 _KITTY_UPLOAD_LIMIT = 32
@@ -56,14 +61,17 @@ def _encode_kitty_upload(image_id: int, png_bytes: bytes) -> str:
 
 def _cached_encode_style(style: Style, depth: ColorDepth) -> str:
     """Return the cached SGR sequence for ``(style, depth)``."""
-    key = (style, depth)
-    sgr = _SGR_CACHE.get(key)
+    by_style = _SGR_BY_DEPTH.get(depth)
+    if by_style is None:
+        by_style = {}
+        _SGR_BY_DEPTH[depth] = by_style
+    sgr = by_style.get(style)
     if sgr is not None:
         return sgr
-    if len(_SGR_CACHE) >= _SGR_CACHE_LIMIT:
-        _SGR_CACHE.clear()
+    if len(by_style) >= _SGR_CACHE_LIMIT:
+        by_style.clear()
     sgr = encode_style(style, depth)
-    _SGR_CACHE[key] = sgr
+    by_style[style] = sgr
     return sgr
 
 
@@ -176,37 +184,53 @@ class DifferentialRenderer:
             self._finish_frame(body, painted, canvas, cursor, full=full)
             return
 
-        stream = StringIO()
+        parts: list[str] = []
+        append = parts.append
         painted = False
         if full:
             # ED 2 erases the whole display. A resize renumbers every cell, so
             # diffing against the old frame would leave stale glyphs behind.
-            stream.write("\x1b[2J")
+            append("\x1b[2J")
             painted = True
         depth = self.color_depth
+        sgr_map = _SGR_BY_DEPTH.get(depth)
+        if sgr_map is None:
+            sgr_map = {}
+            _SGR_BY_DEPTH[depth] = sgr_map
+        sgr_get = sgr_map.get
+        prev_cells = None if full or self.previous is None else self.previous.cells
         for y, row in enumerate(canvas.cells):
-            previous_row = None if full or self.previous is None else self.previous.cells[y]
+            previous_row = None if prev_cells is None else prev_cells[y]
             if previous_row is not None and previous_row == row:
                 continue  # An untouched row costs no bytes at all.
             painted = True
             start, end = _changed_bounds(row, previous_row)
             # CUP carries a 1-based row and column; the canvas is 0-based.
-            stream.write(f"\x1b[{y + 1};{start + 1}H")
+            append(f"\x1b[{y + 1};{start + 1}H")
             active_style: Style | None = None
+            last_cell: Cell | None = None
+            last_char = " "
             for cell in row[start : end + 1]:
+                if cell is last_cell:
+                    append(last_char)
+                    continue
                 if cell.continuation:
                     continue  # The wide glyph's leading cell painted this column.
                 cell_style = cell.style
                 if cell_style is not active_style and cell_style != active_style:
-                    # SGR is stateful, so it is emitted only where a run's style
-                    # actually changes rather than once per cell.
-                    stream.write(_cached_encode_style(cell_style, depth))
+                    sgr = sgr_get(cell_style)
+                    if sgr is None:
+                        sgr = _cached_encode_style(cell_style, depth)
+                    append(sgr)
                     active_style = cell_style
-                stream.write(cell.character or " ")
+                ch = cell.character or " "
+                last_cell = cell
+                last_char = ch
+                append(ch)
             # SGR 0 resets colour and attributes before the next CUP, so a run
             # cannot bleed past the row it belongs to.
-            stream.write("\x1b[0m")
-        self._finish_frame(stream.getvalue(), painted, canvas, cursor, full=full)
+            append("\x1b[0m")
+        self._finish_frame("".join(parts), painted, canvas, cursor, full=full)
 
     def _rect_repainted(self, canvas: Canvas, img: CanvasImage, *, full: bool) -> bool:
         """Return whether the current frame's text diff wrote across ``img``'s rectangle."""
@@ -544,14 +568,22 @@ def _changed_bounds(row: list[Cell], previous: list[Cell] | None) -> tuple[int, 
         return 0, length - 1
 
     start = 0
-    while start < length and (row[start] is previous[start] or row[start] == previous[start]):
+    while start < length:
+        a = row[start]
+        b = previous[start]
+        if a is not b and a != b:
+            break
         start += 1
     if start == length:
         # An empty range keeps this a total function: a caller that forgot to
         # skip an identical row gets "nothing to paint" instead of an IndexError.
         return 0, -1
     end = length - 1
-    while end > start and (row[end] is previous[end] or row[end] == previous[end]):
+    while end > start:
+        a = row[end]
+        b = previous[end]
+        if a is not b and a != b:
+            break
         end -= 1
 
     # A wide glyph occupies a leading cell plus one or more continuation cells.

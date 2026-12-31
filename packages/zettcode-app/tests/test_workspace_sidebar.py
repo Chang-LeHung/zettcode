@@ -6362,3 +6362,118 @@ def test_page_up_and_down_still_scroll_the_transcript_with_the_sidebar_focused(t
     assert app.app.dispatch(KeyEvent(key="page_down")) is True
     assert builds == []
     app.app.close()
+
+
+def test_sidebar_body_cache_checks_all_rows_and_footer_clears_wide_glyphs_and_resolve_panes_checks_identity(
+    tmp_path: Path, monkeypatch
+):
+    """Regression: multi-row uniform_bg check, footer wide-glyph clearing, and _resolve_panes object identity."""
+    from zettcode.app.ui.widgets.workspace_sidebar import SidebarRow
+    from zettcode.tui import Canvas, Rect, Style
+    from zettcode.tui.render import display_width
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 20)
+    app.app.mount()
+    app._toggle_sidebar()
+    sidebar = app._sidebar
+    assert sidebar is not None
+    sidebar.layout(Rect(1, 0, 28, 16))
+
+    # 1. _resolve_panes must compare object identity (`is`), not bare `id()` + `len()`.
+    rows = sidebar.build_rows()
+    list_y, list_h = sidebar._list_bounds()
+    res1 = sidebar._resolve_panes(rows, list_y, list_h)
+    # Build a distinct list of equal length with different content; _resolve_panes must NOT return stale res1.
+    alt_rows = [SidebarRow("add", section_id="workspaces") for _ in rows]
+    res2 = sidebar._resolve_panes(alt_rows, list_y, list_h)
+    assert res2 is not res1
+    assert len(res2[5]) == len(alt_rows)
+
+    # 2. _body_canvas_cache must reject hitting when a non-first row has a different background.
+    warm = Canvas(40, 16, _use_rust=False)
+    warm.fill(0, 0, 40, 16, Style(background="#111111"))
+    sidebar.render(warm)
+    assert sidebar._body_canvas_cache is not None
+
+    mixed_bg = Canvas(40, 16, _use_rust=False)
+    mixed_bg.fill(0, 0, 40, 16, Style(background="#111111"))
+    mixed_bg.fill(0, 10, 40, 1, Style(background="#552222"))  # row 10 is inside body [0, 13) with row_uniform=True!
+    sidebar.render(mixed_bg)
+    mixed_fresh = Canvas(40, 16, _use_rust=False)
+    mixed_fresh.fill(0, 0, 40, 16, Style(background="#111111"))
+    mixed_fresh.fill(0, 10, 40, 1, Style(background="#552222"))
+    sidebar._body_canvas_cache = None
+    sidebar._footer_canvas_cache = None
+    sidebar.render(mixed_fresh)
+    assert mixed_bg.cells == mixed_fresh.cells
+    assert any(cell.style.background == "#552222" for cell in mixed_bg.cells[10][1:29])
+
+    # 3. _paint_footer cache hit must clear straddling wide glyphs at both x and x + width.
+    sidebar._hint_animating = False
+    f_warm = Canvas(40, 16, _use_rust=False)
+    sidebar.render(f_warm)
+    assert sidebar._footer_canvas_cache is not None
+
+    f_wide = Canvas(40, 16, _use_rust=False)
+    for y in range(16):
+        f_wide.draw_text(0, y, "中文" * 18)  # wide glyphs straddling x=1 (0,1) and fx1=29 (28,29)
+    sidebar.render(f_wide)
+    for y, row in enumerate(f_wide.cells):
+        col = 0
+        while col < len(row):
+            cell = row[col]
+            assert not cell.continuation, f"orphan continuation at ({col}, {y})"
+            span = 0
+            while col + span + 1 < len(row) and row[col + span + 1].continuation:
+                span += 1
+            w = display_width(cell.character)
+            assert span == (w - 1 if w > 1 else 0), f"broken wide glyph at ({col}, {y})"
+            col += span + 1
+
+    app.app.close()
+
+
+async def test_sidebar_footer_cache_restarts_hint_timer_after_rapid_pause_and_resume(tmp_path: Path, monkeypatch):
+    """Rapid pause+resume between renders must bypass the footer cache and restart ``_hint_timer``."""
+    from zettcode.tui import Canvas, Rect
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    now = 100.0
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.clock = lambda: now
+    app.app.resize(120, 24)
+    app.app.mount()
+    app._toggle_sidebar()
+    sidebar = app._sidebar
+    assert sidebar is not None
+    sidebar.layout(Rect(0, 0, 28, 20))
+
+    # First render initializes the carousel clock, hint pool, and wake timer.
+    sidebar.render(Canvas(40, 20, _use_rust=False))
+    assert sidebar._slides_hints() is True
+    assert len(sidebar._hint_scroll_hints) > 1
+    assert sidebar._hint_timer is not None
+
+    # Second render warms the footer cache during the calm hold phase.
+    now += 0.2
+    sidebar.render(Canvas(40, 20, _use_rust=False))
+    assert sidebar._footer_canvas_cache is not None
+    assert sidebar._hint_timer is not None
+
+    # Rapid pause + resume cancels `_hint_timer` without changing `footer_key`.
+    sidebar._pause_hint_cycle(snap=True)
+    assert sidebar._hint_timer is None
+    now += 0.05
+    sidebar._resume_hint_cycle()
+    assert sidebar._hint_pause_at is None
+    assert sidebar._hint_timer is None
+
+    # Next render must bypass the footer cache and reschedule `_hint_timer`.
+    sidebar.render(Canvas(40, 20, _use_rust=False))
+    assert sidebar._hint_timer is not None
+    sidebar._cancel_hint_timer()
+    app.app.close()

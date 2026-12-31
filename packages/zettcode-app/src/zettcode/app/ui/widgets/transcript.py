@@ -45,7 +45,7 @@ from zettcode.tui import (
     Theme,
     current_icons,
 )
-from zettcode.tui.render import display_width, image_capability_epoch
+from zettcode.tui.render import Cell, display_width, image_capability_epoch
 
 #: Badge shown once the reader scrolls away from the newest line. It names the
 #: shortcut so the mouse and the keyboard offer the same way back.
@@ -207,6 +207,9 @@ class TranscriptSource(LineSource):
         self._last_hint_slot = -1
         self._expanded_groups_snapshot: frozenset[int] = frozenset()
         self._width_layouts: dict[int, _WidthLayout] = {}
+        self._line_cache: dict[int, TextLine] = {}
+        self._last_owner_pos = 0
+        self._sync_locked = False
 
     @property
     def width(self) -> int:
@@ -220,12 +223,17 @@ class TranscriptSource(LineSource):
 
     def count(self, width: int) -> int:
         """Return how many terminal lines the transcript occupies at ``width``."""
-        self._sync(width)
+        if not (self._sync_locked and width == self._width):
+            self._sync(width)
         return self._count
 
     def line(self, index: int, width: int) -> TextLine:
         """Return one rendered line, resolving its owning entry block on demand if needed."""
-        self._sync(width)
+        if not (self._sync_locked and width == self._width):
+            self._sync(width)
+        cached = self._line_cache.get(index)
+        if cached is not None:
+            return cached
         if not self._blocks:
             return TextLine()
         position = self._owner(index)
@@ -245,7 +253,11 @@ class TranscriptSource(LineSource):
             local = 0
         elif local >= self._heights[position]:
             local = max(0, self._heights[position] - 1)
-        return block.line(local, width)
+        result = block.line(local, width)
+        if len(self._line_cache) >= 2048:
+            self._line_cache.clear()
+        self._line_cache[index] = result
+        return result
 
     def entry_at(self, index: int, width: int) -> Entry | None:
         """Return the entry that owns a rendered line, for hit testing."""
@@ -307,9 +319,26 @@ class TranscriptSource(LineSource):
         """Return the position of the block that owns a line.
 
         ``_starts`` holds the first line of every block, so the last start at or
-        before ``index`` names it.
+        before ``index`` names it. Sequential row iteration checks the last
+        matched block and its successor in O(1) before falling back to binary search.
         """
-        return min(max(0, bisect_right(self._starts, index) - 1), len(self._blocks) - 1)
+        n = len(self._blocks)
+        pos = self._last_owner_pos
+        starts = self._starts
+        heights = self._heights
+        if 0 <= pos < n:
+            start = starts[pos]
+            if start <= index < start + heights[pos]:
+                return pos
+            nxt = pos + 1
+            if nxt < n:
+                next_start = starts[nxt]
+                if next_start <= index < next_start + heights[nxt]:
+                    self._last_owner_pos = nxt
+                    return nxt
+        pos = min(max(0, bisect_right(starts, index) - 1), n - 1)
+        self._last_owner_pos = pos
+        return pos
 
     def _find_item_pos(self, target: Entry | ToolGroup) -> int | None:
         """Return the position of ``target`` (or its enclosing group) in ``self._items``."""
@@ -387,6 +416,8 @@ class TranscriptSource(LineSource):
                     min_changed = pos
         if min_changed < len(blocks):
             self._recompute_starts(min_changed + 1)
+        self._line_cache.clear()
+        self._last_owner_pos = 0
 
     def resolve_viewport(
         self,
@@ -444,6 +475,8 @@ class TranscriptSource(LineSource):
                         break
             if min_changed < n:
                 self._recompute_starts(min_changed + 1)
+            self._line_cache.clear()
+            self._last_owner_pos = 0
             return None
 
         anchor_pos: int | None = None
@@ -501,6 +534,8 @@ class TranscriptSource(LineSource):
                         min_changed = idx
         if min_changed < n:
             self._recompute_starts(min_changed + 1)
+        self._line_cache.clear()
+        self._last_owner_pos = 0
         return self._starts[anchor_pos] + min(anchor_offset, max(0, heights[anchor_pos] - 1))
 
     def resolve_budget(
@@ -550,6 +585,9 @@ class TranscriptSource(LineSource):
                 break
             if resolved_any and perf_counter() >= deadline:
                 break
+        if resolved_any:
+            self._line_cache.clear()
+            self._last_owner_pos = 0
         if min_changed < n:
             self._recompute_starts(min_changed + 1)
         if anchor_pos is not None and anchor_line is not None:
@@ -621,7 +659,7 @@ class TranscriptSource(LineSource):
         if (
             width == self._width
             and self.transcript.version == self._version
-            and self._theme == self.theme
+            and (self._theme is self.theme or self._theme == self.theme)
             and self._icons is icons
             and self._presenters is self.transcript.presenters
             and self._image_epoch == image_epoch
@@ -630,6 +668,8 @@ class TranscriptSource(LineSource):
                 positions = [pos for pos, block in enumerate(self._blocks) if block is None]
                 self._resolve_positions(positions, width)
             return
+        self._line_cache.clear()
+        self._last_owner_pos = 0
         entries = self.transcript.entries
         compact = self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT
         if self._presenters is not self.transcript.presenters:
@@ -1021,6 +1061,7 @@ class TranscriptView(ScrollView):
         self._last_outer_scroll: tuple[float, Literal["up", "down"]] | None = None
         self._clock: Callable[[], float] = monotonic
         self._badge_cache: tuple[tuple[bool, bool, Rect], tuple[Rect, str] | None] | None = None
+        self._badge_cells_cache: tuple[tuple[object, ...], list[Cell]] | None = None
         self._last_hover_key: tuple[int, int, int, Rect, int, bool, bool] | None = None
 
     def _presenting(self) -> bool:
@@ -1267,9 +1308,14 @@ class TranscriptView(ScrollView):
             elif not presenting:
                 self._cancel_reflow()
         self._tool_frame_start.clear()
-        super().render(canvas)
-        self._render_scrollbar(canvas)
-        self._render_badge(canvas)
+        if not self.rect.empty:
+            self.transcript_source._sync_locked = True
+        try:
+            super().render(canvas)
+            self._render_scrollbar(canvas)
+            self._render_badge(canvas)
+        finally:
+            self.transcript_source._sync_locked = False
 
     @property
     def scrolled_up(self) -> bool:
@@ -1364,16 +1410,49 @@ class TranscriptView(ScrollView):
             return
         x, thumb_top, thumb_size, _total = geom
         badge = self.badge_rect()
+        badge_y = -1 if badge is None else badge.y
         track_style = Style(foreground=self.theme.border)
         thumb_style = Style(foreground=self.theme.accent if self._scrollbar_dragging else self.theme.subtle)
+        rect_y = self.rect.y
+        thumb_end = thumb_top + thumb_size
+        if not canvas.uses_rust and canvas._cells is not None and 0 <= x < canvas.width:
+            from zettcode.tui.render.canvas import _shared_cell, _with_background
+
+            cells = canvas._cells
+            row_uniform = canvas._row_uniform
+            clean_from = canvas._row_clean_from
+            height = canvas.height
+            width = canvas.width
+            x_next = x + 1
+            track_cell_default = _shared_cell("\u2502", track_style)
+            thumb_cell_default = _shared_cell("\u2503", thumb_style)
+            for row in range(self.rect.height):
+                y = rect_y + row
+                if y == badge_y or not (0 <= y < height):
+                    continue
+                target_row = cells[y]
+                if clean_from is None or x < clean_from[y]:
+                    if target_row[x].continuation or (x_next < width and target_row[x_next].continuation):
+                        canvas._clear_glyph_at(target_row, x)
+                in_thumb = thumb_top <= row < thumb_end
+                existing_bg = target_row[x].style.background
+                if existing_bg is None:
+                    target_row[x] = thumb_cell_default if in_thumb else track_cell_default
+                elif in_thumb:
+                    target_row[x] = _shared_cell("\u2503", _with_background(thumb_style, existing_bg))
+                else:
+                    target_row[x] = _shared_cell("\u2502", _with_background(track_style, existing_bg))
+                if row_uniform is not None:
+                    row_uniform[y] = False
+                if clean_from is not None and x_next > clean_from[y]:
+                    clean_from[y] = x_next
+            return
         for row in range(self.rect.height):
-            y = self.rect.y + row
-            if badge is not None and y == badge.y:
+            y = rect_y + row
+            if y == badge_y:
                 continue
-            in_thumb = thumb_top <= row < thumb_top + thumb_size
-            canvas.draw_text(
-                x, y, "\u2503" if in_thumb else "\u2502", thumb_style if in_thumb else track_style, max_width=1
-            )
+            in_thumb = thumb_top <= row < thumb_end
+            canvas.set_cell(x, y, "\u2503" if in_thumb else "\u2502", thumb_style if in_thumb else track_style)
 
     def _scroll_to_scrollbar_y(self, y: int) -> None:
         geom = self._scrollbar_geometry()
@@ -1396,9 +1475,38 @@ class TranscriptView(ScrollView):
         if layout is None:
             return
         rect, label = layout
-        bg = self.theme.selection if self._badge_hovered else self.theme.surface_alt
-        style = Style(foreground=self.theme.text, background=bg, bold=self._badge_hovered)
-        arrow = Style(foreground=self.theme.accent_bright, background=bg, bold=True)
+        theme = self.theme
+        bg = theme.selection if self._badge_hovered else theme.surface_alt
+        x0 = rect.x
+        y = rect.y
+        x1 = min(canvas.width, x0 + rect.width)
+        if not canvas.uses_rust and canvas._cells is not None and 0 <= y < canvas.height and 0 <= x0 < x1:
+            key: tuple[object, ...] = (
+                x1 - x0,
+                label,
+                self._badge_hovered,
+                bg,
+                theme.text,
+                theme.accent_bright,
+            )
+            cached = self._badge_cells_cache
+            cells = canvas._cells
+            row = cells[y]
+            if cached is not None and cached[0] == key:
+                canvas.blit_cells(y, x0, cached[1])
+                return
+            style = Style(foreground=theme.text, background=bg, bold=self._badge_hovered)
+            arrow = Style(foreground=theme.accent_bright, background=bg, bold=True)
+            spans = (
+                (Span(" ", style), Span(BADGE_ARROW, arrow), Span(label, style), Span(" ", style))
+                if label
+                else (Span(" ", style), Span(BADGE_ARROW, arrow), Span(" ", style))
+            )
+            canvas.draw_spans(x0, y, spans, max_width=rect.width)
+            self._badge_cells_cache = (key, list(row[x0:x1]))
+            return
+        style = Style(foreground=theme.text, background=bg, bold=self._badge_hovered)
+        arrow = Style(foreground=theme.accent_bright, background=bg, bold=True)
         spans = (
             (Span(" ", style), Span(BADGE_ARROW, arrow), Span(label, style), Span(" ", style))
             if label

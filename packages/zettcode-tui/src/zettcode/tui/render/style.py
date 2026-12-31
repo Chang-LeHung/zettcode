@@ -95,6 +95,10 @@ class Style:
             return True
         if not isinstance(other, Style):
             return NotImplemented
+        h1 = self._hash_cache
+        h2 = other._hash_cache
+        if h1 is not None and h2 is not None and h1 != h2:
+            return False
         return (
             self.foreground == other.foreground
             and self.background == other.background
@@ -214,6 +218,7 @@ class Cell:
     character: str = " "
     style: Style = DEFAULT_STYLE
     continuation: bool = False
+    _inverted: Cell | None = field(default=None, init=False, repr=False, compare=False)
 
     def __eq__(self, other: object) -> bool:
         if self is other:

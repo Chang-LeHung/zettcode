@@ -136,12 +136,14 @@ class ScrollView(Widget):
         self._frame_start: int | None = None
         self.cache_rows = cache_rows
         self._row_cache: dict[tuple[int, int, str | None], tuple[TextLine, list[Cell]]] = {}
+        self._inv_row_cache: dict[tuple[int, int, str | None], tuple[TextLine, list[Cell]]] = {}
 
     def set_source(self, source: LineSource) -> None:
         """Swap the backing ``LineSource`` and clear selection and row caches."""
         self.source = source
         self.clear_selection()
         self._row_cache.clear()
+        self._inv_row_cache.clear()
         self.invalidate()
 
     @property
@@ -180,62 +182,115 @@ class ScrollView(Widget):
         # Row cell caching is only used on pure-Python canvases; when the Rust core is active,
         # drawing directly into the flat u64 buffer is faster than copying Python Cell slices.
         use_cache = self.cache_rows and not canvas.uses_rust and self.rect.width > 0 and canvas._cells is not None
-        if use_cache and len(self._row_cache) > 512:
+        if use_cache and len(self._row_cache) > 1024:
             self._row_cache.clear()
+            self._inv_row_cache.clear()
+        elif use_cache and len(self._inv_row_cache) > 1024:
+            self._inv_row_cache.clear()
         # Track native image placements per occurrence (keyed by placement id + screen origin y)
         # so identical images shown twice on screen each receive their own placement.
         image_tracks: dict[tuple[int, int], tuple[ImagePlacement, int, int, set[int]]] = {}
-        for row in range(self.rect.height):
-            index = self.top + row
-            if index >= count:
-                break
-            line = self.source.line(index, self.line_width)
-            y = self.rect.y + row
-            if use_cache and 0 <= y < canvas.height and 0 <= self.rect.x < canvas.width:
-                assert canvas._cells is not None
-                x0 = self.rect.x
-                x1 = min(canvas.width, x0 + self.rect.width)
-                target_row = canvas._cells[y]
-                first_cell = target_row[x0]
-                row_uniform = canvas._row_uniform
+        line_width = self.line_width
+        rect_x = self.rect.x
+        rect_y = self.rect.y
+        rect_w = self.rect.width
+        source_line = self.source.line
+        row_uniform = canvas._row_uniform
+        clean_from = canvas._row_clean_from
+        cells = canvas._cells
+        x1_clamped = min(canvas.width, rect_x + rect_w)
+        span_w = x1_clamped - rect_x
+        x_in_bounds = 0 <= rect_x < canvas.width and span_w > 0
+        canvas_h = canvas.height
+        sel_first = selection[0][0] if selection is not None else -1
+        sel_first_col = selection[0][1] if selection is not None else 0
+        sel_last = selection[1][0] if selection is not None else -1
+        sel_last_col = selection[1][1] if selection is not None else 0
+        row_cache = self._row_cache
+        inv_row_cache = self._inv_row_cache
+        row_cache_get = row_cache.get
+        inv_row_cache_get = inv_row_cache.get
+        top = self.top
+        visible_rows = min(self.rect.height, max(0, count - top))
+        for row in range(visible_rows):
+            index = top + row
+            line = source_line(index, line_width)
+            y = rect_y + row
+            in_sel = selection is not None and sel_first <= index <= sel_last
+            if use_cache and x_in_bounds and 0 <= y < canvas_h:
+                assert cells is not None
+                target_row = cells[y]
+                first_cell = target_row[rect_x]
                 uniform_bg = (
-                    x1 > x0
-                    and first_cell.character == " "
-                    and first_cell.style.foreground is None
+                    first_cell.character == " "
+                    and first_cell.style == Style(background=first_cell.style.background)
                     and (
                         (row_uniform is not None and row_uniform[y])
-                        or all(cell is first_cell for cell in target_row[x0:x1])
+                        or (clean_from is not None and rect_x >= clean_from[y])
+                        or all(cell is first_cell for cell in target_row[rect_x:x1_clamped])
                     )
                 )
                 if uniform_bg:
-                    key = (id(line), x1 - x0, first_cell.style.background)
-                    cached = self._row_cache.get(key)
-                    if cached is not None and cached[0] is line:
-                        target_row[x0:x1] = cached[1]
-                        if row_uniform is not None:
-                            row_uniform[y] = False
+                    key = (id(line), span_w, first_cell.style.background)
+                    full_sel = in_sel and (
+                        (sel_first < index < sel_last)
+                        or (index == sel_first == sel_last and sel_first_col == 0 and sel_last_col >= line.width)
+                        or (index == sel_first < sel_last and sel_first_col == 0)
+                        or (sel_first < index == sel_last and sel_last_col >= line.width)
+                    )
+                    if full_sel:
+                        inv_cached = inv_row_cache_get(key)
+                        if inv_cached is not None and inv_cached[0] is line:
+                            target_row[rect_x:x1_clamped] = inv_cached[1]
+                            if row_uniform is not None:
+                                row_uniform[y] = False
+                            if clean_from is not None and x1_clamped > clean_from[y]:
+                                clean_from[y] = x1_clamped
+                        else:
+                            cached = row_cache_get(key)
+                            if cached is not None and cached[0] is line:
+                                target_row[rect_x:x1_clamped] = cached[1]
+                                if row_uniform is not None:
+                                    row_uniform[y] = False
+                                if clean_from is not None and x1_clamped > clean_from[y]:
+                                    clean_from[y] = x1_clamped
+                            else:
+                                canvas.draw_spans(rect_x, y, line.spans, max_width=rect_w)
+                                row_cache[key] = (line, list(target_row[rect_x:x1_clamped]))
+                            self._paint_selection(canvas, row, index, line, selection)
+                            inv_row_cache[key] = (line, list(target_row[rect_x:x1_clamped]))
                     else:
-                        canvas.draw_spans(x0, y, line.spans, max_width=self.rect.width)
-                        self._row_cache[key] = (line, list(target_row[x0:x1]))
+                        cached = row_cache_get(key)
+                        if cached is not None and cached[0] is line:
+                            target_row[rect_x:x1_clamped] = cached[1]
+                            if row_uniform is not None:
+                                row_uniform[y] = False
+                            if clean_from is not None and x1_clamped > clean_from[y]:
+                                clean_from[y] = x1_clamped
+                        else:
+                            canvas.draw_spans(rect_x, y, line.spans, max_width=rect_w)
+                            row_cache[key] = (line, list(target_row[rect_x:x1_clamped]))
+                        if in_sel:
+                            self._paint_selection(canvas, row, index, line, selection)
                 else:
-                    canvas.draw_spans(x0, y, line.spans, max_width=self.rect.width)
+                    canvas.draw_spans(rect_x, y, line.spans, max_width=rect_w)
+                    if in_sel:
+                        self._paint_selection(canvas, row, index, line, selection)
             else:
-                canvas.draw_spans(self.rect.x, y, line.spans, max_width=self.rect.width)
-            self._paint_selection(canvas, row, index, line, selection)
-            meta = line.metadata.get("image_placement") if isinstance(line.metadata, dict) else None
-            if (
-                isinstance(meta, tuple)
-                and len(meta) == 3
-                and isinstance(meta[0], ImagePlacement)
-                and (selection is None or not (selection[0][0] <= index <= selection[1][0]))
-            ):
-                placement, row_idx, x_offset = meta
-                origin_y = y - row_idx
-                track_key = (id(placement), origin_y)
-                if track_key not in image_tracks:
-                    image_tracks[track_key] = (placement, self.rect.x + x_offset, origin_y, {row_idx})
-                else:
-                    image_tracks[track_key][3].add(row_idx)
+                canvas.draw_spans(rect_x, y, line.spans, max_width=rect_w)
+                if in_sel:
+                    self._paint_selection(canvas, row, index, line, selection)
+            raw_meta = line.metadata
+            if raw_meta is not None and isinstance(raw_meta, dict) and not in_sel:
+                meta = raw_meta.get("image_placement")
+                if isinstance(meta, tuple) and len(meta) == 3 and isinstance(meta[0], ImagePlacement):
+                    placement, row_idx, x_offset = meta
+                    origin_y = y - row_idx
+                    track_key = (id(placement), origin_y)
+                    if track_key not in image_tracks:
+                        image_tracks[track_key] = (placement, rect_x + x_offset, origin_y, {row_idx})
+                    else:
+                        image_tracks[track_key][3].add(row_idx)
         for placement, img_x, img_y, seen_rows in image_tracks.values():
             if not seen_rows:
                 continue
@@ -377,11 +432,16 @@ class ScrollView(Widget):
             return ""
         (first, first_column), (last, last_column) = bounds
         lines: list[str] = []
+        width = self.line_width
+        source_line = self.source.line
         for index in range(first, last + 1):
-            line = self.source.line(index, self.line_width)
+            line = source_line(index, width)
             left = first_column if index == first else 0
             right = last_column if index == last else line.width
-            lines.append(slice_columns(line.text, left, right))
+            if left <= 0 and right >= line.width:
+                lines.append(line.text)
+            else:
+                lines.append(slice_columns(line.text, left, right))
         return "\n".join(lines)
 
     def clear_selection(self) -> None:
@@ -494,8 +554,8 @@ class ScrollView(Widget):
         (first, first_column), (last, last_column) = bounds
         if not first <= index <= last:
             return
-        start = first_column if index == first else 0
-        end = last_column if index == last else line.width
+        start = max(0, min(first_column if index == first else 0, self.rect.width))
+        end = max(0, min(last_column if index == last else line.width, self.rect.width))
         if end > start:
             canvas.invert_range(self.rect.x + start, self.rect.y + row, end - start)
 

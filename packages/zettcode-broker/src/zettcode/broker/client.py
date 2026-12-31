@@ -161,6 +161,7 @@ class BrokerClient:
         self._started_at = time.time()
         self._session: SessionInfo | None = None
         self._roster: tuple[PeerInfo, ...] = ()
+        self._roster_listeners: set[Callable[[tuple[PeerInfo, ...]], None]] = set()
         self._groups: tuple[GroupInfo, ...] = ()
         #: Called, on the loop, with each line an observer is told: ``{"kind": "message", "message": {...}}`` for a
         #: message that passed, ``{"kind": "graph"}`` when who is here or which groups exist changed.
@@ -188,6 +189,7 @@ class BrokerClient:
         self._numbers = itertools.count(1)
         # Telling the broker what this session is.
         self._dirty = False
+        self._registered_session: str | None = None
         self._pusher: asyncio.Task[None] | None = None
         self._supervisor: asyncio.Task[None] | None = None
         self._closing = False
@@ -243,6 +245,15 @@ class BrokerClient:
         if wanted != self._observing:
             self._observing = wanted
             self._say({"op": "observe" if wanted else "unobserve"})
+
+    def subscribe_roster(self, listener: Callable[[tuple[PeerInfo, ...]], None]) -> Callable[[], None]:
+        """Register an extra roster listener alongside ``on_roster``; returns a callback that removes it."""
+        self._roster_listeners.add(listener)
+
+        def unsubscribe() -> None:
+            self._roster_listeners.discard(listener)
+
+        return unsubscribe
 
     def subscribe_choices(self, listener: Callable[[tuple[Choice, ...]], None]) -> None:
         """Follow live choices on this connection, including after reconnect. Never replay answers."""
@@ -421,13 +432,30 @@ class BrokerClient:
         the roster waits here. ``False`` also covers a refusal such as ``duplicate``, which is then in
         :attr:`conflict`.
         """
-        if not self._connected:
+        if not self._connected or self._session is None:
             return False
+        if (
+            self._connected
+            and self._conflict is None
+            and self._session is not None
+            and self._registered_session == self._session.session_id
+            and not self._dirty
+            and (self._pusher is None or self._pusher.done())
+        ):
+            return True
+        target_id = self._session.session_id
+        if (self._registered_session != target_id or self._dirty) and (self._pusher is None or self._pusher.done()):
+            self._schedule_push()
         try:
             await asyncio.wait_for(self._registered(), timeout)
         except Exception:  # noqa: BLE001 - a lost connection is a failed wait, not a raise
             return False
-        return self._connected and self._conflict is None
+        return (
+            self._connected
+            and self._conflict is None
+            and self._session is not None
+            and self._registered_session == self._session.session_id
+        )
 
     async def close(self) -> None:
         """Disconnect and stop trying. Quick, idempotent, and never raises."""
@@ -677,6 +705,8 @@ class BrokerClient:
         to it; a send in that gap would be refused for having no session. The wait is bounded and a failure of it is
         not this call's to report: the send that follows gets the broker's own answer.
         """
+        if self._connected and self._dirty and (self._pusher is None or self._pusher.done()):
+            self._schedule_push()
         pusher = self._pusher
         if pusher is not None and not pusher.done():
             with contextlib.suppress(Exception):  # the send that follows gets the broker's own answer
@@ -718,6 +748,7 @@ class BrokerClient:
     def _drop(self) -> None:
         """Forget the connection: nothing can be sent now, and whatever was waiting on it has failed."""
         was, self._connected = self._connected, False
+        self._registered_session = None
         self._watched = False
         self._groups = ()
         self._outbox.clear()
@@ -752,8 +783,8 @@ class BrokerClient:
             self._finder.incompatible = False
             self._finder.last_error = None
             self._outage.recovered()
-            self._came_up.set()
             self._schedule_push()
+            self._came_up.set()
             for watching in list(self._watching):
                 self._ask("watch", watching)
             if self._observing:
@@ -886,6 +917,9 @@ class BrokerClient:
         if self.on_roster is not None:
             with contextlib.suppress(Exception):  # a listener's bug must not end the connection
                 self.on_roster(self._roster)
+        for listener in tuple(self._roster_listeners):
+            with contextlib.suppress(Exception):  # a listener's bug must not end the connection
+                listener(self._roster)
 
     # -- telling the broker what this session is --------------------------------------------------
     def _schedule_push(self) -> None:
@@ -898,13 +932,27 @@ class BrokerClient:
         while self._dirty and self._connected:
             self._dirty = False
             info = self._session
+            ws = self._ws
             try:
                 await self._tell({"op": "leave"} if info is None else _describe(info))
+                if not self._connected or self._ws is not ws:
+                    self._dirty = True
+                    continue
+                self._registered_session = None if info is None else info.session_id
                 self._set_conflict(None)
             except Refused as error:
+                if not self._connected or self._ws is not ws:
+                    self._dirty = True
+                    continue
                 if error.reason == "duplicate":
+                    self._registered_session = None
                     self._set_conflict(str(error))
-            except Exception:  # noqa: BLE001 - a lost connection: the next one pushes the latest again
+                elif info is not None and self._registered_session != info.session_id:
+                    self._registered_session = None
+            except Exception:  # noqa: BLE001 - a lost connection or timeout: keep dirty so a retry can push
+                self._dirty = True
+                if self._connected and self._ws is not ws:
+                    continue
                 return
 
     async def _tell(self, line: dict[str, Any]) -> dict[str, Any]:

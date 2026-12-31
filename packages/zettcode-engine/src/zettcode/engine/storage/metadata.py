@@ -406,6 +406,7 @@ def write_session_metadata(
     A repair checks for a valid row under that same lock so it cannot overwrite a newer row.
     """
     temporary: str | None = None
+    replaced = False
     lock = SingletonLock(path.with_suffix(".lock"))
     try:
         if not lock.acquire(wait=2.0):
@@ -417,26 +418,26 @@ def write_session_metadata(
             if update is not None:
                 metadata = update(current or metadata)
         text = json.dumps(metadata.model_dump(mode="json"), ensure_ascii=False, allow_nan=False, sort_keys=True)
+        payload = (text + "\n").encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
-        handle = tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
-        )
+        handle = tempfile.NamedTemporaryFile("wb", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False)
         temporary = handle.name
         with handle:
-            handle.write(text + "\n")
+            handle.write(payload)
+            handle.flush()
             if durable:
-                handle.flush()
                 os.fsync(handle.fileno())
         if durable:
             _replace_and_sync(temporary, path)
         else:
             os.replace(temporary, path)
+        replaced = True
     except OSError:
-        if temporary is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(temporary)
         return False
     finally:
+        if temporary is not None and not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
         lock.release()
     return True
 
@@ -513,7 +514,7 @@ def read_metadata(path: Path, *, max_bytes: int | None = None) -> list[SessionIn
         try:
             record = METADATA.validate_json(line)
         except ValidationError as error:
-            if index == len(lines) - 1:
+            if all(not rest.strip() for rest in lines[index + 1 :]):
                 break  # A crash can tear the line being appended; the rest is intact.
             raise ValueError(f"Corrupt metadata file {path.name} at line {index + 1}") from error
         match record:

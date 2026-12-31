@@ -621,6 +621,10 @@ class WebSearchTool(ToolHandler):
 
     names = frozenset({"web_search"})
 
+    def handles(self, kind: str, name: str = "") -> bool:
+        """Claim ``web_search`` and provider-suffixed variants (e.g. ``web_search_preview``)."""
+        return kind == TOOL and (name in self.names or name.startswith("web_search_"))
+
     def describe(self, name: str, arguments: Mapping[str, object]) -> ToolRow:
         """Name the query; the call is the endpoint's, so nothing else of it is ours to show."""
         query = argument(arguments, "query")
