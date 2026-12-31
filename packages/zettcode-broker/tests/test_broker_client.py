@@ -1189,3 +1189,191 @@ async def test_a_broker_that_comes_back_as_old_as_the_one_ended_is_not_ended_aga
         for holder in holders:
             holder.kill()
             holder.wait()
+
+
+async def test_wait_registered_reports_false_on_refusal_timeout_or_no_session_and_retries_dirty_push(fake):
+    """``wait_registered`` must only return ``True`` after the broker actually acknowledges ``op='session'``."""
+    from zettcode.broker.protocol import Refused
+
+    # 1. No session set: connected, yet nothing is registered.
+    _, no_session = await fake()
+    await no_session.start()
+    assert await no_session.wait_connected(2)
+    assert await no_session.wait_registered(0.2) is False
+
+    # 2. A non-duplicate refusal (e.g. invalid) does not falsely report registered.
+    _, refused_client = await fake()
+    refused_client.set_session(session(B))
+    calls = 0
+
+    async def refuse_then_accept(line: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise Refused("invalid", "rejected for test")
+        return {"op": "done", "n": 1, "handle": "b"}
+
+    refused_client._tell = refuse_then_accept  # type: ignore[method-assign]
+    await refused_client.start()
+    assert await refused_client.wait_connected(2)
+    await eventually(lambda: calls >= 1)
+    assert refused_client._registered_session is None
+    # A subsequent wait_registered re-triggers push because _registered_session != target_id.
+    assert await refused_client.wait_registered(2) is True
+    assert refused_client._registered_session == B
+
+    # 3. A timeout during push keeps _dirty=True so wait_registered returns False and a retry succeeds.
+    _, timeout_client = await fake(request_timeout=0.1)
+    timeout_client.set_session(session(A))
+    attempts = 0
+
+    async def timeout_then_accept(line: dict[str, Any]) -> dict[str, Any]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise asyncio.TimeoutError
+        return {"op": "done", "n": 1, "handle": "a"}
+
+    timeout_client._tell = timeout_then_accept  # type: ignore[method-assign]
+    await timeout_client.start()
+    assert await timeout_client.wait_connected(2)
+    await eventually(lambda: attempts >= 1 and timeout_client._pusher is not None and timeout_client._pusher.done())
+    assert timeout_client._registered_session is None
+    assert timeout_client._dirty is True
+    assert await timeout_client.wait_registered(2) is True
+    assert timeout_client._registered_session == A and attempts == 2
+
+
+async def test_external_session_ensure_registered_recovers_after_broker_restart(tmp_path: Path):
+    """After a broker restart during slow startup, ``ensure_registered`` waits for reconnect and re-registration."""
+    from broker_helpers import Host
+    from zettcode.broker.external import ExternalSession
+
+    host = Host(tmp_path)
+    await host.start()
+    ext = ExternalSession("ext-reconnect", "Ext Reconnect", directory=tmp_path, connect_timeout=3.0)
+    try:
+        await ext.connect()
+        assert await ext.ensure_registered(2.0) is True
+        # Restart the broker while the external session is open (simulating a drop during slow harness.open).
+        await host.stop()
+        await eventually(lambda: not ext.connected, 3.0)
+        restarted = Host(tmp_path)
+        await restarted.start()
+        try:
+            assert await ext.ensure_registered(4.0) is True
+            assert ext.connected
+            assert restarted.broker.roster.owner_of("ext-reconnect") is not None
+        finally:
+            await restarted.stop()
+    finally:
+        await ext.close()
+        await host.stop()
+
+
+async def test_push_ignores_stale_reply_when_connection_drops_or_replaces():
+    """A reply resolved for an old WebSocket must never mark ``_registered_session`` after ``_drop`` or reconnect."""
+    # 1. Connection drops after reply is resolved on the old socket, before _push resumes.
+    client = BrokerClient()
+    ws1 = object()
+    client._ws = ws1
+    client._connected = True
+    client._conflict = "duplicate session"
+    client._session = session(A, "alpha")
+    client._dirty = True
+
+    async def tell_then_drop(line: dict[str, Any]) -> dict[str, Any]:
+        del line
+        client._drop()
+        return {"op": "done", "n": 1, "handle": "alpha"}
+
+    client._tell = tell_then_drop  # type: ignore[method-assign]
+    await client._push()
+
+    assert client._registered_session is None
+    assert client._dirty is True
+    assert client._conflict == "duplicate session"
+
+    # 2. Connection is replaced while _tell is in flight: stale ws1 ack triggers a fresh push on ws2.
+    client2 = BrokerClient()
+    ws_old = object()
+    ws_new = object()
+    client2._ws = ws_old
+    client2._connected = True
+    client2._session = session(B, "beta")
+    client2._dirty = True
+    pushed_on: list[object] = []
+
+    async def tell_with_swap(line: dict[str, Any]) -> dict[str, Any]:
+        del line
+        current = client2._ws
+        pushed_on.append(current)
+        if current is ws_old:
+            client2._drop()
+            client2._ws = ws_new
+            client2._connected = True
+        return {"op": "done", "n": len(pushed_on), "handle": "beta"}
+
+    client2._tell = tell_with_swap  # type: ignore[method-assign]
+    await client2._push()
+
+    assert pushed_on == [ws_old, ws_new]
+    assert client2._registered_session == B
+    assert client2._dirty is False
+
+
+async def test_push_continues_on_new_socket_after_exception_on_old_socket():
+    """An exception from an old WebSocket must not abandon a freshly reconnected WebSocket."""
+    client = BrokerClient()
+    ws_old = object()
+    ws_new = object()
+    client._ws = ws_old
+    client._connected = True
+    client._session = session(A, "alpha")
+    client._dirty = True
+    pushed_on: list[object] = []
+
+    async def tell_raise_then_ok(line: dict[str, Any]) -> dict[str, Any]:
+        del line
+        current = client._ws
+        pushed_on.append(current)
+        if current is ws_old:
+            client._drop()
+            client._ws = ws_new
+            client._connected = True
+            raise ConnectionError("old socket closed")
+        return {"op": "done", "n": 2, "handle": "alpha"}
+
+    client._tell = tell_raise_then_ok  # type: ignore[method-assign]
+    await client._push()
+
+    assert pushed_on == [ws_old, ws_new]
+    assert client._registered_session == A
+    assert client._dirty is False
+
+
+async def test_wait_registered_fast_path_and_subscribe_roster():
+    """``wait_registered`` returns immediately when already clean/registered, and ``subscribe_roster`` notifies."""
+    client = BrokerClient()
+    client._connected = True
+    client._session = session(A, "alpha")
+    client._registered_session = A
+    client._dirty = False
+    client._conflict = None
+
+    async def must_not_run() -> None:
+        raise AssertionError("fast path should not await _registered")
+
+    client._registered = must_not_run  # type: ignore[method-assign]
+    assert await client.wait_registered(0.1) is True
+
+    seen_primary: list[int] = []
+    seen_sub: list[int] = []
+    client.on_roster = lambda entries: seen_primary.append(len(entries))
+    unsub = client.subscribe_roster(lambda entries: seen_sub.append(len(entries)))
+    client._notify_roster()
+    unsub()
+    client._notify_roster()
+
+    assert seen_primary == [0, 0]
+    assert seen_sub == [0]

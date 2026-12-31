@@ -39,7 +39,9 @@ if RUST_CORE_AVAILABLE:
     object.__setattr__(DEFAULT_STYLE, "_rust_id", 0)
 _BG_CACHE: dict[tuple[Style, str], Style] = {}
 _INVERT_CACHE: dict[Style, Style] = {}
-_CELL_CACHE: dict[tuple[str, Style], Cell] = {(" ", DEFAULT_STYLE): BLANK_CELL}
+_CELL_BY_STYLE: dict[Style, dict[str, Cell]] = {DEFAULT_STYLE: {" ": BLANK_CELL}}
+_CELL_TOTAL = 1
+_CONT_CELL_CACHE: dict[Style, Cell] = {}
 _CELL_CACHE_LIMIT = 65536
 _STYLE_CACHE_LIMIT = 16384
 
@@ -89,17 +91,51 @@ def _style_from_id(sid: int) -> Style:
     return style
 
 
+def _glyph_map(style: Style) -> dict[str, Cell]:
+    """Return the per-style ``glyph -> Cell`` map, creating one when needed."""
+    global _CELL_TOTAL
+    gmap = _CELL_BY_STYLE.get(style)
+    if gmap is not None:
+        return gmap
+    if _CELL_TOTAL >= _CELL_CACHE_LIMIT or len(_CELL_BY_STYLE) >= _STYLE_CACHE_LIMIT:
+        _CELL_BY_STYLE.clear()
+        _CELL_BY_STYLE[DEFAULT_STYLE] = {" ": BLANK_CELL}
+        _CELL_TOTAL = 1
+        gmap = _CELL_BY_STYLE.get(style)
+        if gmap is not None:
+            return gmap
+    gmap = {}
+    _CELL_BY_STYLE[style] = gmap
+    return gmap
+
+
 def _shared_cell(glyph: str, style: Style) -> Cell:
     """Return a shared immutable ``Cell`` for ``(glyph, style)``."""
-    key = (glyph, style)
-    cell = _CELL_CACHE.get(key)
+    global _CELL_TOTAL
+    gmap = _glyph_map(style)
+    cell = gmap.get(glyph)
     if cell is not None:
         return cell
-    if len(_CELL_CACHE) >= _CELL_CACHE_LIMIT:
-        _CELL_CACHE.clear()
-        _CELL_CACHE[(" ", DEFAULT_STYLE)] = BLANK_CELL
+    if _CELL_TOTAL >= _CELL_CACHE_LIMIT or len(_CELL_BY_STYLE) >= _STYLE_CACHE_LIMIT:
+        _CELL_BY_STYLE.clear()
+        _CELL_BY_STYLE[DEFAULT_STYLE] = {" ": BLANK_CELL}
+        _CELL_TOTAL = 1
+        gmap = _glyph_map(style)
     cell = Cell(glyph, style)
-    _CELL_CACHE[key] = cell
+    gmap[glyph] = cell
+    _CELL_TOTAL += 1
+    return cell
+
+
+def _continuation_cell(style: Style) -> Cell:
+    """Return a shared immutable wide-glyph continuation ``Cell`` for ``style``."""
+    cell = _CONT_CELL_CACHE.get(style)
+    if cell is not None:
+        return cell
+    if len(_CONT_CELL_CACHE) >= _STYLE_CACHE_LIMIT:
+        _CONT_CELL_CACHE.clear()
+    cell = Cell("", style, continuation=True)
+    _CONT_CELL_CACHE[style] = cell
     return cell
 
 
@@ -175,7 +211,7 @@ def _glyph_span(row: list[Cell], column: int) -> tuple[int, int] | None:
 class Canvas:
     """Clipped two-dimensional cell buffer."""
 
-    __slots__ = ("width", "height", "_rust", "_cells", "_row_uniform", "_images")
+    __slots__ = ("width", "height", "_rust", "_cells", "_row_uniform", "_row_clean_from", "_images")
 
     def __init__(self, width: int, height: int, *, _use_rust: bool | None = None) -> None:
         """Allocate the full grid of blank cells."""
@@ -186,10 +222,12 @@ class Canvas:
             self._rust: Any | None = _rust_core.RustCanvas(width, height)
             self._cells: list[list[Cell]] | None = None
             self._row_uniform: list[bool] | None = None
+            self._row_clean_from: list[int] | None = None
         else:
             self._rust = None
             self._cells = [[BLANK_CELL] * width for _ in range(height)]
             self._row_uniform = [True] * height
+            self._row_clean_from = [0] * height
         self._images: list[CanvasImage] = []
         self.__post_init__()
 
@@ -265,17 +303,34 @@ class Canvas:
                 self._cells[y][x - 1] = Cell(previous.character + character, previous.style, previous.continuation)
                 if self._row_uniform is not None:
                     self._row_uniform[y] = False
+                if self._row_clean_from is not None and x > self._row_clean_from[y]:
+                    self._row_clean_from[y] = x
             return 0
         if x < 0 or x + width > self.width:
             return width
-        style = self._keep_background(x, y, style)
         row = self._cells[y]
-        self._clear_overlapping_glyphs(row, x, width)
+        if style.background is None:
+            existing = row[x].style.background
+            if existing is not None:
+                style = _with_background(style, existing)
+        clean_from = self._row_clean_from
+        if clean_from is None or x < clean_from[y]:
+            if width == 1:
+                if row[x].continuation:
+                    self._clear_glyph_at(row, x)
+                elif x + 1 < self.width and row[x + 1].continuation:
+                    self._clear_glyph_at(row, x)
+            else:
+                self._clear_overlapping_glyphs(row, x, width)
         row[x] = _shared_cell(glyph, style)
-        for offset in range(1, width):
-            row[x + offset] = Cell("", style, continuation=True)
+        if width > 1:
+            cont = _continuation_cell(style)
+            for offset in range(1, width):
+                row[x + offset] = cont
         if self._row_uniform is not None:
             self._row_uniform[y] = False
+        if clean_from is not None and x + width > clean_from[y]:
+            clean_from[y] = x + width
         return width
 
     def _clear_glyph_at(self, row: list[Cell], column: int) -> None:
@@ -338,37 +393,72 @@ class Canvas:
             chunk = text[:limit]
             row = self._cells[y]
             size = len(chunk)
+            clean_from = self._row_clean_from
+            in_clean_tail = clean_from is not None and x >= clean_from[y]
             # Every cell of the chunk is rewritten as a one-column cell, so only a
             # wide glyph cut by either edge of the chunk can be left half-written.
-            if row[x].continuation:
-                self._clear_glyph_at(row, x)
-            if x + size < self.width and row[x + size].continuation:
-                self._clear_glyph_at(row, x + size)
-            if style.background is not None:
-                for offset, ch in enumerate(chunk):
-                    row[x + offset] = _shared_cell(ch, style)
-            else:
-                last_bg: str | None = None
+            if not in_clean_tail:
+                if row[x].continuation:
+                    self._clear_glyph_at(row, x)
+                if x + size < self.width and row[x + size].continuation:
+                    self._clear_glyph_at(row, x + size)
+            if style.background is not None or in_clean_tail:
                 resolved = style
-                for offset, ch in enumerate(chunk):
-                    existing_bg = row[x + offset].style.background
+                if style.background is None:
+                    existing_bg = row[x].style.background
+                    if existing_bg is not None:
+                        resolved = _with_background(style, existing_bg)
+                gmap = _glyph_map(resolved)
+                gget = gmap.get
+                col = x
+                for ch in chunk:
+                    cell = gget(ch)
+                    if cell is None:
+                        cell = _shared_cell(ch, resolved)
+                        gmap = _glyph_map(resolved)
+                        gget = gmap.get
+                    row[col] = cell
+                    col += 1
+            else:
+                last_bg = row[x].style.background
+                resolved = style if last_bg is None else _with_background(style, last_bg)
+                gmap = _glyph_map(resolved)
+                gget = gmap.get
+                col = x
+                for ch in chunk:
+                    existing_bg = row[col].style.background
                     if existing_bg != last_bg:
                         last_bg = existing_bg
                         resolved = style if existing_bg is None else _with_background(style, existing_bg)
-                    row[x + offset] = _shared_cell(ch, resolved)
+                        gmap = _glyph_map(resolved)
+                        gget = gmap.get
+                    cell = gget(ch)
+                    if cell is None:
+                        cell = _shared_cell(ch, resolved)
+                        gmap = _glyph_map(resolved)
+                        gget = gmap.get
+                    row[col] = cell
+                    col += 1
             if self._row_uniform is not None:
                 self._row_uniform[y] = False
-            return len(chunk)
+            if clean_from is not None and x + size > clean_from[y]:
+                clean_from[y] = x + size
+            return size
 
         used = 0
         on_row = 0 <= y < self.height
         row_cells = self._cells[y] if on_row else None
+        clean_from = self._row_clean_from if on_row else None
+        clean_col = clean_from[y] if clean_from is not None else self.width
         has_bg = style.background is not None
         last_ch = ""
         last_glyph = ""
         last_w = 0
         last_row_bg: str | None = None
         resolved_style = style
+        cur_gmap: dict[str, Cell] | None = _glyph_map(style) if has_bg else None
+        cur_gget = cur_gmap.get if cur_gmap is not None else None
+        max_col_written = -1
         for character in text:
             if character in "\r\n":
                 break
@@ -376,6 +466,8 @@ class Canvas:
                 spaces = tab_size - ((x + used) % tab_size)
                 spaces = min(spaces, max(0, limit - used))
                 self.fill(x + used, y, spaces, 1, style)
+                if clean_from is not None:
+                    clean_col = clean_from[y]
                 used += spaces
                 continue
             if character == last_ch:
@@ -391,19 +483,41 @@ class Canvas:
                     cell_style = style
                 else:
                     existing_bg = row_cells[col].style.background
-                    if existing_bg != last_row_bg:
+                    if cur_gget is None or existing_bg != last_row_bg:
                         last_row_bg = existing_bg
                         resolved_style = style if existing_bg is None else _with_background(style, existing_bg)
+                        cur_gmap = _glyph_map(resolved_style)
+                        cur_gget = cur_gmap.get
                     cell_style = resolved_style
-                self._clear_overlapping_glyphs(row_cells, col, width)
-                row_cells[col] = _shared_cell(glyph, cell_style)
-                for offset in range(1, width):
-                    row_cells[col + offset] = Cell("", cell_style, continuation=True)
-                if self._row_uniform is not None:
-                    self._row_uniform[y] = False
+                if col < clean_col:
+                    if width == 1:
+                        if row_cells[col].continuation or (col + 1 < self.width and row_cells[col + 1].continuation):
+                            self._clear_glyph_at(row_cells, col)
+                    else:
+                        self._clear_overlapping_glyphs(row_cells, col, width)
+                assert cur_gget is not None
+                cell = cur_gget(glyph)
+                if cell is None:
+                    cell = _shared_cell(glyph, cell_style)
+                    cur_gmap = _glyph_map(cell_style)
+                    cur_gget = cur_gmap.get
+                row_cells[col] = cell
+                if width > 1:
+                    cont = _continuation_cell(cell_style)
+                    for offset in range(1, width):
+                        row_cells[col + offset] = cont
+                if col + width > max_col_written:
+                    max_col_written = col + width
             else:
                 self.set_cell(col, y, character, style)
+                if clean_from is not None:
+                    clean_col = clean_from[y]
             used += width
+        if max_col_written >= 0:
+            if self._row_uniform is not None:
+                self._row_uniform[y] = False
+            if clean_from is not None and max_col_written > clean_from[y]:
+                clean_from[y] = max_col_written
         return used
 
     def clear(self, style: Style = DEFAULT_STYLE) -> None:
@@ -417,6 +531,7 @@ class Canvas:
         width = self.width
         self._cells = [[blank] * width for _ in range(self.height)]
         self._row_uniform = [True] * self.height
+        self._row_clean_from = [0] * self.height
 
     def copy_from(self, source: Canvas) -> None:
         """Overwrite every cell of this canvas from a same-sized ``source`` canvas."""
@@ -435,6 +550,9 @@ class Canvas:
             assert source._cells is not None
             self._cells = [list(row) for row in source._cells]
             self._row_uniform = list(source._row_uniform) if source._row_uniform is not None else [False] * self.height
+            self._row_clean_from = (
+                list(source._row_clean_from) if source._row_clean_from is not None else [self.width] * self.height
+            )
             return
         self.blit_rect(source, 0, 0, 0, 0, self.width, self.height)
 
@@ -618,6 +736,26 @@ class Canvas:
         if length <= 0:
             return
 
+        # Fast path: pure-Python full-row blit from a distinct canvas (the common row/panel cache path).
+        if self._rust is None and source._rust is None and source is not self and src_x == 0 and length == source.width:
+            assert self._cells is not None and source._cells is not None
+            source_row = source._cells[source_y]
+            if not source_row[0].continuation:
+                row = self._cells[y]
+                dst_end = dst_x + length
+                clean_from = self._row_clean_from
+                if clean_from is None or dst_x < clean_from[y]:
+                    if row[dst_x].continuation:
+                        self._clear_glyph_at(row, dst_x)
+                    if dst_end < self.width and row[dst_end].continuation:
+                        self._clear_glyph_at(row, dst_end)
+                row[dst_x:dst_end] = source_row
+                if self._row_uniform is not None:
+                    self._row_uniform[y] = False
+                if clean_from is not None and dst_end > clean_from[y]:
+                    clean_from[y] = dst_end
+                return
+
         # Snapshot the source row, so a canvas blitted onto itself still reads the
         # cells it had before the copy.
         source_row = source.row_cells(source_y)
@@ -667,6 +805,52 @@ class Canvas:
         row[dst_x:dst_end] = copied
         if self._row_uniform is not None:
             self._row_uniform[y] = False
+        if self._row_clean_from is not None and dst_end > self._row_clean_from[y]:
+            self._row_clean_from[y] = dst_end
+
+    def blit_cells(self, y: int, x0: int, cells: list[Cell]) -> None:
+        """Write a pre-rendered whole-glyph cell slice at ``(x0, y)`` while preserving wide-glyph invariants.
+
+        Requires ``self._cells is not None``, ``0 <= y < self.height``, ``0 <= x0``, and
+        ``x0 + len(cells) <= self.width`` with whole glyphs inside ``cells``. Any existing wide
+        glyph straddling ``x0`` or ``x0 + len(cells)`` is cleared before replacing the slice.
+        """
+        length = len(cells)
+        if length <= 0 or not (0 <= y < self.height):
+            return
+        x1 = x0 + length
+        if x0 < 0 or x1 > self.width:
+            return
+        if self._rust is not None:
+            self._cells = None
+            dest_row = self.row_cells(y)
+            cleared: list[int] = []
+            for column in (x0, x1):
+                if column < self.width and dest_row[column].continuation:
+                    span = _glyph_span(dest_row, column)
+                    if span is not None:
+                        self._clear_glyph_at(dest_row, column)
+                        lead, last = span
+                        cleared.extend(range(lead, last + 1))
+            for column in cleared:
+                c = dest_row[column]
+                self._rust.set_cell_raw(column, y, c.character, _style_id(c.style), c.continuation)
+            for offset, c in enumerate(cells):
+                self._rust.set_cell_raw(x0 + offset, y, c.character, _style_id(c.style), c.continuation)
+            return
+        assert self._cells is not None
+        row = self._cells[y]
+        clean_from = self._row_clean_from
+        if clean_from is None or x0 < clean_from[y]:
+            if row[x0].continuation:
+                self._clear_glyph_at(row, x0)
+            if x1 < self.width and row[x1].continuation:
+                self._clear_glyph_at(row, x1)
+        row[x0:x1] = cells
+        if self._row_uniform is not None:
+            self._row_uniform[y] = False
+        if clean_from is not None and x1 > clean_from[y]:
+            clean_from[y] = x1
 
     def fill(self, x: int, y: int, width: int, height: int, style: Style, character: str = " ") -> None:
         """Fill one clipped rectangle.
@@ -698,26 +882,36 @@ class Canvas:
         cell = _shared_cell(character, style)
         blank = _shared_cell(" ", style)
         full_uniform_row = x0 == 0 and x1 == self.width and glyph_width <= 1
+        clean_from = self._row_clean_from
         for row_index in range(y0, y1):
             row = self._cells[row_index]
             # A wide glyph cut by either edge of the rectangle is cleared whole,
             # including the half that lies outside the rectangle.
-            if row[x0].continuation:
-                self._clear_glyph_at(row, x0)
-            if x1 < self.width and row[x1].continuation:
-                self._clear_glyph_at(row, x1)
+            if clean_from is None or x0 < clean_from[row_index]:
+                if row[x0].continuation:
+                    self._clear_glyph_at(row, x0)
+                if x1 < self.width and row[x1].continuation:
+                    self._clear_glyph_at(row, x1)
             if glyph_width <= 1:
                 row[x0:x1] = [cell] * count
                 if self._row_uniform is not None:
                     self._row_uniform[row_index] = full_uniform_row
+                if clean_from is not None:
+                    if x1 == self.width:
+                        clean_from[row_index] = x0
+                    elif x1 > clean_from[row_index]:
+                        clean_from[row_index] = x1
                 continue
             if self._row_uniform is not None:
                 self._row_uniform[row_index] = False
+            if clean_from is not None and x1 > clean_from[row_index]:
+                clean_from[row_index] = x1
+            cont = _continuation_cell(style)
             column = x0
             while column + glyph_width <= x1:
                 row[column] = cell
                 for offset in range(1, glyph_width):
-                    row[column + offset] = Cell("", style, continuation=True)
+                    row[column + offset] = cont
                 column += glyph_width
             if column < x1:
                 row[column:x1] = [blank] * (x1 - column)
@@ -731,20 +925,27 @@ class Canvas:
             self._rust.invert_range(x, y, width)
             return
         assert self._cells is not None
+        x0 = 0 if x < 0 else x
+        x1 = x + width
+        if x1 > self.width:
+            x1 = self.width
+        if x0 >= x1:
+            return
         row = self._cells[y]
-        last_style: Style | None = None
-        last_inv: Style = DEFAULT_STYLE
-        for column in range(max(0, x), min(self.width, x + width)):
+        for column in range(x0, x1):
             cell = row[column]
             if cell.continuation:
                 continue
-            style = cell.style
-            if style is not last_style:
-                last_style = style
-                last_inv = _inverted_style(style)
-            row[column] = _shared_cell(cell.character, last_inv)
+            inv = cell._inverted
+            if inv is None:
+                inv = _shared_cell(cell.character, _inverted_style(cell.style))
+                object.__setattr__(cell, "_inverted", inv)
+                object.__setattr__(inv, "_inverted", cell)
+            row[column] = inv
         if self._row_uniform is not None:
             self._row_uniform[y] = False
+        if self._row_clean_from is not None and x1 > self._row_clean_from[y]:
+            self._row_clean_from[y] = x1
 
     def cell_at(self, x: int, y: int) -> Cell:
         """Return one cell without materialising the full canvas grid."""
@@ -821,3 +1022,5 @@ class Canvas:
             row[column] = _shared_cell(cell.character, transform(cell.style))
         if self._row_uniform is not None:
             self._row_uniform[y] = False
+        if self._row_clean_from is not None and x1 > self._row_clean_from[y]:
+            self._row_clean_from[y] = x1

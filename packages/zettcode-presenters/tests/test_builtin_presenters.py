@@ -797,3 +797,43 @@ def test_task_presenter_renders_sanitized_external_live_activity_and_omits_empty
     assert "\x1b" not in lines[0].text
     assert "\n" not in lines[0].text
     assert "Reading app.py line2" in lines[0].text
+
+
+def test_web_search_presenter_animates_spinner_while_running_and_stops_when_settled():
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.presenters.presenters import DEFAULT_PRESENTERS, WebSearchPresenter, block_for, tool_color
+    from zettcode.presenters.pulse import SPINNER_GLYPHS, SPINNER_STEP_FRAMES
+    from zettcode.tui import DONE, FAILED
+
+    for tool_name in ("web_search", "web_search_preview", "web_search_20250305"):
+        entry = ToolEntry(
+            id=950,
+            call_id="ws-1",
+            tool=tool_name,
+            title="Searched the web",
+            status=EntryStatus.RUNNING,
+            started_at=0.0,
+        )
+        presenter = DEFAULT_PRESENTERS.for_entry(entry)
+        assert isinstance(presenter, WebSearchPresenter), tool_name
+        assert tool_color(tool_name, DARK) == DARK.tools.web_search
+
+        seen_glyphs: list[str] = []
+        for step in range(len(SPINNER_GLYPHS)):
+            frame = step * SPINNER_STEP_FRAMES
+            block = block_for(entry, 60, DARK, frame)
+            heading = block.line(1, 60).text
+            assert heading.startswith(f"{SPINNER_GLYPHS[step]} Searched the web")
+            seen_glyphs.append(heading[0])
+        assert seen_glyphs == list(SPINNER_GLYPHS)
+
+        entry.status = EntryStatus.COMPLETED
+        settled_a = block_for(entry, 60, DARK, 0).line(1, 60).text
+        settled_b = block_for(entry, 60, DARK, SPINNER_STEP_FRAMES * 3).line(1, 60).text
+        assert settled_a.startswith(f"{DONE} Searched the web")
+        assert settled_a == settled_b
+        assert presenter.look(entry, 0) == presenter.look(entry, SPINNER_STEP_FRAMES * 3)
+
+        entry.status = EntryStatus.FAILED
+        failed = block_for(entry, 60, DARK, SPINNER_STEP_FRAMES * 5).line(1, 60).text
+        assert failed.startswith(f"{FAILED} Searched the web")

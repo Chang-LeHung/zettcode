@@ -1989,3 +1989,716 @@ async def test_bot_coordinator_supports_external_harness_creation_dispatch_and_t
     else:
         # Codex daemons are POSIX-only; on Windows preserve the stored permission string.
         assert bad_perm_codex.worker_permission == "bogus"
+
+
+async def test_dispatch_task_retries_transient_unknown_session_race_and_succeeds(tmp_path: Path):
+    """A brief pre-delivery ``no active session is called '<uuid>'`` race is retried until the worker registers."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("RaceBot", repo, bot_id="racebot", session_id="bot-sess")
+    worker_uuid = "01a2ca74-535a-759e-9c04-cce63e99c66a"
+    attempts = 0
+
+    class _FlakyClient:
+        def __init__(self) -> None:
+            self.session = _FakeSession("bot-sess")
+            self.calls: list[tuple[str, bool]] = []
+
+        async def send(
+            self,
+            to: str,
+            text: str,
+            *,
+            direct: bool = False,
+            mode: str = "steer",
+            images: Any = (),
+            exact: bool = False,
+        ) -> Any:
+            nonlocal attempts
+            del text, mode, images
+            attempts += 1
+            self.calls.append((to, exact))
+            if attempts == 1:
+                raise SendError("unknown", f"no active session is called '{to}'")
+            if attempts == 2:
+                raise SendError("gone", "the addressed session ID is no longer registered")
+            return SimpleNamespace(direct=direct)
+
+    client = _FlakyClient()
+    stopped: list[str] = []
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        return DaemonInfo(session_id=worker_uuid, workspace=str(workspace), status="idle")
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(session_id)
+        return "stopped"
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: [DaemonInfo(session_id=worker_uuid, workspace=str(repo), status="idle")],
+        bot_client=lambda _record: client,  # type: ignore[arg-type,return-value]
+    )
+    coordinator._dispatch_send_timeout = 1.0
+    coordinator._dispatch_retry_delays = (0.01, 0.01, 0.01)
+
+    task = await coordinator.dispatch_task(bot.bot_id, "Race task", "Execute once registered")
+    assert task.daemon_session_id == worker_uuid
+    assert attempts == 3
+    assert client.calls == [(worker_uuid, True), (worker_uuid, True), (worker_uuid, True)]
+    assert stopped == []
+
+
+async def test_dispatch_task_stops_retrying_immediately_when_worker_exits_and_cleans_up(tmp_path: Path):
+    """If the worker dies before registering on the broker, fail immediately and roll back worktree/branch/record."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("DeadWorkerBot", repo, bot_id="deadbot", session_id="bot-sess")
+    worker_uuid = "01a2ca74-535a-759e-9c04-cce63e99c66a"
+    client = _FakeClient("bot-sess")
+    client.error = SendError("unknown", f"no active session is called '{worker_uuid}'")
+    created_paths: list[Path] = []
+    stopped: list[str] = []
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        created_paths.append(workspace)
+        return DaemonInfo(session_id=worker_uuid, workspace=str(workspace), status="idle")
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(session_id)
+        raise SessionNotFoundError("already gone")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: [DaemonInfo(session_id=worker_uuid, workspace=str(repo), status="dead")],
+        bot_client=lambda _record: client,  # type: ignore[arg-type,return-value]
+    )
+    coordinator._dispatch_send_timeout = 10.0
+
+    before = subprocess.run(["git", "branch", "--list"], cwd=repo, capture_output=True, text=True).stdout
+    with pytest.raises(SendError) as exc_info:
+        await coordinator.dispatch_task(bot.bot_id, "Dead worker", "Should fail fast")
+    assert exc_info.value.reason == "unknown"
+    assert "exited before receiving" in str(exc_info.value)
+    assert len(client.sent) == 1, "stopped retrying as soon as worker reported dead"
+    assert stopped == [worker_uuid]
+    assert len(created_paths) == 1 and not created_paths[0].exists()
+    assert tasks.list_tasks(bot.bot_id) == []
+    after = subprocess.run(["git", "branch", "--list"], cwd=repo, capture_output=True, text=True).stdout
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("reason", "msg"),
+    [
+        ("timeout", "did not answer in time"),
+        ("lost", "connection ended"),
+        ("gone", "@worker is no longer connected"),
+    ],
+)
+async def test_dispatch_task_never_retries_ambiguous_or_mid_delivery_send_errors(tmp_path: Path, reason: str, msg: str):
+    """At-most-once delivery: never retry ``timeout``, ``lost``, or mid-delivery ``gone``."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("NoDupBot", repo, bot_id="nodup", session_id="bot-sess")
+    client = _FakeClient("bot-sess")
+    client.error = SendError(reason, msg)
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        return DaemonInfo(session_id="d-nodup", workspace=str(workspace), status="idle")
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del session_id, force, keep
+        return "stopped"
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: [DaemonInfo(session_id="d-nodup", workspace=str(repo), status="idle")],
+        bot_client=lambda _record: client,  # type: ignore[arg-type,return-value]
+    )
+    coordinator._dispatch_send_timeout = 1.0
+    coordinator._dispatch_retry_delays = (0.01,)
+
+    with pytest.raises(SendError) as exc_info:
+        await coordinator.dispatch_task(bot.bot_id, "No dup", "Do not duplicate")
+    assert exc_info.value.reason == reason
+    assert len(client.sent) == 1, "at-most-once error must never be retried"
+    assert tasks.list_tasks(bot.bot_id) == []
+
+
+async def test_dispatch_task_falls_back_from_exact_on_older_broker_protocol_error(tmp_path: Path):
+    """When an older broker refuses ``/messages/exact`` with ``protocol``, fall back to ordinary send once."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("CompatBot", repo, bot_id="compat", session_id="bot-sess")
+    seen_exact: list[bool] = []
+
+    class _CompatClient:
+        session = _FakeSession("bot-sess")
+
+        async def send(
+            self,
+            to: str,
+            text: str,
+            *,
+            direct: bool = False,
+            mode: str = "steer",
+            images: Any = (),
+            exact: bool = False,
+        ) -> Any:
+            del to, text, mode, images
+            seen_exact.append(exact)
+            if exact:
+                raise SendError("protocol", "this broker does not support exact-ID sends; no message was sent")
+            return SimpleNamespace(direct=direct)
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        return DaemonInfo(session_id="d-compat", workspace=str(workspace), status="idle")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        bot_client=lambda _record: _CompatClient(),  # type: ignore[arg-type,return-value]
+    )
+
+    task = await coordinator.dispatch_task(bot.bot_id, "Compat", "Run compat")
+    assert task.daemon_session_id == "d-compat"
+    assert seen_exact == [True, False]
+
+
+async def test_dispatch_task_waits_for_bot_broker_registration_and_fails_before_creating_worktree(tmp_path: Path):
+    """If the hosting Bot client is still connecting to the broker, wait before spawning; if unreachable, fail cleanly."""
+    from broker_helpers import Host, client_for, session
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("ServerBot", repo, bot_id="srvbot", session_id="bot-live-sess")
+
+    # 1. Offline broker client fails fast with SendError("offline") before creating any worktree or spawning.
+    offline_bc = client_for(tmp_path / "no-broker")
+    offline_bc.set_session(session("bot-live-sess"))
+    offline_bc._supervisor = asyncio.create_task(asyncio.sleep(10))
+    offline_client = SimpleNamespace(session=_FakeSession("bot-live-sess"), _link=SimpleNamespace(client=offline_bc))
+    spawned: list[Path] = []
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        spawned.append(workspace)
+        return DaemonInfo(session_id="worker-1", workspace=str(workspace), status="idle")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        bot_client=lambda _record: offline_client,  # type: ignore[arg-type,return-value]
+    )
+    coordinator._bot_broker_ready_timeout = 0.15
+    try:
+        with pytest.raises(SendError) as exc_info:
+            await coordinator.dispatch_task(bot.bot_id, "Offline", "Do work")
+        assert exc_info.value.reason == "offline"
+        assert "not registered on the session broker" in str(exc_info.value)
+        assert spawned == []
+        assert not worktrees.root.exists(), "no worktree created when Bot broker link is offline"
+    finally:
+        offline_bc._supervisor.cancel()
+        await asyncio.gather(offline_bc._supervisor, return_exceptions=True)
+
+    # 2. Live broker: Bot client finishes registering AND worker registers slightly late -> dispatch succeeds!
+    from zettcode.broker.models import Receipt as BrokerReceipt
+    from zettcode.broker.models import SessionInfo as BrokerSessionInfo
+
+    host = Host(tmp_path / "broker")
+    await host.start()
+    bot_bc = client_for(host.directory)
+    bot_bc.set_session(session("bot-live-sess", "ServerBot"))
+    worker_uuid = "01a2ca74-535a-759e-9c04-cce63e99c66a"
+    worker_bc = client_for(host.directory)
+    received: list[str] = []
+    worker_bc.on_message = lambda inc: received.append(inc.text) or BrokerReceipt(True, disposition="started")
+    worker_bc.set_session(BrokerSessionInfo(worker_uuid, "Worker", str(repo), "idle", direct=True))
+    try:
+        await bot_bc.start()  # Not awaited yet: dispatch_task must wait for Bot registration itself.
+
+        class _LiveBotClient:
+            def __init__(self) -> None:
+                self.session = _FakeSession("bot-live-sess")
+                self._link = SimpleNamespace(client=bot_bc)
+
+            async def send(
+                self,
+                to: str,
+                text: str,
+                *,
+                direct: bool = False,
+                mode: str = "followup",
+                exact: bool = False,
+            ) -> Any:
+                from zettcode.broker.models import SendError as BrokerSendError
+                from zettcode.broker.protocol import VIA_USER
+
+                try:
+                    return await bot_bc.send(to, text, via=VIA_USER, direct=direct, mode=mode, exact=exact)
+                except BrokerSendError as err:
+                    raise SendError(err.reason, str(err)) from err
+
+        async def delayed_worker_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+            # Simulate a worker whose broker registration finishes 120ms after spawn returns.
+            async def register_soon() -> None:
+                await asyncio.sleep(0.12)
+                await worker_bc.start()
+
+            asyncio.create_task(register_soon())
+            return DaemonInfo(session_id=worker_uuid, workspace=str(workspace), status="idle")
+
+        live_coordinator = BotCoordinator(
+            registry=registry,
+            tasks=tasks,
+            worktrees=worktrees,
+            spawn_worker=delayed_worker_spawn,
+            stop_worker=lambda *_a, **_k: asyncio.sleep(0, result="stopped"),
+            list_workers=lambda: [DaemonInfo(session_id=worker_uuid, workspace=str(repo), status="idle")],
+            bot_client=lambda _record: _LiveBotClient(),  # type: ignore[arg-type,return-value]
+        )
+        task = await live_coordinator.dispatch_task(bot.bot_id, "Delayed worker", "Run end-to-end")
+        assert task.daemon_session_id == worker_uuid
+        assert len(received) == 1 and "Run end-to-end" in received[0]
+    finally:
+        await worker_bc.close()
+        await bot_bc.close()
+        await host.stop()
+
+
+@pytest.mark.parametrize("mode", ["disconnected", "conflicted"])
+async def test_dispatch_task_not_registered_retry_backs_off_without_busy_spinning(tmp_path: Path, mode: str):
+    """When ``wait_registered`` returns ``False`` immediately, ``not_registered`` retries back off instead of spinning."""
+    import time
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+
+    send_calls = 0
+    wait_connected_calls = 0
+    wait_registered_calls = 0
+
+    class _ImmediateFalseBroker:
+        def __init__(self, connected: bool) -> None:
+            self.connected = connected
+            self.conflict = "duplicate session" if connected else None
+            self.last_error: str | None = None
+            self._supervisor = None
+            self._pusher = None
+            self._closing = False
+
+        async def wait_connected(self, timeout: float) -> bool:
+            nonlocal wait_connected_calls
+            del timeout
+            wait_connected_calls += 1
+            return False
+
+        async def wait_registered(self, timeout: float) -> bool:
+            nonlocal wait_registered_calls
+            del timeout
+            wait_registered_calls += 1
+            return False
+
+    broker_stub = _ImmediateFalseBroker(connected=(mode == "conflicted"))
+
+    class _SpinClient:
+        def __init__(self) -> None:
+            self.session = _FakeSession("bot-spin-sess")
+            self._link = SimpleNamespace(client=broker_stub)
+
+        async def send(
+            self,
+            to: str,
+            text: str,
+            *,
+            direct: bool = False,
+            mode: str = "steer",
+            exact: bool = False,
+        ) -> Any:
+            nonlocal send_calls
+            del to, text, direct, mode, exact
+            send_calls += 1
+            raise SendError("not_registered", "session is not registered")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        list_workers=lambda: [DaemonInfo(session_id="d-spin", workspace=str(repo), status="idle")],
+    )
+    coordinator._dispatch_send_timeout = 0.22
+    coordinator._dispatch_retry_delays = (0.05, 0.05, 0.05)
+
+    started = time.monotonic()
+    with pytest.raises(SendError) as exc_info:
+        await coordinator._send_worker_brief(
+            _SpinClient(),  # type: ignore[arg-type]
+            DaemonInfo(session_id="d-spin", workspace=str(repo), status="idle"),
+            "hello",
+        )
+    elapsed = time.monotonic() - started
+    assert exc_info.value.reason == "not_registered"
+    # With 0.05s backoff over 0.22s, we should attempt ~5-6 times, never hundreds/thousands of busy-spin iterations.
+    assert 2 <= send_calls <= 8, f"mode={mode}: unexpected send_calls={send_calls} in {elapsed:.3f}s"
+    assert elapsed >= 0.20, f"mode={mode}: exited too early ({elapsed:.3f}s)"
+    if mode == "disconnected":
+        assert wait_connected_calls == send_calls - 1
+        assert wait_registered_calls == 0
+    else:
+        assert wait_connected_calls == 0
+        assert wait_registered_calls == send_calls - 1
+
+
+async def test_dispatch_task_fails_fast_when_broker_client_is_closed_before_creating_worktree(tmp_path: Path):
+    """A closed ``BrokerClient`` must fail fast with ``SendError('offline')`` before creating a worktree or worker."""
+    import time
+
+    from broker_helpers import client_for, session
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("ClosedBot", repo, bot_id="closedbot", session_id="bot-closed-sess")
+
+    closed_bc = client_for(tmp_path / "no-broker")
+    closed_bc.set_session(session("bot-closed-sess"))
+    await closed_bc.close()
+    assert closed_bc._closing is True
+    assert closed_bc._supervisor is None and closed_bc._pusher is None and not closed_bc.connected
+
+    closed_client = SimpleNamespace(
+        session=_FakeSession("bot-closed-sess"),
+        _link=SimpleNamespace(client=closed_bc),
+    )
+    spawned: list[Path] = []
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        spawned.append(workspace)
+        return DaemonInfo(session_id="worker-never", workspace=str(workspace), status="idle")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        bot_client=lambda _record: closed_client,  # type: ignore[arg-type,return-value]
+    )
+    coordinator._bot_broker_ready_timeout = 5.0
+
+    started = time.monotonic()
+    with pytest.raises(SendError) as exc_info:
+        await coordinator.dispatch_task(bot.bot_id, "Closed", "Should not create worktree")
+    elapsed = time.monotonic() - started
+
+    assert exc_info.value.reason == "offline"
+    assert "closed" in str(exc_info.value)
+    assert elapsed < 0.5, f"closed BrokerClient should fail fast, took {elapsed:.3f}s"
+    assert spawned == []
+    assert not worktrees.root.exists(), "no worktree created when BrokerClient is closed"
+    assert tasks.list_tasks(bot.bot_id) == []
+
+
+async def test_send_worker_brief_stale_roster_and_stale_registered_never_zero_delay_spin(tmp_path: Path):
+    """Stale roster (``gone``) and stale ``wait_registered() -> True`` (``not_registered``) must not busy-spin."""
+    import time
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+
+    # 1. Stale roster: session_id is already present in local roster while HTTP /messages/exact returns ``gone``.
+    gone_calls = 0
+
+    class _StaleRosterBroker:
+        def __init__(self) -> None:
+            self.connected = True
+            self.roster = (SimpleNamespace(session_id="d-stale"),)
+            self._listeners: set[Any] = set()
+
+        def subscribe_roster(self, listener: Any) -> Any:
+            self._listeners.add(listener)
+            return lambda: self._listeners.discard(listener)
+
+    stale_roster_broker = _StaleRosterBroker()
+
+    class _GoneClient:
+        def __init__(self) -> None:
+            self.session = _FakeSession("bot-stale-roster")
+            self._link = SimpleNamespace(client=stale_roster_broker)
+
+        async def send(
+            self,
+            to: str,
+            text: str,
+            *,
+            direct: bool = False,
+            mode: str = "steer",
+            exact: bool = False,
+        ) -> Any:
+            nonlocal gone_calls
+            del to, text, direct, mode, exact
+            gone_calls += 1
+            raise SendError("gone", "the addressed session ID is no longer registered")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        list_workers=lambda: [DaemonInfo(session_id="d-stale", workspace=str(repo), status="idle")],
+    )
+    coordinator._dispatch_send_timeout = 0.22
+    coordinator._dispatch_retry_delays = (0.05, 0.05, 0.05)
+
+    started = time.monotonic()
+    with pytest.raises(SendError) as gone_exc:
+        await coordinator._send_worker_brief(
+            _GoneClient(),  # type: ignore[arg-type]
+            DaemonInfo(session_id="d-stale", workspace=str(repo), status="idle"),
+            "hello",
+        )
+    gone_elapsed = time.monotonic() - started
+    assert gone_exc.value.reason == "gone"
+    assert 2 <= gone_calls <= 8, f"stale roster spun: gone_calls={gone_calls} in {gone_elapsed:.3f}s"
+    assert gone_elapsed >= 0.20, f"stale roster exited too early ({gone_elapsed:.3f}s)"
+
+    # 2. Absent -> present transition via ``subscribe_roster`` still wakes early and unsubscribes cleanly.
+    class _TransitionBroker:
+        def __init__(self) -> None:
+            self.roster: tuple[Any, ...] = ()
+            self._listeners: set[Any] = set()
+
+        def subscribe_roster(self, listener: Any) -> Any:
+            self._listeners.add(listener)
+            return lambda: self._listeners.discard(listener)
+
+        def publish(self, entries: tuple[Any, ...]) -> None:
+            self.roster = entries
+            for listener in tuple(self._listeners):
+                listener(entries)
+
+    transition_broker = _TransitionBroker()
+
+    async def arrive_soon() -> None:
+        await asyncio.sleep(0.03)
+        transition_broker.publish((SimpleNamespace(session_id="d-wake"),))
+
+    wake_task = asyncio.create_task(arrive_soon())
+    try:
+        t0 = time.monotonic()
+        await coordinator._wait_for_peer_or_delay(transition_broker, "d-wake", 0.5)
+        wake_elapsed = time.monotonic() - t0
+    finally:
+        await wake_task
+    assert wake_elapsed < 0.25, f"absent -> present should wake early, took {wake_elapsed:.3f}s"
+    assert not transition_broker._listeners, "roster listener must be unsubscribed"
+
+    # 3. Stale local registration: ``wait_registered`` returns ``True`` in 0 ms while HTTP returns ``not_registered``.
+    not_reg_calls = 0
+
+    class _ImmediateTrueBroker:
+        connected = True
+        conflict = None
+        _closing = False
+
+        async def wait_registered(self, timeout: float) -> bool:
+            del timeout
+            return True
+
+    class _NotRegisteredClient:
+        def __init__(self) -> None:
+            self.session = _FakeSession("bot-stale-reg")
+            self._link = SimpleNamespace(client=_ImmediateTrueBroker())
+
+        async def send(
+            self,
+            to: str,
+            text: str,
+            *,
+            direct: bool = False,
+            mode: str = "steer",
+            exact: bool = False,
+        ) -> Any:
+            nonlocal not_reg_calls
+            del to, text, direct, mode, exact
+            not_reg_calls += 1
+            raise SendError("not_registered", "session is not registered")
+
+    started = time.monotonic()
+    with pytest.raises(SendError) as nr_exc:
+        await coordinator._send_worker_brief(
+            _NotRegisteredClient(),  # type: ignore[arg-type]
+            DaemonInfo(session_id="d-stale", workspace=str(repo), status="idle"),
+            "hello",
+        )
+    nr_elapsed = time.monotonic() - started
+    assert nr_exc.value.reason == "not_registered"
+    assert 2 <= not_reg_calls <= 8, f"stale wait_registered spun: calls={not_reg_calls} in {nr_elapsed:.3f}s"
+    assert nr_elapsed >= 0.20, f"stale wait_registered exited too early ({nr_elapsed:.3f}s)"
+
+
+async def test_send_worker_brief_retries_transient_offline_and_fails_fast_when_unrecoverable(tmp_path: Path):
+    """Pre-delivery ``offline`` retries when the broker can reconnect, and fails fast when closed/conflicted/absent."""
+    import time
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+
+    # 1. Recoverable transient broker restart: retries via wait_connected + wait_registered and succeeds.
+    class _ReconnectingBroker:
+        def __init__(self) -> None:
+            self.connected = False
+            self.conflict: str | None = None
+            self._closing = False
+            self._finder = SimpleNamespace(incompatible=False)
+            self.wait_connected_calls = 0
+            self.wait_registered_calls = 0
+
+        async def wait_connected(self, timeout: float) -> bool:
+            del timeout
+            self.wait_connected_calls += 1
+            await asyncio.sleep(0.02)
+            self.connected = True
+            return True
+
+        async def wait_registered(self, timeout: float) -> bool:
+            del timeout
+            self.wait_registered_calls += 1
+            await asyncio.sleep(0.01)
+            return True
+
+    reconnecting = _ReconnectingBroker()
+    send_attempts = 0
+
+    class _ReconnectingClient:
+        def __init__(self) -> None:
+            self.session = _FakeSession("bot-reconn")
+            self._link = SimpleNamespace(client=reconnecting)
+
+        async def send(
+            self,
+            to: str,
+            text: str,
+            *,
+            direct: bool = False,
+            mode: str = "steer",
+            exact: bool = False,
+        ) -> Any:
+            nonlocal send_attempts
+            del to, text, mode, exact
+            send_attempts += 1
+            if not reconnecting.connected:
+                raise SendError("offline", "not connected to the session broker")
+            return SimpleNamespace(direct=direct)
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        list_workers=lambda: [DaemonInfo(session_id="d-reconn", workspace=str(repo), status="idle")],
+    )
+    coordinator._dispatch_send_timeout = 1.0
+    coordinator._dispatch_retry_delays = (0.05, 0.05)
+
+    delivered = await coordinator._send_worker_brief(
+        _ReconnectingClient(),  # type: ignore[arg-type]
+        DaemonInfo(session_id="d-reconn", workspace=str(repo), status="idle"),
+        "brief",
+    )
+    assert delivered.direct is True
+    assert send_attempts == 2
+    assert reconnecting.wait_connected_calls == 1
+    assert reconnecting.wait_registered_calls == 1
+
+    # 2. Unrecoverable offline states (no broker client, _closing, conflict, incompatible) fail fast on attempt 1.
+    cases: list[tuple[str, Any]] = [
+        ("absent", None),
+        ("closing", SimpleNamespace(connected=False, _closing=True, conflict=None, _finder=None)),
+        ("conflict", SimpleNamespace(connected=False, _closing=False, conflict="duplicate session", _finder=None)),
+        (
+            "incompatible",
+            SimpleNamespace(
+                connected=False,
+                _closing=False,
+                conflict=None,
+                _finder=SimpleNamespace(incompatible=True),
+            ),
+        ),
+    ]
+    for label, broker_obj in cases:
+        calls = 0
+
+        class _OfflineClient:
+            def __init__(self, bc: Any, name: str) -> None:
+                self.session = _FakeSession(f"bot-{name}")
+                if bc is not None:
+                    self._link = SimpleNamespace(client=bc)
+
+            async def send(
+                self,
+                to: str,
+                text: str,
+                *,
+                direct: bool = False,
+                mode: str = "steer",
+                exact: bool = False,
+            ) -> Any:
+                nonlocal calls
+                del to, text, direct, mode, exact
+                calls += 1
+                raise SendError("offline", "not connected to the session broker")
+
+        t0 = time.monotonic()
+        with pytest.raises(SendError) as exc_info:
+            await coordinator._send_worker_brief(
+                _OfflineClient(broker_obj, label),  # type: ignore[arg-type]
+                DaemonInfo(session_id="d-reconn", workspace=str(repo), status="idle"),
+                "brief",
+            )
+        elapsed = time.monotonic() - t0
+        assert exc_info.value.reason == "offline", label
+        assert calls == 1, f"{label}: expected 1 attempt without retry, got {calls}"
+        assert elapsed < 0.2, f"{label}: expected fail-fast, took {elapsed:.3f}s"

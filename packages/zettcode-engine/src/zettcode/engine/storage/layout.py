@@ -26,10 +26,12 @@ shared: the workspace that finds it taken falls back to its base64 name, which i
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import re
 import stat
+import tempfile
 from pathlib import Path
 
 from zettcode.filelock import is_held
@@ -142,10 +144,24 @@ def _claim(folder: Path, path: Path) -> None:
     """Write the note that says the folder is this path's, if it has none. Never fails."""
     if read_workspace_owner(folder) is not None:
         return
+    target = folder / OWNER_FILE
+    temporary: str | None = None
+    replaced = False
     try:
-        (folder / OWNER_FILE).write_text(f"{path}\n", encoding="utf-8")
+        payload = f"{path}\n".encode()
+        handle = tempfile.NamedTemporaryFile("wb", dir=folder, prefix=f"{OWNER_FILE}.", suffix=".tmp", delete=False)
+        temporary = handle.name
+        with handle:
+            handle.write(payload)
+            handle.flush()
+        os.replace(temporary, target)
+        replaced = True
     except OSError:
         pass
+    finally:
+        if temporary is not None and not replaced:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
 
 
 def _in_use(folder: Path) -> bool:

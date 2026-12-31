@@ -438,15 +438,24 @@ class Daemons:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             record = self._ours(token)
-            if record is not None and record.status in ("idle", "working"):
+            if self._ready(record):
                 return record
             if child.exited():
                 # One last look: it may have said hello and then gone. A record that reads dead is not a start: it
                 # stays listed, as any stopped daemon does, and the failure path reports what the log says.
                 record = self._ours(token)
-                return record if record is not None and record.status in ("idle", "working") else None
+                return record if self._ready(record) else None
             time.sleep(POLL_SECONDS)
         return None
+
+    @staticmethod
+    def _ready(record: Record | None) -> bool:
+        """Return whether ``record`` is live, out of startup, and not reporting the broker offline."""
+        return (
+            record is not None
+            and record.status in ("idle", "working")
+            and (record.state is None or record.state.broker is not False)
+        )
 
     def _ours(self, token: str) -> Record | None:
         """Return the record of the daemon holding ``token``, if it has written one."""

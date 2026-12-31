@@ -14,6 +14,7 @@ ELLIPSIS = "…"
 _WORD_SPLIT = re.compile(r" +|[^ ]+")
 
 
+@lru_cache(maxsize=1 << 16)
 def cell_glyph(character: str) -> tuple[str, int]:
     """Return the paintable glyph and the columns it occupies.
 
@@ -21,6 +22,8 @@ def cell_glyph(character: str) -> tuple[str, int]:
     safely, so they are replaced by a single-column placeholder rather than
     being allowed to reach the terminal as an escape.
     """
+    if len(character) == 1 and " " <= character <= "~":
+        return character, 1
     width = wcwidth(character)
     if width < 0:
         return "�", 1
@@ -56,6 +59,10 @@ def slice_columns(text: str, start: int, end: int) -> str:
         end: Column to stop before; a wide glyph is kept when it overlaps the
             range at all, so the result can be one column wider than requested.
     """
+    if not text or end <= 0 or start >= end:
+        return ""
+    if text.isascii() and text.isprintable():
+        return text[0 if start < 0 else start : end]
     output: list[str] = []
     column = 0
     for character in text:

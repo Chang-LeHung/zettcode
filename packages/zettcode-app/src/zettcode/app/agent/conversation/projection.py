@@ -7,6 +7,7 @@ terminal shows and what the SDK reports cannot drift apart.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -346,6 +347,20 @@ class TranscriptProjector(AgentEventDispatcher):
             return
         for translated in translate(event, self.bridge, self._hosted):
             self.project(translated, event)
+        if event.server_tool_input_delta is not None:
+            self._restate_hosted_input(event.server_tool_input_delta.call_id)
+
+    def _restate_hosted_input(self, call_id: str) -> None:
+        """Update a running hosted tool row as soon as its streamed JSON input parses cleanly."""
+        raw = self._hosted.get(call_id)
+        if not raw or not raw.rstrip().endswith("}"):
+            return
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return
+        if isinstance(parsed, dict) and parsed:
+            self.transcript.restate_tool(call_id, parsed)
 
     def project_server_payload(self, event_name: str, payload: dict[str, Any]) -> None:
         """Project one SSE JSON payload from ``zettcode-server`` through :meth:`project`."""

@@ -146,33 +146,39 @@ def test_task_panel_measures_wide_labels_by_display_width():
     panel = TaskPanel()
     panel.set_tasks([("in_progress", "汉字")])
 
-    # Marker, space, and the two frame columns around the label.
-    assert panel.measure(Constraints.loose(Size(40, 10))).width == 4 + 4
-    # A separator row above the frame, the frame itself, and one row per task.
-    assert panel.preferred_height() == 4
+    # Inset card accounts for display width of wide characters and header room.
+    assert panel.measure(Constraints.loose(Size(40, 10))).width == max(4 + TaskPanel.FRAME_COLUMNS, len("Plan") + 10)
+    # A separator row above the card, the header bar, and one row per task.
+    assert panel.preferred_height() == 3
 
 
-def test_task_panel_frames_the_plan_and_keeps_a_row_above_it():
+def test_task_panel_renders_borderless_inset_card_with_progress_and_keeps_a_row_above_it():
     panel = TaskPanel()
-    panel.set_tasks([("in_progress", "preview widgets"), ("pending", "run make check")])
-    rows = Harness(panel, width=40, height=panel.preferred_height()).render().text.splitlines()
+    panel.set_tasks(
+        [("completed", "read the renderer"), ("in_progress", "preview widgets"), ("pending", "run make check")]
+    )
+    snap = Harness(panel, width=40, height=panel.preferred_height()).render()
+    rows = snap.text.splitlines()
 
     assert rows[0].strip() == ""  # a blank row separates it from the transcript
-    assert rows[1] == "\u256d Plan " + "\u2500" * 32 + "\u256e"
-    assert rows[2].startswith("\u2502 \u25b8 preview widgets")
-    assert rows[2].endswith("\u2502")
-    assert rows[4].startswith("\u2570")
-    assert rows[4].endswith("\u256f")
+    assert "Plan" in rows[1]
+    assert "1/3" in rows[1]
+    assert "\u2713 read the renderer" in rows[2]
+    assert "\u25b8 preview widgets" in rows[3]
+    assert "\u00b7 run make check" in rows[4]
+    # Borderless Apple-style inset card: no clunky box-drawing frame around the rows.
+    for glyph in ("\u256d", "\u256e", "\u2570", "\u256f", "\u2502"):
+        assert glyph not in snap.text
 
 
-def test_task_panel_drops_the_frame_when_it_is_too_narrow():
+def test_task_panel_drops_the_card_header_when_it_is_too_narrow():
     panel = TaskPanel()
     panel.set_tasks([("pending", "a label far too wide for this box")])
     rows = Harness(panel, width=8, height=panel.preferred_height()).render().text.splitlines()
 
     assert rows[0].strip() == ""
     assert rows[1].startswith("  \u00b7 a")
-    assert "\u256d" not in "".join(rows)
+    assert "Plan" not in "".join(rows)
 
 
 def test_task_panel_strikes_out_a_completed_row():

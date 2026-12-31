@@ -88,7 +88,7 @@ from zettcode.tui.render import (
 )
 from zettcode.tui.widgets.markdown import MarkdownSource
 
-from .pulse import ANIMATION_FPS, RUNNING_GLYPHS, WAIT_RAMP, moving, sweep_column
+from .pulse import ANIMATION_FPS, RUNNING_GLYPHS, WAIT_RAMP, moving, spinner_glyph, spinner_index, sweep_column
 from .text import (
     COMPACTED_LABEL,
     COMPACTING_LABEL,
@@ -143,12 +143,19 @@ TOOL_ROLES = {
 }
 
 
+def _is_web_search_tool(name: str) -> bool:
+    """Return whether ``name`` is a hosted web-search tool or a dated/preview variant."""
+    return name == "web_search" or name.startswith("web_search_")
+
+
 def tool_color(tool: str, theme: Theme) -> str:
     """Return the colour one tool paints its rows with.
 
     A role spelled with a hyphen (``web-search``) names the theme field it stands for (``web_search``).
     """
     role = TOOL_ROLES.get(tool, "").replace("-", "_")
+    if not role and _is_web_search_tool(tool):
+        role = "web_search"
     return getattr(theme.tools, role, theme.accent)
 
 
@@ -637,18 +644,24 @@ class ToolPresenter(Presenter[T]):
         """Claim any tool row that no more specific presenter took first."""
         return self if entry.kind is EntryKind.TOOL else next(entry)
 
+    def running_pulse(self, entry: T, frame: int) -> int:
+        """Return the animation phase of a running tool's leading glyph, or ``0`` when static."""
+        return (frame // ANIMATION_FPS) % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) and entry.running else 0
+
+    def running_symbol(self, entry: T, frame: int) -> str:
+        """Return the leading gutter glyph shown while ``entry`` is running."""
+        return RUNNING_GLYPHS[self.running_pulse(entry, frame)]
+
     def look(self, entry: T, frame: int) -> tuple[object, ...]:
-        """Include a calm 1-second header pulse for running shell rows."""
-        pulse = (frame // ANIMATION_FPS) % len(RUNNING_GLYPHS) if isinstance(entry, ShellEntry) and entry.running else 0
+        """Include the running marker's animation phase when this tool animates its header."""
+        pulse = self.running_pulse(entry, frame) if entry.running else 0
         return (super().look(entry, frame), pulse)
 
     def lines(self, entry: T, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Show the call, elapsed time, and whatever body the tool's entry has."""
         running = entry.running
         symbol = (
-            RUNNING_GLYPHS[(frame // ANIMATION_FPS) % len(RUNNING_GLYPHS)]
-            if running and isinstance(entry, ShellEntry)
-            else RUNNING_GLYPHS[0]
+            self.running_symbol(entry, frame)
             if running
             else {
                 EntryStatus.COMPLETED: DONE,
@@ -1363,9 +1376,27 @@ class SearchPresenter(NamedToolPresenter[ToolEntry]):
 
 
 class WebSearchPresenter(NamedToolPresenter[ToolEntry]):
-    """A web search: the endpoint ran it, so the query is the whole of the row's title."""
+    """A web search: the endpoint ran it, so the query is the whole of the row's title.
+
+    Hosted searches wait on the provider's backend with no incremental stdout stream, so a
+    running row spins a braille spinner in its gutter until the search finishes.
+    """
 
     names = frozenset({"web_search"})
+
+    def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
+        """Claim ``web_search`` and provider-suffixed variants (e.g. ``web_search_preview``)."""
+        if isinstance(entry, ToolEntry) and _is_web_search_tool(entry.presentation_tool):
+            return self
+        return next(entry)
+
+    def running_pulse(self, entry: ToolEntry, frame: int) -> int:
+        """Return the braille spinner index while the hosted search is still running."""
+        return spinner_index(frame) if entry.running else 0
+
+    def running_symbol(self, entry: ToolEntry, frame: int) -> str:
+        """Return the rotating braille spinner glyph while the hosted search runs."""
+        return spinner_glyph(frame)
 
 
 class AskUserPresenter(NamedToolPresenter[ToolEntry]):

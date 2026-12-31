@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.messages import AssistantMessage, UserMessage
 from zett_agent.model import ServerToolCall, ServerToolInputDelta, ServerToolResult
@@ -161,6 +162,8 @@ async def test_the_providers_encrypted_payload_is_never_shown():
 async def test_a_search_that_found_nothing_says_so_instead_of_an_empty_row():
     assert describe_search({"content": []}) == "No pages"
     assert describe_output(ServerToolRun("c", "web_search", {}, output={"content": []})) == "No pages"
+    assert describe_output(ServerToolRun("c", "web_search_preview", {}, output={"content": []})) == "No pages"
+    assert describe_output(ServerToolRun("c", "web_search_20250305", {}, output={"content": []})) == "No pages"
 
 
 async def test_a_failed_search_shows_the_providers_error_code():
@@ -251,3 +254,167 @@ async def test_a_call_the_runtime_dropped_has_no_row_when_the_session_is_reopene
     )
 
     assert _rows(replay(store.read("s")).transcript) == []
+
+
+# -- live spinner animation ----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["detailed", "compact"])
+async def test_running_server_search_spins_across_frames_before_query_during_streaming_and_stops_when_finished(
+    mode: str,
+):
+    """A hosted search waits on the endpoint, so its row spins from start through streaming until completion."""
+    from zettcode.app.ui.widgets.transcript import TranscriptSource
+    from zettcode.plugin_api.presenters import ToolDisplayMode
+    from zettcode.presenters.presenters import DEFAULT_PRESENTERS
+    from zettcode.presenters.pulse import SPINNER_GLYPHS, SPINNER_STEP_SECONDS
+    from zettcode.tui import DARK, DONE
+
+    now = [0.0]
+    transcript = Transcript(
+        clock=lambda: now[0],
+        presenters=DEFAULT_PRESENTERS.with_tool_display(ToolDisplayMode(mode)),
+    )
+    projector = TranscriptProjector(transcript)
+    source = TranscriptSource(transcript, theme=DARK, frame=lambda: transcript.frame)
+
+    def tool_heading() -> str:
+        return next(
+            source.line(idx, 80).text
+            for idx in range(source.count(80))
+            if "Searched the web" in source.line(idx, 80).text
+        )
+
+    projector.begin_turn("search for zettcode")
+    await projector.dispatch(
+        AgentEvent(
+            AgentEventType.SERVER_TOOL_STARTED,
+            "s",
+            server_tool_call=ServerToolCall("call-1", "web_search", None),
+        )
+    )
+
+    # Before any query fragment arrives, the spinner already rotates across ticks (including during
+    # the wait row's rest window and past 60s when duration_text only updates once per second).
+    before_query_glyphs = [tool_heading()[0]]
+    for step in (1, 2, 11, 12, 601, 602):
+        now[0] = step * SPINNER_STEP_SECONDS
+        assert transcript.advance_frame() is True
+        before_query_glyphs.append(tool_heading()[0])
+    assert before_query_glyphs[0] == SPINNER_GLYPHS[0]
+    assert before_query_glyphs[1] == SPINNER_GLYPHS[1]
+    assert before_query_glyphs[2] == SPINNER_GLYPHS[2]
+    assert before_query_glyphs[-2] != before_query_glyphs[-1], "keeps spinning even past 60s"
+
+    # Partial JSON fragments keep the row running and spinning; once complete, the query shows live.
+    await projector.dispatch(
+        AgentEvent(
+            AgentEventType.SERVER_TOOL_INPUT_DELTA,
+            "s",
+            server_tool_input_delta=ServerToolInputDelta("call-1", '{"quer'),
+        )
+    )
+    now[0] = 603 * SPINNER_STEP_SECONDS
+    assert transcript.advance_frame() is True
+    assert tool_heading().startswith(f"{SPINNER_GLYPHS[603 % len(SPINNER_GLYPHS)]} Searched the web")
+
+    await projector.dispatch(
+        AgentEvent(
+            AgentEventType.SERVER_TOOL_INPUT_DELTA,
+            "s",
+            server_tool_input_delta=ServerToolInputDelta("call-1", 'y": "zettcode github"}'),
+        )
+    )
+    now[0] = 604 * SPINNER_STEP_SECONDS
+    assert transcript.advance_frame() is True
+    live_with_query = tool_heading()
+    assert live_with_query.startswith(
+        f'{SPINNER_GLYPHS[604 % len(SPINNER_GLYPHS)]} Searched the web for "zettcode github"'
+    )
+
+    # Completion stops the spinner cleanly and replaces it with the completed checkmark.
+    await projector.dispatch(
+        AgentEvent(
+            AgentEventType.SERVER_TOOL_COMPLETED,
+            "s",
+            server_tool_result=ServerToolResult("call-1", "web_search", {"content": BLOCKS[2]["content"]}),
+        )
+    )
+    settled = tool_heading()
+    assert settled.startswith(f'{DONE} Searched the web for "zettcode github"')
+
+    now[0] = 610 * SPINNER_STEP_SECONDS
+    transcript.advance_frame()
+    assert tool_heading() == settled, "settled search row no longer animates"
+
+
+async def test_provider_suffixed_server_search_name_also_spins_and_phrases_as_web_search():
+    """Endpoints reporting a dated or preview web_search tool name still get WebSearchTool and the spinner."""
+    from zettcode.presenters.presenters import render_entry
+    from zettcode.presenters.pulse import SPINNER_GLYPHS, SPINNER_STEP_FRAMES
+    from zettcode.tui import DARK
+
+    transcript = Transcript(clock=lambda: 0.0)
+    projector = TranscriptProjector(transcript)
+    projector.begin_turn("search")
+    await projector.dispatch(
+        AgentEvent(
+            AgentEventType.SERVER_TOOL_STARTED,
+            "s",
+            server_tool_call=ServerToolCall("call-p", "web_search_preview", {"query": "python"}),
+        )
+    )
+    (entry,) = [row for row in transcript.entries if getattr(row, "kind", None) == "tool"]
+    assert entry.title == 'Searched the web for "python"'
+    frame0 = render_entry(entry, 80, DARK, 0)[1].text
+    frame1 = render_entry(entry, 80, DARK, SPINNER_STEP_FRAMES)[1].text
+    assert frame0.startswith(f"{SPINNER_GLYPHS[0]} ")
+    assert frame1.startswith(f"{SPINNER_GLYPHS[1]} ")
+
+
+async def test_streamed_server_tool_deltas_skip_non_closing_json_loads_and_unchanged_restate(monkeypatch):
+    """Input deltas only attempt json.loads when ending with '}' and restate_tool skips redundant version bumps."""
+    import json
+
+    loads_calls: list[str] = []
+    real_loads = json.loads
+
+    def counting_loads(s: str, *args, **kwargs):
+        loads_calls.append(s)
+        return real_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr("zettcode.app.agent.conversation.projection.json.loads", counting_loads)
+
+    transcript = Transcript()
+    projector = TranscriptProjector(transcript)
+    projector.begin_turn("search")
+    await projector.dispatch(
+        AgentEvent(
+            AgentEventType.SERVER_TOOL_STARTED,
+            "s",
+            server_tool_call=ServerToolCall("call-1", "web_search", None),
+        )
+    )
+    for ch in '{"query": "zettcode"}':
+        await projector.dispatch(
+            AgentEvent(
+                AgentEventType.SERVER_TOOL_INPUT_DELTA,
+                "s",
+                server_tool_input_delta=ServerToolInputDelta("call-1", ch),
+            )
+        )
+    assert len(loads_calls) == 1
+    (entry,) = [row for row in transcript.entries if getattr(row, "kind", None) == "tool"]
+    assert entry.title == 'Searched the web for "zettcode"'
+
+    version_after_parse = transcript.version
+    # Re-stating with identical arguments (or extra whitespace delta after '}') must not bump transcript.version.
+    transcript.restate_tool("call-1", {"query": "zettcode"})
+    await projector.dispatch(
+        AgentEvent(
+            AgentEventType.SERVER_TOOL_INPUT_DELTA,
+            "s",
+            server_tool_input_delta=ServerToolInputDelta("call-1", "  "),
+        )
+    )
+    assert transcript.version == version_after_parse

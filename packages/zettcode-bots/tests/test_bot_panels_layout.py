@@ -574,3 +574,242 @@ def test_bot_editor_cjk_workspace_tail_and_tall_prompt_fill(tmp_path: Path):
     tall_h = Harness(editor, width=120, height=22)
     tall_h.render()
     assert editor._prompt.rect.height >= 9
+
+
+async def test_task_final_display_ui_uses_clean_inset_cards_outcome_first_and_no_left_bars(tmp_path: Path):
+    task, daemon, transcript = _rich_task(tmp_path)
+    completed = BotTask(
+        task_id=task.task_id,
+        bot_id=task.bot_id,
+        title=task.title,
+        prompt=task.prompt,
+        status="completed",
+        note="Shipped clean Apple-style task cards.",
+        branch=task.branch,
+        worktree_path=task.worktree_path,
+        daemon_session_id=task.daemon_session_id,
+        model=task.model,
+        effort=task.effort,
+        permission=task.permission,
+        base_ref=task.base_ref,
+        created_at=task.created_at,
+        updated_at=task.updated_at,
+    )
+    detail = BotTaskDetailWidget(
+        completed,
+        on_close=lambda: None,
+        on_open_worker=lambda _t: None,
+        transcript_loader=lambda _t: transcript,
+        daemon_loader=lambda _t: daemon,
+    )
+    h = Harness(detail, width=100, height=34)
+    h.focus(detail)
+    frame = h.text()
+    assert "▌" not in frame, "detail headings must not draw thick left vertical bars"
+    # Terminal tasks surface final outcome (Note + Last reply) ahead of the original Prompt.
+    assert frame.index("Note") < frame.index("Last reply") < frame.index("Prompt")
+    assert "COMPLETED" in frame.splitlines()[0]
+
+    # BotTasksWidget uses clean inset selection pills without vertical pipe/block bars and shows empty-state copy.
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel")
+    panel = BotTasksPanel(coordinator_provider=lambda: coordinator)
+    widget = panel.build(_context(repo, bot.bot_id))
+    assert isinstance(widget, BotTasksWidget)
+    empty_h = Harness(widget, width=38, height=16)
+    empty_h.focus(widget)
+    assert await _eventually(lambda: "Tasks dispatched by this Bot" in empty_h.text())
+    assert "│" not in empty_h.text() and "▌" not in empty_h.text()
+
+    coordinator.tasks.create_task(
+        bot.bot_id, "Ship release", "Build and publish", task_id="t-1", model="M", effort="high"
+    )
+    coordinator.tasks.update_task(bot.bot_id, "t-1", status="completed", note="Published v1.0")
+    assert await _eventually(lambda: "Ship release" in empty_h.text())
+    list_text = empty_h.text()
+    assert "▌" not in list_text
+    assert "│" not in list_text
+    assert "✓ Published v1.0" in list_text
+    panel.on_unmount(widget)
+
+    # BotToolsPresenter uses clean inset rows (no ASCII tree hooks) and batch count pills in list headings.
+    presenter = BotToolsPresenter()
+    list_entry = ToolEntry(
+        id=10,
+        call_id="c10",
+        tool=BOT_LIST_TASKS_TOOL,
+        title="bot_list_tasks",
+        status=EntryStatus.COMPLETED,
+        text=json.dumps(
+            {
+                "bot_id": "rel",
+                "tasks": [
+                    {"task_id": "t-1", "title": "Ship release", "status": "completed", "note": "Published v1.0"},
+                    {"task_id": "t-2", "title": "Check logs", "status": "failed", "note": "Timeout"},
+                ],
+            }
+        ),
+    )
+    rendered = "\n".join(line.text for line in presenter.lines(list_entry, 100, DARK, 0))
+    assert "1 done" in rendered and "1 failed" in rendered
+    assert "│ " not in rendered and "└ " not in rendered
+
+
+def test_selected_preview_appends_ellipsis_even_when_last_visible_line_is_short(tmp_path: Path):
+    """Truncated selected-task preview cards always append ``…`` even when the last visible line is short."""
+    from zettcode.tui import ELLIPSIS, Canvas, Rect
+
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel")
+    panel = BotTasksPanel(coordinator_provider=lambda: coordinator)
+    widget = panel.build(_context(repo, bot.bot_id))
+    assert isinstance(widget, BotTasksWidget)
+
+    task = BotTask(
+        task_id="t-short",
+        bot_id=bot.bot_id,
+        title="Short title",
+        prompt="Prompt line one with enough words to wrap onto multiple preview body lines inside the card.",
+        status="running",
+        note="ok",
+    )
+    canvas = Canvas(40, 10, _use_rust=False)
+    widget.layout(Rect(0, 0, 40, 10))
+    # spare_h=4 -> pad_top=0, avail_card_h=4, max_body=3; line 0 is "Note: ok" (short), lines 1-2+ are prompt.
+    # Use note_clipped=True and spare_h=4 with a short second line via a 2-line budget test (spare_h=4,
+    # inner_w=36): force a short last visible line by having title_clipped=True with short title + note + prompt.
+    short_task = BotTask(
+        task_id="t-short",
+        bot_id=bot.bot_id,
+        title="Hi",
+        prompt="First prompt line and enough extra words so there are definitely more than three lines total.",
+        status="completed",
+        note="Short note",
+    )
+    # spare_h=4 -> max_body=3; lines: ["Hi", "Note: Short note", "Prompt: ..."] with prompt wrapping to >=2 lines.
+    # Better: make line idx=2 ("Note: Short note" -> width 16 << inner_w=36) the last visible line!
+    # With title wrapping to 2 lines (lines 0,1) and note="ok" (line 2, width 8 << inner_w=36), plus prompt (line 3):
+    two_line_title = "Alpha " * 7 + "end"  # wraps to 2 lines at inner_w=36
+    target_task = BotTask(
+        task_id="t-short",
+        bot_id=bot.bot_id,
+        title=two_line_title,
+        prompt="Extra prompt content that gets truncated past max_body.",
+        status="completed",
+        note="ok",
+    )
+    del task, short_task
+    widget._paint_selected_preview(
+        canvas,
+        0,
+        0,
+        40,
+        4,
+        target_task,
+        title_clipped=True,
+        note_clipped=True,
+    )
+    last_body_row = "".join(cell.character for cell in canvas.cells[3] if not cell.continuation).rstrip()
+    assert "Note: ok" in last_body_row
+    assert last_body_row.endswith(ELLIPSIS)
+    panel.on_unmount(widget)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3])
+async def test_bot_widgets_never_bleed_past_rect_right_at_narrow_widths(tmp_path: Path, width: int):
+    """Neither ``BotTaskDetailWidget`` nor ``BotTasksWidget`` paints past ``rect.right`` at ``w <= 3``."""
+    from zettcode.tui import Canvas, Rect, Style
+
+    sentinel_bg = "#123456"
+    sentinel_style = Style(foreground="#abcdef", background=sentinel_bg)
+    x0 = 2
+    canvas_w = 18
+    canvas_h = 18
+
+    def _fresh_canvas() -> Canvas:
+        c = Canvas(canvas_w, canvas_h, _use_rust=False)
+        for row in range(canvas_h):
+            c.draw_text(0, row, "#" * canvas_w, sentinel_style)
+        return c
+
+    def _assert_no_bleed(c: Canvas) -> None:
+        for row in range(canvas_h):
+            for col in range(canvas_w):
+                if x0 <= col < x0 + width:
+                    continue
+                cell = c.cells[row][col]
+                assert cell.character == "#", f"bleed at ({col}, {row}) for width={width}: {cell!r}"
+                assert cell.style.background == sentinel_bg, f"bg bleed at ({col}, {row}) for width={width}"
+
+    task, daemon, transcript = _rich_task(tmp_path)
+    multiline_task = BotTask(
+        task_id=task.task_id,
+        bot_id=task.bot_id,
+        title="Line one\nLine two",
+        prompt=task.prompt,
+        status=task.status,
+        note=task.note,
+        branch=task.branch,
+        worktree_path=task.worktree_path,
+        daemon_session_id=task.daemon_session_id,
+        model=task.model,
+        effort=task.effort,
+        permission=task.permission,
+        base_ref=task.base_ref,
+        created_at=task.created_at,
+        updated_at=task.updated_at,
+    )
+
+    # 1. BotTaskDetailWidget (overview, log tab, and confirm-delete footer).
+    detail = BotTaskDetailWidget(
+        multiline_task,
+        on_close=lambda: None,
+        on_cancel_task=lambda _t: None,
+        on_delete_task=lambda _t: None,
+        on_open_worker=lambda _t: None,
+        transcript_loader=lambda _t: transcript,
+        daemon_loader=lambda _t: daemon,
+    )
+    detail.layout(Rect(x0, 0, width, canvas_h))
+    for tab in ("overview", "log"):
+        detail._tab = tab
+        for confirm in (False, True):
+            detail._confirm_delete = confirm
+            c = _fresh_canvas()
+            detail.render(c)
+            _assert_no_bleed(c)
+
+    # 2. BotTasksWidget (empty state, populated tasks, confirm-delete footer, channels strip).
+    coordinator, _stopped = _make_coordinator(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel")
+    panel = BotTasksPanel(coordinator_provider=lambda: coordinator)
+    widget = panel.build(_context(repo, bot.bot_id))
+    assert isinstance(widget, BotTasksWidget)
+    widget._loading = False
+    widget._bot = bot
+    widget.layout(Rect(x0, 0, width, canvas_h))
+
+    # Empty state
+    c_empty = _fresh_canvas()
+    widget.render(c_empty)
+    _assert_no_bleed(c_empty)
+
+    # Populated task with multiline title + confirm delete
+    t1 = coordinator.tasks.create_task(
+        bot.bot_id, "Alpha\nBeta", "Prompt body", task_id="t-1", model="M", effort="high"
+    )
+    coordinator.tasks.update_task(bot.bot_id, t1.task_id, note="A note")
+    widget._tasks = coordinator.list_tasks(bot.bot_id)
+    widget._selected_id = t1.task_id
+    for pending_del in (None, t1.task_id):
+        widget._pending_delete_id = pending_del
+        c_pop = _fresh_canvas()
+        widget.render(c_pop)
+        _assert_no_bleed(c_pop)
+    panel.on_unmount(widget)

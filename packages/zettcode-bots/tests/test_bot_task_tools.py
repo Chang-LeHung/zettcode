@@ -611,3 +611,131 @@ async def test_bot_set_title_persists_validates_scopes_and_blocks_auto_title_ove
     assert "Payment retry investigation" in rendered
 
     unsub()
+
+
+async def test_dispatch_tool_recovers_from_transient_unknown_session_and_rolls_back_when_unreachable(tmp_path: Path):
+    """``bot_dispatch_task`` succeeds across a transient registration race and rolls back cleanly if never reachable."""
+    from zettcode.sdk.errors import SendError
+
+    coordinator, client, stopped = _bot_with_client(tmp_path)
+    coordinator._dispatch_send_timeout = 0.25
+    coordinator._dispatch_retry_delays = (0.01, 0.01, 0.01)
+    ext = BotOrchestratorExtension(coordinator_provider=lambda: coordinator)
+    dispatch = ext._dispatch_tool("planner")
+
+    # 1. Transient "no active session is called '<uuid>'" on attempt 1 succeeds on attempt 2.
+    calls = 0
+    orig_send = client.send
+
+    async def flaky_send(to: str, text: str, *, direct: bool = False, mode: str = "steer", images: Any = ()) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise SendError("unknown", f"no active session is called '{to}'")
+        return await orig_send(to, text, direct=direct, mode=mode, images=images)
+
+    client.send = flaky_send
+    ok_payload = json.loads(await dispatch.handler(title="Transient race", prompt="Recover cleanly"))
+    assert "error" not in ok_payload
+    assert ok_payload["status"] == "running"
+    assert calls == 2
+
+    # 2. Persistent "no active session is called '<uuid>'" returns a clear JSON error and leaves no orphan record.
+    async def always_unknown(to: str, text: str, *, direct: bool = False, mode: str = "steer", images: Any = ()) -> Any:
+        del text, direct, mode, images
+        raise SendError("unknown", f"no active session is called '{to}'")
+
+    client.send = always_unknown
+    err_payload = json.loads(await dispatch.handler(title="Never registered", prompt="Should fail cleanly"))
+    assert "no active session is called" in err_payload["error"]
+    assert len(coordinator.list_tasks("planner")) == 1
+    assert "daemon-2" in stopped
+
+
+def test_bot_tools_presenter_renders_multiline_fields_without_embedded_newlines():
+    """Multi-line note, last_reply, prompt, and error render all lines with zero ``\\n`` or ``\\r`` inside spans."""
+    from zettcode.bots import BotToolsPresenter
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.tui import DARK
+
+    presenter = BotToolsPresenter()
+
+    # 1. Detail card (`bot_get_task`) with multiline note, last_reply, prompt, and error.
+    detail_entry = ToolEntry(
+        id="e-detail",
+        call_id="c-detail",
+        tool=BOT_GET_TASK_TOOL,
+        title="bot_get_task",
+        status=EntryStatus.COMPLETED,
+        expanded=True,
+        text=json.dumps(
+            {
+                "task_id": "t-multi",
+                "title": "Title line1\nTitle line2",
+                "status": "failed",
+                "note": "Note alpha\nNote beta\r\nNote gamma",
+                "last_reply": "Reply one\n\nReply two\rReply three",
+                "prompt": "Prompt first\nPrompt second",
+                "error": "Error top\nError bottom",
+            }
+        ),
+    )
+    detail_lines = presenter.lines(detail_entry, 100, DARK, 0)
+    for line in detail_lines:
+        for span in line.spans:
+            assert "\n" not in span.text and "\r" not in span.text
+    detail_text = "\n".join("".join(s.text for s in line.spans) for line in detail_lines)
+    for expected in (
+        "Note alpha",
+        "Note beta",
+        "Note gamma",
+        "Reply one",
+        "Reply two",
+        "Reply three",
+        "Prompt first",
+        "Prompt second",
+        "Error top",
+        "Error bottom",
+    ):
+        assert expected in detail_text
+
+    # 2. Dispatch card (`_card_rows`) with multiline error.
+    dispatch_entry = ToolEntry(
+        id="e-disp",
+        call_id="c-disp",
+        tool=BOT_DISPATCH_TASK_TOOL,
+        title="bot_dispatch_task",
+        status=EntryStatus.FAILED,
+        text=json.dumps(
+            {
+                "task_id": "t-disp",
+                "title": "Dispatch\nTitle",
+                "status": "failed",
+                "error": "Dispatch err 1\nDispatch err 2",
+            }
+        ),
+    )
+    dispatch_lines = presenter.lines(dispatch_entry, 100, DARK, 0)
+    for line in dispatch_lines:
+        for span in line.spans:
+            assert "\n" not in span.text and "\r" not in span.text
+    dispatch_text = "\n".join("".join(s.text for s in line.spans) for line in dispatch_lines)
+    assert "Dispatch err 1" in dispatch_text
+    assert "Dispatch err 2" in dispatch_text
+
+    # 3. Tool-level error (`_error_rows`) with multiline error string.
+    err_entry = ToolEntry(
+        id="e-err",
+        call_id="c-err",
+        tool=BOT_GET_TASK_TOOL,
+        title="bot_get_task",
+        status=EntryStatus.FAILED,
+        text=json.dumps({"error": "Tool fail line A\r\nTool fail line B"}),
+    )
+    err_lines = presenter.lines(err_entry, 100, DARK, 0)
+    for line in err_lines:
+        for span in line.spans:
+            assert "\n" not in span.text and "\r" not in span.text
+    err_text = "\n".join("".join(s.text for s in line.spans) for line in err_lines)
+    assert "Tool fail line A" in err_text
+    assert "Tool fail line B" in err_text

@@ -54,7 +54,16 @@ from zettcode.wire import HARNESS_CLAUDE_CODE
 
 from . import HARNESS_AGY
 from .external_usage import ExternalUsage, effort_id, model_id
-from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, RETRY_DELAYS, TURN_RETRIES, _failed, _stop_on_signals
+from .run import (
+    BEAT_SECONDS,
+    BROKER_READY_SECONDS,
+    EXIT_OK,
+    MAX_WAITING,
+    RETRY_DELAYS,
+    TURN_RETRIES,
+    _failed,
+    _stop_on_signals,
+)
 from .state import Registry, State, TitleUpdate
 
 if TYPE_CHECKING:
@@ -1357,10 +1366,35 @@ async def serve_external(options: Options, harness: Harness) -> int:
             # observation or the request, so a resume shows what it knows before a turn instead of going blank.
             daemon.broker.model = model_id(conversation.confirmed_model) or daemon.broker.model
             daemon.confirmed_effort = effort_id(conversation.confirmed_effort)
-            await daemon.report("idle")
             if daemon.stopping.is_set():
                 return EXIT_OK
+            ensure = getattr(daemon.broker, "ensure_registered", None)
+            if callable(ensure):
+                ensure_task = asyncio.create_task(ensure(BROKER_READY_SECONDS))
+                stop_wait = asyncio.create_task(daemon.stopping.wait())
+                try:
+                    done, _ = await asyncio.wait((ensure_task, stop_wait), return_when=asyncio.FIRST_COMPLETED)
+                    broker_ready = bool(ensure_task.result()) if ensure_task in done else False
+                finally:
+                    for waiter in (ensure_task, stop_wait):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(ensure_task, stop_wait, return_exceptions=True)
+                if daemon.stopping.is_set():
+                    return EXIT_OK
+                if not broker_ready:
+                    reason = (
+                        getattr(daemon.broker, "conflict", None)
+                        or getattr(daemon.broker, "last_error", None)
+                        or "the session broker did not register this daemon in time"
+                    )
+                    daemon.record.log(reason)
+                    return _failed(reason)
+            # Accept messages before writing `idle` so callers woken by `Daemons._await()` never hit "still starting".
             daemon.accepting = True
+            await daemon.report("working" if daemon.ready.is_set() else "idle")
+            if daemon.stopping.is_set():
+                return EXIT_OK
             worker = asyncio.create_task(daemon.work(conversation))
             stop = asyncio.create_task(daemon.stopping.wait())
             try:

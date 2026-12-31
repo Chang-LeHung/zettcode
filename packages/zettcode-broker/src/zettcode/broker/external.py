@@ -172,6 +172,7 @@ class ExternalSession:
         self._handler = on_message
         self._on_roster = on_roster
         self._connect_timeout = connect_timeout
+        self._connect_started = False
         self._tasks: set[asyncio.Future[None]] = set()
         self._closed = False
         # The pending batched piece of the turn's stream view: its kind and the pieces gathered so far, and its timer.
@@ -220,6 +221,7 @@ class ExternalSession:
         """
         if self._closed:
             raise ExternalNotConnected("this external session was closed; make a new one")
+        self._connect_started = True
         await self._client.start()
         if not await self._client.wait_connected(self._connect_timeout):
             self._closed = True
@@ -249,6 +251,46 @@ class ExternalSession:
     def connected(self) -> bool:
         """Whether the WebSocket is up right now."""
         return self._client.connected
+
+    @property
+    def conflict(self) -> str | None:
+        """Why registration was refused, or ``None``."""
+        return self._client.conflict
+
+    @property
+    def last_error(self) -> str | None:
+        """The last reason a connection attempt failed, if any."""
+        return self._client.last_error
+
+    async def ensure_registered(self, timeout: float | None = None) -> bool:
+        """Wait until this session is currently connected and registered on the broker.
+
+        Useful after a slow startup step (such as opening an external harness) during which the broker may have
+        restarted or dropped the initial connection. Returns ``True`` immediately when ``connect()`` was stubbed
+        without starting the underlying broker client.
+        """
+        if self._closed:
+            return False
+        if not self._connect_started:
+            return True
+        limit = self._connect_timeout if timeout is None else max(0.0, timeout)
+        deadline = asyncio.get_running_loop().time() + limit
+        while not self._closed:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return False
+            if not self._client.connected:
+                if not await self._client.wait_connected(remaining):
+                    return False
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return False
+            if await self._client.wait_registered(remaining):
+                return True
+            if self._client.conflict is not None:
+                return False
+            await asyncio.sleep(min(0.05, max(0.0, deadline - asyncio.get_running_loop().time())))
+        return False
 
     @property
     def watched(self) -> bool:

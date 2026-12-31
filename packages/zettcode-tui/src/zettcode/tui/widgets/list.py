@@ -12,7 +12,7 @@ from ..core.geometry import Constraints, Size
 from ..core.host import Host
 from ..core.theme import Theme
 from ..core.widget import Widget
-from ..render import Canvas, Span, Style, blend, truncate, truncate_spans
+from ..render import Canvas, Cell, Span, Style, blend, truncate, truncate_spans
 from ..render.text import display_width
 
 #: Text and the colour to draw it in; ``None`` leaves the colour the row would have had.
@@ -152,6 +152,9 @@ class ListView(Widget):
         self.band = band
         self.selected = 0 if self._items else -1
         self.top = 0
+        self._metrics_cache: tuple[tuple[ListItem, ...], int, int, bool] | None = None
+        self._row_cell_cache: dict[tuple[object, ...], tuple[ListItem, list[Cell]]] = {}
+        self._row_cell_theme: Theme | None = None
 
     @property
     def focusable(self) -> bool:
@@ -168,6 +171,34 @@ class ListView(Widget):
         self._items = tuple(items)
         self.selected = 0 if self._items else -1
         self.top = 0
+        self._metrics_cache = None
+        self._row_cell_cache.clear()
+
+    def _item_metrics(self, items: Sequence[ListItem]) -> tuple[int, int, bool]:
+        """Return ``(max_label_width, max_desc_width, uniform_labels)``, cached for ``self._items``."""
+        cached = self._metrics_cache
+        if cached is not None and cached[0] is items:
+            return cached[1], cached[2], cached[3]
+        max_label = 0
+        max_desc = 0
+        uniform = len(items) > 1
+        first_label_w = -1
+        for item in items:
+            lw = display_width(item.label)
+            if lw > max_label:
+                max_label = lw
+            if uniform:
+                if first_label_w < 0:
+                    first_label_w = lw
+                elif lw != first_label_w:
+                    uniform = False
+            if item.description:
+                dw = display_width(item.description)
+                if dw > max_desc:
+                    max_desc = dw
+        if items is self._items:
+            self._metrics_cache = (self._items, max_label, max_desc, uniform)
+        return max_label, max_desc, uniform
 
     @property
     def current(self) -> ListItem | None:
@@ -222,8 +253,7 @@ class ListView(Widget):
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the label column, the gap, the widest description, and a row each."""
-        column = max((display_width(item.label) for item in self._items), default=0)
-        description = max((display_width(item.description) for item in self._items), default=0)
+        column, description, _ = self._item_metrics(self._items)
         width = self.MARKER_WIDTH + column
         if description:
             width += self.COLUMN_GAP + description
@@ -231,7 +261,7 @@ class ListView(Widget):
 
     def render(self, canvas: Canvas) -> None:
         """Scroll the selection into view, then paint the visible rows."""
-        column = max((display_width(item.label) for item in self._items), default=0)
+        column, _, _ = self._item_metrics(self._items)
         self.render_rows(canvas, self._items, column=column, balance=True)
 
     def _description_column(self, items: Sequence[ListItem], column: int, *, balance: bool) -> tuple[int, bool]:
@@ -248,7 +278,12 @@ class ListView(Widget):
         description one space after its own label.
         """
         natural = self.MARKER_WIDTH + column + self.COLUMN_GAP
-        max_desc = max((display_width(item.description) for item in items if item.description), default=0)
+        if items is self._items:
+            cached_col, max_desc, cached_uniform = self._item_metrics(items)
+            uniform_labels = cached_uniform and cached_col == column
+        else:
+            max_desc = max((display_width(item.description) for item in items if item.description), default=0)
+            uniform_labels = False
         if not max_desc:
             return self.rect.width, False
         if natural + max_desc <= self.rect.width:
@@ -256,7 +291,8 @@ class ListView(Widget):
         if balance:
             # Uniformly pre-padded multi-column labels (e.g., HarnessPage) already aligned
             # themselves to a header row above the list; keep their boundary while room allows.
-            uniform_labels = len(items) > 1 and all(display_width(item.label) == column for item in items)
+            if items is not self._items:
+                uniform_labels = len(items) > 1 and all(display_width(item.label) == column for item in items)
             if uniform_labels and self.rect.width - natural >= 10:
                 return natural, True
             inner = self.rect.width - self.MARKER_WIDTH - self.COLUMN_GAP
@@ -293,13 +329,70 @@ class ListView(Widget):
         style_sel_danger = Style(foreground=theme.error, background=sel_bg, bold=True)
         parts_base_normal = Style(background=base_bg, bold=False)
         parts_base_sel = Style(background=sel_bg, bold=False)
-        selected_quiet_fg: str | None = None
+        quiet_muted_normal = Style(foreground=theme.muted, background=base_bg)
+        quiet_muted_disabled = Style(foreground=theme.muted, background=None)
+        quiet_current_disabled = Style(foreground=theme.accent, background=None)
+        quiet_danger_disabled = Style(foreground=theme.error, background=None)
+        quiet_sel_normal: Style | None = None
+        quiet_current_normal = Style(foreground=theme.accent, background=base_bg)
+        quiet_current_sel = Style(foreground=theme.accent_bright, background=sel_bg)
+        quiet_danger_normal = Style(foreground=theme.error, background=base_bg)
+        quiet_danger_sel = Style(foreground=theme.error, background=sel_bg)
+        rect_x = self.rect.x
+        rect_y = self.rect.y
+        rect_w = self.rect.width
+        x1 = min(canvas.width, rect_x + rect_w)
+        span_w = x1 - rect_x
+        can_cache_rows = (
+            not canvas.uses_rust and canvas._cells is not None and 0 <= rect_x < canvas.width and span_w > 0
+        )
+        if can_cache_rows:
+            if self._row_cell_theme is not theme:
+                self._row_cell_cache.clear()
+                self._row_cell_theme = theme
+            elif len(self._row_cell_cache) > 1024:
+                self._row_cell_cache.clear()
+        cells = canvas._cells
+        row_uniform = canvas._row_uniform
+        clean_from = canvas._row_clean_from
+        row_cache = self._row_cell_cache
+        row_cache_get = row_cache.get
         for row in range(self.rect.height):
             index = self.top + row
             if index >= len(items):
                 break
             item = items[index]
             selected = index == self.selected
+            y = rect_y + row
+            cache_key: tuple[object, ...] | None = None
+            if can_cache_rows and item.label_parts is None and item.parts is None and 0 <= y < canvas.height:
+                assert cells is not None
+                target_row = cells[y]
+                first_cell = target_row[rect_x]
+                uniform_bg = (
+                    first_cell.character == " "
+                    and first_cell.style == Style(background=first_cell.style.background)
+                    and (
+                        (row_uniform is not None and row_uniform[y])
+                        or (clean_from is not None and rect_x >= clean_from[y])
+                    )
+                )
+                if uniform_bg:
+                    cache_key = (
+                        id(item),
+                        selected,
+                        self.band,
+                        rect_w,
+                        span_w,
+                        aligned,
+                        use_aligned,
+                        column,
+                        first_cell.style.background,
+                    )
+                    cached_row = row_cache_get(cache_key)
+                    if cached_row is not None and cached_row[0] is item:
+                        canvas.blit_cells(y, rect_x, cached_row[1])
+                        continue
             marker = self.MARKERS[0] if selected else self.MARKERS[1]
             if item.disabled:
                 style = style_disabled
@@ -312,26 +405,26 @@ class ListView(Widget):
             else:
                 style = style_normal
             if selected and self.band:
-                canvas.fill(self.rect.x, self.rect.y + row, self.rect.width, 1, style)
+                canvas.fill(rect_x, y, rect_w, 1, style)
             # Without room for a second column, the description falls back to
             # one space after the label, as it did before the column existed.
             if use_aligned:
                 start = aligned
                 gap_reserve = self.COLUMN_GAP if start < self.MARKER_WIDTH + column + self.COLUMN_GAP else 1
-                limit = self.rect.width if not item.description else max(0, start - gap_reserve)
+                limit = rect_w if not item.description else max(0, start - gap_reserve)
             else:
                 start = display_width(marker + item.label) + 1
-                limit = self.rect.width if not item.description else min(self.rect.width, max(0, start - 1))
+                limit = rect_w if not item.description else min(rect_w, max(0, start - 1))
             if item.label_parts is None or item.disabled:
                 label = truncate(marker + item.label, limit)
-                canvas.draw_text(self.rect.x, self.rect.y + row, label, style, max_width=limit)
+                canvas.draw_text(rect_x, y, label, style, max_width=limit)
             else:
-                marker_w = canvas.draw_text(self.rect.x, self.rect.y + row, marker, style, max_width=limit)
+                marker_w = canvas.draw_text(rect_x, y, marker, style, max_width=limit)
                 if limit > marker_w:
                     draw_parts(
                         canvas,
-                        self.rect.x + marker_w,
-                        self.rect.y + row,
+                        rect_x + marker_w,
+                        y,
                         item.label_parts(theme),
                         style,
                         max_width=limit - marker_w,
@@ -340,28 +433,32 @@ class ListView(Widget):
                 # Columns, not code points: a label of CJK characters is twice
                 # as wide as it is long, and counting its length would pull the
                 # description left by one column per wide glyph.
-                room = self.rect.width - start
+                room = rect_w - start
                 if room > 3:
                     if item.parts is None or item.disabled:
-                        if selected and not item.danger and not item.current and selected_quiet_fg is None:
-                            selected_quiet_fg = blend(theme.subtle, theme.text, 0.5)
-                        quiet = Style(
-                            foreground=(
-                                theme.error
-                                if item.danger
-                                else theme.accent_bright
-                                if item.current and selected
-                                else theme.accent
-                                if item.current
-                                else selected_quiet_fg
-                                if selected
-                                else theme.muted
-                            ),
-                            background=style.background,
-                        )
+                        if item.disabled:
+                            if item.danger:
+                                quiet = quiet_danger_disabled
+                            elif item.current:
+                                quiet = quiet_current_disabled
+                            else:
+                                quiet = quiet_muted_disabled
+                        elif item.danger:
+                            quiet = quiet_danger_sel if selected else quiet_danger_normal
+                        elif item.current:
+                            quiet = quiet_current_sel if selected else quiet_current_normal
+                        elif selected:
+                            if quiet_sel_normal is None:
+                                quiet_sel_normal = Style(
+                                    foreground=blend(theme.subtle, theme.text, 0.5),
+                                    background=sel_bg,
+                                )
+                            quiet = quiet_sel_normal
+                        else:
+                            quiet = quiet_muted_normal
                         canvas.draw_text(
-                            self.rect.x + start,
-                            self.rect.y + row,
+                            rect_x + start,
+                            y,
                             truncate(item.description, room),
                             quiet,
                             max_width=room,
@@ -369,12 +466,14 @@ class ListView(Widget):
                     else:
                         draw_parts(
                             canvas,
-                            self.rect.x + start,
-                            self.rect.y + row,
+                            rect_x + start,
+                            y,
                             item.parts(theme),
                             parts_base_sel if selected else parts_base_normal,
                             max_width=room,
                         )
+            if cache_key is not None and cells is not None:
+                row_cache[cache_key] = (item, list(cells[y][rect_x:x1]))
 
     def scroll_by(self, delta: int) -> bool:
         """Scroll the viewport by ``delta`` rows without wrapping, keeping selection inside."""

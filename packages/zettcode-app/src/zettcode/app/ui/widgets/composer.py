@@ -167,6 +167,25 @@ class Composer(TextArea):
     def placeholder(self, value: str) -> None:
         self._free_placeholder = value
 
+    def _render_cache_key(self) -> tuple[object, ...] | None:
+        """Cache painted composer rows while unlocked and free of dynamic token styling."""
+        if self._locked or self.pastes or self.images:
+            return None
+        text = self.text
+        if "@" in text or text.lstrip().startswith("/"):
+            return None
+        return (
+            self.rect,
+            self.theme,
+            self.focused,
+            text,
+            self.position,
+            self.prompt,
+            self.placeholder,
+            self.surface,
+            self.expand_tabs,
+        )
+
     def render(self, canvas: Canvas) -> None:
         """Paint the editor; locked and empty, a padlock and what it means in the middle, and no arrow.
 

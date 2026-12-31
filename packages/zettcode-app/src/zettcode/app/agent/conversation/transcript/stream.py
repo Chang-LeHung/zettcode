@@ -400,12 +400,22 @@ class StreamMixin(TurnMixin):
         entry = self._find_tool(call_id)
         if entry is None:
             return
-        entry.title = self.renderers.describe(entry.tool, arguments).title
+        changed = False
+        new_title = self.renderers.describe(entry.tool, arguments).title
+        if entry.title != new_title:
+            entry.title = new_title
+            changed = True
         if isinstance(entry, ShellEntry):
-            entry.command = argument(arguments, "command")
-            entry.description = argument(arguments, "description")
-            entry.work_dir = argument(arguments, "work_dir")
-        self._changed(entry)
+            new_command = argument(arguments, "command")
+            new_description = argument(arguments, "description")
+            new_work_dir = argument(arguments, "work_dir")
+            if (entry.command, entry.description, entry.work_dir) != (new_command, new_description, new_work_dir):
+                entry.command = new_command
+                entry.description = new_description
+                entry.work_dir = new_work_dir
+                changed = True
+        if changed:
+            self._changed(entry)
 
     def complete_tool(
         self, call_id: str, output: str, *, status: EntryStatus = EntryStatus.COMPLETED, wait: bool = True

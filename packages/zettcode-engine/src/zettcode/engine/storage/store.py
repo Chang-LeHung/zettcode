@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import os
 import stat
@@ -145,12 +146,85 @@ class _Reading:
         offset: The byte after the last line it took in.
         anchor: The bytes just before ``offset``. A file that no longer has them there was replaced, not appended to.
         lines: How many lines the read took in, so an error further on can name its line number.
+        torn_offset: Byte offset where an ignored torn final line begins, or ``None`` when the file ended cleanly.
     """
 
     session: Session
     offset: int
     anchor: bytes
     lines: int = 0
+    torn_offset: int | None = None
+    clean_eof: tuple[int, int] | None = None
+
+
+def _read_exact(handle: BinaryIO | io.RawIOBase, size: int) -> bytes:
+    """Read up to ``size`` bytes, looping across short raw ``FileIO`` reads until EOF."""
+    if size <= 0:
+        return b""
+    first = handle.read(size)
+    if not first or len(first) >= size:
+        return first or b""
+    chunks = [first]
+    remaining = size - len(first)
+    while remaining > 0:
+        piece = handle.read(remaining)
+        if not piece:
+            break
+        chunks.append(piece)
+        remaining -= len(piece)
+    return b"".join(chunks)
+
+
+def _last_nonblank_line_span(handle: BinaryIO | io.RawIOBase, size: int) -> tuple[int, int, bytes] | None:
+    """Return ``(line_start, line_end, line_bytes)`` for the final non-blank line at EOF, or ``None``.
+
+    Walks backwards in chunks in strictly O(N) time so healthy files inspect only the last chunk at EOF,
+    and multi-chunk final records join buffered chunks at most once.
+    ``line_end`` excludes any trailing ``b"\\n"`` and any blank/whitespace-only bytes after it.
+    """
+    position = size
+    chunk_size = 16 * 1024
+    parts: list[bytes] = []
+    line_end: int | None = None
+    while position > 0:
+        start = max(0, position - chunk_size)
+        handle.seek(start)
+        chunk = _read_exact(handle, position - start)
+        if not chunk:
+            position = start
+            continue
+        if line_end is None:
+            stripped = chunk.rstrip()
+            if not stripped:
+                position = start
+                continue
+            line_end = start + len(stripped)
+            newline = stripped.rfind(b"\n")
+            if newline >= 0:
+                return start + newline + 1, line_end, stripped[newline + 1 :]
+            parts.append(stripped)
+        else:
+            newline = chunk.rfind(b"\n")
+            if newline >= 0:
+                parts.append(chunk[newline + 1 :])
+                return start + newline + 1, line_end, b"".join(reversed(parts))
+            parts.append(chunk)
+        position = start
+    if line_end is None:
+        return None
+    return 0, line_end, b"".join(reversed(parts))
+
+
+def _is_single_torn_tail(tail: bytes) -> bool:
+    """Return whether ``tail`` consists of a single unparseable record (with optional blank lines)."""
+    non_blank = [line for line in tail.split(b"\n") if line.strip()]
+    if len(non_blank) != 1:
+        return False
+    try:
+        LINES.validate_json(non_blank[0])
+    except ValidationError:
+        return True
+    return False
 
 
 def message_context(
@@ -243,6 +317,10 @@ class SessionPersistenceMixin:
         self._sessions: dict[str, tuple[tuple[int, int] | None, Session]] = {}
         #: Where the last full or partial read of each session stopped, so a log that only grew is read from there.
         self._readings: dict[str, _Reading] = {}
+        #: Last known clean-EOF ``(st_mtime_ns, st_size)`` per session so consecutive appends stay O(1).
+        self._clean_eof: dict[str, tuple[int, int]] = {}
+        #: Monotonic per-session write counter so a pre-append read cannot overwrite a smaller post-truncation file.
+        self._write_gen: dict[str, int] = {}
         # The non-repairing listing reuses even negative legacy header probes while the file is unchanged.
         self._listing_headers: dict[str, tuple[tuple[int, ...], SessionLine | None]] = {}
         self._lock_guard: SessionGuard | None = None
@@ -354,20 +432,26 @@ class SessionPersistenceMixin:
         for the newer cache entry instead of overwriting it.
         """
         path = self.session_path(session_id)
+        with self._cache_lock:
+            read_gen = self._write_gen.get(session_id, 0)
         stamp = self._stamp(path) if path.is_file() else None
         with self._cache_lock:
             cached = self._sessions.get(session_id)
-            if cached is not None and cached[0] == stamp:
+            if cached is not None and cached[0] == stamp and self._write_gen.get(session_id, 0) == read_gen:
                 return cached[1]
         if stamp is None:
             session = Session(header=None, messages=(), compactions=(), head_id=None)
             reading: _Reading | None = None
         else:
             with self._cache_lock:
-                known = self._readings.get(session_id)
+                known = self._readings.get(session_id) if self._write_gen.get(session_id, 0) == read_gen else None
             session, reading = self._read_from(path, known)
         with self._cache_lock:
             cached = self._sessions.get(session_id)
+            if self._write_gen.get(session_id, 0) != read_gen:
+                if cached is not None:
+                    return cached[1]
+                return session
             if stamp is not None and cached is not None and cached[0] is not None and cached[0] >= stamp:
                 return cached[1]
             self._sessions[session_id] = (stamp, session)
@@ -375,6 +459,10 @@ class SessionPersistenceMixin:
                 self._forget(session_id, keep_session=True)
             else:
                 self._readings[session_id] = reading
+                if reading.clean_eof is not None:
+                    self._clean_eof[session_id] = reading.clean_eof
+                else:
+                    self._clean_eof.pop(session_id, None)
         return session
 
     def _forget(self, session_id: str, *, keep_session: bool = False) -> None:
@@ -387,6 +475,7 @@ class SessionPersistenceMixin:
             if not keep_session:
                 self._sessions.pop(session_id, None)
             self._readings.pop(session_id, None)
+            self._clean_eof.pop(session_id, None)
 
     def delete_session(self, session_id: str, *, verify: Callable[[], None] | None = None) -> bool:
         """Permanently remove one stored session folder and clear its cached parse state.
@@ -404,8 +493,10 @@ class SessionPersistenceMixin:
             with contextlib.suppress(OSError):
                 (self.workspace_dir / ".usage" / f"{session_id}.json").unlink(missing_ok=True)
             with self._cache_lock:
+                self._write_gen[session_id] = self._write_gen.get(session_id, 0) + 1
                 self._sessions.pop(session_id, None)
                 self._readings.pop(session_id, None)
+                self._clean_eof.pop(session_id, None)
                 self._listing_headers.pop(session_id, None)
                 self._session_cache_gaps.discard(session_id)
 
@@ -419,16 +510,21 @@ class SessionPersistenceMixin:
         file, other bytes before the offset) is parsed whole, so a replaced file can never be read as an extension.
         """
         with path.open("rb") as handle:
-            size = os.fstat(handle.fileno()).st_size
+            file_stat = os.fstat(handle.fileno())
+            size = file_stat.st_size
             if known is not None and self._extends(handle, known, size):
                 handle.seek(known.offset)
-                tail = handle.read(size - known.offset)
-                return self._parse_tail(path, known, tail)
-            handle.seek(0)
-            return self._parse_tail(path, None, handle.read(size))
+                tail = _read_exact(handle, size - known.offset)
+                session, reading = self._parse_tail(path, known, tail)
+            else:
+                handle.seek(0)
+                session, reading = self._parse_tail(path, None, _read_exact(handle, size))
+        if reading.torn_offset is None and reading.offset == size and size > 0 and reading.anchor.endswith(b"\n"):
+            reading = replace(reading, clean_eof=(file_stat.st_mtime_ns, size))
+        return session, reading
 
     @staticmethod
-    def _extends(handle: BinaryIO, known: _Reading, size: int) -> bool:
+    def _extends(handle: BinaryIO | io.RawIOBase, known: _Reading, size: int) -> bool:
         """Return whether the file still has the bytes the earlier read ended on, in the same place.
 
         An equal-size file with those bytes is an extension of nothing: the parse of its empty tail is the cached one.
@@ -437,7 +533,7 @@ class SessionPersistenceMixin:
             return False
         anchor = min(known.offset, _ANCHOR)
         handle.seek(known.offset - anchor)
-        return handle.read(anchor) == known.anchor
+        return _read_exact(handle, anchor) == known.anchor
 
     def _parse_tail(self, path: Path, known: _Reading | None, data: bytes) -> tuple[Session, _Reading]:
         return self._parse_records(path, known, data)
@@ -460,6 +556,7 @@ class SessionPersistenceMixin:
         compactions = list(known.session.compactions) if known is not None else []
         head_id = known.session.head_id if known is not None else None
         consumed = 0
+        torn = False
         for index, line in enumerate(lines):
             consumed += len(line) + 1
             if not line.strip():
@@ -467,8 +564,9 @@ class SessionPersistenceMixin:
             try:
                 parsed = LINES.validate_json(line)
             except ValidationError as error:
-                if index == len(lines) - 1 and not trailing.strip():
+                if not trailing.strip() and all(not rest.strip() for rest in lines[index + 1 :]):
                     consumed -= len(line) + 1  # a torn last line: leave it for the next read
+                    torn = True
                     break
                 raise ValueError(
                     f"Corrupt session file {path.name} at line {first_line + index} (byte {base + consumed - len(line) - 1})"
@@ -486,28 +584,29 @@ class SessionPersistenceMixin:
                     head_id = parsed.head_id
                 case other:
                     raise ValueError(f"Unknown session record: {type(other).__name__}")
-        if trailing.strip():
-            try:
-                parsed = LINES.validate_json(trailing)
-            except ValidationError:
-                pass  # half a record: the next read starts at its first byte
-            else:
-                consumed += len(trailing)
-                match parsed:
-                    case SessionLine():
-                        header = parsed
-                    case MessageLine():
-                        messages.append(parsed)
-                        head_id = parsed.id
-                    case CompactionLine():
-                        compactions.append(parsed)
-                    case HeadLine():
-                        cls._check_head(parsed, messages)
-                        head_id = parsed.head_id
-                    case other:
-                        raise ValueError(f"Unknown session record: {type(other).__name__}")
-        elif trailing:
-            consumed += len(trailing)  # blanks only
+        if not torn:
+            if trailing.strip():
+                try:
+                    parsed = LINES.validate_json(trailing)
+                except ValidationError:
+                    torn = True  # half a record: the next read starts at its first byte
+                else:
+                    consumed += len(trailing)
+                    match parsed:
+                        case SessionLine():
+                            header = parsed
+                        case MessageLine():
+                            messages.append(parsed)
+                            head_id = parsed.id
+                        case CompactionLine():
+                            compactions.append(parsed)
+                        case HeadLine():
+                            cls._check_head(parsed, messages)
+                            head_id = parsed.head_id
+                        case other:
+                            raise ValueError(f"Unknown session record: {type(other).__name__}")
+            elif trailing:
+                consumed += len(trailing)  # blanks only
         cls._check_links(path, messages, compactions)
         session = Session(header=header, messages=tuple(messages), compactions=tuple(compactions), head_id=head_id)
         end = base + consumed
@@ -515,7 +614,13 @@ class SessionPersistenceMixin:
         # appended in between, and the anchor would then describe bytes this read never took in.
         before = (known.anchor if known is not None else b"") + data[:consumed]
         taken = data[:consumed].count(b"\n") + (1 if consumed and not data[:consumed].endswith(b"\n") else 0)
-        return session, _Reading(session, end, before[-_ANCHOR:], (known.lines if known is not None else 0) + taken)
+        return session, _Reading(
+            session,
+            end,
+            before[-_ANCHOR:],
+            (known.lines if known is not None else 0) + taken,
+            torn_offset=end if torn else None,
+        )
 
     @staticmethod
     def _check_head(line: HeadLine, messages: Sequence[MessageLine]) -> None:
@@ -551,24 +656,145 @@ class SessionPersistenceMixin:
             if boundary.parent not in known:
                 raise ValueError(f"Unknown boundary {boundary.parent!r} in {path.name}")
 
+    def _drop_reading(self, session_id: str) -> None:
+        with self._cache_lock:
+            self._readings.pop(session_id, None)
+            self._clean_eof.pop(session_id, None)
+
+    def _prepare_append(
+        self, session_id: str, handle: BinaryIO | io.RawIOBase, fd: int, payload: bytes
+    ) -> tuple[int, bytes]:
+        """Sanitize any trailing torn fragment before appending, returning ``(rollback_size, bytes_to_write)``.
+
+        When the file still matches the last recorded clean-EOF stamp (or a current clean reading),
+        a single-byte newline check at EOF suffices in O(1). When no clean watermark matches EOF, the
+        final non-blank line at EOF is inspected in reverse chunks so a torn trailing line — whether
+        or not followed by ``b"\\n"`` or trailing whitespace — is truncated before appending.
+        """
+        file_stat = os.fstat(fd)
+        size = file_stat.st_size
+        if size == 0:
+            return 0, payload
+        with self._cache_lock:
+            known = self._readings.get(session_id)
+            clean_eof = self._clean_eof.get(session_id)
+        if known is not None and known.torn_offset is not None:
+            torn_offset = known.torn_offset
+            if 0 <= torn_offset < size and (torn_offset == 0 or self._extends(handle, known, size)):
+                handle.seek(torn_offset)
+                tail = _read_exact(handle, size - torn_offset)
+                if _is_single_torn_tail(tail):
+                    os.ftruncate(fd, torn_offset)
+                    self._drop_reading(session_id)
+                    if torn_offset > 0:
+                        handle.seek(torn_offset - 1)
+                        if _read_exact(handle, 1) != b"\n":
+                            return torn_offset, b"\n" + payload
+                    return torn_offset, payload
+        else:
+            if (file_stat.st_mtime_ns, size) == clean_eof:
+                handle.seek(size - 1)
+                if _read_exact(handle, 1) == b"\n":
+                    return size, payload
+            if (
+                known is not None
+                and known.torn_offset is None
+                and known.offset > 0
+                and size == known.offset
+                and self._extends(handle, known, size)
+            ):
+                handle.seek(size - 1)
+                if _read_exact(handle, 1) == b"\n":
+                    return size, payload
+                self._drop_reading(session_id)
+                return size, b"\n" + payload
+
+        span = _last_nonblank_line_span(handle, size)
+        if span is None:
+            os.ftruncate(fd, 0)
+            self._drop_reading(session_id)
+            return 0, payload
+        line_start, line_end, last_line = span
+        try:
+            LINES.validate_json(last_line)
+        except ValidationError:
+            os.ftruncate(fd, line_start)
+            self._drop_reading(session_id)
+            return line_start, payload
+        if line_end == size:
+            # Valid final record lacking its trailing newline.
+            self._drop_reading(session_id)
+            return size, b"\n" + payload
+        handle.seek(line_end)
+        after = _read_exact(handle, size - line_end)
+        if after == b"\n":
+            return size, payload
+        if not after.endswith(b"\n"):
+            # Valid final record followed by trailing whitespace without a final newline: trim back to its newline.
+            target = line_end + 1 if after.startswith(b"\n") else line_end
+            os.ftruncate(fd, target)
+            self._drop_reading(session_id)
+            return target, (payload if after.startswith(b"\n") else b"\n" + payload)
+        return size, payload
+
     def _append_line(self, session_id: str, line: Line, *, durable: bool = False) -> None:
-        """Append a validated line.
+        """Append a validated line, rolling back partial writes on failure.
 
         A caller writing a session that may be open elsewhere holds its writer lock;
-        a fresh fork does not require one. Flush whole records for readers, and optionally sync the writable handle
-        before publishing the completed operation to the cache.
+        a fresh fork does not require one. The complete record is encoded to UTF-8 bytes
+        in memory before touching the file, any pre-existing torn final line is truncated
+        first, and any write/flush/sync failure truncates the file back to its pre-write
+        size so a disk-full (``ENOSPC``) or interrupted append never leaves a torn record.
         """
         text = json.dumps(line.model_dump(mode="json"), ensure_ascii=False, allow_nan=False, sort_keys=True)
+        payload = (text + "\n").encode("utf-8")
         if not self._claimed:
             claim_workspace(self.workspace_dir, self.workspace)
             self._claimed = True
         self.session_dir(session_id).mkdir(parents=True, exist_ok=True)
         path = self.session_path(session_id)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(text + "\n")
-            handle.flush()
-            if durable:
-                os.fsync(handle.fileno())
+        existed = path.exists()
+        failed = False
+        rollback_size: int | None = None
+        with self._cache_lock:
+            self._write_gen[session_id] = self._write_gen.get(session_id, 0) + 1
+        try:
+            with path.open("a+b", buffering=0) as handle:
+                fd = handle.fileno()
+                try:
+                    rollback_size, to_write = self._prepare_append(session_id, handle, fd, payload)
+                    handle.seek(0, os.SEEK_END)
+                    view = memoryview(to_write)
+                    written = 0
+                    while written < len(view):
+                        chunk: bytes | memoryview = to_write if written == 0 else view[written:]
+                        step = handle.write(chunk)
+                        if not step:
+                            raise OSError("Short write while appending to session log")
+                        written += step
+                    handle.flush()
+                    if durable:
+                        os.fsync(fd)
+                    post_stat = os.fstat(fd)
+                    with self._cache_lock:
+                        self._clean_eof[session_id] = (post_stat.st_mtime_ns, post_stat.st_size)
+                except BaseException:
+                    failed = True
+                    if rollback_size is not None:
+                        with contextlib.suppress(OSError):
+                            os.ftruncate(fd, rollback_size)
+                    self._forget(session_id)
+                    raise
+        except BaseException:
+            if not failed:
+                failed = True
+                self._forget(session_id)
+            raise
+        finally:
+            if failed and not existed:
+                with contextlib.suppress(OSError):
+                    if path.stat().st_size == 0:
+                        path.unlink()
         self._remember(session_id, line)
 
     def _remember(self, session_id: str, line: Line) -> None:
@@ -625,6 +851,7 @@ class SessionPersistenceMixin:
                         return
                     if not any(item.id == line.id for item in session.compactions):
                         session = replace(session, compactions=(*session.compactions, line))
+            self._write_gen[session_id] = self._write_gen.get(session_id, 0) + 1
             self._sessions[session_id] = (self._stamp(self.session_path(session_id)), session)
 
     # -- the store API ------------------------------------------------------

@@ -7,7 +7,7 @@ often the terminal happens to repaint: a period is a number of seconds, and a st
 
 from __future__ import annotations
 
-from zettcode.tui import RUNNING
+from zettcode.tui import RUNNING, SPINNER
 
 #: Animation steps per second: the clock-derived resolution the sweep, the running
 #: marker, and the timers advance at (a clean 2x multiple of the 60 FPS default
@@ -24,6 +24,15 @@ ANIMATION_SECONDS = 1 / ANIMATION_FPS
 #: The running marker's two states: the sparkle, then a dot of the same width so
 #: the label after it never shifts as the row pulses.
 RUNNING_GLYPHS = RUNNING
+
+#: Rotating braille frames for long-running hosted tools (such as ``web_search``)
+#: that wait on an endpoint with no incremental output stream of their own.
+SPINNER_GLYPHS = SPINNER
+
+#: Wall-clock step of the braille spinner (10 Hz, aligned with a running tool's
+#: tenth-of-a-second timer so advancing the spinner does not multiply repaints).
+SPINNER_STEP_SECONDS = 0.1
+SPINNER_STEP_FRAMES = max(1, round(SPINNER_STEP_SECONDS / ANIMATION_SECONDS))
 
 #: Seconds one pulse of the waiting row takes: it moves for a second, then rests
 #: for a second before it moves again. The marker and the highlight share the
@@ -113,3 +122,13 @@ def activity_glyph(frame: int) -> str:
         frame: Monotonic frame counter shared by the whole application.
     """
     return RUNNING_GLYPHS[0 if blink_state(frame) else 1]
+
+
+def spinner_index(frame: int) -> int:
+    """Return the braille spinner index at ``frame``, advancing at :data:`SPINNER_STEP_SECONDS`."""
+    return (frame // SPINNER_STEP_FRAMES) % len(SPINNER_GLYPHS)
+
+
+def spinner_glyph(frame: int) -> str:
+    """Return the braille spinner glyph at ``frame`` for running hosted-search tool rows."""
+    return SPINNER_GLYPHS[spinner_index(frame)]

@@ -25,6 +25,7 @@ from zettcode.plugin_api.entries import (
     ToolEntry,
     WaitEntry,
 )
+from zettcode.presenters.presenters import DEFAULT_PRESENTERS, Presenters
 from zettcode.presenters.pulse import ANIMATION_SECONDS, blink_state, wait_picture
 from zettcode.presenters.text import PROCESSING, duration_text, elapsed_text, quiet_text
 from zettcode.tui.render import display_width
@@ -40,6 +41,8 @@ class TurnMixin(EntryLog):
 
     #: Time source for row durations; set by :class:`~.Transcript`.
     clock: Callable[[], float]
+    #: Presenters that draw entries; set by :class:`~.Transcript`.
+    presenters: Presenters
     #: The animation step the clock is at, which the presenters pace themselves by.
     frame: int
     #: What the last animation step that was taken drew; see :meth:`advance_frame`.
@@ -274,7 +277,12 @@ class TurnMixin(EntryLog):
             if isinstance(entry := self.entries[index], TimedEntry) and entry.running
         ]
         self._measure_quiet(now, [entry for _, entry in running])
-        picture = self._picture(frame, now, [entry for _, entry in running])
+        picture = self._picture(
+            frame,
+            now,
+            [entry for _, entry in running],
+            getattr(self, "presenters", DEFAULT_PRESENTERS),
+        )
         if picture == self._picture_drawn:
             return False
         self._picture_drawn = picture
@@ -319,14 +327,19 @@ class TurnMixin(EntryLog):
             wait.quiet = max(0.0, now - since) if waiting_on_the_model and since is not None else 0.0
 
     @staticmethod
-    def _picture(frame: int, now: float, running: list[TimedEntry]) -> tuple[object, ...]:
+    def _picture(
+        frame: int,
+        now: float,
+        running: list[TimedEntry],
+        presenters: Presenters = DEFAULT_PRESENTERS,
+    ) -> tuple[object, ...]:
         """Return everything the running rows and the status icon would show at ``frame``.
 
         The waiting row's highlight and rest, the icon's state, and — for every running
-        row — the text its timer reads. Equal pictures are drawn identically,
-        which is what lets a step that repeats one be skipped.
+        row — the text its timer reads and any header animation phase. Equal pictures are
+        drawn identically, which is what lets a step that repeats one be skipped.
         """
-        shown: list[str] = []
+        shown: list[object] = []
         wait: tuple[bool, int] = (False, 0)
         for entry in running:
             if entry.started_at is not None:
@@ -341,4 +354,9 @@ class TurnMixin(EntryLog):
                 # What the quiet clock will say, so a silence that grows is drawn as it grows and one that
                 # has not reached the threshold costs nothing.
                 shown.append(quiet_text(entry.quiet) or "")
+            elif isinstance(entry, ToolEntry):
+                presenter = presenters.for_entry(entry)
+                pulse = getattr(presenter, "running_pulse", None)
+                if callable(pulse):
+                    shown.append(pulse(entry, frame))
         return (wait, blink_state(frame), tuple(shown))
