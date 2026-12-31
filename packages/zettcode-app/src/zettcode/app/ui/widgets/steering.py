@@ -76,7 +76,7 @@ class SteeringQueue(Widget):
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the widest row, the timing note included."""
         widest = max((display_width(one_line(message)) for message in self.messages), default=0)
-        row = INDENT + MARKER_COLUMNS + widest + BADGE_GAP + display_width(STEER_BADGE)
+        row = INDENT + MARKER_COLUMNS + widest + BADGE_GAP + display_width(f" {STEER_BADGE} ") + INDENT
         note = INDENT + display_width(STEER_WHEN)
         return constraints.constrain(Size(max(row, note), self.preferred_height()))
 
@@ -102,14 +102,19 @@ class SteeringQueue(Widget):
         # A row too narrow for both drops the badge rather than the message.
         show_badge = width >= reserved + 4
         text_width = max(0, width - (reserved if show_badge else left))
-        badge_style = Style(foreground=theme.accent, background=blend(theme.surface, theme.accent, 0.14))
+        badge_style = Style(foreground=theme.warning, background=blend(theme.surface, theme.warning, 0.15))
         for row, message in enumerate(self.messages):
             y = self.rect.y + row
             if y >= self.rect.y + self.rect.height:
                 return
-            canvas.draw_text(
-                self.rect.x + INDENT, y, STEERING, Style(foreground=theme.accent, background=theme.surface)
-            )
+            if width > INDENT:
+                canvas.draw_text(
+                    self.rect.x + INDENT,
+                    y,
+                    STEERING,
+                    Style(foreground=theme.warning, background=theme.surface),
+                    max_width=width - INDENT,
+                )
             canvas.draw_text(
                 self.rect.x + left,
                 y,
@@ -126,6 +131,6 @@ class SteeringQueue(Widget):
                 self.rect.x + INDENT,
                 note_y,
                 truncate(STEER_WHEN, note_width),
-                Style(foreground=theme.muted),
+                Style(foreground=theme.muted, background=theme.surface),
                 max_width=note_width,
             )

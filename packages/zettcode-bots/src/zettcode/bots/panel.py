@@ -193,7 +193,7 @@ def _paint_scrollbar(
     """Paint a 1-column vertical scrollbar matching the left workspace sidebar."""
     if height <= 0 or total <= height:
         return
-    track = Style(foreground=theme.muted, background=background)
+    track = Style(foreground=theme.hairline, background=background)
     thumb = Style(foreground=theme.accent, background=background)
     thumb_y, thumb_h = _scrollbar_thumb(height, total, scroll)
     for row in range(height):
@@ -265,7 +265,7 @@ def _paint_key_hints(
     preserve_last: bool = False,
     right_note: str = "",
 ) -> None:
-    """Paint tactile keycap shortcut hints matching the left workspace sidebar style."""
+    """Paint flat keyboard shortcut hints matching the left workspace sidebar style."""
     canvas.fill(x, y, width, 1, Style(background=background))
     note_w = display_width(right_note) if right_note else 0
     hints_width = width
@@ -282,21 +282,17 @@ def _paint_key_hints(
                 spans.append(Span(gap_str, pad))
             if tone == "error":
                 key_fg = theme.error
-                key_bg = blend(background, theme.error, 0.18)
                 label_fg = theme.subtle
             elif tone == "muted":
                 key_fg = theme.muted
-                key_bg = theme.surface_alt
                 label_fg = theme.muted
             elif focused or tone == "accent":
                 key_fg = theme.accent_bright
-                key_bg = theme.surface_alt
                 label_fg = theme.subtle
             else:
                 key_fg = blend(theme.subtle, theme.accent_bright, 0.45)
-                key_bg = theme.surface_alt
                 label_fg = theme.subtle
-            spans.append(Span(key, Style(foreground=key_fg, background=key_bg, bold=tone != "muted")))
+            spans.append(Span(key, Style(foreground=key_fg, background=background, bold=tone != "muted")))
             if label:
                 spans.append(Span(f" {label}", Style(foreground=label_fg, background=background)))
         canvas.draw_spans(x, y, tuple(spans), max_width=max(1, hints_width - 1 if hints_width >= 4 else hints_width))

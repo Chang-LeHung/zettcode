@@ -611,10 +611,8 @@ class SSHPage(Widget):
         width, note_x = self._layout(column, (shown or placeholder) + reserve, note)
         editing = self.mark == row and self.field(row) is not None
         if editing and width:
-            # The row being edited is a field: a raised band of its own, marked at its left edge like a composer's
-            # prompt, so it is visible that typing goes here.
+            # The row being edited is a raised field band so it is clear that typing goes here.
             canvas.fill(column - 1, y, width + 1, 1, Style(background=theme.surface))
-            canvas.draw_text(column - 1, y, "\u258f", Style(foreground=theme.accent, background=theme.surface))
         field_background = theme.surface if editing else surface
         if not shown:
             canvas.draw_text(

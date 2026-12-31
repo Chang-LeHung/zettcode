@@ -1654,9 +1654,7 @@ class WorkspaceSidebar(Widget):
 
             labels = model.labels
             scores = model.scores
-            guide_fg = blend(theme.border, theme.muted, 0.55)
             sel_sub = blend(theme.subtle, theme.text, 0.65)
-            section_bg = blend(theme.surface, theme.surface_alt, 0.45)
 
             def paint_item(y: int, row: SidebarRow, row_width: int) -> None:
                 is_selected = self._focused and selected_row is not None and row.identity == selected_row.identity
@@ -1677,12 +1675,10 @@ class WorkspaceSidebar(Widget):
                 is_hovered = self._pointer_in(y, self.rect.x, self.rect.x + row_width)
                 if is_selected:
                     bg: str | None = theme.selection
-                elif row.kind == "section":
-                    bg = theme.surface_alt if is_hovered else section_bg
-                elif row.kind == "workspace":
-                    bg = theme.surface_alt if is_hovered else theme.surface
+                elif row.kind in ("section", "workspace"):
+                    bg = theme.surface if is_hovered else None
                 elif is_active:
-                    bg = blend(theme.surface, theme.accent, 0.12)
+                    bg = blend(theme.surface, theme.accent, 0.14)
                 elif is_hovered:
                     bg = theme.surface
                 else:
@@ -1703,7 +1699,6 @@ class WorkspaceSidebar(Widget):
                             selected=is_selected,
                             hovered=is_hovered,
                             now=now,
-                            guide_fg=guide_fg,
                             sel_sub=sel_sub,
                         ),
                         self.rect.x,
@@ -1725,7 +1720,6 @@ class WorkspaceSidebar(Widget):
                     selected=is_selected,
                     bot_sessions=bot_sessions,
                     model=model,
-                    guide_fg=guide_fg,
                     sel_sub=sel_sub,
                 )
 
@@ -1785,7 +1779,7 @@ class WorkspaceSidebar(Widget):
             if layout.splitter_y is not None:
                 splitter_hot = self._splitter_grab or self._pointer_in(layout.splitter_y, self.rect.x, self.rect.right)
                 glyph = "━" if splitter_hot else "─"
-                fg = theme.accent_bright if splitter_hot else theme.border
+                fg = theme.accent_bright if splitter_hot else theme.hairline
                 canvas.draw_spans(
                     self.rect.x,
                     layout.splitter_y,
@@ -1899,13 +1893,8 @@ class WorkspaceSidebar(Widget):
             right_end = sum_x - 1
 
         left_budget = max(1, right_end - x)
-        if focused and width >= 2:
-            lead_spans: tuple[Span, ...] = (
-                Span("\u258c", Style(foreground=theme.accent_bright, background=fill, bold=True)),
-                Span(f"{icons.workspaces} ", Style(foreground=theme.accent, background=fill, bold=True)),
-            )
-        else:
-            lead_spans = (Span(lead, Style(foreground=theme.accent, background=fill, bold=True)),)
+        icon_fg = theme.accent_bright if focused else theme.accent
+        lead_spans: tuple[Span, ...] = (Span(lead, Style(foreground=icon_fg, background=fill, bold=True)),)
         title_spans = (
             *lead_spans,
             Span(
@@ -1942,7 +1931,7 @@ class WorkspaceSidebar(Widget):
     ) -> None:
         theme = self.theme
         bar_x = self.rect.right - 1
-        track = Style(foreground=theme.muted)
+        track = Style(foreground=theme.hairline)
         thumb = Style(foreground=theme.accent)
         thumb_y, thumb_h = self._scrollbar_thumb(list_height, total, scroll_top=scroll_top)
         for row in range(list_height):
@@ -2027,42 +2016,29 @@ class WorkspaceSidebar(Widget):
         hovered: bool = False,
         opacity: float = 1.0,
     ) -> tuple[Style, Style]:
-        """Return ``(key_style, label_style)`` with tactile keycap tint and optional fade into ``background``."""
+        """Return ``(key_style, label_style)`` with clean bold semantic keycaps and optional fade into ``background``."""
         theme = self.theme
         resolved_tone = tone if tone is not None else _hint_tone(pair)
-        key_bg: str | None = background
         if resolved_tone == "interrupt":
             key_fg = theme.error
             label_fg = theme.subtle
-            if background is not None:
-                key_bg = blend(background, theme.error, 0.18)
         elif resolved_tone == "alert":
             key_fg = theme.warning
             label_fg = theme.subtle
-            if background is not None:
-                key_bg = blend(background, theme.warning, 0.18)
         elif emphasis == "focused":
             key_fg = theme.accent_bright
             label_fg = theme.subtle
-            if background is not None:
-                key_bg = theme.surface_alt
         elif emphasis == "pinned":
             key_fg = theme.accent_bright if hovered else blend(theme.subtle, theme.accent_bright, 0.42)
             label_fg = theme.text if hovered else theme.subtle
-            if background is not None:
-                key_bg = blend(background, theme.accent, 0.16) if hovered else theme.surface_alt
         else:
             key_fg = theme.text if hovered else theme.subtle
             label_fg = theme.subtle if hovered else theme.muted
-            if background is not None:
-                key_bg = blend(background, theme.accent, 0.14) if hovered else theme.surface_alt
         if opacity < 1.0 and background is not None:
             key_fg = blend(background, key_fg, opacity)
             label_fg = blend(background, label_fg, opacity)
-            if key_bg is not None:
-                key_bg = blend(background, key_bg, opacity)
         return (
-            Style(foreground=key_fg, background=key_bg, bold=True),
+            Style(foreground=key_fg, background=background, bold=True),
             Style(foreground=label_fg, background=background),
         )
 
@@ -3121,7 +3097,7 @@ class WorkspaceSidebar(Widget):
             canvas.draw_spans(
                 x,
                 divider_y,
-                (Span("─" * width, Style(foreground=theme.accent if self._focused else theme.border)),),
+                (Span("─" * width, Style(foreground=theme.accent if self._focused else theme.hairline)),),
                 max_width=width,
             )
         # Always paint the full footer dock background so empty rows never leave an unstyled strip.
@@ -3324,14 +3300,13 @@ class WorkspaceSidebar(Widget):
         selected: bool,
         hovered: bool,
         now: float,
-        guide_fg: str | None,
         sel_sub: str | None,
     ) -> Canvas:
         """Return the off-screen canvas for one session row, reusing it while every painted value matches.
 
         The cache key is the whole row state including the width, selection/active/hover state,
         background, title, session flags, age bucket, glyph/spinner, theme and icon identities and
-        the two shared guide colours; ``bg is None`` rows keep the page background the app filled
+        the selection secondary colour; ``bg is None`` rows keep the page background the app filled
         the frame with, so the cached row carries that fill too. Misses paint into a fresh canvas
         at column zero and are bounded by clearing the cache once it holds
         ``_ROW_CANVAS_CACHE_LIMIT`` rows.
@@ -3372,7 +3347,6 @@ class WorkspaceSidebar(Widget):
             glyph,
             glyph_fg,
             self._spinner_index if session.is_working else -1,
-            guide_fg,
             sel_sub,
         )
         if cache is not None:
@@ -3395,7 +3369,6 @@ class WorkspaceSidebar(Widget):
             bg=bg,
             active=active,
             selected=selected,
-            guide_fg=guide_fg,
             sel_sub=sel_sub,
             origin_x=0,
         )
@@ -3420,14 +3393,12 @@ class WorkspaceSidebar(Widget):
         selected: bool,
         bot_sessions: Mapping[str, TuiSessionState] | None = None,
         model: WorkbenchRows | None = None,
-        guide_fg: str | None = None,
         sel_sub: str | None = None,
         origin_x: int | None = None,
     ) -> None:
         theme = self.theme
         icons = self.icons
         x = self.rect.x if origin_x is None else origin_x
-        guide_fg = blend(theme.border, theme.muted, 0.55) if guide_fg is None else guide_fg
         sel_sub = blend(theme.subtle, theme.text, 0.65) if sel_sub is None else sel_sub
 
         if row.kind == "section" and row.session_key in ("bots", "workspaces"):
@@ -3782,7 +3753,7 @@ class WorkspaceSidebar(Widget):
                         (age_text, Style(foreground=_age_colour(theme, age_secs, selected=selected), background=bg))
                     )
 
-            lead_w = 3 + display_width(glyph) + 1  # "▌  " or " │ " (3) + "{glyph} "
+            lead_w = 3 + display_width(glyph) + 1  # "   " (3) + "{glyph} "
             min_title = 7
             right_end = x + width - 1  # Keep 1-cell breathing margin on the right edge.
             drawn_right: list[tuple[int, str, Style]] = []
@@ -3803,11 +3774,7 @@ class WorkspaceSidebar(Widget):
                 if (active or selected or session.unread or session.is_attention or session.is_working)
                 else theme.subtle
             )
-            lead_span = (
-                Span("▌  ", Style(foreground=theme.accent_bright, background=bg, bold=True))
-                if active
-                else Span(" │ ", Style(foreground=guide_fg, background=bg))
-            )
+            lead_span = Span("   ", Style(background=bg))
             left_spans = (
                 lead_span,
                 Span(
@@ -3843,7 +3810,7 @@ class WorkspaceSidebar(Widget):
                 x,
                 y,
                 (
-                    Span(" │ ", Style(foreground=guide_fg, background=bg)),
+                    Span("   ", Style(background=bg)),
                     Span(text, Style(foreground=theme.text if selected else theme.subtle, background=bg)),
                 ),
                 max_width=width,
@@ -3856,7 +3823,7 @@ class WorkspaceSidebar(Widget):
                 x,
                 y,
                 (
-                    Span(" │ ", Style(foreground=guide_fg, background=bg)),
+                    Span("   ", Style(background=bg)),
                     Span(text, Style(foreground=theme.text if selected else theme.subtle, background=bg)),
                 ),
                 max_width=width,
@@ -3890,23 +3857,20 @@ class WorkspaceSidebar(Widget):
         panel_open = summary.panel_open if summary is not None else False
         urgent_accent = theme.warning if approvals > 0 else theme.accent_bright
 
-        surface = theme.surface
-        canvas.fill(x, y, width, 1, Style(background=surface))
-
         if selected:
-            pill_fill = theme.selection
+            pill_fill: str | None = theme.selection
         elif panel_open:
-            pill_fill = blend(surface, theme.accent, 0.16)
+            pill_fill = blend(theme.page_bg, theme.accent, 0.16)
         elif hovered:
-            pill_fill = theme.surface_alt
+            pill_fill = theme.surface
         else:
-            pill_fill = surface
+            pill_fill = None
 
         # macOS sidebar inset pill (1-column breathing gutter left & right when highlighted)
         inset = 1 if width >= 12 else 0
         px = x + inset
         pw = max(1, width - inset * 2)
-        if pill_fill != surface:
+        if pill_fill is not None:
             canvas.fill(px, y, pw, 1, Style(background=pill_fill))
 
         inner_x = px + 1
@@ -3920,7 +3884,7 @@ class WorkspaceSidebar(Widget):
             right_w = badge_w + 2
             if pw >= right_w + 8:
                 rx = right_end - right_w
-                badge_bg = blend(pill_fill, urgent_accent, 0.22)
+                badge_bg = blend(pill_fill or theme.page_bg, urgent_accent, 0.22)
                 canvas.draw_spans(
                     rx,
                     y,
@@ -4010,7 +3974,7 @@ class WorkspaceSidebar(Widget):
         if item.secondary and self.rect.width >= _TIME_MIN_WIDTH:
             right_parts.append((item.secondary, Style(foreground=theme.muted, background=bg)))
 
-        lead = "▌ " if active else "  "
+        lead = "  "
         lead_w = display_width(lead) + display_width(glyph) + 1
         min_name = 6
         cursor_x = x + width - 1
@@ -4030,11 +3994,7 @@ class WorkspaceSidebar(Widget):
             if (active or selected or item.status in ("attention", "working", "unread"))
             else blend(theme.subtle, theme.text, 0.35)
         )
-        lead_span = (
-            Span(lead, Style(foreground=theme.accent_bright, background=bg, bold=True))
-            if active
-            else Span(lead, Style(background=bg))
-        )
+        lead_span = Span(lead, Style(background=bg))
         left_spans = (
             lead_span,
             Span(
@@ -4112,7 +4072,7 @@ class WorkspaceSidebar(Widget):
             )
         ws_label = labels.get(bot.workspace, bot.workspace.name or str(bot.workspace))
 
-        lead = "▌ " if active else "  "
+        lead = "  "
         lead_w = display_width(lead) + display_width(glyph) + 1
         min_name = 6
         cursor_x = x + width - 1
@@ -4148,11 +4108,7 @@ class WorkspaceSidebar(Widget):
             if (active or selected or unread or attention or working)
             else blend(theme.subtle, theme.text, 0.35)
         )
-        lead_span = (
-            Span(lead, Style(foreground=theme.accent_bright, background=bg, bold=True))
-            if active
-            else Span(lead, Style(background=bg))
-        )
+        lead_span = Span(lead, Style(background=bg))
         left_spans = (
             lead_span,
             Span(f"{glyph} ", Style(foreground=glyph_fg, background=bg, bold=active or attention or working or unread)),
@@ -4931,17 +4887,14 @@ class SidebarDivider(Widget):
         theme = self.theme
         focused = bool(self._is_focused()) if self._is_focused is not None else False
         active = self._dragging or self._hovered or focused
-        mid_start = self.rect.height // 2 - 1
-        mid_end = mid_start + 3
         accent_style = Style(
-            foreground=theme.accent_bright if focused else theme.accent, bold=self._dragging or focused
+            foreground=theme.focus if focused else theme.accent,
+            bold=self._dragging or focused,
         )
-        idle_style = Style(foreground=theme.border)
-        grip_idle = Style(foreground=theme.muted)
+        idle_style = Style(foreground=theme.hairline)
+        glyph = "┃" if active else "│"
+        style = accent_style if active else idle_style
         for dy in range(self.rect.height):
-            in_grip = mid_start <= dy < mid_end
-            glyph = "┃" if (active or in_grip) else "│"
-            style = accent_style if active else (grip_idle if in_grip else idle_style)
             canvas.draw_text(self.rect.x, self.rect.y + dy, glyph, style, max_width=1)
 
     def handle(self, event: AnyEvent, host: Host) -> bool:

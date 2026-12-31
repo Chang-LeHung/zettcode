@@ -238,7 +238,9 @@ def test_the_page_tabs_to_tools_and_marks_banned_and_active_rows(tmp_path: Path)
     assert "Harness" in header_line and "Harnesses 0" in header_line and "Tools 3" in header_line
     assert "● on" in header_line
     tools_col = header_line.index("Tools 3")
-    assert canvas.cells[1][tools_col].style.background == DARK.accent
+    assert canvas.cells[1][tools_col].style.background == DARK.selection
+    assert canvas.cells[1][tools_col].style.foreground == DARK.text
+    assert canvas.cells[1][tools_col].style.bold is True
 
 
 def test_harness_page_supports_arrows_mouse_tabs_filter_and_previews(tmp_path: Path):

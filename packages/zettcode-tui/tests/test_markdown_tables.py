@@ -112,7 +112,7 @@ def test_fenced_code_expands_tabs_and_keeps_hanging_indent_when_wrapping():
 
     assert all("\t" not in line.text for line in lines)
     assert all(display_width(line.text) <= 24 for line in lines)
-    # Every code line (including wrapped continuations) stays indented by 2 spaces.
+    # Every code line (including wrapped continuations) keeps its 2-cell hanging indent without a side bar.
     assert all(line.text.startswith("  ") for line in lines if line.text)
     canvas = Canvas(24, len(lines))
     for y, line in enumerate(lines):

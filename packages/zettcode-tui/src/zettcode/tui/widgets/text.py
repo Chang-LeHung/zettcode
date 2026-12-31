@@ -85,14 +85,16 @@ class Rule(Widget):
     between two regions.
     """
 
-    def __init__(self, character: str = RULE) -> None:
+    def __init__(self, character: str = RULE, *, hairline: bool = False) -> None:
         """Set the glyph the rule repeats across its width.
 
         Args:
             character: Repeated once per column; the default is a box-drawing dash.
+            hairline: Draw in the theme's calm hairline colour instead of ``border``.
         """
         super().__init__()
         self.character = character
+        self.hairline = hairline
 
     def measure(self, constraints: Constraints) -> Size:
         """Claim a single cell; the parent box supplies the real width."""
@@ -102,11 +104,12 @@ class Rule(Widget):
         """Fill the assigned row with the rule character."""
         if self.rect.empty:
             return
+        colour = self.theme.hairline if self.hairline else self.theme.border
         canvas.draw_text(
             self.rect.x,
             self.rect.y,
             self.character * self.rect.width,
-            Style(foreground=self.theme.border),
+            Style(foreground=colour),
             max_width=self.rect.width,
         )
 

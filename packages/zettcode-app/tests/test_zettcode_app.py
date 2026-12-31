@@ -815,10 +815,10 @@ def test_welcome_mark_is_compact_and_readable_in_both_themes():
         name = next(span for span in title.spans if span.text == "ZettCode")
         assert name.style.foreground == theme.text and name.style.bold
         assert title.text.endswith(f"ZettCode  v{__version__}")
-        assert title.spans[-1].style.foreground == theme.subtle
+        assert title.spans[-1].style.foreground == theme.muted
         assert not title.spans[-1].style.bold
         assert tagline.spans[-1].style.foreground == theme.text
-        assert subtitle.spans[-1].style.foreground == theme.subtle
+        assert subtitle.spans[-1].style.foreground == theme.muted
         assert hint.text.endswith("/help  ·  Shift+Tab sidebar  ·  Ctrl+\\ toggle  ·  Ctrl+X k switch")
 
 

@@ -679,9 +679,12 @@ async def test_the_box_the_cursor_is_in_is_bright_and_the_others_are_not(shell):
         canvas = fx.app.app.render()
         return canvas.cells[box.rect.y][box.rect.x].style.foreground
 
-    assert border_of("model") == theme.accent_bright and border_of("token") == theme.muted
+    from zettcode.tui.render import blend
+
+    inactive = blend(theme.border, theme.muted, 0.5)
+    assert border_of("model") == theme.focus and border_of("token") == inactive
     fx.harness.press("tab")
-    assert border_of("model") == theme.muted and border_of("token") == theme.accent_bright
+    assert border_of("model") == inactive and border_of("token") == theme.focus
 
 
 async def test_a_press_on_a_box_puts_the_cursor_in_it_the_border_included(shell):

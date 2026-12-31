@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from zettcode.tui import DONE, MARKER, PENDING
+from zettcode.tui import BAR_EMPTY, BAR_FULL, DONE, MARKER, PENDING
 
 from ..core.geometry import Constraints, Size
 from ..core.widget import Widget
@@ -136,12 +136,14 @@ class TaskPanel(Widget):
             if filled > 0:
                 right_spans.append(
                     Span(
-                        "━" * filled,
+                        BAR_FULL * filled,
                         Style(foreground=theme.addition if all_done else theme.accent, background=card_bg),
                     )
                 )
             if bar_slots - filled > 0:
-                right_spans.append(Span("─" * (bar_slots - filled), Style(foreground=theme.border, background=card_bg)))
+                right_spans.append(
+                    Span(BAR_EMPTY * (bar_slots - filled), Style(foreground=theme.muted, background=card_bg))
+                )
             right_spans.append(Span(" ", Style(background=card_bg)))
             right_w += bar_slots + 1
         right_spans.append(Span(progress_label, Style(foreground=progress_fg, background=card_bg, bold=all_done)))

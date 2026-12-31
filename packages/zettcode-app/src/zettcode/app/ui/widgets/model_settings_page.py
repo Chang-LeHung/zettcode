@@ -315,12 +315,12 @@ class _RailRow(_Row):
         if self.switch:
             position = self.rail.position(self._now())
             on = bool(self.rail.selected)
-            draw_switch(canvas, theme, y, self.column, position, blend(theme.muted, surface, 0.55))
+            draw_switch(canvas, theme, y, self.column, position, blend(theme.muted, surface, 0.28))
             canvas.draw_text(
                 self.column + SWITCH_WIDTH + WORD_GAP,
                 y,
                 self.rail.words[self.rail.selected],
-                Style(foreground=theme.accent if on else blend(theme.muted, surface, 0.25), background=surface),
+                Style(foreground=theme.accent if on else theme.muted, background=surface),
                 max_width=max(0, self.rect.right - MARGIN - self.column - SWITCH_WIDTH - WORD_GAP),
             )
             return

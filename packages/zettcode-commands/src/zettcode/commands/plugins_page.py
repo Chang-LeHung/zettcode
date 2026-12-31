@@ -732,7 +732,7 @@ class PluginsPage(Widget):
     def _draw_headings(self, canvas: Canvas, y: int, surface: str) -> None:
         """Draw the column headings over the list, aligned with the columns the rows use."""
         theme = self.theme
-        style = Style(foreground=theme.muted, background=surface)
+        style = Style(foreground=theme.subtle, background=surface, bold=True)
         right = self.rect.right - 2
         name = self._name_column()
         name_w = self._name_width()
@@ -795,7 +795,7 @@ class PluginsPage(Widget):
             on = rail.position(now) if rail is not None else float(row.enabled)
             marked = at == self.mark
             band = theme.selection if marked else surface
-            groove = blend(theme.muted, band, 0.55)
+            groove = blend(theme.muted, band, 0.28)
             if marked:
                 canvas.fill(x, y, max(0, right - x), 1, Style(background=band))
                 canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent_bright, background=band, bold=True))
@@ -838,13 +838,15 @@ class PluginsPage(Widget):
                     draw_switch(canvas, theme, y, switch, on, groove, background=band)
                 word_room = max(0, min(WORD_WIDTH, right - word_at))
                 if word_room > 0:
+                    off_fg = blend(theme.subtle, theme.text, 0.5) if marked else theme.muted
                     canvas.draw_text(
                         word_at,
                         y,
                         truncate("on" if rail.selected else "off", word_room),
                         Style(
-                            foreground=theme.accent if rail.selected else blend(theme.muted, band, 0.25),
+                            foreground=((theme.accent_bright if marked else theme.accent) if rail.selected else off_fg),
                             background=band,
+                            bold=bool(rail.selected) and marked,
                         ),
                         max_width=word_room,
                     )

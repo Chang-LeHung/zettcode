@@ -238,53 +238,53 @@
 <rect x="0" y="40" width="10" height="20" fill="#343f44"/>
 <rect x="10" y="40" width="10" height="20" fill="#343f44"/>
 <rect x="20" y="40" width="10" height="20" fill="#343f44"/>
-<text x="20" y="56" fill="#83c092">W</text>
+<text x="20" y="56" fill="#7a8478">W</text>
 <rect x="30" y="40" width="10" height="20" fill="#343f44"/>
-<text x="30" y="56" fill="#83c092">o</text>
+<text x="30" y="56" fill="#7a8478">o</text>
 <rect x="40" y="40" width="10" height="20" fill="#343f44"/>
-<text x="40" y="56" fill="#83c092">r</text>
+<text x="40" y="56" fill="#7a8478">r</text>
 <rect x="50" y="40" width="10" height="20" fill="#343f44"/>
-<text x="50" y="56" fill="#83c092">k</text>
+<text x="50" y="56" fill="#7a8478">k</text>
 <rect x="60" y="40" width="10" height="20" fill="#343f44"/>
-<text x="60" y="56" fill="#83c092">s</text>
+<text x="60" y="56" fill="#7a8478">s</text>
 <rect x="70" y="40" width="10" height="20" fill="#343f44"/>
-<text x="70" y="56" fill="#83c092">p</text>
+<text x="70" y="56" fill="#7a8478">p</text>
 <rect x="80" y="40" width="10" height="20" fill="#343f44"/>
-<text x="80" y="56" fill="#83c092">a</text>
+<text x="80" y="56" fill="#7a8478">a</text>
 <rect x="90" y="40" width="10" height="20" fill="#343f44"/>
-<text x="90" y="56" fill="#83c092">c</text>
+<text x="90" y="56" fill="#7a8478">c</text>
 <rect x="100" y="40" width="10" height="20" fill="#343f44"/>
-<text x="100" y="56" fill="#83c092">e</text>
+<text x="100" y="56" fill="#7a8478">e</text>
 <rect x="110" y="40" width="10" height="20" fill="#343f44"/>
 <rect x="120" y="40" width="10" height="20" fill="#343f44"/>
 <rect x="130" y="40" width="10" height="20" fill="#343f44"/>
-<text x="130" y="56" fill="#9da9a0">~</text>
+<text x="130" y="56" fill="#f2f5f3">~</text>
 <rect x="140" y="40" width="10" height="20" fill="#343f44"/>
-<text x="140" y="56" fill="#9da9a0">/</text>
+<text x="140" y="56" fill="#f2f5f3">/</text>
 <rect x="150" y="40" width="10" height="20" fill="#343f44"/>
-<text x="150" y="56" fill="#9da9a0">p</text>
+<text x="150" y="56" fill="#f2f5f3">p</text>
 <rect x="160" y="40" width="10" height="20" fill="#343f44"/>
-<text x="160" y="56" fill="#9da9a0">r</text>
+<text x="160" y="56" fill="#f2f5f3">r</text>
 <rect x="170" y="40" width="10" height="20" fill="#343f44"/>
-<text x="170" y="56" fill="#9da9a0">o</text>
+<text x="170" y="56" fill="#f2f5f3">o</text>
 <rect x="180" y="40" width="10" height="20" fill="#343f44"/>
-<text x="180" y="56" fill="#9da9a0">j</text>
+<text x="180" y="56" fill="#f2f5f3">j</text>
 <rect x="190" y="40" width="10" height="20" fill="#343f44"/>
-<text x="190" y="56" fill="#9da9a0">e</text>
+<text x="190" y="56" fill="#f2f5f3">e</text>
 <rect x="200" y="40" width="10" height="20" fill="#343f44"/>
-<text x="200" y="56" fill="#9da9a0">c</text>
+<text x="200" y="56" fill="#f2f5f3">c</text>
 <rect x="210" y="40" width="10" height="20" fill="#343f44"/>
-<text x="210" y="56" fill="#9da9a0">t</text>
+<text x="210" y="56" fill="#f2f5f3">t</text>
 <rect x="220" y="40" width="10" height="20" fill="#343f44"/>
-<text x="220" y="56" fill="#9da9a0">s</text>
+<text x="220" y="56" fill="#f2f5f3">s</text>
 <rect x="230" y="40" width="10" height="20" fill="#343f44"/>
-<text x="230" y="56" fill="#9da9a0">/</text>
+<text x="230" y="56" fill="#f2f5f3">/</text>
 <rect x="240" y="40" width="10" height="20" fill="#343f44"/>
-<text x="240" y="56" fill="#9da9a0">a</text>
+<text x="240" y="56" fill="#f2f5f3">a</text>
 <rect x="250" y="40" width="10" height="20" fill="#343f44"/>
-<text x="250" y="56" fill="#9da9a0">p</text>
+<text x="250" y="56" fill="#f2f5f3">p</text>
 <rect x="260" y="40" width="10" height="20" fill="#343f44"/>
-<text x="260" y="56" fill="#9da9a0">i</text>
+<text x="260" y="56" fill="#f2f5f3">i</text>
 <rect x="270" y="40" width="10" height="20" fill="#343f44"/>
 <rect x="280" y="40" width="10" height="20" fill="#343f44"/>
 <rect x="290" y="40" width="10" height="20" fill="#343f44"/>
@@ -361,19 +361,19 @@
 <rect x="0" y="60" width="10" height="20" fill="#343f44"/>
 <rect x="10" y="60" width="10" height="20" fill="#343f44"/>
 <rect x="20" y="60" width="10" height="20" fill="#343f44"/>
-<text x="20" y="76" fill="#f9e2af">S</text>
+<text x="20" y="76" fill="#7a8478">S</text>
 <rect x="30" y="60" width="10" height="20" fill="#343f44"/>
-<text x="30" y="76" fill="#f9e2af">e</text>
+<text x="30" y="76" fill="#7a8478">e</text>
 <rect x="40" y="60" width="10" height="20" fill="#343f44"/>
-<text x="40" y="76" fill="#f9e2af">s</text>
+<text x="40" y="76" fill="#7a8478">s</text>
 <rect x="50" y="60" width="10" height="20" fill="#343f44"/>
-<text x="50" y="76" fill="#f9e2af">s</text>
+<text x="50" y="76" fill="#7a8478">s</text>
 <rect x="60" y="60" width="10" height="20" fill="#343f44"/>
-<text x="60" y="76" fill="#f9e2af">i</text>
+<text x="60" y="76" fill="#7a8478">i</text>
 <rect x="70" y="60" width="10" height="20" fill="#343f44"/>
-<text x="70" y="76" fill="#f9e2af">o</text>
+<text x="70" y="76" fill="#7a8478">o</text>
 <rect x="80" y="60" width="10" height="20" fill="#343f44"/>
-<text x="80" y="76" fill="#f9e2af">n</text>
+<text x="80" y="76" fill="#7a8478">n</text>
 <rect x="90" y="60" width="10" height="20" fill="#343f44"/>
 <rect x="100" y="60" width="10" height="20" fill="#343f44"/>
 <rect x="110" y="60" width="10" height="20" fill="#343f44"/>

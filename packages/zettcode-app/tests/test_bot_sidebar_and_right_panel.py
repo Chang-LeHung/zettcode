@@ -794,15 +794,18 @@ async def test_right_panel_ctrl_x_shift_r_ctrl_d_hover_body_click_and_modal_esca
 
     focused_header = "".join(focused_canvas.cells[r_rect.y][r_rect.x + dx].character for dx in range(r_rect.width))
     focused_bg = focused_canvas.cells[r_rect.y][r_rect.x + 2].style.background
-    assert focused_header.startswith(f"▌{NERD_ICONS.panel}")
+    focused_icon_fg = focused_canvas.cells[r_rect.y][r_rect.x + 1].style.foreground
+    assert focused_header.startswith(f" {NERD_ICONS.panel}")
     assert "FOCUS" not in focused_header
     app._focus_composer()
     unfocused_canvas = app.app.render()
     r_rect = app._right_panel_container.rect
     unfocused_header = "".join(unfocused_canvas.cells[r_rect.y][r_rect.x + dx].character for dx in range(r_rect.width))
     unfocused_bg = unfocused_canvas.cells[r_rect.y][r_rect.x + 2].style.background
-    assert not unfocused_header.startswith("▌")
+    unfocused_icon_fg = unfocused_canvas.cells[r_rect.y][r_rect.x + 1].style.foreground
+    assert not unfocused_header.startswith(("▌", "\u258e"))
     assert focused_bg != unfocused_bg
+    assert focused_icon_fg != unfocused_icon_fg
 
     # Tight dual-sidebar terminal: sequential adjustments of left then right never jump unexpectedly,
     # and wide-screen preferences are restored once the terminal widens enough.

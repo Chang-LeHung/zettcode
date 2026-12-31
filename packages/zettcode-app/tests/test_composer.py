@@ -133,7 +133,7 @@ def test_an_image_chip_stands_for_the_clipboard_bytes():
     assert composer.text == "[image #1]"
     assert composer.parts() == ("[image #1]", (b"png-bytes", "image/png"))
     chip = [span for span in harness.render().styled[0] if "image #1" in span.text]
-    assert chip and chip[0].style.foreground == DARK.warning
+    assert chip and chip[0].style.foreground == DARK.tools.image
 
     # Deleting the chip takes it out of the message, and undo puts it back.
     harness.press("backspace")

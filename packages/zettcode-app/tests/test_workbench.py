@@ -1508,7 +1508,7 @@ def test_sidebar_rows_matches_the_individual_queries(tmp_path: Path) -> None:
     assert model.spinning is True
 
 
-def test_workspace_sidebar_focused_header_preserves_leading_accent_bar(tmp_path: Path) -> None:
+def test_workspace_sidebar_focused_header_highlights_icon_without_vertical_bar(tmp_path: Path) -> None:
     from zettcode.app.ui.widgets.workspace_sidebar import WorkspaceSidebar
     from zettcode.tui import DARK, TuiApp
 
@@ -1535,9 +1535,9 @@ def test_workspace_sidebar_focused_header_preserves_leading_accent_bar(tmp_path:
     app.mount()
     sidebar.on_focus()
     canvas = app.render()
-    first_cell = canvas.cells[0][0]
-    assert first_cell.character == "\u258c"
-    assert first_cell.style.foreground == DARK.accent_bright
+    icon_cell = canvas.cells[0][1]
+    assert icon_cell.style.foreground == DARK.accent_bright
+    assert canvas.cells[0][0].character == " "
 
 
 def test_scan_session_entries_preserves_file_mtime_and_deterministic_tie_order(tmp_path: Path) -> None:

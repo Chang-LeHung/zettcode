@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from zettcode.plugin_api.presenters import CONTENT_INDENT
 from zettcode.tui import MARKER, OPTION, SEPARATOR, Canvas, Constraints, Size, Style, Widget
 from zettcode.tui.render import ELLIPSIS, blend, display_width, truncate
+from zettcode.tui.widgets.chrome import draw_hint_line
 
 #: Right-aligned badge that says a row is a follow-up.
 FOLLOW_UP_BADGE = "follow-up"
@@ -120,7 +121,7 @@ class FollowUpQueue(Widget):
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the widest row, the keys line included."""
         widest = max((display_width(one_line(message)) for message in self.messages), default=0)
-        row = INDENT + MARKER_COLUMNS + widest + BADGE_GAP + display_width(FOLLOW_UP_BADGE)
+        row = INDENT + MARKER_COLUMNS + widest + BADGE_GAP + display_width(f" {FOLLOW_UP_BADGE} ") + INDENT
         note = INDENT + max(display_width(HINT_SELECTED), display_width(HINT_HELD))
         return constraints.constrain(Size(max(row, note), self.preferred_height()))
 
@@ -131,7 +132,8 @@ class FollowUpQueue(Widget):
         theme = self.theme
         canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=theme.surface), " ")
         width = self.rect.width
-        badge = display_width(FOLLOW_UP_BADGE)
+        badge_text = f" {FOLLOW_UP_BADGE} "
+        badge = display_width(badge_text)
         left = INDENT + MARKER_COLUMNS
         right_margin = INDENT
         reserved = left + badge + BADGE_GAP + right_margin
@@ -139,6 +141,7 @@ class FollowUpQueue(Widget):
         show_badge = width >= reserved + 4
         text_width = max(0, width - (reserved if show_badge else left))
         selected_quiet = blend(theme.subtle, theme.text, 0.5)
+        idle_badge_style = Style(foreground=theme.accent, background=blend(theme.surface, theme.accent, 0.12))
         for row, message in enumerate(self.messages):
             y = self.rect.y + row
             if y >= self.rect.y + self.rect.height:
@@ -151,20 +154,34 @@ class FollowUpQueue(Widget):
             else:
                 marker = BULLET
                 body = Style(foreground=theme.text, background=theme.surface)
-                badge_style = Style(foreground=theme.muted, background=theme.surface)
-            canvas.draw_text(
-                self.rect.x + INDENT, y, marker, Style(foreground=theme.accent, background=body.background, bold=chosen)
-            )
+                badge_style = idle_badge_style
+            if width > INDENT:
+                canvas.draw_text(
+                    self.rect.x + INDENT,
+                    y,
+                    marker,
+                    Style(
+                        foreground=theme.accent_bright if chosen else theme.accent,
+                        background=body.background,
+                        bold=chosen,
+                    ),
+                    max_width=width - INDENT,
+                )
             canvas.draw_text(self.rect.x + left, y, truncate(one_line(message), text_width), body, max_width=text_width)
             if show_badge:
-                canvas.draw_text(self.rect.x + width - badge - right_margin, y, FOLLOW_UP_BADGE, badge_style)
+                canvas.draw_text(self.rect.x + width - badge - right_margin, y, badge_text, badge_style)
         note_y = self.rect.y + len(self.messages)
         if note_y < self.rect.y + self.rect.height:
             note_width = max(0, width - INDENT)
-            canvas.draw_text(
-                self.rect.x + INDENT,
-                note_y,
-                truncate(self.hint, note_width),
-                Style(foreground=theme.muted),
-                max_width=note_width,
-            )
+            if self.selected is not None:
+                draw_hint_line(
+                    canvas, theme, self.rect.x + INDENT, note_y, note_width, self.hint, background=theme.surface
+                )
+            else:
+                canvas.draw_text(
+                    self.rect.x + INDENT,
+                    note_y,
+                    truncate(self.hint, note_width),
+                    Style(foreground=theme.muted, background=theme.surface),
+                    max_width=note_width,
+                )

@@ -175,11 +175,11 @@ def _style_shell_part(
         if text.startswith(HEADER):
             return (
                 Span(HEADER, Style(foreground=theme.accent, bold=True)),
-                Span(text[len(HEADER) :], subtle),
+                Span(text[len(HEADER) :], muted),
             )
-        return (Span(text, subtle),)
+        return (Span(text, muted),)
     if name == "session":
-        return (Span(text, Style(foreground=theme.text)),)
+        return (Span(text, Style(foreground=theme.text, bold=True)),)
     if name == "handle":
         return (Span(text, Style(foreground=theme.tools.message)),)
     if name == "workspace":
@@ -204,7 +204,7 @@ def _style_shell_part(
         if text in ("full", "bypass"):
             return (Span(text, Style(foreground=theme.warning, bold=True)),)
         if text == "safe":
-            return (Span(text, Style(foreground=theme.accent)),)
+            return (Span(text, Style(foreground=theme.addition, bold=True)),)
         return (Span(text, subtle),)
     if name == "tokens":
         parts: list[Span] = []

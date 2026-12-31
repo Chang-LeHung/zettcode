@@ -197,12 +197,19 @@ def _allocate_widths(
     return widths, gap, dropped
 
 
-def _table_rule(widths: Sequence[int], gap: int, theme: Theme, *, overflow: bool) -> TextLine:
-    """Return one per-column horizontal rule row."""
+def _table_rule(
+    widths: Sequence[int],
+    gap: int,
+    theme: Theme,
+    *,
+    overflow: bool,
+    header: bool = False,
+) -> TextLine:
+    """Return one per-column horizontal rule row (``muted`` under headers, ``hairline`` between rows)."""
     segments = (" " * gap).join(RULE * width for width in widths)
     if overflow:
         segments = f"{segments} {RULE}" if segments else RULE
-    return TextLine((Span(segments, Style(foreground=theme.subtle)),))
+    return TextLine((Span(segments, Style(foreground=theme.muted if header else theme.hairline)),))
 
 
 def _table_row(
@@ -318,7 +325,7 @@ class Table(Widget):
             header_lines.extend(
                 _table_row(header_cells, widths, alignments, gap, theme, header=True, overflow=overflow)
             )
-            header_lines.append(_table_rule(widths, gap, theme, overflow=overflow))
+            header_lines.append(_table_rule(widths, gap, theme, overflow=overflow, header=True))
         body_lines: list[TextLine] = []
         for row in self.rows:
             cells = [

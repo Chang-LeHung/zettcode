@@ -128,3 +128,32 @@ def test_diff_view_renders_a_gutter_and_highlights_changed_words():
 def test_diff_view_without_numbers_uses_no_gutter():
     assert DiffView([DiffLine("add", "new")]).gutter == 0
     assert DiffView(parse_unified("@@ -1 +1 @@\n-old\n+new\n")).gutter == 11
+
+
+def test_diff_view_clips_narrow_gutter_and_keeps_separator_visible_on_tinted_rows():
+    from zettcode.tui.core.app import TuiApp
+    from zettcode.tui.core.theme import LIGHT
+    from zettcode.tui.render import contrast
+
+    lines = parse_unified(SAMPLE)
+    view = DiffView(lines)
+
+    # Narrow viewport (smaller than gutter width 11) must never paint past rect.right.
+    narrow = Canvas(20, 8)
+    view.layout(Rect(2, 0, 6, 8))
+    view.render(narrow)
+    for row in range(8):
+        for col in range(8, 20):
+            assert narrow.cells[row][col].character == " "
+            assert narrow.cells[row][col].style.background is None
+
+    # On tinted rows (hunk / deletion / addition), the gutter separator stays legible.
+    for theme in (DARK, LIGHT):
+        app = TuiApp(DiffView(lines), width=30, height=8, theme=theme)
+        app.mount()
+        canvas = app.render()
+        for row in (2, 4, 5):
+            sep = canvas.cells[row][9]
+            assert sep.character == "│"
+            assert sep.style.foreground is not None and sep.style.background is not None
+            assert contrast(sep.style.foreground, sep.style.background) >= 1.35

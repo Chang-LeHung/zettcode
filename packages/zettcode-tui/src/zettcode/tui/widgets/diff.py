@@ -10,7 +10,7 @@ from difflib import unified_diff as _unified_diff
 
 from ..core.geometry import Constraints, Size
 from ..core.widget import Widget
-from ..render import Canvas, Style
+from ..render import Canvas, Style, blend, contrast
 from ..render.text import display_width
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -262,11 +262,12 @@ class DiffView(Widget):
         if self.rect.empty:
             return
         theme = self.theme
+        hunk_bg = blend(theme.page_bg, theme.accent_bright, 0.08)
         styles = {
             "add": Style(foreground=theme.addition, background=theme.addition_fill),
             "remove": Style(foreground=theme.deletion, background=theme.deletion_fill),
-            "hunk": Style(foreground=theme.accent_bright, dim=True),
-            "meta": Style(foreground=theme.muted, dim=True),
+            "hunk": Style(foreground=theme.accent_bright, background=hunk_bg),
+            "meta": Style(foreground=theme.muted),
             "context": Style(foreground=theme.subtle),
         }
         # The rows a change is made of, and the words within them that it rewrote: the same two bands the
@@ -287,13 +288,33 @@ class DiffView(Widget):
             if gutter:
                 old = "" if line.old_number is None else str(line.old_number)
                 new = "" if line.new_number is None else str(line.new_number)
-                x += canvas.draw_text(
+                nums = f"{old:>{num_w}} {new:>{num_w}}"
+                avail = max(0, limit - x)
+                used = canvas.draw_text(
                     x,
                     y,
-                    f"{old:>{num_w}} {new:>{num_w}} ",
-                    Style(foreground=theme.muted, background=style.background, dim=True),
-                    max_width=gutter,
+                    nums,
+                    Style(foreground=theme.muted, background=style.background),
+                    max_width=min(gutter, avail),
                 )
+                x += used
+                if gutter - used >= 2 and x < limit:
+                    sep_fg = (
+                        theme.hairline
+                        if style.background is None or contrast(theme.hairline, style.background) >= 1.35
+                        else blend(style.background, theme.muted, 0.55)
+                    )
+                    x += canvas.draw_text(
+                        x,
+                        y,
+                        "\u2502",
+                        Style(foreground=sep_fg, background=style.background),
+                        max_width=1,
+                    )
+                    if x < limit:
+                        x += canvas.draw_text(x, y, " ", Style(background=style.background), max_width=1)
+                elif gutter - used == 1 and x < limit:
+                    x += canvas.draw_text(x, y, " ", Style(background=style.background), max_width=1)
             sign = {"add": "+", "remove": "-", "context": " "}.get(line.kind, " ")
             x += canvas.draw_text(x, y, sign, style, max_width=max(0, limit - x))
             segments = line.segments or (DiffSegment(line.text),)

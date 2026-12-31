@@ -38,9 +38,8 @@ UNITS = "KMBT"
 #: The eight steps of a block bar, from one eighth of a cell to a whole one.
 EIGHTHS = " \u258f\u258e\u258d\u258c\u258b\u258a\u2589\u2588"
 
-#: Sleek horizontal-rule bar glyphs for compact aligned tables: full, half-step, and empty track.
+#: Sleek horizontal-rule bar glyphs for compact aligned tables: full and empty track.
 FINE_FILLED = "\u2501"
-FINE_HALF = "\u2578"
 FINE_EMPTY = "\u2500"
 
 #: Eight-level vertical sparkline bars for daily trends and hourly/weekday distributions.
@@ -146,25 +145,15 @@ def meter(value: int, maximum: int, width: int, role: str, *, curve: float = 1.0
 
 
 def fine_meter(value: int, maximum: int, width: int, role: str, *, curve: float = 0.35) -> Line:
-    """Return a sleek horizontal-rule bar (``━``/``╸``/``─``) of exact ``width`` cells.
+    """Return a crisp block meter (``█``/``░``) of exact ``width`` cells with a sub-linear power curve.
 
     Uses a sub-linear power curve (default ``0.35``) so long-tail distributions spanning
-    orders of magnitude (e.g. 28B vs 2.4B vs 600M) remain visually legible without
-    collapsing tail rows to identical slivers.
+    orders of magnitude (e.g. 28B vs 2.4B vs 600M) remain visually legible with a visible
+    empty track across dark and light palettes.
     """
     if width <= 0:
         return []
-    if maximum <= 0 or value <= 0:
-        return [(FINE_EMPTY * width, "track")]
-    share = min(1.0, value / maximum) ** curve
-    halves = max(1, min(width * 2, round(share * width * 2)))
-    whole, half = divmod(halves, 2)
-    filled = FINE_FILLED * whole + (FINE_HALF if half else "")
-    empty = max(0, width - whole - half)
-    parts: Line = [(filled, role)]
-    if empty:
-        parts.append((FINE_EMPTY * empty, "track"))
-    return parts
+    return meter(value, maximum, width, role, curve=curve)
 
 
 def fit(text: str, width: int, *, right: bool = False) -> str:

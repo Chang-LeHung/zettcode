@@ -130,15 +130,14 @@ def test_ordered_and_nested_items_keep_their_levels():
     assert [line.text for line in lines] == ["  1. first", "     \u00b7 nested", "  2. second"]
 
 
-def test_markdown_highlights_fenced_code_without_drawing_the_label():
+def test_markdown_highlights_fenced_code_without_background_or_rail():
     lines = render_markdown("```python\ndef parse(x):\n    return x\n```", 30, DARK)
     texts = [line.text for line in lines]
 
-    # The label selects the scanner and is never part of the block.
-    assert "python" not in "\n".join(texts)
     assert texts[0] == "  def parse(x):"
     keyword = next(span for line in lines for span in line.spans if span.text == "def")
     assert keyword.style.foreground == DARK.code.keyword
+    assert keyword.style.background is None
 
 
 def test_markdown_draws_a_rule_under_the_header_and_every_row():
@@ -150,11 +149,11 @@ def test_markdown_draws_a_rule_under_the_header_and_every_row():
     assert "---" not in text
     assert all(display_width(line.text) <= 40 for line in lines)
     rules = [line for line in lines if line.text.strip() and set(line.text.strip()) <= {"\u2500", " "}]
-    # One under the header, one closing each of the two data rows.
+    # One under the header (muted), one closing each of the two data rows (hairline).
     assert len(rules) == 3
-    for rule in rules:
-        # A table rule is structure, so it stays brighter than the section divider.
-        assert rule.spans[0].style.foreground == DARK.subtle
+    assert rules[0].spans[0].style.foreground == DARK.muted
+    for rule in rules[1:]:
+        assert rule.spans[0].style.foreground == DARK.hairline
         assert rule.spans[0].style.dim is False
 
 
@@ -538,3 +537,47 @@ def test_markdown_view_paints_a_directly_mounted_document():
     painted = "\n".join("".join(cell.character for cell in row if not cell.continuation) for row in canvas.cells)
     assert "Title" in painted
     assert "bold body" in painted
+
+
+def test_fenced_code_stays_transparent_without_side_rail():
+    view = MarkdownView("```python\nx = 1\ny = 2\n```")
+    view.layout(Rect(0, 0, 24, 4))
+    canvas = Canvas(24, 4)
+    view.render(canvas)
+
+    assert all(cell.style.background is None for cell in canvas.cells[0])
+    assert view.source.line(0, 24).text == "  x = 1"
+
+
+def test_empty_closed_code_fence_emits_no_lines():
+    assert render_markdown("```python\n```", 40, DARK) == []
+
+    for chunks in (
+        ("```python\n", "```"),
+        ("```python\n", "``", "`"),
+        ("```python", "\n", "```"),
+        ("```python\n   ", "```"),
+        ("```python\n", "```", "\n", "after"),
+    ):
+        doc = Markdown()
+        built = ""
+        for chunk in chunks:
+            doc.append(chunk)
+            built += chunk
+            assert doc.lines(40) == render_markdown(built, 40, DARK)
+
+
+def test_theme_hairline_is_readable_in_every_bundled_palette():
+    from zettcode.tui.render.color import contrast, parse_hex, rgb_to_ansi16
+    from zettcode.tui.theme_file import BUNDLED, ThemeCatalog, bundled_themes
+
+    catalog = ThemeCatalog(bundled_themes())
+    themes = [("dark", DARK), ("light", LIGHT), *((name, catalog.load(name)) for name in BUNDLED)]
+    for name, theme in themes:
+        border_contrast = contrast(theme.border, theme.page_bg)
+        assert contrast(theme.hairline, theme.page_bg) >= min(1.50, border_contrast) - 1e-6, name
+        if theme.is_dark:
+            border_rgb = parse_hex(theme.border)
+            hairline_rgb = parse_hex(theme.hairline)
+            if border_rgb is not None and hairline_rgb is not None and rgb_to_ansi16(*border_rgb) != 0:
+                assert rgb_to_ansi16(*hairline_rgb) != 0, name

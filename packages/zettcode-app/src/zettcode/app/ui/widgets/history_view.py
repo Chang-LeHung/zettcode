@@ -196,15 +196,20 @@ class HistoryView(HistoryViewer):
         )
         if self.error:
             status = f"r retry \u00b7 {self.error}"
+            status_style = Style(foreground=theme.error, background=theme.surface, bold=True)
         elif self.task is not None:
             status = "Loading history\u2026"
+            status_style = muted
         elif not self.transcript.entries:
             status = "No recorded turns"
+            status_style = muted
         elif self.older is not None:
             status = "Snapshot \u00b7 Scroll up at the top to load older events"
+            status_style = muted
         else:
             status = "Read-only snapshot"
-        canvas.draw_text(x, rect.y + 1, truncate(status, width), muted, max_width=width)
+            status_style = muted
+        canvas.draw_text(x, rect.y + 1, truncate(status, width), status_style, max_width=width)
         if rect.height >= 4:
             draw_rule(canvas, theme, x, rect.y + 2, width, background=theme.surface)
         self.view.render(canvas)

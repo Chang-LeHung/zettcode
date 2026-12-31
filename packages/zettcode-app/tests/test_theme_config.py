@@ -264,13 +264,15 @@ def test_highlight_reads_latex_commands_math_and_comments():
     assert color_of(spans, "% note") == DARK.code.comment
 
 
-def test_code_and_inline_code_never_paint_a_background():
+def test_fenced_code_and_inline_code_stay_transparent():
     block = render_markdown("```python\nvalue = 1\n```\n\nrun `values[0]` now", 40, DARK)
-    spans = [span for line in block for span in line.spans]
+    code_spans = [span for line in block[:1] for span in line.spans]
+    prose_spans = [span for line in block[1:] for span in line.spans]
 
-    assert spans
-    assert all(span.style.background is None for span in spans)
-    assert color_of(spans, "values[0]") == DARK.code.inline
+    assert code_spans and prose_spans
+    assert all(span.style.background is None for span in code_spans)
+    assert all(span.style.background is None for span in prose_spans)
+    assert color_of(prose_spans, "values[0]") == DARK.code.inline
 
 
 def test_a_custom_palette_changes_the_rendered_colours():

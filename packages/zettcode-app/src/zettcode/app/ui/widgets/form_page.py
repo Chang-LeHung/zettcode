@@ -80,7 +80,7 @@ class Field:
 
 def _boxed_frame(canvas: Canvas, theme: Theme, rect: Rect, label: str, here: bool) -> None:
     """Draw one form box and its label, shared by editors and switches."""
-    style = Style(foreground=theme.accent_bright if here else theme.muted)
+    style = Style(foreground=theme.focus if here else blend(theme.border, theme.muted, 0.5))
     width, x, y = rect.width, rect.x, rect.y
     rule = BOX_HORIZONTAL * max(0, width - 2)
     canvas.draw_text(x, y, f"{BOX_TOP_LEFT}{rule}{BOX_TOP_RIGHT}", style, max_width=width)
@@ -225,7 +225,7 @@ class SwitchBox(Widget):
             self._body.y,
             self._body.x,
             self.rail.position(self._now()),
-            blend(theme.muted, theme.surface_alt, 0.55),
+            blend(theme.muted, theme.surface_alt, 0.28),
         )
         canvas.draw_text(
             self._body.x + SWITCH_WIDTH + 1,

@@ -1411,7 +1411,7 @@ class TranscriptView(ScrollView):
         x, thumb_top, thumb_size, _total = geom
         badge = self.badge_rect()
         badge_y = -1 if badge is None else badge.y
-        track_style = Style(foreground=self.theme.border)
+        track_style = Style(foreground=self.theme.hairline)
         thumb_style = Style(foreground=self.theme.accent if self._scrollbar_dragging else self.theme.subtle)
         rect_y = self.rect.y
         thumb_end = thumb_top + thumb_size
@@ -1487,6 +1487,7 @@ class TranscriptView(ScrollView):
                 self._badge_hovered,
                 bg,
                 theme.text,
+                theme.muted,
                 theme.accent_bright,
             )
             cached = self._badge_cells_cache
@@ -1495,29 +1496,36 @@ class TranscriptView(ScrollView):
             if cached is not None and cached[0] == key:
                 canvas.blit_cells(y, x0, cached[1])
                 return
-            style = Style(foreground=theme.text, background=bg, bold=self._badge_hovered)
-            arrow = Style(foreground=theme.accent_bright, background=bg, bold=True)
-            spans = (
-                (Span(" ", style), Span(BADGE_ARROW, arrow), Span(label, style), Span(" ", style))
-                if label
-                else (Span(" ", style), Span(BADGE_ARROW, arrow), Span(" ", style))
-            )
+            spans = self._badge_spans(label, bg)
             canvas.draw_spans(x0, y, spans, max_width=rect.width)
             self._badge_cells_cache = (key, list(row[x0:x1]))
             return
-        style = Style(foreground=theme.text, background=bg, bold=self._badge_hovered)
-        arrow = Style(foreground=theme.accent_bright, background=bg, bold=True)
-        spans = (
-            (Span(" ", style), Span(BADGE_ARROW, arrow), Span(label, style), Span(" ", style))
-            if label
-            else (Span(" ", style), Span(BADGE_ARROW, arrow), Span(" ", style))
-        )
         canvas.draw_spans(
             rect.x,
             rect.y,
-            spans,
+            self._badge_spans(label, bg),
             max_width=rect.width,
         )
+
+    def _badge_spans(self, label: str, bg: str) -> tuple[Span, ...]:
+        """Build spans for the floating scroll-to-bottom badge with an accented ``Esc`` keycap."""
+        theme = self.theme
+        style = Style(foreground=theme.text, background=bg, bold=self._badge_hovered)
+        arrow = Style(foreground=theme.accent_bright, background=bg, bold=True)
+        if not label:
+            return (Span(" ", style), Span(BADGE_ARROW, arrow), Span(" ", style))
+        sep = f" {SEPARATOR} "
+        if sep in label:
+            head, _, tail = label.rpartition(sep)
+            return (
+                Span(" ", style),
+                Span(BADGE_ARROW, arrow),
+                Span(head, style),
+                Span(sep, Style(foreground=theme.muted, background=bg)),
+                Span(tail, arrow),
+                Span(" ", style),
+            )
+        return (Span(" ", style), Span(BADGE_ARROW, arrow), Span(label, style), Span(" ", style))
 
     def _press_valid(self, press: _FoldPress) -> bool:
         """Keep the original target, but never fold a replacement with the same id."""

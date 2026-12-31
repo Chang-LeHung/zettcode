@@ -327,9 +327,10 @@ class ListView(Widget):
         style_sel = Style(foreground=theme.text, background=sel_bg, bold=True)
         style_sel_current = Style(foreground=theme.accent_bright, background=sel_bg, bold=True)
         style_sel_danger = Style(foreground=theme.error, background=sel_bg, bold=True)
+        style_sel_marker = Style(foreground=theme.accent_bright, background=sel_bg, bold=True)
         parts_base_normal = Style(background=base_bg, bold=False)
         parts_base_sel = Style(background=sel_bg, bold=False)
-        quiet_muted_normal = Style(foreground=theme.muted, background=base_bg)
+        quiet_muted_normal = Style(foreground=theme.subtle if self.band else theme.muted, background=base_bg)
         quiet_muted_disabled = Style(foreground=theme.muted, background=None)
         quiet_current_disabled = Style(foreground=theme.accent, background=None)
         quiet_danger_disabled = Style(foreground=theme.error, background=None)
@@ -415,11 +416,23 @@ class ListView(Widget):
             else:
                 start = display_width(marker + item.label) + 1
                 limit = rect_w if not item.description else min(rect_w, max(0, start - 1))
+            marker_style = style_sel_marker if (selected and not item.disabled and not item.danger) else style
             if item.label_parts is None or item.disabled:
-                label = truncate(marker + item.label, limit)
-                canvas.draw_text(rect_x, y, label, style, max_width=limit)
+                if selected and not item.disabled and not item.danger:
+                    marker_w = canvas.draw_text(rect_x, y, marker, marker_style, max_width=limit)
+                    if limit > marker_w:
+                        canvas.draw_text(
+                            rect_x + marker_w,
+                            y,
+                            truncate(item.label, limit - marker_w),
+                            style,
+                            max_width=limit - marker_w,
+                        )
+                else:
+                    label = truncate(marker + item.label, limit)
+                    canvas.draw_text(rect_x, y, label, style, max_width=limit)
             else:
-                marker_w = canvas.draw_text(rect_x, y, marker, style, max_width=limit)
+                marker_w = canvas.draw_text(rect_x, y, marker, marker_style, max_width=limit)
                 if limit > marker_w:
                     draw_parts(
                         canvas,

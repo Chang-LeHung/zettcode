@@ -51,23 +51,23 @@ def test_math_is_atomic_but_inherits_enclosing_emphasis():
 def test_inline_math_in_a_quote_is_parsed_before_wrapping():
     lines = _lines(r"> Start $\frac{a + b}{c + d}$ end", 12)
 
-    assert all(line.startswith("│ ") for line in lines)
+    assert all(line.startswith("\u2502 ") for line in lines)
     assert " ".join(line[2:] for line in lines) == "Start (a + b) / (c + d) end"
 
 
 def test_quotes_with_prices_still_wrap_between_words():
     assert _lines("> the subscription costs $12 per month and every extra seat is another $4", 24) == [
-        "│ the subscription costs",
-        "│ $12 per month and",
-        "│ every extra seat is",
-        "│ another $4",
+        "\u2502 the subscription costs",
+        "\u2502 $12 per month and",
+        "\u2502 every extra seat is",
+        "\u2502 another $4",
     ]
 
 
 def test_wrapping_a_quote_keeps_its_first_row_indent():
     lines = _lines(">   an indented paragraph inside a quotation that must wrap", 20)
 
-    assert lines[:2] == ["│   an indented", "│ paragraph inside a"]
+    assert lines[:2] == ["\u2502   an indented", "\u2502 paragraph inside a"]
 
 
 def test_empty_link_destinations_are_literal():
@@ -608,7 +608,7 @@ def test_math_2d_alignment_separation_braces_and_arrows():
     # P1 #11: trailing punctuation, inline $$ emphasis safety, and quote/list display math
     assert _lines(r"$$x * y * z$$.") == ["x * y * z."]
     assert "".join(s.text for s in inline_markdown(r"See $$x * y * z$$ here")) == "See $$x * y * z$$ here"
-    assert _lines(r"> $$x_1 + x_2 = y$$") == ["│ x₁ + x₂ = y"]
+    assert _lines(r"> $$x_1 + x_2 = y$$") == ["\u2502 x₁ + x₂ = y"]
     assert _lines(r"- $$x_1 + x_2 = y$$") == ["  · x₁ + x₂ = y"]
 
     # P1 #12: quoted math, prime apostrophe, and math ratios

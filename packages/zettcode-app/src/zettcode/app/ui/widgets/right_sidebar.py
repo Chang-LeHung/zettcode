@@ -294,12 +294,11 @@ class RightSidebarContainer(Widget):
         left_budget = max(1, right_end - x)
         if focused_inside:
             lead_spans: tuple[Span, ...] = (
-                Span("▌", Style(foreground=theme.accent_bright, background=fill, bold=True)),
-                Span(f"{icons.panel} ", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+                Span(f" {icons.panel} ", Style(foreground=theme.accent_bright, background=fill, bold=True)),
             )
             title_fg = theme.text
         else:
-            lead_spans = (Span(f" {icons.panel} ", Style(foreground=theme.tools.subagent, background=fill, bold=True)),)
+            lead_spans = (Span(f" {icons.panel} ", Style(foreground=theme.accent, background=fill, bold=True)),)
             title_fg = blend(theme.subtle, theme.text, 0.65)
         lead_w = sum(display_width(span.text) for span in lead_spans)
         title_budget = max(0, left_budget - lead_w)

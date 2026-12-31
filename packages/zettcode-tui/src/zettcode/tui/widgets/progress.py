@@ -167,6 +167,6 @@ class ProgressBar(Widget):
             x + filled,
             self.rect.y,
             self.empty * (width - filled),
-            Style(foreground=theme.border),
+            Style(foreground=theme.muted),
             max_width=width - filled,
         )
