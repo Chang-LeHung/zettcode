@@ -11,19 +11,19 @@ adapter uses `claude-agent-sdk>=0.2.190,<0.3`, and Codex uses `openai-codex>=0.1
 checked to keep the adapter-used generated types and transport seams unchanged). An unsupported protocol version,
 unknown approval scope or new incompatible schema fails closed instead of widening permissions.
 
-- **Codex 0.174+ (`openai-codex>=0.174,<0.200`):** `model/list` supplies `supportedReasoningEfforts` per configured model. A draft choice uses an
-  ephemeral thread for `thread/start` acknowledgement. An existing conversation uses `thread/resume` with the exact
-  ID; both report `reasoningEffort` for the requested `config.model_reasoning_effort`. `turn/start` explicitly sends
-  that level to the same thread. In a local Responses fixture, the real runtime sent only two model requests (low then
-  high), and the second included the original prompt and answer.
-- **Claude Agent SDK 0.2.x (`>=0.2.190,<0.3`, 0.2.190 verified; effort unsupported):** `initialize` supplies `supportsEffort` and `supportedEffortLevels`,
-  but startup `--effort` has no exact readback and can silently fall back. The built-in `/effort` command returns an
-  exact-looking local result even on an alternate model profile that reports `per_turn_effort_active: false`.
-  On a persistent connection it also appends user-role command and caveat rows to the vendor transcript; a real
-  local Messages fixture saw the command marker in provider-bound context. `--no-session-persistence` preserves
-  an existing transcript in a probe, but cannot apply the setting to the next persistent connection. Do not enable
-  this capability until there is a verified, profile-aware application with exact acknowledgement and no context
-  injection.
+- **Codex 0.174+ (`openai-codex>=0.174,<0.200`):** `model/list` supplies `supportedReasoningEfforts` and
+  `defaultReasoningEffort` per configured model, persisted onto `HarnessModel.efforts` in the SWR catalog cache so
+  `/effort` opens instantaneously when warm. ZettCode adapts Codex's wire `"none"` onto canonical `"off"` in the UI and
+  maps `"off"` back to `"none"` on the wire. A draft choice uses an ephemeral thread for `thread/start` acknowledgement
+  when uncached. An existing conversation uses `thread/resume` with the exact ID; both report `reasoningEffort` for the
+  requested `config.model_reasoning_effort`. `turn/start` explicitly sends that level to the same thread.
+- **Claude Agent SDK 0.2.x (`>=0.2.190,<0.3`):** `initialize` (`get_server_info()`) supplies per-model `supportsEffort`
+  and `supportedEffortLevels` (`low`, `medium`, `high`, `xhigh` on Opus 4.7, `max`), and `ClaudeHarness` adds `"off"`
+  via `ClaudeAgentOptions(thinking={"type": "disabled"})` while passing non-`"off"` tiers through
+  `ClaudeAgentOptions(effort=...)` (`--effort`). Both `effort_options()` and `open()` validate the requested level
+  against the selected model's `get_server_info()` profile (rejecting effort on non-reasoning models such as `haiku`,
+  where `supportsEffort` is `false` and the TUI hides `/effort`) and never inject a built-in `/effort` slash command
+  into model context.
 - **Antigravity CLI ACP v1 (1.5.30 and 1.6.4 verified):** ACP's `thought_level` select control supplies the choices and exact `currentValue` for
   the selected model. A configured `session/new` is durable even without a prompt, so AGY advertises `bound_effort`,
   not `select_effort`. Opening the picker in a new session binds the actual vendor ID; the picker does not save an

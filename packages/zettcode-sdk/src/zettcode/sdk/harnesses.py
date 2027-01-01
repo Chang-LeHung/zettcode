@@ -20,6 +20,7 @@ from zettcode.harness import (
     HARNESS_ID_MAX,
     ApprovalCapability,
     Capabilities,
+    EffortOption,
     Harness,
     HarnessCatalog,
     HarnessCommand,
@@ -27,8 +28,11 @@ from zettcode.harness import (
     HarnessInputCatalog,
     HarnessMention,
     HarnessModel,
+    HarnessQuota,
     HarnessRegistration,
     HarnessUnavailable,
+    QuotaGroup,
+    QuotaWindow,
 )
 from zettcode.wire import HARNESS_ZETTCODE
 
@@ -39,6 +43,7 @@ _ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 _LOG = logging.getLogger(__name__)
 _MODEL_DISCOVERY_TIMEOUT = 8.0
 _INPUT_DISCOVERY_TIMEOUT = 8.0
+_QUOTA_DISCOVERY_TIMEOUT = 7.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,9 +61,14 @@ class ExternalBackend:
     model_discovery: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
     input_discovery: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
     catalog_discovery: Callable[[Path], Awaitable[HarnessCatalog]] | None = None
+    quota_discovery: Callable[[Path], Awaitable[HarnessQuota | None]] | None = None
 
     async def discover_catalog(
-        self, workspace: Path, *, force_refresh: bool = False
+        self,
+        workspace: Path,
+        *,
+        force_refresh: bool = False,
+        await_input: bool = False,
     ) -> tuple[tuple[HarnessModel, ...], bool, HarnessInputCatalog]:
         """Discover models and input catalog in a single probe when the adapter supports it."""
         static_input = HarnessInputCatalog(commands=self.descriptor.commands)
@@ -98,6 +108,7 @@ class ExternalBackend:
             static_input,
             _probe,
             force_refresh=force_refresh,
+            await_input=await_input,
         )
 
     async def discover_models(
@@ -142,6 +153,17 @@ class ExternalBackend:
         except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
             _LOG.debug("Input discovery failed for harness %s", self.descriptor.id)
         return static
+
+    async def discover_quota(self, workspace: Path) -> HarnessQuota | None:
+        """Return sanitized 5h/weekly account quota when logged in, or ``None`` when unavailable."""
+        if self.quota_discovery is None:
+            return None
+        try:
+            quota = await asyncio.wait_for(self.quota_discovery(workspace), _QUOTA_DISCOVERY_TIMEOUT)
+            return sanitize_quota(quota, harness_id=self.descriptor.id, default_title=self.descriptor.title)
+        except Exception:  # noqa: BLE001 - quota discovery is optional and never fatal
+            _LOG.debug("Quota discovery failed for harness %s", self.descriptor.id)
+            return None
 
     @property
     def title(self) -> str:
@@ -279,6 +301,89 @@ def sanitize_mentions(mentions: Iterable[object]) -> tuple[HarnessMention, ...]:
     return tuple(found.values())
 
 
+def _sanitize_quota_window(window: object, *, expected_key: str, default_label: str) -> QuotaWindow | None:
+    if not isinstance(window, QuotaWindow):
+        return None
+    if (
+        not isinstance(window.used_percent, (int, float))
+        or isinstance(window.used_percent, bool)
+        or not isfinite(float(window.used_percent))
+    ):
+        return None
+    used = max(0.0, min(100.0, float(window.used_percent)))
+    label = (
+        window.label.strip()
+        if isinstance(window.label, str) and window.label.strip() and not _has_control(window.label)
+        else default_label
+    )
+    resets_at = (
+        float(window.resets_at)
+        if isinstance(window.resets_at, (int, float))
+        and not isinstance(window.resets_at, bool)
+        and isfinite(float(window.resets_at))
+        and float(window.resets_at) > 0
+        else None
+    )
+    status = (
+        window.status.strip()
+        if isinstance(window.status, str) and window.status.strip() and not _has_control(window.status)
+        else None
+    )
+    return QuotaWindow(expected_key, label[:16], used, resets_at=resets_at, status=status)
+
+
+def sanitize_quota(quota: object, *, harness_id: str, default_title: str) -> HarnessQuota | None:
+    """Keep only terminal-safe, finite quota windows for ``harness_id``."""
+    if not isinstance(quota, HarnessQuota) or quota.harness != harness_id:
+        return None
+    title = (
+        quota.title.strip()
+        if isinstance(quota.title, str) and quota.title.strip() and not _has_control(quota.title)
+        else default_title
+    )
+    plan = (
+        quota.plan.strip()[:40]
+        if isinstance(quota.plan, str) and quota.plan.strip() and not _has_control(quota.plan)
+        else None
+    )
+    if not isinstance(quota.groups, tuple):
+        return None
+    groups: list[QuotaGroup] = []
+    for group in quota.groups:
+        if not isinstance(group, QuotaGroup):
+            continue
+        name = (
+            group.name.strip()[:64]
+            if isinstance(group.name, str) and group.name.strip() and not _has_control(group.name)
+            else title
+        )
+        five_h = _sanitize_quota_window(group.five_hour, expected_key="5h", default_label="5h")
+        weekly = _sanitize_quota_window(group.weekly, expected_key="weekly", default_label="7d")
+        if five_h is not None or weekly is not None:
+            groups.append(QuotaGroup(name=name, five_hour=five_h, weekly=weekly))
+    return HarnessQuota(harness=harness_id, title=title, plan=plan, groups=tuple(groups))
+
+
+def _valid_effort_options(efforts: object, default_effort: object) -> bool:
+    if not isinstance(efforts, tuple):
+        return False
+    seen: set[str] = set()
+    for item in efforts:
+        if (
+            not isinstance(item, EffortOption)
+            or not isinstance(item.id, str)
+            or not (0 < len(item.id) <= 64)
+            or any(character.isspace() or category(character).startswith("C") for character in item.id)
+            or item.id in seen
+            or not isinstance(item.description, str)
+            or len(item.description) > 500
+            or _has_control(item.description)
+        ):
+            return False
+        seen.add(item.id)
+    return default_effort is None or (isinstance(default_effort, str) and default_effort in seen)
+
+
 def _valid_models(models: object) -> bool:
     if not isinstance(models, tuple):
         return False
@@ -295,6 +400,9 @@ def _valid_models(models: object) -> bool:
             or not isinstance(model.label, str)
             or not model.label.strip()
             or any(category(character).startswith("C") for character in model.label)
+            or not _valid_effort_options(model.efforts, model.default_effort)
+            or (model.supports_effort is not None and type(model.supports_effort) is not bool)
+            or (model.supports_effort is False and bool(model.efforts))
         ):
             return False
         seen.add(model.id)
@@ -333,6 +441,7 @@ def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBacken
                         or not registration.descriptor.capabilities.select_model
                     )
                 )
+                or (registration.discover_quota is not None and not callable(registration.discover_quota))
             ):
                 raise TypeError("invalid harness registration")
             found[name] = ExternalBackend(
@@ -341,6 +450,7 @@ def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBacken
                 registration.discover_models,
                 registration.discover_input,
                 registration.discover_catalog,
+                registration.discover_quota,
             )
         except Exception as error:  # noqa: BLE001 - one broken package must not hide the other catalogs
             _LOG.warning("Ignoring unusable harness entry point %r: %s", name, error)
@@ -483,11 +593,17 @@ def external_model_display(harness: str, model: str) -> tuple[str, str]:
     backend = external_backends().get(harness)
     if backend is None:
         return harness, model
-    label = (
-        model
-        if (
-            backend.model_discovery is not None or backend.catalog_discovery is not None
-        )  # A fallback label is not a claim about a saved binding.
-        else next((item.label for item in backend.descriptor.models if item.id == model), model)
-    )
+    if backend.model_discovery is not None or backend.catalog_discovery is not None:
+        from .harness_cache import read_cached_catalog, read_cached_models
+
+        models = read_cached_models(harness)
+        if models is None:
+            cached, _ = read_cached_catalog(harness)
+            models = cached.models if cached is not None else None
+        if models is not None:
+            for item in models:
+                if item.id == model:
+                    return backend.title, item.label
+        return backend.title, model  # A fallback label is not a claim about a saved binding.
+    label = next((item.label for item in backend.descriptor.models if item.id == model), model)
     return backend.title, label

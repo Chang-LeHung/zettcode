@@ -10,6 +10,7 @@ from zettcode.harness import (
     HarnessDescriptor,
     HarnessInputCatalog,
     HarnessModel,
+    HarnessQuota,
     HarnessRegistration,
 )
 
@@ -57,4 +58,10 @@ async def _discover_catalog(workspace: Path) -> HarnessCatalog:
     return await discover_catalog(workspace)
 
 
-registration = HarnessRegistration(AGY, _create, _discover, _discover_input, _discover_catalog)
+async def _discover_quota(workspace: Path) -> HarnessQuota | None:
+    from .lifecycle import discover_quota
+
+    return await discover_quota(workspace)
+
+
+registration = HarnessRegistration(AGY, _create, _discover, _discover_input, _discover_catalog, _discover_quota)

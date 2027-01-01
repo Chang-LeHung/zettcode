@@ -1027,8 +1027,9 @@ async def test_primary_external_followup_queue_and_local_title_bash_usage_comman
 
         assert app.submit("will fail") is True
         await eventually(lambda: len(prompts) == 3)
-        # /title while busy is refused to avoid racing the journal writer lock.
-        assert app.submit("/title During Turn") is False
+        # /title while busy stages the rename cleanly without colliding with the journal writer lock.
+        assert app.submit("/title During Turn") is True
+        await eventually(lambda: app._session_title == "During Turn" and not app._now_tasks)
         assert app.submit("fu-1") is True
         assert app.submit("fu-2") is True
         app._editing_slot = 0
@@ -1052,6 +1053,7 @@ async def test_primary_external_followup_queue_and_local_title_bash_usage_comman
 
         release_fail.set()
         await eventually(lambda: not app._primary_running)
+        assert ForegroundSession.read(app.client.workspace, sid).saved_title() == "During Turn"
         # Secondary's held flag was NOT corrupted; primary's saved held flag WAS set to True.
         assert app._follow_ups_held is False
         assert sec.follow_ups_held is False

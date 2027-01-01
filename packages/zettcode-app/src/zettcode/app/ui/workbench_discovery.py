@@ -73,11 +73,17 @@ class WorkbenchDiscoveryMixin(WorkbenchStateBase):
                 else None
             )
             last_activity_at, conversation_bytes, activity_estimated = seeded(existing_ext, saved_ext)
+            from zettcode.sdk.harnesses import external_backends
+
+            harness_titles = {b.title for b in external_backends().values()}
+            existing_title = (
+                existing_ext.title if (existing_ext is not None and existing_ext.title not in harness_titles) else None
+            )
             resolved_title = (
                 title
                 if title is not None
-                else (self._session_title if primary_visible else (existing_ext.title if existing_ext else None))
-                or self._foreground_choice.title
+                else (self._session_title if primary_visible else existing_title)
+                or (UNTITLED_SESSION if fg_id is None else self._foreground_choice.title)
             )
             return TuiSessionState(
                 key=key,

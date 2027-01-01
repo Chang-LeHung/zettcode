@@ -1498,8 +1498,13 @@ def _check_external_options(
 ) -> None:
     """Fail closed on permissions and settings the external daemon host does not apply."""
     _check_external_modes(capabilities, harness, title, permission, collaboration_mode)
-    if effort is not None and not (capabilities.select_effort or capabilities.open_effort):
-        raise SpawnFailed(f"{title} daemons do not support --effort")
+    if effort is not None:
+        from zettcode.sdk.external_effort import valid_effort_id
+
+        if not (capabilities.select_effort or capabilities.open_effort):
+            raise SpawnFailed(f"{title} daemons do not support --effort")
+        if not valid_effort_id(effort):
+            raise SpawnFailed(f"--effort {effort!r} is not a valid reasoning effort ID")
     if compact_percent is not None:
         raise SpawnFailed(f"{title} daemons do not support --compact")
     if plugin_arguments or plugin_state:

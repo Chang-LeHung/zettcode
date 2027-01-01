@@ -147,19 +147,23 @@ class ModelPage(ListPage):
                 f"{entry.name} {entry.model} {entry.provider or 'file'} {entry.api} "
                 f"{'multimodal' if entry.multimodal else 'text'} {sub}".casefold()
             )
+        fixed_single = bound and len(external) <= 1
         for index, choice in enumerate(external, start=len(models) + 1):
             is_current = choice == current
             prefix = f"{index:>{digits}}. "
             label = f"{prefix}{choice.label}{' (current)' if is_current else ''}"
-            sub = f"{choice.title} {SEPARATOR} session model" + (
-                f" {SEPARATOR} fixed for this session" if bound else ""
+            bound_note = (
+                f" {SEPARATOR} fixed for this session"
+                if fixed_single
+                else (f" {SEPARATOR} switch within {choice.title}" if bound else "")
             )
+            sub = f"{choice.title} {SEPARATOR} session model{bound_note}"
             rows.append(
                 ListItem(
                     choice,
                     label,
                     sub,
-                    parts=_external_parts_builder(choice.title, bound=bound),
+                    parts=_external_parts_builder(choice.title, bound=bound, fixed_single=fixed_single),
                     label_parts=_row_parts_builder(prefix, choice.label, active=is_current),
                     current=is_current,
                 )
@@ -169,8 +173,10 @@ class ModelPage(ListPage):
         if external:
             if bound:
                 self._heading = "Model"
-                self._subtitle_note = f"bound to {external[0].title}"
-                self.title = f"Model \u00b7 bound to {external[0].title}"
+                self._subtitle_note = (
+                    f"bound to {external[0].title}" if fixed_single else f"switch within {external[0].title}"
+                )
+                self.title = f"Model \u00b7 {self._subtitle_note}"
             else:
                 self._heading = "Select Model"
                 self._subtitle_note = "choose a harness"
@@ -235,7 +241,9 @@ class ModelPage(ListPage):
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         """Type directly to filter models; Esc clears an active query before closing the picker."""
-        search_enabled = self._has_search_bar(self.rect) if not self.rect.empty else not self._bound
+        search_enabled = (
+            self._has_search_bar(self.rect) if not self.rect.empty else (not self._bound or len(self._all_items) > 1)
+        )
         if not search_enabled:
             if self._query:
                 self._query = ""
@@ -291,7 +299,7 @@ class ModelPage(ListPage):
         return super().capture_event(event, host)
 
     def _has_search_bar(self, rect: Rect) -> bool:
-        return rect.height >= 7 and not self._bound
+        return rect.height >= 7 and (not self._bound or len(self._all_items) > 1)
 
     def _list_top(self, rect: Rect) -> int:
         return rect.y + (4 if self._has_search_bar(rect) else 3)
@@ -315,7 +323,7 @@ class ModelPage(ListPage):
         if isinstance(value, ForegroundChoice):
             parts = [value.label, value.title, "session model"]
             if self._bound:
-                parts.append("fixed for this session")
+                parts.append("fixed for this session" if len(self._all_items) <= 1 else f"switch within {value.title}")
             text = f" {SEPARATOR} ".join(parts)
         elif value is not None:
             entry = cast("ModelInfo", value)
@@ -571,14 +579,19 @@ def _subtitle_parts_builder(entry: ModelInfo, *, prefix_harness: str | None) -> 
     return build
 
 
-def _external_parts_builder(title: str, *, bound: bool) -> Callable[[Theme], tuple[Part, ...]]:
+def _external_parts_builder(
+    title: str, *, bound: bool, fixed_single: bool = False
+) -> Callable[[Theme], tuple[Part, ...]]:
     """Build colour-coded metadata parts for one external-harness model choice."""
 
     def build(theme: Theme) -> tuple[Part, ...]:
         sep = (f" {SEPARATOR} ", theme.muted)
         out: list[Part] = [(title, theme.tools.subagent), sep, ("session model", theme.subtle)]
         if bound:
-            out.extend((sep, ("fixed for this session", theme.warning)))
+            if fixed_single:
+                out.extend((sep, ("fixed for this session", theme.warning)))
+            else:
+                out.extend((sep, (f"switch within {title}", theme.accent_bright)))
         return tuple(out)
 
     return build

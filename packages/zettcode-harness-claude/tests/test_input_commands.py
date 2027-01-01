@@ -53,6 +53,38 @@ def test_parse_server_commands_tolerates_new_fields_and_slash_commands():
     )
 
 
+def test_parse_commands_excludes_terminal_and_ink_ui_only_commands() -> None:
+    server_parsed = _parse_server_commands(
+        {
+            "commands": [
+                {"name": "compact", "description": "Compact"},
+                {"name": "login", "description": "Interactive login"},
+                {"name": "model", "description": "Interactive model picker"},
+                {"name": "effort", "description": "Interactive effort picker"},
+                {"name": "custom-tui", "description": "Terminal bound"},
+                {"name": "security-review", "description": "Audit diff"},
+            ],
+            "terminal_slash_commands": ["custom-tui", "/exit"],
+        }
+    )
+    assert server_parsed == (
+        HarnessCommand("/compact", "Compact", ""),
+        HarnessCommand("/security-review", "Audit diff", ""),
+    )
+    init_parsed = _parse_init_commands(
+        {
+            "slash_commands": ["compact", "exit", "vim", "theme", "custom-tui", "pr-comments"],
+            "terminal_slash_commands": ["custom-tui"],
+            "skills": ["deploy"],
+        }
+    )
+    assert init_parsed == (
+        HarnessCommand("/compact"),
+        HarnessCommand("/pr-comments"),
+        HarnessCommand("/deploy"),
+    )
+
+
 def test_parse_init_commands_reads_slash_commands_and_skills() -> None:
     parsed = _parse_init_commands(
         {

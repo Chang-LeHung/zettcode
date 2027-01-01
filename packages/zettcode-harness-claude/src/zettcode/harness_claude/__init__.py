@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import os
+import shutil
 from collections.abc import AsyncIterator, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unicodedata import category
 from uuid import UUID, uuid4
 
+import claude_agent_sdk.types as _claude_sdk_types
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -34,21 +39,33 @@ from claude_agent_sdk import (
     get_session_info,
     tool,
 )
-from claude_agent_sdk.types import PermissionResult, PermissionResultDeny, SystemPromptPreset, ToolPermissionContext
+from claude_agent_sdk.types import (
+    EffortLevel,
+    PermissionResult,
+    PermissionResultDeny,
+    SystemPromptPreset,
+    ThinkingConfig,
+    ToolPermissionContext,
+)
 
 from zettcode.harness import (
     AssistantText,
     Compaction,
     Conversation,
+    EffortOption,
+    EffortOptions,
     FailureKind,
     Harness,
     HarnessCatalog,
     HarnessCommand,
     HarnessInputCatalog,
     HarnessModel,
+    HarnessQuota,
     HarnessUnavailable,
     OpenOptions,
     Prompt,
+    QuotaGroup,
+    QuotaWindow,
     ReasoningText,
     SubagentActivity,
     SubagentStatus,
@@ -84,6 +101,70 @@ def _sdk_tool(spec: Tool) -> SdkMcpTool[Any]:
     return invoke
 
 
+_CLAUDE_SDK_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+_CLAUDE_EFFORT_DESCRIPTIONS: dict[str, str] = {
+    "off": "Disable extended thinking",
+    "low": "Minimal thinking, fastest responses",
+    "medium": "Moderate thinking depth",
+    "high": "Deep reasoning (default)",
+    "xhigh": "Extended reasoning depth",
+    "max": "Maximum thinking effort",
+}
+#: Claude Code interactive Ink-TUI-only or host-conflicting commands unusable over the headless SDK stream.
+_BLOCKED_CLAUDE_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/agents",
+        "/bug",
+        "/clear",
+        "/color",
+        "/config",
+        "/doctor",
+        "/effort",
+        "/exit",
+        "/fast",
+        "/help",
+        "/hooks",
+        "/ide",
+        "/keybindings",
+        "/login",
+        "/logout",
+        "/mcp",
+        "/memory",
+        "/mobile",
+        "/model",
+        "/output-style",
+        "/permissions",
+        "/privacy-settings",
+        "/quit",
+        "/release-notes",
+        "/rename",
+        "/resume",
+        "/rewind",
+        "/sandbox",
+        "/settings",
+        "/stats",
+        "/status",
+        "/statusline",
+        "/tag",
+        "/terminal-setup",
+        "/theme",
+        "/upgrade",
+        "/usage",
+        "/vim",
+    }
+)
+
+
+def _resolve_sdk_effort(effort: str | None) -> tuple[EffortLevel | None, ThinkingConfig | None]:
+    if effort is None:
+        return None, None
+    if effort == "off":
+        return None, {"type": "disabled"}
+    if effort in _CLAUDE_SDK_EFFORTS:
+        return cast(EffortLevel, effort), None
+    raise HarnessUnavailable("configuration", f"Claude Code does not support reasoning effort {effort!r}")
+
+
 def _options(
     options: OpenOptions,
     *,
@@ -97,6 +178,7 @@ def _options(
         system["append"] = options.instructions
     if options.operator_approval and not options.vendor_managed_tools:
         raise HarnessUnavailable("configuration", "Claude Auto requires vendor-managed tools")
+    sdk_effort, sdk_thinking = _resolve_sdk_effort(options.effort)
 
     async def permission(name: str, arguments: dict[str, Any], context: ToolPermissionContext) -> PermissionResult:
         if name == QUESTION_TOOL:
@@ -117,6 +199,8 @@ def _options(
         return ClaudeAgentOptions(
             cwd=options.workspace,
             model=options.model,
+            effort=sdk_effort,
+            thinking=sdk_thinking,
             session_id=None if resume else session_id,
             resume=session_id if resume else None,
             permission_mode="auto" if options.operator_approval else "default",
@@ -136,6 +220,8 @@ def _options(
     return ClaudeAgentOptions(
         cwd=options.workspace,
         model=options.model,
+        effort=sdk_effort,
+        thinking=sdk_thinking,
         session_id=None if resume else session_id,
         resume=session_id if resume else None,
         setting_sources=[],
@@ -158,10 +244,78 @@ def _catalog_text(value: object) -> str | None:
     return None
 
 
+def _inferred_claude_efforts(model_hint: str | None) -> EffortOptions:
+    lowered = (model_hint or "sonnet").strip().lower()
+    if "haiku" in lowered:
+        return EffortOptions()
+    levels: tuple[str, ...] = (
+        ("off", "low", "medium", "high", "xhigh", "max")
+        if "opus" in lowered
+        else ("off", "low", "medium", "high", "max")
+    )
+    return EffortOptions(
+        tuple(EffortOption(level, _CLAUDE_EFFORT_DESCRIPTIONS[level]) for level in levels),
+        "high",
+    )
+
+
+def _row_effort_metadata(
+    row: Mapping[str, Any], model_hint: str
+) -> tuple[tuple[EffortOption, ...], str | None, bool | None]:
+    supports = row.get("supportsEffort")
+    if supports is False:
+        return (), None, False
+    raw_levels = row.get("supportedEffortLevels")
+    if isinstance(raw_levels, list):
+        valid: list[str] = []
+        for item in raw_levels:
+            if isinstance(item, str) and item in _CLAUDE_SDK_EFFORTS and item not in valid:
+                valid.append(item)
+        if not valid:
+            return (), None, (False if (supports is True or len(raw_levels) == 0) else None)
+        opts = (
+            EffortOption("off", _CLAUDE_EFFORT_DESCRIPTIONS["off"]),
+            *(EffortOption(level, _CLAUDE_EFFORT_DESCRIPTIONS[level]) for level in valid),
+        )
+        raw_default = _catalog_text(row.get("defaultEffort"))
+        default_eff = (
+            raw_default.strip()
+            if raw_default and raw_default.strip() in valid
+            else ("high" if "high" in valid else valid[-1])
+        )
+        return opts, default_eff, True
+    if supports is True:
+        inferred = _inferred_claude_efforts(model_hint)
+        return inferred.options, inferred.current, bool(inferred.options)
+    return (), None, None
+
+
+def _claude_efforts_for_model(model: str | None, info: object = None) -> EffortOptions:
+    if isinstance(info, Mapping):
+        if info.get("per_turn_effort_active") is False:
+            return EffortOptions()
+        rows = info.get("models")
+        if isinstance(rows, list) and model is not None:
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                alias = _catalog_text(row.get("value"))
+                resolved = _catalog_text(row.get("resolvedModel"))
+                if model in (alias.strip() if alias else None, resolved.strip() if resolved else None):
+                    opts, default_eff, supports = _row_effort_metadata(
+                        row, f"{alias or ''} {resolved or ''}".strip() or model
+                    )
+                    if supports is not None:
+                        return EffortOptions(opts, default_eff) if supports else EffortOptions()
+                    return _inferred_claude_efforts(f"{alias or ''} {resolved or ''}".strip() or model)
+    return _inferred_claude_efforts(model)
+
+
 def _parse_models(info: object) -> tuple[HarnessModel, ...]:
     rows = info.get("models") if isinstance(info, dict) else None
     if not isinstance(rows, list):
         return ()
+    per_turn_inactive = isinstance(info, dict) and info.get("per_turn_effort_active") is False
     models: dict[str, HarnessModel] = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -179,7 +333,11 @@ def _parse_models(info: object) -> tuple[HarnessModel, ...]:
             label = f"{alias} (unresolved alias)"
             if display and display.strip() != alias:
                 label = f"{display.strip()} ({alias}, unresolved alias)"
-        models[alias] = HarnessModel(alias, label)
+        if per_turn_inactive:
+            models[alias] = HarnessModel(alias, label, (), None, False)
+        else:
+            opts, default_eff, supports = _row_effort_metadata(row, f"{alias} {resolved or ''}".strip())
+            models[alias] = HarnessModel(alias, label, opts, default_eff, supports)
     return tuple(models.values())
 
 
@@ -227,9 +385,21 @@ def _command_name(value: object) -> str | None:
     return name
 
 
+def _excluded_claude_commands(data: Mapping[str, Any]) -> set[str]:
+    excluded = set(_BLOCKED_CLAUDE_COMMANDS)
+    terminal_only = data.get("terminal_slash_commands")
+    if isinstance(terminal_only, list):
+        for entry in terminal_only:
+            name = _command_name(entry)
+            if name is not None:
+                excluded.add(name)
+    return excluded
+
+
 def _parse_server_commands(info: object) -> tuple[HarnessCommand, ...]:
     if not isinstance(info, dict):
         return ()
+    excluded = _excluded_claude_commands(info)
     found: dict[str, HarnessCommand] = {}
     for key in ("commands", "slash_commands"):
         rows = info.get(key)
@@ -238,11 +408,11 @@ def _parse_server_commands(info: object) -> tuple[HarnessCommand, ...]:
         for row in rows:
             if isinstance(row, str):
                 name = _command_name(row)
-                if name is not None:
+                if name is not None and name not in excluded:
                     found.setdefault(name, HarnessCommand(name))
             elif isinstance(row, dict):
                 name = _command_name(row.get("name"))
-                if name is None:
+                if name is None or name in excluded:
                     continue
                 description = _clean_text(row.get("description"))
                 hint = _clean_text(row.get("argumentHint"))
@@ -251,6 +421,7 @@ def _parse_server_commands(info: object) -> tuple[HarnessCommand, ...]:
 
 
 def _parse_init_commands(data: Mapping[str, Any]) -> tuple[HarnessCommand, ...]:
+    excluded = _excluded_claude_commands(data)
     found: dict[str, HarnessCommand] = {}
     for key in ("slash_commands", "skills", "commands"):
         rows = data.get(key)
@@ -259,11 +430,11 @@ def _parse_init_commands(data: Mapping[str, Any]) -> tuple[HarnessCommand, ...]:
         for row in rows:
             if isinstance(row, str):
                 name = _command_name(row)
-                if name is not None:
+                if name is not None and name not in excluded:
                     found.setdefault(name, HarnessCommand(name))
             elif isinstance(row, dict):
                 name = _command_name(row.get("name"))
-                if name is not None:
+                if name is not None and name not in excluded:
                     found.setdefault(
                         name,
                         HarnessCommand(
@@ -288,6 +459,217 @@ def _server_permission_mode(info: object) -> object:
 async def discover_input(workspace: Path) -> HarnessInputCatalog:
     """Read Claude Code's built-in slash commands without loading workspace hooks or persisting a session."""
     return HarnessInputCatalog(commands=_parse_server_commands(await _probe_server_info(workspace)))
+
+
+_RATE_LIMIT_EVENT_CLS: type[Any] | None = getattr(_claude_sdk_types, "RateLimitEvent", None)
+
+
+def _parse_iso_epoch(raw: object) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        ts = float(raw)
+        return ts if math.isfinite(ts) and ts > 0 else None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    ts = parsed.timestamp()
+    return ts if math.isfinite(ts) and ts > 0 else None
+
+
+def _format_claude_plan(raw_sub: object) -> str | None:
+    text = _clean_text(raw_sub)
+    if not text:
+        return None
+    known = {
+        "pro": "Pro",
+        "max": "Max",
+        "team": "Team",
+        "enterprise": "Enterprise",
+        "free": "Free",
+    }
+    return known.get(text.lower(), text.replace("_", " ").title())
+
+
+def _window_from_rate_limit_info(info: object) -> QuotaWindow | None:
+    """Convert a mid-turn ``RateLimitInfo`` (``utilization`` in ``0.0..1.0``) into a :class:`QuotaWindow`."""
+    if info is None:
+        return None
+    rtype = getattr(info, "rate_limit_type", None)
+    key_map = {
+        "five_hour": ("5h", "5h"),
+        "seven_day": ("weekly", "7d"),
+        "seven_day_sonnet": ("weekly:Sonnet", "7d"),
+        "seven_day_opus": ("weekly:Opus", "7d"),
+    }
+    mapped = key_map.get(rtype) if isinstance(rtype, str) else None
+    if mapped is None:
+        return None
+    util = getattr(info, "utilization", None)
+    if not isinstance(util, (int, float)) or isinstance(util, bool) or not math.isfinite(float(util)):
+        return None
+    # RateLimitInfo.utilization is a 0.0-1.0 fraction (unlike get_usage's 0-100 percentage).
+    frac = float(util)
+    used_pct = max(0.0, min(100.0, frac * 100.0 if frac <= 1.0 else frac))
+    resets_at = _parse_iso_epoch(getattr(info, "resets_at", None))
+    raw_status = getattr(info, "status", None)
+    if raw_status == "rejected" or used_pct >= 100.0:
+        status = "rejected"
+    elif raw_status == "allowed_warning" or used_pct >= 80.0:
+        status = "warning"
+    else:
+        status = "allowed"
+    return QuotaWindow(mapped[0], mapped[1], used_pct, resets_at=resets_at, status=status)
+
+
+def _claude_usage_window(raw: object, *, key: str, label: str) -> QuotaWindow | None:
+    """Convert a ``get_usage`` control-response window (``utilization`` in ``0..100``) into a :class:`QuotaWindow`."""
+    if not isinstance(raw, Mapping):
+        return None
+    util = raw.get("utilization")
+    if not isinstance(util, (int, float)) or isinstance(util, bool) or not math.isfinite(float(util)):
+        return None
+    used = max(0.0, min(100.0, float(util)))
+    resets_at = _parse_iso_epoch(raw.get("resets_at"))
+    raw_status = raw.get("status")
+    if raw_status == "rejected":
+        status = "rejected"
+    elif raw_status in ("allowed_warning", "warning"):
+        status = "warning"
+    else:
+        status = "rejected" if used >= 100.0 else ("warning" if used >= 80.0 else "allowed")
+    return QuotaWindow(key, label, used, resets_at=resets_at, status=status)
+
+
+def _parse_claude_quota(payload: object, *, logged_in: bool | None = None) -> HarnessQuota | None:
+    if not isinstance(payload, Mapping):
+        return HarnessQuota(CLAUDE_CODE.id, CLAUDE_CODE.title) if logged_in is True else None
+    plan = _format_claude_plan(payload.get("subscription_type"))
+    available = payload.get("rate_limits_available") is True
+    rate_limits = payload.get("rate_limits")
+    groups: list[QuotaGroup] = []
+    if available and isinstance(rate_limits, Mapping):
+        five_h = _claude_usage_window(rate_limits.get("five_hour"), key="5h", label="5h")
+        weekly = _claude_usage_window(rate_limits.get("seven_day"), key="weekly", label="7d")
+        if five_h is not None or weekly is not None:
+            groups.append(QuotaGroup(name=CLAUDE_CODE.title, five_hour=five_h, weekly=weekly))
+        seen_scoped: set[str] = set()
+        for field_name, display in (("seven_day_sonnet", "Sonnet"), ("seven_day_opus", "Opus")):
+            win = _claude_usage_window(rate_limits.get(field_name), key="weekly", label="7d")
+            if win is not None:
+                seen_scoped.add(display.lower())
+                groups.append(QuotaGroup(name=display, weekly=win))
+        scoped_list = rate_limits.get("model_scoped")
+        if isinstance(scoped_list, list):
+            for entry in scoped_list:
+                if not isinstance(entry, Mapping):
+                    continue
+                display_name = _clean_text(entry.get("display_name"))
+                if not display_name or display_name.lower() in seen_scoped:
+                    continue
+                win = _claude_usage_window(entry, key="weekly", label="7d")
+                if win is not None:
+                    seen_scoped.add(display_name.lower())
+                    groups.append(QuotaGroup(name=display_name, weekly=win))
+    if groups:
+        return HarnessQuota(CLAUDE_CODE.id, CLAUDE_CODE.title, plan=plan, groups=tuple(groups))
+    if logged_in is True or plan is not None:
+        return HarnessQuota(CLAUDE_CODE.id, CLAUDE_CODE.title, plan=plan, groups=())
+    return None
+
+
+async def _claude_auth_logged_in(workspace: Path) -> bool | None:
+    binary = shutil.which("claude")
+    if binary is None:
+        for candidate in (Path.home() / ".local" / "bin" / "claude", Path("/opt/homebrew/bin/claude")):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                binary = str(candidate)
+                break
+    if binary is None:
+        return None
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            binary,
+            "auth",
+            "status",
+            "--json",
+            cwd=str(workspace) if workspace.is_dir() else None,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.5)
+    except BaseException as exc:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.shield(proc.wait())
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            raise
+        return None
+    if not stdout:
+        return None
+    try:
+        parsed = json.loads(stdout.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(parsed, dict) and type(parsed.get("loggedIn")) is bool:
+        return bool(parsed["loggedIn"])
+    return None
+
+
+async def discover_quota(workspace: Path) -> HarnessQuota | None:
+    """Query Claude Code's 5-hour and weekly subscription limits when logged in."""
+    logged_in = await _claude_auth_logged_in(workspace)
+    if logged_in is False:
+        return None
+    client = ClaudeSDKClient(
+        options=ClaudeAgentOptions(
+            cwd=workspace if workspace.is_dir() else Path.cwd(),
+            setting_sources=["user"],
+            tools=[],
+            allowed_tools=[],
+            permission_mode="dontAsk",
+            strict_mcp_config=True,
+            extra_args={"no-session-persistence": None},
+            mcp_servers={},
+        )
+    )
+    try:
+        await asyncio.wait_for(client.connect(), timeout=3.5)
+        query_obj = getattr(client, "_query", None)
+        send_control = getattr(query_obj, "_send_control_request", None)
+        if not callable(send_control):
+            return HarnessQuota(CLAUDE_CODE.id, CLAUDE_CODE.title) if logged_in is True else None
+        payload = await send_control({"subtype": "get_usage", "skip_behaviors": True}, timeout=4.5)
+        return _parse_claude_quota(payload, logged_in=logged_in)
+    except (
+        ClaudeSDKError,
+        CLINotFoundError,
+        FileNotFoundError,
+        PermissionError,
+        OSError,
+        TimeoutError,
+        asyncio.TimeoutError,
+    ) as exc:
+        if logged_in is True:
+            return HarnessQuota(CLAUDE_CODE.id, CLAUDE_CODE.title)
+        if logged_in is None and isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            return HarnessQuota(CLAUDE_CODE.id, CLAUDE_CODE.title)
+        return None
+    finally:
+        with suppress(Exception):
+            await client.disconnect()
 
 
 async def discover_catalog(workspace: Path) -> HarnessCatalog:
@@ -389,6 +771,8 @@ class ClaudeConversation(Conversation):
         *,
         preview_text: bool = False,
         available_commands: tuple[HarnessCommand, ...] = (),
+        confirmed_model: str | None = None,
+        confirmed_effort: str | None = None,
     ) -> None:
         self.client = client
         self._preview_text = preview_text
@@ -396,6 +780,8 @@ class ClaudeConversation(Conversation):
         self._approvals = approvals
         self._questions = questions
         self._available_commands = available_commands
+        self._confirmed_model = confirmed_model
+        self._confirmed_effort = confirmed_effort
 
     def _end_questions(self) -> None:
         if self._questions is not None:
@@ -406,8 +792,27 @@ class ClaudeConversation(Conversation):
         return self._resume_handle
 
     @property
+    def confirmed_model(self) -> str | None:
+        return self._confirmed_model
+
+    @property
+    def confirmed_effort(self) -> str | None:
+        return self._confirmed_effort
+
+    @property
     def available_commands(self) -> tuple[HarnessCommand, ...]:
         return self._available_commands
+
+    async def set_model(self, model: str) -> bool:
+        setter = getattr(self.client, "set_model", None)
+        if not callable(setter):
+            return False
+        try:
+            await setter(model)
+        except (ClaudeSDKError, OSError):
+            return False
+        self._confirmed_model = model
+        return True
 
     def _merge_commands(self, extra: tuple[HarnessCommand, ...]) -> None:
         if not extra:
@@ -432,6 +837,7 @@ class ClaudeConversation(Conversation):
         tasks: set[str] = set()
         pending_tasks: dict[str, list[SubagentActivity]] = {}
         pending_compactions: list[Compaction] = []
+        observed_quotas: dict[str, QuotaWindow] = {}
         if self._approvals is not None:
             self._approvals.turn = object()
         if self._questions is not None:
@@ -571,6 +977,11 @@ class ClaudeConversation(Conversation):
                             for buffered in pending_tasks.pop(visible.call_id, ()):
                                 tasks.add(buffered.agent_id)
                                 yield buffered
+                elif _RATE_LIMIT_EVENT_CLS is not None and isinstance(event, _RATE_LIMIT_EVENT_CLS):
+                    if getattr(event, "session_id", None) == self._resume_handle:
+                        quota_win = _window_from_rate_limit_info(getattr(event, "rate_limit_info", None))
+                        if quota_win is not None:
+                            observed_quotas[quota_win.key] = quota_win
                 elif isinstance(event, ResultMessage):
                     if event.session_id != self._resume_handle:
                         raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")
@@ -593,6 +1004,9 @@ class ClaudeConversation(Conversation):
                     if self._approvals is not None:
                         self._approvals.end_turn()
                     interrupted = event.terminal_reason in ("aborted_streaming", "aborted_tools")
+                    quota_only_telemetry = (
+                        TurnTelemetry(quota_windows=tuple(observed_quotas.values())) if observed_quotas else None
+                    )
                     if event.is_error and not interrupted:
                         fallback = (
                             f"Claude Code API error (HTTP {event.api_error_status})"
@@ -613,10 +1027,11 @@ class ClaudeConversation(Conversation):
                             error=detail,
                             error_kind=kind,
                             conversation_closed=event.api_error_status is not None or kind == "connection",
+                            telemetry=quota_only_telemetry,
                             stop_reason=_catalog_text(event.stop_reason) or _catalog_text(event.terminal_reason),
                         )
                     else:
-                        telemetry = None
+                        telemetry = quota_only_telemetry
                         if not interrupted and matches:
                             # Result usage covers the whole vendor turn, including work before an injected turn
                             # absorbed our prompt or work for another merged prompt.
@@ -641,6 +1056,7 @@ class ClaudeConversation(Conversation):
                             cost_total = _cost_usd(event.total_cost_usd)
                             telemetry = TurnTelemetry(
                                 model=model,
+                                effort=self._confirmed_effort,
                                 context_tokens=context,
                                 context_window=_tokens(row, "contextWindow") if context is not None else None,
                                 input_tokens=sent,
@@ -650,6 +1066,7 @@ class ClaudeConversation(Conversation):
                                 generation_total_seconds=api_ms / 1000 if api_ms is not None else None,
                                 cache_creation_input_tokens=cache_created,
                                 cost_total_usd=cost_total,
+                                quota_windows=tuple(observed_quotas.values()),
                             )
                         stop_reason = _catalog_text(event.stop_reason) or _catalog_text(event.terminal_reason)
                         yield TurnEnd(
@@ -682,12 +1099,37 @@ class ClaudeHarness(Harness):
     title = CLAUDE_CODE.title
     capabilities = CLAUDE_CODE.capabilities
 
+    async def effort_options(self, options: OpenOptions) -> EffortOptions:
+        _resolve_sdk_effort(options.effort)
+        try:
+            info = await asyncio.wait_for(_probe_server_info(options.workspace), CLAUDE_CODE.startup_timeout)
+        except asyncio.TimeoutError as error:
+            raise HarnessUnavailable("connection", "Timed out querying Claude Code effort options") from error
+        except (CLINotFoundError, FileNotFoundError) as error:
+            raise HarnessUnavailable(
+                "unavailable", "Claude Code executable not found; reinstall the adapter or install Claude Code"
+            ) from error
+        except PermissionError as error:
+            raise HarnessUnavailable("permission", "Permission denied starting Claude Code") from error
+        except ResultError as error:
+            raise HarnessUnavailable(
+                _failure_kind(None, error.api_error_status), f"Could not query Claude Code: {error}"
+            ) from error
+        except (ClaudeSDKError, OSError) as error:
+            raise HarnessUnavailable("connection", f"Could not query Claude Code: {error}") from error
+        supported = _claude_efforts_for_model(options.model, info)
+        if options.effort is not None:
+            if all(opt.id != options.effort for opt in supported.options):
+                raise HarnessUnavailable(
+                    "configuration",
+                    f"Claude Code does not offer reasoning effort {options.effort!r} for {options.model or 'default'}",
+                )
+            return EffortOptions(supported.options, options.effort)
+        return supported
+
     @asynccontextmanager
     async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
-        if options.effort is not None:
-            raise HarnessUnavailable(
-                "configuration", "Claude Code cannot confirm effort without changing model context"
-            )
+        _resolve_sdk_effort(options.effort)
         # Pre-adapter daemon records used the host UUID on the Claude side, too. Claude also does not
         # create a transcript for a daemon that was opened and stopped without sending a prompt.
         session_id = options.resume_handle if options.resume_handle is not None else options.session_id
@@ -734,10 +1176,17 @@ class ClaudeHarness(Harness):
                             "configuration",
                             "Claude Code did not confirm Auto mode; use --permission deny or check Claude Code's Auto availability",
                         )
-                elif options.vendor_managed_tools:
+                elif options.vendor_managed_tools or options.effort is not None:
                     get_info = getattr(client, "get_server_info", None)
                     if callable(get_info):
                         info = await asyncio.wait_for(get_info(), CLAUDE_CODE.startup_timeout)
+                if options.effort is not None:
+                    supported = _claude_efforts_for_model(options.model, info)
+                    if all(opt.id != options.effort for opt in supported.options):
+                        raise HarnessUnavailable(
+                            "configuration",
+                            f"Claude Code does not offer reasoning effort {options.effort!r} for {options.model or 'default'}",
+                        )
                 available_commands = _parse_server_commands(info) if options.vendor_managed_tools else ()
             except asyncio.TimeoutError as error:
                 raise HarnessUnavailable("connection", "Timed out starting Claude Code") from error
@@ -760,4 +1209,6 @@ class ClaudeHarness(Harness):
                 questions,
                 preview_text=options.preview_text,
                 available_commands=available_commands,
+                confirmed_model=options.model,
+                confirmed_effort=options.effort,
             )

@@ -66,17 +66,28 @@ class SettingsMixin(ShellState):
 
     def change_model(self, name: ModelInfo | str) -> ModelInfo:
         """Switch models and announce the change in the transcript."""
-        if self._foreground_choice is not None and not self._harness_draft:
+        fg_session = self._foreground_session
+        has_turns_fn = getattr(fg_session, "has_turns", None)
+        zero_turn_fg = fg_session is not None and callable(has_turns_fn) and not has_turns_fn()
+        if self._foreground_choice is not None and not self._harness_draft and not zero_turn_fg:
             raise ValueError(
                 f"This session is bound to {self._foreground_choice.title}; use /new to choose another model."
             )
         previous = self.model
         selected = self.client.use_model(name)
         if self._foreground_choice is not None:
-            self._foreground_choice = None
-            self._foreground_retry_text = None
-            self._foreground_workspace_write = False
-            self._foreground_collaboration = "default"
+            if zero_turn_fg and fg_session is not None:
+                import contextlib
+
+                from zettcode.sdk.external_session import delete_foreground_session
+
+                ws = getattr(fg_session, "workspace", None)
+                sid = getattr(fg_session, "id", None)
+                if ws is not None and isinstance(sid, str):
+                    with contextlib.suppress(Exception):
+                        delete_foreground_session(ws, sid)
+            self._leave_foreground()  # type: ignore[attr-defined]
+            self._harness_draft = True
             self.composer._hits = None
             self._refresh_completions()
         self._sync_messaging()

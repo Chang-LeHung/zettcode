@@ -1013,6 +1013,10 @@ class ExternalDaemon:
                 # A turn without a known model cannot put a reading under the previous or requested model.
                 report = replace(report, context_tokens=None, context_window=None)
             usage = self.usage.observe(report)
+            if report is not None and report.quota_windows:
+                from zettcode.sdk.external_quotas import record_turn_quota_windows
+
+                record_turn_quota_windows(self.harness.id, report.quota_windows, store=self.record.folder.parents[1])
             if (
                 usage.context is not None
                 or usage.window is not None

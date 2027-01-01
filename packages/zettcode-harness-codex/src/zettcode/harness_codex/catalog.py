@@ -9,7 +9,7 @@ from zettcode.harness import (
     HarnessRegistration,
 )
 
-from . import discover_catalog, discover_input, discover_models
+from . import discover_catalog, discover_input, discover_models, discover_quota
 
 CODEX = HarnessDescriptor(
     "codex",
@@ -44,4 +44,6 @@ def _create_adapter() -> Harness:
     return CodexHarness()
 
 
-registration = HarnessRegistration(CODEX, _create_adapter, discover_models, discover_input, discover_catalog)
+registration = HarnessRegistration(
+    CODEX, _create_adapter, discover_models, discover_input, discover_catalog, discover_quota
+)

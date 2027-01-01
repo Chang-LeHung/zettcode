@@ -20,6 +20,8 @@ from claude_agent_sdk import (
 from zettcode import harness_claude
 from zettcode.harness import (
     AssistantText,
+    EffortOption,
+    EffortOptions,
     HarnessCommand,
     HarnessModel,
     HarnessUnavailable,
@@ -100,7 +102,17 @@ async def test_discovery_tolerates_additive_model_and_server_fields(tmp_path, mo
     monkeypatch.setattr(harness_claude, "ClaudeSDKClient", lambda **_: client)
     assert await harness_claude.discover_models(tmp_path) == (
         HarnessModel("opus", "deepseek-v4-pro[1m] (opus)"),
-        HarnessModel("new-model", "claude-new-model (new-model)"),
+        HarnessModel(
+            "new-model",
+            "claude-new-model (new-model)",
+            efforts=(
+                EffortOption("off", "Disable extended thinking"),
+                EffortOption("low", "Minimal thinking, fastest responses"),
+                EffortOption("high", "Deep reasoning (default)"),
+            ),
+            default_effort="high",
+            supports_effort=True,
+        ),
         HarnessModel("alias-only", "Alias (alias-only, unresolved alias)"),
     )
 
@@ -174,13 +186,66 @@ VENDOR_ID = "1df081fc-c334-420e-ada9-98ad844ce553"
 
 
 async def test_explicit_effort_is_not_sent_as_a_hidden_claude_command(tmp_path, monkeypatch):
-    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", lambda **_: pytest.fail("started an unsupported effort"))
+    captured = []
+    client = AsyncMock()
+    client.get_server_info.return_value = {
+        "models": [
+            {
+                "value": "sonnet",
+                "resolvedModel": "claude-sonnet-4-6",
+                "supportsEffort": True,
+                "supportedEffortLevels": ["low", "medium", "high", "max"],
+            },
+            {
+                "value": "haiku",
+                "resolvedModel": "claude-haiku-4-5",
+                "supportsEffort": False,
+                "supportedEffortLevels": [],
+            },
+        ]
+    }
+
+    def make_client(*, options):
+        captured.append(options)
+        return client
+
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", make_client)
     adapter = harness_claude.ClaudeHarness()
-    assert not adapter.capabilities.select_effort
-    opening = OpenOptions(HOST_ID, tmp_path, "sonnet", effort="high")
-    with pytest.raises(HarnessUnavailable, match="without changing model context"):
-        async with adapter.open(opening):
-            pytest.fail("opened with an unsupported effort")
+    assert adapter.capabilities.select_effort and adapter.capabilities.open_effort
+
+    # Explicit effort configures ClaudeAgentOptions (--effort / --thinking=disabled) without injecting a /effort prompt.
+    async with adapter.open(OpenOptions(HOST_ID, tmp_path, "sonnet", effort="high", vendor_managed_tools=True)) as conv:
+        assert conv.confirmed_model == "sonnet"
+        assert conv.confirmed_effort == "high"
+        client.query.assert_not_called()
+        assert await conv.set_model("opus") is True
+        assert conv.confirmed_model == "opus"
+        client.set_model.assert_awaited_once_with("opus")
+    assert captured[-1].effort == "high" and captured[-1].thinking is None
+
+    async with adapter.open(OpenOptions(HOST_ID, tmp_path, "sonnet", effort="off", vendor_managed_tools=True)) as conv:
+        assert conv.confirmed_effort == "off"
+        client.query.assert_not_called()
+    assert captured[-1].effort is None and captured[-1].thinking == {"type": "disabled"}
+
+    assert await adapter.effort_options(OpenOptions(HOST_ID, tmp_path, "sonnet")) == EffortOptions(
+        (
+            EffortOption("off", "Disable extended thinking"),
+            EffortOption("low", "Minimal thinking, fastest responses"),
+            EffortOption("medium", "Moderate thinking depth"),
+            EffortOption("high", "Deep reasoning (default)"),
+            EffortOption("max", "Maximum thinking effort"),
+        ),
+        "high",
+    )
+    assert await adapter.effort_options(OpenOptions(HOST_ID, tmp_path, "haiku")) == EffortOptions()
+
+    with pytest.raises(HarnessUnavailable, match="does not offer reasoning effort 'xhigh'"):
+        async with adapter.open(OpenOptions(HOST_ID, tmp_path, "sonnet", effort="xhigh", vendor_managed_tools=True)):
+            pytest.fail("opened with an unoffered effort level")
+    with pytest.raises(HarnessUnavailable, match="does not offer reasoning effort 'high'"):
+        async with adapter.open(OpenOptions(HOST_ID, tmp_path, "haiku", effort="high", vendor_managed_tools=True)):
+            pytest.fail("opened effort on a non-reasoning model")
 
 
 @pytest.mark.parametrize("resuming,exists", [(False, False), (True, False), (True, True)])

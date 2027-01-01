@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import colorsys
+import math
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date, timedelta
 
 from zettcode.presenters import usage_charts as charts
+from zettcode.sdk.external_quotas import HarnessQuota, QuotaGroup, QuotaWindow
 from zettcode.sdk.translation import (
     TIME_WINDOWS,
     slice_global_usage,
@@ -381,6 +384,162 @@ def _responsive_pie_section(
     return body
 
 
+def _format_quota_pct(used: float) -> str:
+    """Format consumed quota percentage in 4 columns without rounding tiny use to 0% or sub-100% to 100%."""
+    clamped = max(0.0, min(100.0, used))
+    if clamped <= 0.0:
+        pct = 0
+    elif clamped < 1.0:
+        pct = 1
+    elif 99.0 < clamped < 100.0:
+        pct = 99
+    else:
+        pct = round(clamped)
+    return f"{pct:3d}%"
+
+
+def _format_quota_reset(resets_at: float | None, now_epoch: float) -> str:
+    """Return a compact reset countdown (at most 6 columns): ``1h 46m``, ``2d 10h``, ``42m``, ``now``, or ``""``."""
+    if resets_at is None or not math.isfinite(resets_at) or resets_at <= 0:
+        return ""
+    remaining = resets_at - now_epoch
+    if remaining <= 0:
+        return "now"
+    if remaining < 60:
+        return "<1m"
+    if remaining < 3600:
+        return f"{max(1, round(remaining / 60))}m"
+    if remaining < 86_400:
+        hours = int(remaining // 3600)
+        mins = int((remaining % 3600) // 60)
+        return f"{hours}h {mins:02d}m" if mins > 0 and hours < 10 else f"{hours}h"
+    days = int(remaining // 86_400)
+    hours = int((remaining % 86_400) // 3600)
+    return f"{days}d {hours}h" if hours > 0 and days < 10 else f"{days}d"
+
+
+def _quota_bar_role(window: QuotaWindow) -> str:
+    if window.status == "rejected" or window.used_percent >= 90.0:
+        return "quota_hot"
+    if window.status == "warning" or window.used_percent >= 75.0:
+        return "output"
+    return "cached"
+
+
+def _quota_row_label(quota: HarnessQuota, group: QuotaGroup, *, multi_group: bool) -> str:
+    base = f"{quota.title} ({quota.plan})" if quota.plan else quota.title
+    gname = group.name.strip()
+    redundant = gname.lower() in ("", quota.title.lower(), quota.harness.lower(), "all models", "default")
+    if multi_group and not redundant:
+        return f"{base} \u00b7 {gname}"
+    if not redundant and gname.lower() not in base.lower():
+        return f"{base} \u00b7 {gname}"
+    return base
+
+
+def _responsive_quota_section(
+    quotas: Sequence[HarnessQuota],
+    width: int,
+    *,
+    now_epoch: float | None = None,
+) -> list[charts.Line]:
+    """Render logged-in 5h & weekly account quotas side-by-side on wide screens or stacked when narrow.
+
+    Returns ``[]`` when no logged-in account has a 5h or weekly quota window, leaving the page unchanged.
+    """
+    rows_data: list[tuple[str, str, QuotaGroup]] = []
+    dot_roles = ("pie0", "pie1", "pie2", "pie3", "pie4", "pie5")
+    for q_idx, quota in enumerate(quotas):
+        valid_groups = [grp for grp in quota.groups if grp.five_hour is not None or grp.weekly is not None]
+        if not valid_groups:
+            continue
+        dot_role = dot_roles[q_idx % len(dot_roles)]
+        multi = len(valid_groups) > 1
+        for grp in valid_groups:
+            rows_data.append((_quota_row_label(quota, grp, multi_group=multi), dot_role, grp))
+    if not rows_data or width <= 0:
+        return []
+
+    current_epoch = time.time() if now_epoch is None else now_epoch
+    lines: list[charts.Line] = [_truncate_line([("  Account quota (used)", "subtle")], width)]
+
+    if width >= 76:
+        show_reset = width >= 84
+        reset_cols = 8 if show_reset else 0  # "  " + 6-col countdown
+        natural_label = max((display_width(lbl) for lbl, _, _ in rows_data), default=14)
+        bar_w = 8
+        for cand in (16, 14, 12, 10, 8):
+            win_cols = 3 + cand + 5 + reset_cols
+            needed = 4 + 2 * win_cols + 3 + 2
+            if width - needed >= min(max(16, natural_label), 32):
+                bar_w = cand
+                break
+        win_cols = 3 + bar_w + 5 + reset_cols
+        avail_label = max(10, width - (4 + 2 * win_cols + 3 + 2))
+        label_room = min(avail_label, max(natural_label + 2, 22))
+
+        def _window_cells(tag: str, win: QuotaWindow | None) -> charts.Line:
+            if win is None:
+                return [(f"{tag:<3}", "muted"), (charts.fit("\u2014", win_cols - 3), "muted")]
+            role = _quota_bar_role(win)
+            scaled = round(max(0.0, min(100.0, win.used_percent)) * 10)
+            spans: charts.Line = [
+                (f"{tag:<3}", "subtle"),
+                *charts.fine_meter(scaled, 1000, bar_w, role, curve=1.0),
+                (f" {_format_quota_pct(win.used_percent)}", role if win.used_percent >= 75.0 else "value"),
+            ]
+            if show_reset:
+                rst = _format_quota_reset(win.resets_at, current_epoch) or "\u2014"
+                spans.append((f"  {charts.fit(rst, 6, right=True)}", "muted"))
+            return spans
+
+        for label, dot_role, grp in rows_data:
+            shown = truncate(label, label_room, ellipsis=ELLIPSIS) if display_width(label) > label_room else label
+            pad = " " * max(0, label_room - display_width(shown))
+            line: charts.Line = [
+                ("  ", "text"),
+                ("\u25cf ", dot_role),
+                (shown, "heading"),
+                (pad + "  ", "text"),
+                *_window_cells("5h", grp.five_hour),
+                ("   ", "text"),
+                *_window_cells("7d", grp.weekly),
+            ]
+            lines.append(_truncate_line(line, width))
+        lines.append([])
+        return lines
+
+    # Narrow / compact layout (< 76 cols, safe down to width = 1).
+    for label, dot_role, grp in rows_data:
+        lines.append(_truncate_line([("  ", "text"), ("\u25cf ", dot_role), (label, "heading")], width))
+        for tag, win in (("5h", grp.five_hour), ("7d", grp.weekly)):
+            if win is None:
+                continue
+            role = _quota_bar_role(win)
+            pct_str = _format_quota_pct(win.used_percent)
+            rst = _format_quota_reset(win.resets_at, current_epoch)
+            if width >= 36:
+                bar_w = max(6, min(14, width - 24))
+                scaled = round(max(0.0, min(100.0, win.used_percent)) * 10)
+                w_line: charts.Line = [
+                    ("    ", "text"),
+                    (f"{tag:<3}", "subtle"),
+                    *charts.fine_meter(scaled, 1000, bar_w, role, curve=1.0),
+                    (f" {pct_str}", role if win.used_percent >= 75.0 else "value"),
+                ]
+                if rst:
+                    w_line.append((f"  {rst}", "muted"))
+                lines.append(_truncate_line(w_line, width))
+            else:
+                compact_piece = f"{tag} {pct_str.strip()}"
+                w_line = [("  ", "text"), (compact_piece, role)]
+                if rst:
+                    w_line.append((f" {rst}", "muted"))
+                lines.append(_truncate_line(w_line, width))
+    lines.append([])
+    return lines
+
+
 def _responsive_telemetry_strip(total: Totals, width: int) -> list[charts.Line]:
     """Wrap cache/timing telemetry cleanly when narrow instead of clipping at the right edge."""
     lines: list[charts.Line] = []
@@ -440,16 +599,19 @@ def _responsive_models_tab(
     scope_tag: str | None = None,
     workspaces: int | None = None,
     sort_by: str = "tokens",
+    quotas: Sequence[HarnessQuota] = (),
+    now_epoch: float | None = None,
 ) -> tuple[list[charts.Line], list[charts.Line]]:
     """Render ``Models``/``All Models`` filling full width with overflow detail rows when columns narrow."""
     head = _responsive_summary(ledger, width, label=scope_label, scope_tag=scope_tag, workspaces=workspaces)
+    quota_lines = _responsive_quota_section(quotas, width, now_epoch=now_epoch)
     if not ledger.models:
         empty_msg = (
             "No model replies have been recorded in any workspace yet."
             if workspaces is not None
             else "No model replies have been recorded in this workspace yet."
         )
-        return head, [[(row, "muted")] for row in wrap_words(empty_msg, max(12, width))]
+        return head, [*quota_lines, *[[(row, "muted")] for row in wrap_words(empty_msg, max(12, width))]]
 
     ranked = sorted(
         ((entry.model, entry.tokens) for entry in ledger.models),
@@ -486,17 +648,20 @@ def _responsive_models_tab(
         format_value = charts.compact
         value_width = 6
 
-    body = _responsive_pie_section(
-        pie_slices,
-        metric_total,
-        width,
-        title=f"Share by model ({charts._model_metric_unit(pie_mode)})",
-        footer_note=scope_note,
-        center_text=center_label,
-        truncate_tail=False,
-        format_value=format_value,
-        value_width=value_width,
-    )
+    body = [
+        *quota_lines,
+        *_responsive_pie_section(
+            pie_slices,
+            metric_total,
+            width,
+            title=f"Share by model ({charts._model_metric_unit(pie_mode)})",
+            footer_note=scope_note,
+            center_text=center_label,
+            truncate_tail=False,
+            format_value=format_value,
+            value_width=value_width,
+        ),
+    ]
     body.extend(_responsive_telemetry_strip(ledger.total, width))
 
     has_timing = any(
@@ -1280,6 +1445,9 @@ class UsagePage(Widget):
         session_label: str = "",
         global_ledger: GlobalUsage | None = None,
         load_global: Callable[[], Awaitable[GlobalUsage]] | None = None,
+        quotas: Sequence[HarnessQuota] = (),
+        load_quotas: Callable[[], Awaitable[Sequence[HarnessQuota]]] | None = None,
+        now_epoch: float | None = None,
         scope: str = "workspace",
         window: str = "all",
         on_cancel: Callable[[], None] | None = None,
@@ -1313,6 +1481,9 @@ class UsagePage(Widget):
         self.global_ledger = global_ledger
         self._load_global = load_global
         self._has_global = global_ledger is not None or load_global is not None
+        self.quotas: tuple[HarnessQuota, ...] = tuple(quotas)
+        self._load_quotas = load_quotas
+        self._now_epoch = now_epoch
         self._tabs = ALL_TABS if self._has_global else TABS
         if scope == "global" and self._has_global:
             self.scope = "global"
@@ -1342,10 +1513,23 @@ class UsagePage(Widget):
         self._sessions_detail_meta: tuple[tuple[SessionTotals, ...], int, bool, bool, bool] | None = None
         self._closed = False
         self._load_task: asyncio.Task[None] | None = None
+        self._quota_task: asyncio.Task[None] | None = None
         self._extra_tasks: list[asyncio.Task[object]] = []
         self._load_error: str | None = None
         if self._needs_global():
             self._ensure_global_loaded()
+
+    def on_mount(self) -> None:
+        """Start any background quota refresh once the page is mounted on a live screen."""
+        self._ensure_quotas_loaded()
+
+    def set_quotas(self, quotas: Sequence[HarnessQuota]) -> None:
+        """Swap in freshly discovered 5h/weekly account quotas in place."""
+        if self._closed:
+            return
+        self.quotas = tuple(quotas)
+        if self.app is not None:
+            self.app.invalidate()
 
     def set_ledger(self, ledger: WorkspaceUsage, *, session_ledger: WorkspaceUsage | None = None) -> None:
         """Swap in a freshly read workspace ledger in place."""
@@ -1456,6 +1640,32 @@ class UsagePage(Widget):
     def _scope_badge(self, base: str) -> str:
         return f"{base} \u00b7 {self.window_label}" if self.window != "all" else base
 
+    def _ensure_quotas_loaded(self) -> None:
+        if self._load_quotas is None or self._quota_task is not None or self._closed:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._quota_task = asyncio.create_task(self._fetch_quotas())
+
+    async def _fetch_quotas(self) -> None:
+        try:
+            assert self._load_quotas is not None
+            loaded = await self._load_quotas()
+            if self._closed:
+                return
+            self.quotas = tuple(loaded)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - optional quota probe failure leaves page clean
+            return
+        finally:
+            self._quota_task = None
+            self._load_quotas = None
+            if not self._closed and self.app is not None:
+                self.app.invalidate()
+
     def _ensure_global_loaded(self) -> None:
         if (
             self.global_ledger is not None
@@ -1529,6 +1739,8 @@ class UsagePage(Widget):
                     scope_tag=badge,
                     workspaces=ws_count,
                     sort_by=self.model_sort_by,
+                    quotas=self.quotas,
+                    now_epoch=self._now_epoch,
                 )
             if self.tab_name == "Sessions":
                 head, body, meta = _responsive_sessions_tab(
@@ -1575,6 +1787,8 @@ class UsagePage(Widget):
                 scope_label=scope_label,
                 scope_tag=scope_tag,
                 sort_by=self.model_sort_by,
+                quotas=() if self.inspected_workspace is not None else self.quotas,
+                now_epoch=self._now_epoch,
             )
         if self.tab_name == "Sessions":
             head, body, meta = _responsive_sessions_tab(
@@ -1602,6 +1816,9 @@ class UsagePage(Widget):
         if self._load_task is not None:
             self._load_task.cancel()
             self._load_task = None
+        if self._quota_task is not None:
+            self._quota_task.cancel()
+            self._quota_task = None
         if self._extra_tasks:
             for task in self._extra_tasks:
                 task.cancel()
@@ -1972,6 +2189,7 @@ class UsagePage(Widget):
             "reasoning": reasoning,
             "input": theme.accent,
             "output": theme.warning,
+            "quota_hot": theme.error,
             "cached": cached,
             "cached_value": cached,
             "input_label": blend(theme.muted, theme.accent, 0.72),

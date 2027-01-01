@@ -673,6 +673,49 @@ class BarsMixin(ShellState):
             return ""
         return "workspace-write" if self._foreground_workspace_write else "read-only"
 
+    def _external_effort_style(self, effort_label: str, efforts: Sequence[str] = ()) -> Style:
+        theme = self.app.theme
+        if effort_label in ("high", "xhigh", "max", "ultra"):
+            scale = tuple(efforts) or ("off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+            if effort_label in scale and len(scale) > 1:
+                level = scale.index(effort_label)
+                return Style(foreground=heat_colour(theme, level / (len(scale) - 1)))
+        return Style(foreground=theme.subtle)
+
+    def _external_header_spans(
+        self,
+        *,
+        model_label: str,
+        effort_label: str,
+        collaboration: str,
+        is_draft: bool,
+        efforts: Sequence[str] = (),
+    ) -> TextLine:
+        """Build themed semantic spans for an external harness header while preserving exact text layout."""
+        hidden = self.agent.runtime.config.statusline_hidden
+        theme = self.app.theme
+        muted = Style(foreground=theme.muted)
+        subtle = Style(foreground=theme.subtle)
+        spans: list[Span] = []
+        if "model" not in hidden:
+            shown_model = model_label or labels.NO_MODEL
+            spans.append(Span(shown_model, Style(foreground=theme.tools.shell)))
+            if model_label and effort_label and "effort" not in hidden:
+                spans.append(Span(f" {SEPARATOR} ", muted))
+                spans.append(Span(effort_label, self._external_effort_style(effort_label, efforts)))
+        elif model_label and effort_label and "effort" not in hidden:
+            spans.append(Span(effort_label, self._external_effort_style(effort_label, efforts)))
+        if collaboration:
+            if spans:
+                spans.append(Span(f" {SEPARATOR} ", muted))
+            spans.append(Span(collaboration, subtle))
+        if is_draft:
+            spans.append(Span(" (draft)" if spans else "(draft)", muted))
+        if not spans:
+            return TextLine(())
+        spans.append(Span("  "))
+        return self._breathe_ultra(TextLine(tuple(spans)))
+
     def _model_header_right(self) -> TextLine:
         """Return the header's right side: the plugins' segments, or the gauge.
 
@@ -691,22 +734,14 @@ class BarsMixin(ShellState):
                     return self._shimmer_row(gauge, model_label)
                 if gauge is not None:
                     return self._gauge_row(gauge, model_label)
-                row = labels.header_right(model_label, active.effort or "")
-                rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
-                pieces = [
-                    piece
-                    for piece in (
-                        rendered,
-                        active.collaboration_mode.title() if active.harness_id == "codex" else "",
-                    )
-                    if piece
-                ]
-                label_text = f" {SEPARATOR} ".join(pieces)
-                if active.session_id is None:
-                    label_text = f"{label_text} (draft)" if label_text else "(draft)"
-                if not label_text:
-                    return TextLine(())
-                return self._breathe_ultra(TextLine((Span(f"{label_text}  "),)))
+                zero_draft_fn = getattr(self, "_is_secondary_zero_turn_draft", None)
+                sec_is_draft = bool(zero_draft_fn(active)) if callable(zero_draft_fn) else active.session_id is None
+                return self._external_header_spans(
+                    model_label=model_label,
+                    effort_label=active.effort or "",
+                    collaboration=active.collaboration_mode.title() if active.harness_id == "codex" else "",
+                    is_draft=sec_is_draft,
+                )
             model = self._model_now()
             if gauge is None or model is None:
                 return self._breathe_ultra(self._side("header", "right"))
@@ -720,22 +755,16 @@ class BarsMixin(ShellState):
                 return self._shimmer_row(gauge, model_label)
             if gauge is not None:
                 return self._gauge_row(gauge, model_label)
-            row = labels.header_right(model_label, self._foreground_effort or "")
-            rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
-            pieces = [
-                piece
-                for piece in (
-                    rendered,
-                    self._foreground_collaboration.title() if choice.harness == "codex" else "",
-                )
-                if piece
-            ]
-            label_text = f" {SEPARATOR} ".join(pieces)
-            if self._harness_draft:
-                label_text = f"{label_text} (draft)" if label_text else "(draft)"
-            if not label_text:
-                return TextLine(())
-            return self._breathe_ultra(TextLine((Span(f"{label_text}  "),)))
+            fg_session = self._foreground_session
+            zero_turn_fn = getattr(fg_session, "has_turns", None)
+            is_draft = self._harness_draft or (fg_session is not None and callable(zero_turn_fn) and not zero_turn_fn())
+            return self._external_header_spans(
+                model_label=model_label,
+                effort_label=self._foreground_effort or "",
+                collaboration=self._foreground_collaboration.title() if choice.harness == "codex" else "",
+                is_draft=is_draft,
+                efforts=self._foreground_effort_levels,
+            )
         model = self._model_now()
         if gauge is None or model is None:
             # Nothing to animate the model and the gauge around: a machine with no model has no levels to switch

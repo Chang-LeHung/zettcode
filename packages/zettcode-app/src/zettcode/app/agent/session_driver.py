@@ -120,7 +120,7 @@ class SessionSink(ABC):
         del session_key, usage, model, effort
 
     @abstractmethod
-    def on_title(self, session_key: str, title: str) -> None:
+    def on_title(self, session_key: str, title: str, *, provisional: bool = False) -> None:
         """Update the session title when auto-named or renamed."""
 
     @abstractmethod
@@ -1001,7 +1001,7 @@ class ExternalSessionDriver(SessionDriver):
         instructions: str | None = None,
         cache: str | None = None,
     ) -> None:
-        del instructions, cache
+        del cache
         import base64
 
         from zettcode.daemon.external_usage import ExternalUsage, generation_seconds, tokens
@@ -1010,6 +1010,9 @@ class ExternalSessionDriver(SessionDriver):
         from zettcode.sdk.external_session import ForegroundStop
         from zettcode.sdk.harnesses import external_backends
 
+        effective_text = (
+            f"{text}\n\n{instructions}" if (instructions and instructions.strip() and instructions != text) else text
+        )
         raw_images = tuple(part for part in parts if isinstance(part, tuple))
         prompt_images = tuple(
             HarnessImage(media_type=media_type, data=base64.b64encode(data).decode("ascii"))
@@ -1155,14 +1158,16 @@ class ExternalSessionDriver(SessionDriver):
                 saved = read_title() if callable(read_title) else None
                 if isinstance(saved, str) and saved and self.title is None:
                     self.title = saved
-                    self.sink.on_title(self.session_key, saved)
+                    is_auto_fn = getattr(session, "is_title_auto", None)
+                    is_provisional = bool(callable(is_auto_fn) and is_auto_fn())
+                    self.sink.on_title(self.session_key, saved, provisional=is_provisional)
 
             backend = external_backends().get(self.harness_id)
             present_preview = (
                 on_preview if backend is not None and backend.descriptor.capabilities.foreground_preview else None
             )
             end = await session.prompt(
-                Prompt(text, prompt_images),
+                Prompt(effective_text, prompt_images),
                 on_event=on_event,
                 on_preview=present_preview,
                 on_ephemeral=on_ephemeral,

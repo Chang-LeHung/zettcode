@@ -643,6 +643,7 @@ class SideQuestionRequest(BaseModel):
     cache: Literal["off", "read", "read_write"] | None = None
     origin: str | None = None
     session_id: str | None = None
+    ephemeral: bool = False
 
 
 class AnswerOut(BaseModel):

@@ -77,8 +77,11 @@ def _build_workbench_sink(host: WorkbenchMixin) -> SessionSink:
         ) -> None:
             host._on_driver_external_usage(session_key, usage, model=model, effort=effort)
 
-        def on_title(self, session_key: str, title: str) -> None:
-            host._on_driver_title(session_key, title)
+        def on_title(self, session_key: str, title: str, *, provisional: bool = False) -> None:
+            if provisional:
+                host._on_driver_title(session_key, title, provisional=True)
+            else:
+                host._on_driver_title(session_key, title)
 
         def on_finished(self, session_key: str, completed: bool, outcome: str, turn: TurnContext | None) -> None:
             host._on_driver_finished(session_key, completed, outcome, turn)
@@ -180,6 +183,7 @@ class WorkbenchMixin(
         self._sidebar_pointer_enabled = False
         self._pending_delete_keys = set()
         self._deleted_session_keys = set()
+        self._pending_external_renames = {}
 
     def _workbench_store(self) -> Path:
         from zettcode.paths import DEFAULT_STORE

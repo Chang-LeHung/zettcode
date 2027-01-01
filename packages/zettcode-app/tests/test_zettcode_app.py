@@ -4031,14 +4031,15 @@ async def test_foreground_picker_binds_only_on_first_text_and_new_resets(monkeyp
     assert app.model == original
     await command("/model")
     current = ForegroundChoice("claude-code", "Claude Code", "opus", "Claude Opus (fallback alias)")
-    assert [item.value for item in _presented_page(app).list.items] == [current]
+    assert [item.value for item in _presented_page(app).list.items] == list(choices)
+    assert _presented_page(app).list.current.value == current
     harness.press("enter")
     assert app._foreground_choice == current
 
     await command("/model")
-    app._select_foreground(ForegroundChoice("claude-code", "Claude Code", "haiku", "Claude Haiku"))
+    app._select_foreground(ForegroundChoice("codex", "Codex", "gpt-5.4", "GPT-5.4"))
     assert app._foreground_choice == current
-    assert "The harness is already bound" in app._flash_text()
+    assert "bound to Claude Code" in app._flash_text()
     await command("explain @media and @native")
     assert prompts == ["first", "explain @media and @native"]
     assert created == [(app.client.workspace, "claude-code", "opus")]

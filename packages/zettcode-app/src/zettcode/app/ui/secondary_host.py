@@ -1252,7 +1252,7 @@ class SecondaryCommandHost(CommandHost, CommandUi):
         return (harness_title, model_label, self._session.workspace, journal_path, usage)
 
     async def rename_session(self, title: str) -> str:
-        if self._session.runtime_kind == "external" and self._session.session_id:
+        if self._session.runtime_kind == "external":
             from zettcode.presenters.text import terminal_safe
             from zettcode.sdk.external_session import rename_foreground_session
 
@@ -1262,10 +1262,22 @@ class SecondaryCommandHost(CommandHost, CommandUi):
             if self._session.title_task is not None and not self._session.title_task.done():
                 self._session.title_task.cancel()
             self._session.title_task = None
-            await asyncio.to_thread(
-                rename_foreground_session, self._session.workspace, self._session.session_id, cleaned
-            )
+            self._session.auto_title_pending = False
+            self._session.auto_title_question = None
+            self._session.auto_title_attempts = 0
+            sid = self._session.session_id
+            if sid:
+                if self._session.is_working or self._session.is_attention:
+                    self._shell._pending_external_renames[sid] = (
+                        self._session.workspace,
+                        self._session.key,
+                        cleaned,
+                    )
+                else:
+                    await asyncio.to_thread(rename_foreground_session, self._session.workspace, sid, cleaned)
             self._session.title = cleaned
+            if self._session.driver is not None and hasattr(self._session.driver, "title"):
+                self._session.driver.title = cleaned
             if self._shell._workbench is not None and self._shell._workbench.active_session_key == self._session.key:
                 self._shell._session_title = cleaned
             self._shell._invalidate_workbench()
@@ -1284,6 +1296,11 @@ class SecondaryCommandHost(CommandHost, CommandUi):
 
     async def run_side_question(self, question: str, *, draft: str | None = None) -> None:
         del draft
+        if self._session.runtime_kind == "external":
+            if self._shell.model is None:
+                raise ValueError("Configure a native ZettCode model first to use /btw on external sessions.")
+            await self._shell._workbench_external_side_question(self._session, question)
+            return
         if self._session.runtime_kind != "native":
             raise ValueError("/btw is only supported for native ZettCode sessions.")
         if not self._session.session_id:
@@ -1291,6 +1308,16 @@ class SecondaryCommandHost(CommandHost, CommandUi):
         if self._session.is_working or self._session.is_attention:
             raise RuntimeError("A run is already in progress; ask again when it ends.")
         await self._shell._workbench_side_question(self._session, question)
+
+    async def ask_external_ephemeral(self, prompt: str, *, timeout: float | None = None) -> str:
+        sec_ws = self._session.workspace.expanduser().resolve()
+        pri_ws = self._shell.client.workspace.expanduser().resolve()
+        if sec_ws != pri_ws:
+            worker = await self._shell._ensure_worker_pool().acquire(sec_ws)
+            return await worker.ask_ephemeral_side(prompt, timeout=timeout)
+        from zettcode.sdk.external_title import ask_external_side
+
+        return await ask_external_side(self._shell.client, prompt, timeout=timeout)
 
     async def prompt(
         self,

@@ -9,8 +9,10 @@ import os
 import shutil
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -28,10 +30,13 @@ from zettcode.harness import (
     HarnessCommand,
     HarnessInputCatalog,
     HarnessModel,
+    HarnessQuota,
     HarnessUnavailable,
     OpenOptions,
     PlanUpdate,
     Prompt,
+    QuotaGroup,
+    QuotaWindow,
     ReasoningText,
     ToolCall,
     ToolOutcome,
@@ -379,6 +384,40 @@ class _EventQueue:
         return self.get_nowait()
 
 
+def _nonneg_tokens(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def _parse_agy_usage(raw: object) -> tuple[int, int, int | None, int | None, int | None] | None:
+    """Parse ``messages.Usage`` from AGY ACP ``usage_update._meta.antigravity.turnUsage`` or ``PromptResult.usage``.
+
+    In Antigravity CLI's ``usageFromModelUsageStats``, ``inputTokens`` is uncached prompt tokens while
+    ``cachedReadTokens`` and ``cachedWriteTokens`` are separate (``totalTokens == inputTokens + cachedReadTokens
+    + cachedWriteTokens + outputTokens``) and ``outputTokens`` already includes ``thoughtTokens``. If an ACP
+    server ever reports OpenAI-style ``inputTokens`` that already includes ``cachedReadTokens`` (``totalTokens ==
+    inputTokens + outputTokens``), detect that exact identity so ``sent`` is never double-counted.
+    """
+    if not isinstance(raw, dict):
+        return None
+    raw_in = _nonneg_tokens(raw.get("inputTokens", raw.get("input_tokens")))
+    out = _nonneg_tokens(raw.get("outputTokens", raw.get("output_tokens")))
+    if raw_in is None or out is None:
+        return None
+    read = _nonneg_tokens(raw.get("cachedReadTokens", raw.get("cache_read_tokens", raw.get("cached_read_tokens"))))
+    write = _nonneg_tokens(raw.get("cachedWriteTokens", raw.get("cache_write_tokens", raw.get("cached_write_tokens"))))
+    thought = _nonneg_tokens(raw.get("thoughtTokens", raw.get("thinking_tokens")))
+    total = _nonneg_tokens(raw.get("totalTokens", raw.get("total_tokens")))
+    read_val = read or 0
+    written = write or 0
+    if total is not None and (read_val > 0 or written > 0) and total == raw_in + out and read_val + written <= raw_in:
+        sent = raw_in
+    else:
+        sent = raw_in + read_val + written
+    if sent >= 2**53:
+        return None
+    return sent, out, read, write, thought
+
+
 class _Turn:
     def __init__(self, *, preview_text: bool = False) -> None:
         self.preview_text = preview_text
@@ -399,6 +438,41 @@ class _Turn:
         self.text_size = 0
         self.context_tokens: int | None = None
         self.context_window: int | None = None
+        self.input_tokens: int | None = None
+        self.output_tokens: int | None = None
+        self.cached_input_tokens: int | None = None
+        self.cache_creation_tokens: int | None = None
+        self.thought_tokens: int | None = None
+        self.requests: int | None = None
+        self._cache_incomplete = False
+
+    def _add_step_usage(self, parsed: tuple[int, int, int | None, int | None, int | None]) -> None:
+        sent, out, read, write, thought = parsed
+        next_in = (self.input_tokens or 0) + sent
+        next_out = (self.output_tokens or 0) + out
+        if next_in >= 2**53 or next_out >= 2**53:
+            return
+        self.input_tokens = next_in
+        self.output_tokens = next_out
+        self.requests = (self.requests or 0) + 1
+        if read is None:
+            self._cache_incomplete = True
+            self.cached_input_tokens = None
+        elif not self._cache_incomplete:
+            next_read = (self.cached_input_tokens or 0) + read
+            if next_read <= next_in:
+                self.cached_input_tokens = next_read
+            else:
+                self._cache_incomplete = True
+                self.cached_input_tokens = None
+        if write is not None:
+            next_write = (self.cache_creation_tokens or 0) + write
+            if next_write < 2**53:
+                self.cache_creation_tokens = next_write
+        if thought is not None:
+            next_thought = (self.thought_tokens or 0) + thought
+            if next_thought < 2**53:
+                self.thought_tokens = next_thought
 
     def revoke(self) -> None:
         self.active = False
@@ -414,13 +488,29 @@ class _Turn:
     def update(self, update: Json) -> None:
         kind = update.get("sessionUpdate")
         if kind == "usage_update":
-            # ACP's usage_update reports only context occupancy (used/size). It carries no token totals,
-            # cache counters, generation timing or model-call count, so those telemetry fields stay unreported.
+            # Standard ACP usage_update reports context occupancy (used/size); Antigravity CLI also attaches
+            # incremental per-step token and cache counters under _meta.antigravity.turnUsage.
+            updated = False
             used, size = update.get("used"), update.get("size")
             if type(used) is type(size) is int and 0 <= used < 2**53 and 0 < size < 2**53:
                 self.context_tokens, self.context_window = used, size
-                if self.preview_text:
-                    self.events.put_nowait(UsageUpdated(context_tokens=used, context_window=size))
+                updated = True
+            meta = _object(update.get("_meta"))
+            agy_meta = _object(meta.get("antigravity"))
+            step_usage = _parse_agy_usage(agy_meta.get("turnUsage") or update.get("turnUsage"))
+            if step_usage is not None:
+                self._add_step_usage(step_usage)
+                updated = True
+            if updated and self.preview_text:
+                self.events.put_nowait(
+                    UsageUpdated(
+                        context_tokens=self.context_tokens,
+                        context_window=self.context_window,
+                        input_tokens=self.input_tokens,
+                        output_tokens=self.output_tokens,
+                        cached_input_tokens=self.cached_input_tokens,
+                    )
+                )
             return
         if kind == "agent_message_chunk":
             content = update.get("content")
@@ -604,6 +694,82 @@ class AgyConversation(Conversation):
     @property
     def available_commands(self) -> tuple[HarnessCommand, ...]:
         return self._available_commands
+
+    async def reconfigure(self, *, model: str | None, effort: str | None) -> bool:
+        if (
+            self.current is not None
+            or self._poisoned
+            or self._needs_reconnect()
+            or self.rpc is None
+            or self.vendor_id is None
+        ):
+            return False
+        if effort is None and self.options.effort is not None:
+            return False
+        target_model = self.options.model if model is None else model
+        if (
+            target_model == self._confirmed_model
+            and target_model == self.options.model
+            and (effort is None or (effort == self.confirmed_effort and effort == self.options.effort))
+        ):
+            return True
+        prev_options = self.options
+        self._configured = False
+        self.options = replace(self.options, model=target_model, effort=effort)
+        try:
+            reply: Json | None = None
+            if target_model is not None and target_model != self._confirmed_model:
+                reply = await _setup_request(
+                    self.rpc,
+                    "session/set_config_option",
+                    {"sessionId": self.vendor_id, "configId": "model", "value": target_model},
+                )
+                if _controls(reply, "model")[0] != target_model:
+                    raise HarnessUnavailable("configuration", "AGY did not confirm the requested model")
+            if effort is not None and (reply is not None or effort != self.confirmed_effort):
+                if reply is not None:
+                    reply = await _set(self.rpc, self.vendor_id, reply, "thought_level", effort)
+                else:
+                    reply = await _setup_request(
+                        self.rpc,
+                        "session/set_config_option",
+                        {"sessionId": self.vendor_id, "configId": "thought_level", "value": effort},
+                    )
+                    if _controls(reply, "thought_level")[0] != effort:
+                        raise HarnessUnavailable("configuration", "AGY did not confirm the requested thought_level")
+            if reply is None:
+                self._configured = True
+                return True
+
+            def watch_settings(result: Json | None) -> None:
+                if result is not None and self._settings_match(result):
+                    self._read_selection(result)
+                    self._configured = True
+
+            if _controls(reply, "mode")[0] != "auto":
+                await _set(self.rpc, self.vendor_id, reply, "mode", "auto", settled=watch_settings)
+            elif self._settings_match(reply):
+                self._read_selection(reply)
+                self._configured = True
+            if not self._configured or self._poisoned:
+                raise HarnessUnavailable("configuration", "AGY did not preserve the requested settings")
+            return True
+        except BaseException as exc:
+            self.options = prev_options
+            self._poisoned = True
+            try:
+                await self.stop()
+            except BaseException:
+                pass
+            if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
+            return False
+
+    async def set_model(self, model: str) -> bool:
+        return await self.reconfigure(model=model, effort=self.options.effort)
+
+    async def set_effort(self, effort: str | None) -> bool:
+        return await self.reconfigure(model=self.options.model, effort=effort)
 
     def _handle(self, method: str, params: Json, rid: int | str | None) -> Json | Answer | None:
         turn = self.current
@@ -955,6 +1121,10 @@ class AgyConversation(Conversation):
                     raise HarnessUnavailable("connection", "AGY returned an unknown turn termination")
                 while not turn.events.empty():
                     yield turn.events.get_nowait()
+                if turn.input_tokens is None and turn.output_tokens is None:
+                    fallback_usage = _parse_agy_usage(reply.get("usage"))
+                    if fallback_usage is not None:
+                        turn._add_step_usage(fallback_usage)
                 end = TurnEnd(
                     text="".join(turn.fragments) or None,
                     error="AGY refused the request" if reason == "refusal" else None,
@@ -965,6 +1135,12 @@ class AgyConversation(Conversation):
                         effort=self.confirmed_effort,
                         context_tokens=turn.context_tokens,
                         context_window=turn.context_window,
+                        input_tokens=turn.input_tokens,
+                        cached_input_tokens=turn.cached_input_tokens,
+                        output_tokens=turn.output_tokens,
+                        requests=turn.requests,
+                        cache_creation_input_tokens=turn.cache_creation_tokens,
+                        reasoning_output_tokens=turn.thought_tokens,
                     ),
                     stop_reason=reason,
                 )
@@ -1116,6 +1292,143 @@ async def discover_input(workspace: Path) -> HarnessInputCatalog:
 async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
     """Read AGY's model catalog without running a prompt."""
     return (await _probe_acp_session(workspace, wait_commands=False)).models
+
+
+def _parse_iso_epoch(raw: object) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        ts = float(raw)
+        return ts if isfinite(ts) and ts > 0 else None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    ts = parsed.timestamp()
+    return ts if isfinite(ts) and ts > 0 else None
+
+
+def _agy_bucket_used_percent(bucket: Json) -> float | None:
+    rem_frac = bucket.get("remaining_fraction")
+    if isinstance(rem_frac, (int, float)) and not isinstance(rem_frac, bool) and isfinite(float(rem_frac)):
+        return max(0.0, min(100.0, (1.0 - float(rem_frac)) * 100.0))
+    rem_pct = bucket.get("remaining_percentage")
+    if isinstance(rem_pct, (int, float)) and not isinstance(rem_pct, bool) and isfinite(float(rem_pct)):
+        return max(0.0, min(100.0, 100.0 - float(rem_pct)))
+    used_pct = bucket.get("used_percentage")
+    if isinstance(used_pct, (int, float)) and not isinstance(used_pct, bool) and isfinite(float(used_pct)):
+        return max(0.0, min(100.0, float(used_pct)))
+    return None
+
+
+def _classify_agy_window(bucket: Json) -> str | None:
+    window = _clean_text(bucket.get("window")).lower()
+    if window in ("5h", "five_hour", "5-hour"):
+        return "5h"
+    if window in ("weekly", "7d", "seven_day", "week"):
+        return "weekly"
+    hint = f"{_clean_text(bucket.get('id'))} {_clean_text(bucket.get('name'))}".lower()
+    if "5h" in hint or "five hour" in hint or "5-hour" in hint:
+        return "5h"
+    if "weekly" in hint or "7d" in hint or "seven day" in hint:
+        return "weekly"
+    return None
+
+
+def _parse_agy_quota(payload: object) -> HarnessQuota | None:
+    if not isinstance(payload, dict):
+        return None
+    status = payload.get("status")
+    if isinstance(status, str) and status.upper() not in ("SUCCESS", "OK"):
+        return None
+    data: Json = {}
+    command = payload.get("command")
+    if isinstance(command, dict) and isinstance(command.get("data"), dict):
+        data = command["data"]
+    elif isinstance(payload.get("data"), dict):
+        data = payload["data"]
+    elif isinstance(payload.get("groups"), list):
+        data = payload
+    raw_groups = data.get("groups")
+    if not isinstance(raw_groups, list):
+        return None
+    plan = _clean_text(data.get("plan_name") or payload.get("plan_name")) or None
+    groups: list[QuotaGroup] = []
+    for item in raw_groups:
+        if not isinstance(item, dict):
+            continue
+        group_name = _clean_text(item.get("name")) or AGY.title
+        raw_buckets = item.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        five_hour: QuotaWindow | None = None
+        weekly: QuotaWindow | None = None
+        for bucket in raw_buckets:
+            if not isinstance(bucket, dict) or bucket.get("disabled") is True:
+                continue
+            kind = _classify_agy_window(bucket)
+            if kind is None:
+                continue
+            used = _agy_bucket_used_percent(bucket)
+            if used is None:
+                continue
+            resets_at = _parse_iso_epoch(bucket.get("reset_time"))
+            win_status = "rejected" if used >= 100.0 else ("warning" if used >= 80.0 else "allowed")
+            if kind == "5h" and five_hour is None:
+                five_hour = QuotaWindow("5h", "5h", used, resets_at=resets_at, status=win_status)
+            elif kind == "weekly" and weekly is None:
+                weekly = QuotaWindow("weekly", "7d", used, resets_at=resets_at, status=win_status)
+        if five_hour is not None or weekly is not None:
+            groups.append(QuotaGroup(name=group_name, five_hour=five_hour, weekly=weekly))
+    if not groups:
+        return None
+    return HarnessQuota(harness=AGY.id, title=AGY.title, plan=plan, groups=tuple(groups))
+
+
+async def discover_quota(workspace: Path) -> HarnessQuota | None:
+    """Query ``agy usage --json`` for 5-hour and weekly account quota when signed in."""
+    try:
+        binary, env = _launch()
+    except HarnessUnavailable:
+        return None
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            binary,
+            "usage",
+            "--json",
+            cwd=str(workspace) if workspace.is_dir() else None,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.5)
+    except BaseException as exc:
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.shield(proc.wait())
+        if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            raise
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            return HarnessQuota(harness=AGY.id, title=AGY.title, groups=())
+        return None
+    if proc.returncode != 0 or not stdout:
+        return None
+    try:
+        parsed = json.loads(stdout.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return None
+    return _parse_agy_quota(parsed)
 
 
 class AgyHarness(Harness):

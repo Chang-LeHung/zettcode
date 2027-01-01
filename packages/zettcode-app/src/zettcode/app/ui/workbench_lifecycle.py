@@ -411,7 +411,9 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                 if saved_model:
                     session.model = saved_model
                 if saved_effort:
-                    session.effort = saved_effort
+                    from zettcode.sdk.external_effort import canonical_effort_name
+
+                    session.effort = canonical_effort_name(saved_effort)
                 session.workspace_write = fg.workspace_write
                 session.collaboration_mode = fg.collaboration_mode
                 session.driver = self._build_external_driver(session, fg)
@@ -935,6 +937,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
         # again until nothing new is running: a task created behind the sweep would outlive the session.
         for _ in range(3):
             host_task = self._bot_host_tasks.pop(removed.key, None)
+            ext_model_task = getattr(removed, "_ext_model_task", None)
             pending = [
                 task
                 for task in (
@@ -944,6 +947,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                     removed.run_task,
                     removed.title_task,
                     removed.external_history_task,
+                    ext_model_task if isinstance(ext_model_task, asyncio.Task) else None,
                     host_task,
                 )
                 if task is not None and not task.done() and task is not current
@@ -956,6 +960,8 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                     await asyncio.wait_for(task, timeout=1.5)
         # A load that was still running would otherwise finish after the detach and reopen the session.
         removed.load_task = None
+        if hasattr(removed, "_ext_model_task"):
+            object.__setattr__(removed, "_ext_model_task", None)
         if removed.driver is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(removed.driver.close(), timeout=2.0)
@@ -1027,6 +1033,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                 if runtime_kind == "external" and expected_fg is not None:
                     # Verify & delete external foreground journal first so lock/IO errors leave primary untouched.
                     if sid:
+                        self._pending_external_renames.pop(sid, None)
                         with contextlib.suppress(SessionNotFoundError):
                             await asyncio.to_thread(delete_foreground_session, ws, sid)
                     # Only clear foreground & reset if the user didn't switch sessions while deletion awaited.
@@ -1093,6 +1100,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
             await self._cleanup_removed_session(session)
             session.driver = None
             if sid:
+                self._pending_external_renames.pop(sid, None)
                 try:
                     if runtime_kind == "external":
                         with contextlib.suppress(SessionNotFoundError):
@@ -1201,10 +1209,12 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
 
         session_tasks: list[asyncio.Task[Any]] = []
         driver_closes: list[Any] = []
+        self._pending_external_renames.clear()
         try:
             if self._workbench is not None:
                 self._save_workbench()
                 for session in list(self._workbench.sessions.values()):
+                    ext_mt = getattr(session, "_ext_model_task", None)
                     for pending_task in (
                         session.load_task,
                         session.external_history_task,
@@ -1212,6 +1222,7 @@ class WorkbenchLifecycleMixin(WorkbenchStateBase):
                         session.command_task,
                         session.run_task,
                         session.title_task,
+                        ext_mt if isinstance(ext_mt, asyncio.Task) else None,
                     ):
                         if pending_task is not None and not pending_task.done():
                             pending_task.cancel()

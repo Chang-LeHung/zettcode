@@ -464,6 +464,10 @@ class CommandHost(ABC):
         del harness, label, repaint, read_history
         return None
 
+    async def ask_external_ephemeral(self, prompt: str, *, timeout: float | None = None) -> str:
+        """Run an isolated ephemeral prompt on the host's native model provider without mutating any session."""
+        return await self.client.session.ask(prompt, cache="off", timeout=timeout, origin="recap")
+
 
 @dataclass(frozen=True, slots=True)
 class CommandContext:

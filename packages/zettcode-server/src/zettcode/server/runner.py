@@ -1109,6 +1109,43 @@ class Runner:
                 slot.side = False
                 slot.lock.release()
 
+    async def ask_ephemeral(self, question: str, *, timeout: float | None = None) -> str:
+        """Answer an isolated ephemeral side question in this workspace without locking any native session slot."""
+        from zettcode.sdk.external_title import ask_external_side
+
+        if not self.ready:
+            raise NoModelError(NO_MODEL_MESSAGE)
+        async with self.session_slot() as slot:
+            return await ask_external_side(slot.client, question, timeout=timeout)
+
+    async def ask_ephemeral_stream(
+        self,
+        question: str,
+        *,
+        timeout: float | None = None,
+    ) -> AsyncGenerator[Frame, None]:
+        """Stream an isolated ephemeral side question in this workspace without locking any native session slot."""
+        from zettcode.sdk.events import Finished, ModelStopped, TextDelta
+        from zettcode.sdk.external_title import stream_external_side
+
+        if not self.ready:
+            raise NoModelError(NO_MODEL_MESSAGE)
+        chunks: list[str] = []
+        finished_text: str | None = None
+        stopped = False
+        async with self.session_slot() as slot:
+            async with aclosing(stream_external_side(slot.client, question, timeout=timeout)) as stream:
+                async for event in stream:
+                    if isinstance(event, TextDelta):
+                        chunks.append(event.text)
+                    elif isinstance(event, Finished) and event.text:
+                        finished_text = event.text
+                    elif isinstance(event, ModelStopped):
+                        stopped = True
+                    yield "event", event_payload(event)
+        if not stopped:
+            yield "result", {"type": "result", "text": finished_text or "".join(chunks)}
+
     def ask_stream(
         self,
         question: str,

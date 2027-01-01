@@ -248,6 +248,44 @@ class HarnessUnavailable(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class QuotaWindow:
+    """One rolling account quota window (such as 5-hour or weekly) reported for a logged-in vendor account.
+
+    ``used_percent`` is normalized to ``0.0..100.0`` (percentage consumed). ``resets_at`` is the UTC Unix
+    epoch timestamp in seconds when the window resets, or ``None`` when the vendor did not report one.
+    """
+
+    key: str
+    label: str
+    used_percent: float
+    resets_at: float | None = None
+    status: str | None = None
+
+    @property
+    def remaining_percent(self) -> float:
+        return max(0.0, min(100.0, 100.0 - self.used_percent))
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaGroup:
+    """Paired 5-hour and weekly quota windows for a vendor plan or model bucket."""
+
+    name: str
+    five_hour: QuotaWindow | None = None
+    weekly: QuotaWindow | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessQuota:
+    """Normalized account quota snapshot for an authenticated external harness."""
+
+    harness: str
+    title: str
+    plan: str | None = None
+    groups: tuple[QuotaGroup, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class TurnTelemetry:
     """Optional observations from this conversation's just-ended vendor turn.
 
@@ -293,6 +331,7 @@ class TurnTelemetry:
     cache_creation_input_tokens: int | None = None
     reasoning_output_tokens: int | None = None
     cost_total_usd: float | None = None
+    quota_windows: tuple[QuotaWindow, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,6 +438,24 @@ class Conversation(ABC):
         """Request interruption concurrently with the current turn, if supported."""
         raise NotImplementedError
 
+    async def set_model(self, model: str) -> bool:
+        """Switch the active model on this open conversation if supported, else return False."""
+        del model
+        return False
+
+    async def set_effort(self, effort: str | None) -> bool:
+        """Switch the active reasoning effort on this open conversation if supported, else return False."""
+        del effort
+        return False
+
+    async def reconfigure(self, *, model: str | None, effort: str | None) -> bool:
+        """Switch ``(model, effort)`` in-place on this open conversation if supported, else return False."""
+        if model is not None and model != self.confirmed_model and not await self.set_model(model):
+            return False
+        if effort != self.confirmed_effort and not await self.set_effort(effort):
+            return False
+        return True
+
 
 @dataclass(frozen=True, slots=True)
 class Capabilities:
@@ -458,6 +515,9 @@ class HarnessModel:
 
     id: str
     label: str
+    efforts: tuple[EffortOption, ...] = ()
+    default_effort: str | None = None
+    supports_effort: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,6 +587,7 @@ class HarnessRegistration:
     discover_models: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
     discover_input: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
     discover_catalog: Callable[[Path], Awaitable[HarnessCatalog]] | None = None
+    discover_quota: Callable[[Path], Awaitable[HarnessQuota | None]] | None = None
 
 
 class Harness(ABC):

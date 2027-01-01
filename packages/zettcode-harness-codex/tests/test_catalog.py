@@ -10,7 +10,7 @@ import pytest
 from openai_codex import CodexError
 from openai_codex.types import ModelListResponse
 
-from zettcode.harness import HarnessModel
+from zettcode.harness import EffortOption, HarnessModel
 from zettcode.harness_codex import discover_models
 
 
@@ -150,3 +150,43 @@ async def test_discovery_closes_on_cancel_during_model_list(client, tmp_path):
     finally:
         release.set()
     instance.close.assert_called_once_with()
+
+
+async def test_discovery_captures_supported_reasoning_efforts_on_models(client, tmp_path):
+    _, instance = client
+    instance.request.return_value = ModelListResponse.model_validate(
+        {
+            "nextCursor": None,
+            "data": [
+                {
+                    "id": "gpt-5.4",
+                    "model": "gpt-5.4",
+                    "displayName": "GPT-5.4",
+                    "description": "",
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "none", "description": "No  reasoning"},
+                        {"reasoningEffort": "low", "description": "Fast"},
+                        {"reasoningEffort": "medium", "description": "Balanced"},
+                        {"reasoningEffort": "high", "description": "Deep"},
+                    ],
+                    "isDefault": True,
+                    "hidden": False,
+                }
+            ],
+        }
+    )
+    assert await discover_models(tmp_path) == (
+        HarnessModel(
+            "gpt-5.4",
+            "GPT-5.4",
+            efforts=(
+                EffortOption("none", "No reasoning"),
+                EffortOption("low", "Fast"),
+                EffortOption("medium", "Balanced"),
+                EffortOption("high", "Deep"),
+            ),
+            default_effort="medium",
+            supports_effort=True,
+        ),
+    )

@@ -2375,6 +2375,8 @@ def _scan_external_folder(
             # The journal's metadata was valid, so only an affirmatively turn-less journal is an untouched
             # draft; a damaged or unreadable one keeps counting as conversation history.
             has_messages = True
+        from zettcode.sdk.external_effort import canonical_effort_name
+
         items.append(
             DiscoveredSession(
                 key=external_session_key(summary.harness, sid),
@@ -2384,7 +2386,9 @@ def _scan_external_folder(
                 title=summary.title or f"{summary.harness} {sid[:8]}",
                 harness_id=summary.harness,
                 model=summary.model if isinstance(summary.model, str) else None,
-                effort=summary.effort if isinstance(summary.effort, str) else None,
+                effort=canonical_effort_name(summary.effort)
+                if isinstance(summary.effort, str) and summary.effort
+                else None,
                 updated_at=file_mtime,
                 has_messages=has_messages,
                 conversation_bytes=data_size,

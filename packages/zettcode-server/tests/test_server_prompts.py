@@ -429,3 +429,53 @@ async def test_a_prompt_body_is_validated(body, message):
 
     assert response.status_code == 422
     assert message in response.json()["message"]
+
+
+async def test_ephemeral_side_ask_and_stream_pin_slot_in_use_without_blocking_main_prompt(monkeypatch):
+    from zettcode.sdk.events import Finished
+
+    hold = asyncio.Event()
+    run = FakeRun([TextDelta(SESSION, "main turn running")], hold=hold)
+    client = FakeClient(runs=[run])
+    in_use_observed: list[int] = []
+    runner_holder: list[object] = []
+
+    async def _fake_ask_ext(c, question: str, *, timeout=None) -> str:
+        assert c is client
+        r = runner_holder[0]
+        in_use_observed.append(r.slot.in_use)  # type: ignore[attr-defined]
+        return f"ephemeral:{question}"
+
+    async def _fake_stream_ext(c, question: str, *, timeout=None):
+        assert c is client
+        r = runner_holder[0]
+        in_use_observed.append(r.slot.in_use)  # type: ignore[attr-defined]
+        yield TextDelta("ephemeral", f"stream:{question}")
+        yield Finished("ephemeral", f"stream:{question}")
+
+    monkeypatch.setattr("zettcode.sdk.external_title.ask_external_side", _fake_ask_ext)
+    monkeypatch.setattr("zettcode.sdk.external_title.stream_external_side", _fake_stream_ext)
+
+    from zettcode.server.runner import Runner
+
+    orig_init = Runner.__init__
+
+    def _capture_init(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        runner_holder.append(self)
+
+    monkeypatch.setattr(Runner, "__init__", _capture_init)
+
+    async with serve(client) as http:
+        main_task = asyncio.ensure_future(http.post("/prompts", json={"text": "long main turn"}))
+        await until(lambda: client.asked)
+        # While the main prompt holds slot.lock, ephemeral=True side ask and stream both succeed AND pin slot.in_use >= 1!
+        plain = await http.post("/sessions/current/ask", json={"question": "q1", "ephemeral": True})
+        assert plain.status_code == 200 and plain.json() == {"answer": "ephemeral:q1"}
+        streamed = await http.post("/sessions/current/ask/stream", json={"question": "q2", "ephemeral": True})
+        assert streamed.status_code == 200
+        assert payloads(streamed.text, "result") == [{"type": "result", "text": "stream:q2"}]
+        hold.set()
+        await main_task
+
+    assert len(in_use_observed) == 2 and all(v >= 1 for v in in_use_observed)
