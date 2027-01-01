@@ -868,6 +868,8 @@ def create_app(
         nothing has to be passed for that. Only the terminal restores one on resume — ``/history`` leaves every side
         exchange out — and what is drawn live is the front end's own decision, as for the streamed sibling.
         """
+        if body.ephemeral:
+            return AnswerOut(answer=await runner.ask_ephemeral(body.question, timeout=body.timeout))
         answer = await runner.ask(
             body.question,
             timeout=body.timeout,
@@ -890,6 +892,24 @@ def create_app(
         """
         if not runner.ready:
             raise NoModelError(NO_MODEL_MESSAGE)
+        if body.ephemeral:
+
+            async def ephemeral_frames() -> AsyncIterator[bytes]:
+                try:
+                    async with aclosing(runner.ask_ephemeral_stream(body.question, timeout=body.timeout)) as stream:
+                        async for name, payload in stream:
+                            yield sse_frame(name, payload)
+                except asyncio.CancelledError:
+                    yield sse_frame("cancelled", {"type": "cancelled"})
+                except Exception as error:  # noqa: BLE001
+                    _, code = failure_of(error)
+                    yield sse_frame("error", error_body(code, str(error)))
+
+            return StreamingResponse(
+                ephemeral_frames(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+            )
         target_id = body.session_id or session_id
         slot, token = await runner.reserve_slot_for_run(target_id)
 

@@ -114,6 +114,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from ..operator_inbox import ReplyKind
     from .followups import FollowUp
     from .foreground import ForegroundChoice
+    from .foreground_harness import ForegroundHarnessController
     from .gc_policy import CollectorPolicy
     from .widgets import Composer, FollowUpQueue, PetView, SteeringQueue, TranscriptView, ZettCodeRoot
     from .widgets.side_answer import SideAnswerPanel
@@ -240,6 +241,13 @@ class ShellState:
     _foreground_tasks: tuple[tuple[str, str], ...]
     _foreground_model: str | None
     _foreground_effort: str | None
+    _foreground_effort_levels: tuple[str, ...]
+    _staged_foreground_switch: (
+        tuple[ForegroundChoice | None, str | None, Any, ForegroundChoice | None, str | None] | None
+    )
+    _pending_external_renames: dict[str, tuple[Path, str, str]]
+    _foreground_catalog: tuple[ForegroundChoice, ...] | None
+    _foreground_harness: ForegroundHarnessController
     _foreground_draft_title: str | None
     _foreground_workspace_write: bool
     _foreground_collaboration: Literal["default", "plan"]

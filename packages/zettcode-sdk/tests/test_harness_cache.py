@@ -246,5 +246,63 @@ async def test_discover_catalog_caches_models_and_input_catalog_for_claude_code(
     assert read_cached_models("claude-code") == models1
     models3, fb3, _ = await backend.discover_catalog(tmp_path)
     assert not fb3 and models3 == models1
-    await asyncio.sleep(0.02)
+    for _ in range(100):
+        if calls == 2:
+            break
+        await asyncio.sleep(0.01)
     assert calls == 2  # background SWR refresh ran once to repopulate workspace input catalog
+
+
+async def test_discover_catalog_await_input_joins_inflight_swr_refresh_without_second_probe(tmp_path: Path):
+    from zettcode.harness import HarnessCatalog, HarnessCommand, HarnessInputCatalog
+    from zettcode.sdk.harness_cache import has_fresh_input_cache
+
+    calls = 0
+    release = asyncio.Event()
+    current_cmd = ["/old-cmd"]
+
+    async def probe_catalog(_ws: Path) -> HarnessCatalog:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await release.wait()
+        return HarnessCatalog(
+            models=(HarnessModel("claude-sonnet-4-6", "Claude Sonnet 4.6"),),
+            input=HarnessInputCatalog(commands=(HarnessCommand(current_cmd[0], "Cmd"),)),
+        )
+
+    descriptor = HarnessDescriptor(
+        id="claude-code",
+        title="Claude Code",
+        capabilities=Capabilities(resume=True, select_model=True),
+        models=(HarnessModel("static", "Static"),),
+    )
+    backend = ExternalBackend(
+        descriptor=descriptor,
+        factory=lambda: (_ for _ in ()).throw(AssertionError("factory must not be called")),
+        catalog_discovery=probe_catalog,
+    )
+    await backend.discover_catalog(tmp_path)
+    assert calls == 1
+    assert has_fresh_input_cache("claude-code", probe_catalog, tmp_path) is True
+
+    # Simulate new ZettCode process after user added /new-cmd to workspace.
+    clear_harness_catalog_cache()
+    current_cmd[0] = "/new-cmd"
+    assert has_fresh_input_cache("claude-code", probe_catalog, tmp_path) is False
+
+    # SWR fast-return serves disk snapshot immediately while starting background refresh.
+    _, fb_swr, swr_inp = await backend.discover_catalog(tmp_path)
+    assert not fb_swr
+    assert [c.name for c in swr_inp.commands] == ["/old-cmd"]
+    assert has_fresh_input_cache("claude-code", probe_catalog, tmp_path) is False
+
+    # Explicit await_input=True joins the already-running single-flight refresh (no 3rd probe) and returns /new-cmd!
+    waiter = asyncio.create_task(backend.discover_catalog(tmp_path, await_input=True))
+    await asyncio.sleep(0)
+    release.set()
+    _, fb_live, live_inp = await asyncio.wait_for(waiter, 2.0)
+    assert not fb_live
+    assert [c.name for c in live_inp.commands] == ["/new-cmd"]
+    assert calls == 2
+    assert has_fresh_input_cache("claude-code", probe_catalog, tmp_path) is True

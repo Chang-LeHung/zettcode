@@ -1624,7 +1624,7 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
         ({"permission": "workspace-write"}, "--permission deny"),
         ({"collaboration_mode": "plan"}, "--collaboration-mode"),
         ({"collaboration_mode": "default"}, "--collaboration-mode"),
-        ({"effort": "high"}, "--effort"),
+        ({"effort": "bad token"}, "--effort"),
         ({"compact_percent": 80}, "--compact"),
         ({"plugin_state": {"example": {"value": 1}}}, "plugin"),
         ({"resume": "01a1"}, "cannot resume a zettcode daemon"),

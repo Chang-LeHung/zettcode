@@ -107,6 +107,21 @@ def _no_broker_process(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_live_quota_discovery(monkeypatch: pytest.MonkeyPatch):
+    """Keep tests hermetic: ``/usage`` must not spawn vendor CLI quota probes unless a test asks for one."""
+    from zettcode.sdk import external_quotas
+
+    external_quotas.clear_external_quota_cache()
+    original = external_quotas._probe_installed_quotas
+
+    async def _stub_probe(_workspace):
+        return {}
+
+    monkeypatch.setattr(external_quotas, "_probe_installed_quotas", _stub_probe)
+    return original
+
+
+@pytest.fixture(autouse=True)
 def _no_installed_plugins(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the suite hermetic: an installed plugin must not join a test run.
 
@@ -272,6 +287,29 @@ def _offline_tokenizers(monkeypatch: pytest.MonkeyPatch) -> None:
         raise OSError(f"the {encoding} vocabulary is not fetched in tests")
 
     monkeypatch.setattr(context, "_tiktoken_encoder", offline)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_harness_catalog_cache() -> None:
+    """Reset the external harness catalog cache between tests so mock discoveries never leak."""
+    import pathlib
+    import sys
+
+    cache_file = pathlib.Path(_HOME, ".zettcode", "cache", "harness-catalogs.json")
+    quota_file = pathlib.Path(_HOME, ".zettcode", "cache", "harness-quotas.json")
+    cache_file.unlink(missing_ok=True)
+    quota_file.unlink(missing_ok=True)
+    if (mod := sys.modules.get("zettcode.sdk.harness_cache")) is not None:
+        mod.clear_harness_catalog_cache()
+    if (qmod := sys.modules.get("zettcode.sdk.external_quotas")) is not None:
+        qmod.clear_external_quota_cache()
+    yield
+    cache_file.unlink(missing_ok=True)
+    quota_file.unlink(missing_ok=True)
+    if (mod := sys.modules.get("zettcode.sdk.harness_cache")) is not None:
+        mod.clear_harness_catalog_cache()
+    if (qmod := sys.modules.get("zettcode.sdk.external_quotas")) is not None:
+        qmod.clear_external_quota_cache()
 
 
 @pytest.fixture(autouse=True)

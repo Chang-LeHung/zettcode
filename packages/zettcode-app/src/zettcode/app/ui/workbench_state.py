@@ -143,6 +143,16 @@ class WorkbenchStateBase(ShellState):
     _sidebar_pointer_enabled: bool
     _pending_delete_keys: set[str]
     _deleted_session_keys: set[str]
+    _pending_external_renames: dict[str, tuple[Path, str, str]]
+
+    def _is_secondary_zero_turn_draft(self, session: TuiSessionState | None) -> bool:
+        raise NotImplementedError
+
+    def _flush_pending_external_rename(self, session_id: str | None) -> None:
+        raise NotImplementedError
+
+    async def _flush_pending_external_rename_async(self, session_id: str | None) -> bool:
+        raise NotImplementedError
 
     def _workbench_store(self) -> Path:
         raise NotImplementedError

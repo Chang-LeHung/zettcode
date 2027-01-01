@@ -15,7 +15,7 @@ and ``/statusline`` open panels that edit state the shell owns; self-compaction 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from zettcode.config_edit import ConfigEditError
 from zettcode.keybinds import KEYBIND_SPECS, KEYBIND_SPECS_BY_ACTION, format_keybind
@@ -182,16 +182,32 @@ class ShellCommands(CommandProvider):
             ),
         )
 
+    @staticmethod
+    def _codex_draft_editable(session: object, *, harness_draft: bool) -> bool:
+        if harness_draft:
+            return True
+        if session is None:
+            return False
+        has_turns_fn = getattr(session, "has_turns", None)
+        return bool(callable(has_turns_fn) and not has_turns_fn())
+
     def codex_words(self) -> tuple[Subcommand, ...]:
         """Offer sandbox and collaboration choices only for an unbound Codex draft."""
         shell = self.shell
         wb = getattr(shell, "_workbench", None)
         active = wb.active_session() if wb is not None else None
         if active is not None and not active.is_primary_local:
-            if active.runtime_kind != "external" or active.harness_id != "codex" or active.session_id is not None:
+            fg = getattr(active.driver, "session", None)
+            if (
+                active.runtime_kind != "external"
+                or active.harness_id != "codex"
+                or (active.session_id is not None and not self._codex_draft_editable(fg, harness_draft=False))
+            ):
                 return ()
         elif (
-            shell._foreground_choice is None or shell._foreground_choice.harness != "codex" or not shell._harness_draft
+            shell._foreground_choice is None
+            or shell._foreground_choice.harness != "codex"
+            or not self._codex_draft_editable(shell._foreground_session, harness_draft=shell._harness_draft)
         ):
             return ()
         write_supported = codex_workspace_write_supported()
@@ -203,7 +219,7 @@ class ShellCommands(CommandProvider):
         return tuple(words)
 
     async def codex(self, context: CommandContext) -> CommandResult:
-        """Inspect the Codex binding, or change modes before it is created."""
+        """Inspect the Codex binding, or change modes before its first turn is submitted."""
         shell = self.shell
         wb = getattr(shell, "_workbench", None)
         active = wb.active_session() if wb is not None else None
@@ -212,16 +228,31 @@ class ShellCommands(CommandProvider):
             if active.runtime_kind != "external" or active.harness_id != "codex":
                 raise ValueError("Select a Codex model with /model first.")
             if word:
-                if active.session_id is not None:
+                fg = getattr(active.driver, "session", None)
+                if active.session_id is not None and not self._codex_draft_editable(fg, harness_draft=False):
                     raise ValueError("The Codex sandbox and collaboration mode are fixed for this session. Use /new.")
                 if word in ("read-only", "workspace-write"):
                     if word == "workspace-write" and not codex_workspace_write_supported():
                         raise ValueError("Codex workspace-write requires a supported POSIX sandbox.")
-                    active.workspace_write = word == "workspace-write"
-                    active.driver = None
+                    next_write = word == "workspace-write"
+                    if fg is not None and callable(getattr(fg, "use_modes", None)):
+                        fg = await fg.use_modes(workspace_write=next_write)
+                        if active.driver is not None:
+                            active.driver.session = fg
+                            active.driver.workspace_write = next_write
+                    else:
+                        active.driver = None
+                    active.workspace_write = next_write
                 elif word in ("default", "plan"):
-                    active.collaboration_mode = "plan" if word == "plan" else "default"
-                    active.driver = None
+                    next_collab: Literal["default", "plan"] = "plan" if word == "plan" else "default"
+                    if fg is not None and callable(getattr(fg, "use_modes", None)):
+                        fg = await fg.use_modes(collaboration_mode=next_collab)
+                        if active.driver is not None:
+                            active.driver.session = fg
+                            active.driver.collaboration_mode = next_collab
+                    else:
+                        active.driver = None
+                    active.collaboration_mode = next_collab
                 else:
                     raise ValueError("Usage: /codex [read-only|workspace-write|default|plan]")
             sandbox = "workspace-write" if active.workspace_write else "read-only"
@@ -230,18 +261,25 @@ class ShellCommands(CommandProvider):
         if choice is None or choice.harness != "codex":
             raise ValueError("Select a Codex model with /model first.")
         if word:
-            if not shell._harness_draft:
+            fg_session = shell._foreground_session
+            if not self._codex_draft_editable(fg_session, harness_draft=shell._harness_draft):
                 raise ValueError("The Codex sandbox and collaboration mode are fixed for this session. Use /new.")
             if word in ("read-only", "workspace-write"):
                 if word == "workspace-write" and not codex_workspace_write_supported():
                     raise ValueError("Codex workspace-write requires a supported POSIX sandbox.")
-                shell._foreground_workspace_write = word == "workspace-write"
+                next_write = word == "workspace-write"
+                if fg_session is not None and callable(getattr(fg_session, "use_modes", None)):
+                    shell._foreground_session = await fg_session.use_modes(workspace_write=next_write)
+                shell._foreground_workspace_write = next_write
                 if word == "read-only":
                     retry, shell._foreground_retry_text = shell._foreground_retry_text, None
                     if retry is not None and not shell.composer.text:
                         shell.composer.set_text(retry)
             elif word in ("default", "plan"):
-                shell._foreground_collaboration = "plan" if word == "plan" else "default"
+                next_collab_primary: Literal["default", "plan"] = "plan" if word == "plan" else "default"
+                if fg_session is not None and callable(getattr(fg_session, "use_modes", None)):
+                    shell._foreground_session = await fg_session.use_modes(collaboration_mode=next_collab_primary)
+                shell._foreground_collaboration = next_collab_primary
             else:
                 raise ValueError("Usage: /codex [read-only|workspace-write|default|plan]")
         sandbox = "workspace-write" if shell._foreground_workspace_write else "read-only"

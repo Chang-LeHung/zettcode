@@ -65,6 +65,13 @@ class HistoryPage:
     older: int | None
 
 
+class _KeepType:
+    """Sentinel preserving an existing metadata field when omitted."""
+
+
+_KEEP = _KeepType()
+
+
 @dataclass(frozen=True, slots=True)
 class _Metadata:
     session_id: str
@@ -82,6 +89,8 @@ class _Metadata:
     effective_model: str | None = None
     # User-visible session title, independent of the vendor resume handle.
     title: str | None = None
+    # True while ``title`` is only a Turn-1 provisional prompt excerpt awaiting LLM summarization.
+    title_auto: bool = False
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -179,6 +188,8 @@ class ExternalHistory:
                     fields.pop("foreground_messaging")
                 if metadata.title is None:
                     fields.pop("title")
+                if not metadata.title_auto:
+                    fields.pop("title_auto")
                 json.dump(fields, target, ensure_ascii=False)
                 target.write("\n")
                 target.close()
@@ -331,6 +342,7 @@ class ExternalHistory:
                 or type(metadata.foreground_messaging) is not bool
                 or (metadata.parent_session_id is not None and not isinstance(metadata.parent_session_id, str))
                 or (metadata.title is not None and not isinstance(metadata.title, str))
+                or type(metadata.title_auto) is not bool
             ):
                 return None
         except (OSError, TypeError, ValueError, RecursionError):
@@ -361,7 +373,12 @@ class ExternalHistory:
         )
 
     def has_turns(self) -> bool:
-        return self._latest_turn() > 0
+        if not self.path.is_file():
+            return False
+        try:
+            return self._latest_turn() > 0
+        except OSError:
+            return False
 
     def effort(self) -> str | None:
         effort = self._metadata().effort
@@ -382,12 +399,57 @@ class ExternalHistory:
         cleaned = raw.strip()
         return cleaned or None
 
-    def set_title(self, title: str | None) -> None:
+    def is_title_auto(self) -> bool:
+        return self._metadata().title_auto is True
+
+    def set_title(self, title: str | None, *, auto: bool = False) -> None:
         metadata = self._metadata()
         cleaned = title.strip() if isinstance(title, str) else None
         normalized = cleaned or None
-        if metadata.title != normalized:
-            self._save_metadata(replace(metadata, title=normalized))
+        effective_auto = bool(auto and normalized is not None)
+        if metadata.title != normalized or metadata.title_auto != effective_auto:
+            self._save_metadata(replace(metadata, title=normalized, title_auto=effective_auto))
+
+    def set_model(self, model: str, *, effort: str | None | _KeepType = _KEEP) -> None:
+        """Switch the bound model of an interactive foreground session within its same harness."""
+        metadata = self._metadata()
+        if not metadata.foreground:
+            raise ValueError("only a foreground journal switches its interactive model binding")
+        cleaned = model.strip() if isinstance(model, str) else ""
+        if not cleaned:
+            raise ValueError("an interactive external conversation needs a model")
+        next_effort = metadata.effort if isinstance(effort, _KeepType) else effort
+        if metadata.model == cleaned and metadata.effort == next_effort:
+            return
+        model_changed = metadata.model != cleaned
+        self._save_metadata(replace(metadata, model=cleaned, effort=next_effort))
+        if model_changed:
+            self._append(0, "open", {"model": cleaned})
+
+    def set_foreground_modes(
+        self,
+        *,
+        workspace_write: bool,
+        collaboration_mode: Literal["default", "plan"],
+    ) -> None:
+        """Update foreground sandbox and collaboration modes between turns (caller holds ``writer_lock``)."""
+        metadata = self._metadata()
+        if not metadata.foreground:
+            raise ValueError("only foreground journals bind interactive modes")
+        if type(workspace_write) is not bool or collaboration_mode not in ("default", "plan"):
+            raise ValueError("invalid foreground sandbox or collaboration mode")
+        if (
+            metadata.foreground_workspace_write == workspace_write
+            and metadata.foreground_collaboration_mode == collaboration_mode
+        ):
+            return
+        self._save_metadata(
+            replace(
+                metadata,
+                foreground_workspace_write=workspace_write,
+                foreground_collaboration_mode=collaboration_mode,
+            )
+        )
 
     def effective_model(self) -> str | None:
         effective = self._metadata().effective_model

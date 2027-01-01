@@ -19,6 +19,7 @@ HOST_SESSION_COMMANDS = frozenset({"/model", "/new", "/resume"})
 HOST_SHELL_COMMANDS = frozenset(
     {
         "/bash",
+        "/broker",
         "/codex",
         "/config",
         "/context",
@@ -239,17 +240,33 @@ class ExternalInputSurface(InputSurface):
         subcommand_items: SubcommandAdjuster | None = None,
         on_discover: Callable[[], None] | None = None,
         session_mode: str = MODE_GENERAL,
+        effort_supported: bool = True,
+        has_turns: bool = True,
+        btw_supported: bool = True,
     ) -> None:
         self.harness_id = harness_id
         self.harness_title = harness_title
         self._session_mode = session_mode or MODE_GENERAL
+        self._effort_supported = effort_supported
+        self._has_turns = has_turns
+        self._btw_supported = btw_supported
         self._all_host = tuple(host_commands)
         self._allowed_host = tuple(
             command
             for command in self._all_host
             if (
-                (command.name in HOST_RESERVED_COMMANDS and (command.name != "/codex" or harness_id == "codex"))
-                or (command.external_visible and command.matches_mode(self._session_mode))
+                (
+                    command.name in HOST_RESERVED_COMMANDS
+                    and (command.name != "/codex" or harness_id == "codex")
+                    and (command.name != "/effort" or effort_supported)
+                    and (command.name != "/export" or has_turns)
+                )
+                or (
+                    command.external_visible
+                    and command.matches_mode(self._session_mode)
+                    and (command.name != "/btw" or btw_supported)
+                    and (command.name != "/recap" or (btw_supported and has_turns))
+                )
             )
         )
         self._allowed_by_name = {command.name: command for command in self._allowed_host}
@@ -257,7 +274,9 @@ class ExternalInputSurface(InputSurface):
         self._harness_commands = tuple(
             command
             for command in catalog.commands
-            if command.name not in HOST_RESERVED_COMMANDS and command.name not in EXTERNAL_BLOCKED_COMMANDS
+            if command.name not in HOST_RESERVED_COMMANDS
+            and command.name not in EXTERNAL_BLOCKED_COMMANDS
+            and (has_turns or command.name != "/compact")
         )
         self._harness_by_name = {command.name: command for command in self._harness_commands}
         self._harness_mentions = catalog.mentions
@@ -357,6 +376,37 @@ class ExternalInputSurface(InputSurface):
             return BlockedCommandRoute(
                 name,
                 f"{name} is not available with {self.harness_title}. Use /new to start a fresh session.",
+            )
+        if not self._effort_supported and name == "/effort":
+            return BlockedCommandRoute(
+                name,
+                f"Reasoning effort is not supported for this {self.harness_title} model.",
+            )
+        if not self._has_turns and name == "/export":
+            return BlockedCommandRoute(
+                name,
+                "Nothing to export yet \u2014 send a message first.",
+            )
+        if name == "/recap":
+            if not self._btw_supported:
+                return BlockedCommandRoute(
+                    name,
+                    "Configure a native ZettCode model first to use /recap on external sessions.",
+                )
+            if not self._has_turns:
+                return BlockedCommandRoute(
+                    name,
+                    "Nothing to recap yet \u2014 send a message first.",
+                )
+        if not self._btw_supported and name == "/btw":
+            return BlockedCommandRoute(
+                name,
+                "Configure a native ZettCode model first to use /btw on external sessions.",
+            )
+        if not self._has_turns and name == "/compact":
+            return BlockedCommandRoute(
+                name,
+                "Nothing to compact yet \u2014 send a message first.",
             )
         if (vendor_command := self._harness_by_name.get(name)) is not None:
             return HarnessCommandRoute(vendor_command, argument, value)

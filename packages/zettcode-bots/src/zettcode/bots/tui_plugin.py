@@ -248,6 +248,7 @@ class BotsTuiPlugin(TuiPlugin):
             self._handle_bot_command,
             when_busy="now",
             subcommands=_SUBCOMMANDS,
+            external_visible=True,
         )
         # Bot-session-only slash commands registered via the mode-scoped Bot command extension point.
         tui.register_bot_command(

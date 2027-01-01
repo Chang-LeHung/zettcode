@@ -1846,3 +1846,128 @@ def test_usage_page_supports_current_session_scope_and_cycle():
     assert page.scope == "workspace"
     harness.press("c")
     assert page.scope == "session"
+
+
+def test_usage_page_renders_logged_in_5h_and_weekly_quotas_and_omits_when_logged_out():
+    from zettcode.sdk.external_quotas import HarnessQuota, QuotaGroup, QuotaWindow
+
+    now_ts = 1_800_000_000.0
+    quotas = (
+        HarnessQuota(
+            harness="agy",
+            title="AGY",
+            groups=(
+                QuotaGroup(
+                    name="Gemini Models",
+                    five_hour=QuotaWindow("5h", "5h", 6.2, resets_at=now_ts + 3600 + 46 * 60),
+                    weekly=QuotaWindow("weekly", "7d", 44.0, resets_at=now_ts + 2 * 86_400 + 10 * 3600),
+                ),
+                QuotaGroup(
+                    name="Claude and GPT models",
+                    five_hour=QuotaWindow("5h", "5h", 0.0),
+                    weekly=QuotaWindow("weekly", "7d", 0.0),
+                ),
+            ),
+        ),
+        HarnessQuota(
+            harness="codex",
+            title="Codex",
+            plan="Plus",
+            groups=(
+                QuotaGroup(
+                    name="Codex",
+                    five_hour=QuotaWindow("5h", "5h", 18.0, resets_at=now_ts + 3 * 3600 + 12 * 60),
+                    weekly=QuotaWindow(
+                        "weekly", "7d", 82.0, resets_at=now_ts + 4 * 86_400 + 5 * 3600, status="warning"
+                    ),
+                ),
+            ),
+        ),
+        HarnessQuota(
+            harness="claude-code",
+            title="Claude Code",
+            plan="Max",
+            groups=(
+                QuotaGroup(
+                    name="Claude Code",
+                    five_hour=QuotaWindow("5h", "5h", 95.0, resets_at=now_ts + 25 * 60, status="rejected"),
+                    weekly=QuotaWindow("weekly", "7d", 71.0, resets_at=now_ts + 5 * 86_400),
+                ),
+            ),
+        ),
+    )
+
+    # Even in an empty workspace with zero model replies, logged-in 5h and 7d quotas render cleanly.
+    empty_page = UsagePage(ledger_of(), workspace="~/fresh", quotas=quotas, now_epoch=now_ts, today=TODAY)
+    wide_text = render_block(empty_page, width=108, height=22)
+    assert "Account quota (used)" in wide_text
+    assert "AGY \u00b7 Gemini Models" in wide_text
+    assert "Codex (Plus)" in wide_text
+    assert "Claude Code (Max)" in wide_text
+    assert "5h" in wide_text and "7d" in wide_text
+    assert "1h 46m" in wide_text and "2d 10h" in wide_text
+    assert "82%" in wide_text and "95%" in wide_text
+
+    # When not logged in (quotas=()), no Account quota section appears anywhere.
+    logged_out_page = UsagePage(ledger_of(), workspace="~/fresh", quotas=(), now_epoch=now_ts, today=TODAY)
+    assert "Account quota" not in render_block(logged_out_page, width=108, height=18)
+
+    # Invariant U24: renders without overflow or crash across narrow/extreme terminal sizes down to 1x1.
+    from zettcode.commands.usage_page import _responsive_quota_section
+
+    for w in (120, 84, 76, 52, 36, 18, 4, 1):
+        q_lines = _responsive_quota_section(quotas, w, now_epoch=now_ts)
+        assert all(charts.line_width(line) <= w for line in q_lines)
+    for width, height in ((120, 26), (84, 22), (76, 20), (52, 22), (36, 20), (18, 12), (6, 4), (1, 1)):
+        render_block(empty_page, width=width, height=height)
+
+
+async def test_usage_page_streams_async_quotas_on_mount_and_cancels_on_close():
+    import asyncio
+
+    from zettcode.sdk.external_quotas import HarnessQuota, QuotaGroup, QuotaWindow
+
+    gate = asyncio.Event()
+    cancelled = False
+
+    async def slow_quotas():
+        nonlocal cancelled
+        try:
+            await gate.wait()
+            return (
+                HarnessQuota(
+                    harness="agy",
+                    title="AGY",
+                    groups=(
+                        QuotaGroup(
+                            name="Gemini Models",
+                            five_hour=QuotaWindow("5h", "5h", 15.0),
+                            weekly=QuotaWindow("weekly", "7d", 40.0),
+                        ),
+                    ),
+                ),
+            )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    page = UsagePage(ledger_of(), workspace="~/ws", load_quotas=slow_quotas, today=TODAY)
+    harness = Harness(page, width=96, height=18)
+    assert "Account quota" not in harness.render().text
+
+    gate.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    rendered = harness.render().text
+    assert "Account quota (used)" in rendered
+    assert "15%" in rendered and "40%" in rendered
+
+    # Closing while a refresh is in flight cancels the background task cleanly.
+    never = asyncio.Event()
+    page2 = UsagePage(ledger_of(), workspace="~/ws", load_quotas=never.wait, on_cancel=lambda: None, today=TODAY)  # type: ignore[arg-type]
+    harness2 = Harness(page2, width=80, height=14)
+    harness2.render()
+    assert page2._quota_task is not None
+    harness2.press("escape")
+    await asyncio.sleep(0)
+    assert page2._quota_task is None and cancelled is False

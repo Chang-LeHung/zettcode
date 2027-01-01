@@ -225,8 +225,8 @@ def test_app_switches_completer_and_routes_external_commands_and_mentions() -> N
     )
 
     ext_slash = [item.value for item in app.composer.completer("/", 1)]
-    assert "/model" in ext_slash and "/new" in ext_slash and "/review" in ext_slash
-    assert "/btw" not in ext_slash
+    assert "/model" in ext_slash and "/new" in ext_slash and "/review" in ext_slash and "/btw" in ext_slash
+    assert "/fork" not in ext_slash
     assert "/clear" not in ext_slash
 
     ext_mentions = [item.value for item in app.composer.completer("@", 1)]
@@ -258,14 +258,14 @@ async def test_new_command_restores_native_input_surface() -> None:
         commands=(HarnessCommand("/review", "review changes"),),
     )
     assert any(item.value == "/review" for item in app.composer.completer("/", 1))
-    assert not any(item.value == "/btw" for item in app.composer.completer("/", 1))
+    assert not any(item.value == "/fork" for item in app.composer.completer("/", 1))
 
     assert app.submit("/new") is True
     assert app.task is not None
     await app.task
 
     assert app._foreground_choice is None
-    assert any(item.value == "/btw" for item in app.composer.completer("/", 1))
+    assert any(item.value == "/fork" for item in app.composer.completer("/", 1))
     assert not any(item.value == "/review" for item in app.composer.completer("/", 1))
 
 

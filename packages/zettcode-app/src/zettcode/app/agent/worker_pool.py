@@ -510,13 +510,24 @@ class StdioServerClient:
         return self.stream("POST", "/runs/resume", body)
 
     def ask_side_question_stream(
-        self, question: str, *, session_id: str | None = None
+        self, question: str, *, session_id: str | None = None, ephemeral: bool = False
     ) -> AsyncGenerator[tuple[str, dict[str, Any]], None]:
-        """Stream a ``/btw`` side question targeted explicitly at ``session_id`` (or current slot)."""
+        """Stream a ``/btw`` side question targeted explicitly at ``session_id`` (or isolated ephemeral lane)."""
         body: dict[str, Any] = {"question": question}
         if session_id is not None:
             body["session_id"] = session_id
+        if ephemeral:
+            body["ephemeral"] = True
         return self.stream("POST", "/sessions/current/ask/stream", body)
+
+    async def ask_ephemeral_side(self, question: str, *, timeout: float | None = None) -> str:
+        """Run an isolated ephemeral prompt in this worker's workspace without touching any session slot."""
+        body: dict[str, Any] = {"question": question, "ephemeral": True}
+        if timeout is not None:
+            body["timeout"] = timeout
+        rpc_timeout = (timeout + 5.0) if timeout is not None else 60.0
+        reply = await self.request("POST", "/sessions/current/ask", body, timeout=rpc_timeout)
+        return str(reply.body.get("answer", "")) if isinstance(reply.body, dict) else ""
 
     async def resolve_approval(self, session_id: str, call_id: str, approve: bool, remember: bool = False) -> bool:
         """Send an approval answer to ``session_id``."""

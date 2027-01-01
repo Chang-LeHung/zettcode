@@ -434,12 +434,15 @@ class SideQuestion(TuiPlugin):
             # How a reader asks about what is on screen while it is still arriving.
             when_busy="now",
             background=True,
+            external_visible=True,
         )
 
     async def btw(self, context: CommandContext) -> CommandResult:
         """Start an answer in the side panel without taking the conversation's turn slot."""
         host = context.require_host()
-        host.agent.require_session()
+        ext_snap = getattr(host, "external_context_snapshot", None)
+        if not (callable(ext_snap) and ext_snap() is not None):
+            host.agent.require_session()
         await host.run_side_question(context.argument, draft=context.draft)
         return CommandResult()
 

@@ -126,6 +126,7 @@ from .commands import ShellCommands
 from .followups import FollowUp, FollowUpsMixin
 from .foreground import (
     ForegroundChoice,
+    cached_foreground_inputs,
     discover_foreground_choices,
     foreground_choices,
 )
@@ -186,6 +187,7 @@ from .workbench_mixin import WorkbenchMixin
 
 logger = logging.getLogger("zettcode.terminal")
 _DEFAULT_DISCOVER_FOREGROUND_CHOICES = discover_foreground_choices
+_DEFAULT_FOREGROUND_CHOICES = foreground_choices
 
 # Do not run native prompt commands through an external conversation.
 FOREGROUND_COMMANDS = HOST_RESERVED_COMMANDS
@@ -296,12 +298,10 @@ class ZettCodeApp(
         self._startup_hooks: dict[str, Callable[[], None]] = {}
         self._init_operator_inbox(InboxStore())
         self._harness_draft = fresh_session
-        # The launcher builds this shell off the input loop. A restored native shell defers static catalog
-        # loading until /new. The live probe is a separate task that only starts on demand.
-        self._foreground_catalog: tuple[ForegroundChoice, ...] | None = foreground_choices() if fresh_session else None
         self._foreground_catalog_task: asyncio.Task[None] | None = None
         self._foreground_catalog_fallback = False
-        self._foreground_inputs: dict[str, HarnessInputCatalog] = {}
+        initial_inputs, _ = cached_foreground_inputs(self._client.workspace) if fresh_session else ({}, True)
+        self._foreground_inputs: dict[str, HarnessInputCatalog] = dict(initial_inputs)
         self._foreground_input_discovered: set[str] = set()
         self._foreground_input_tasks: dict[str, asyncio.Task[None]] = {}
         self._foreground_choice = None
@@ -311,11 +311,20 @@ class ZettCodeApp(
         self._foreground_tasks: tuple[tuple[str, str], ...] = ()
         self._foreground_model: str | None = None
         self._foreground_effort: str | None = None
+        self._foreground_effort_levels: tuple[str, ...] = ()
+        self._staged_foreground_switch: (
+            tuple[ForegroundChoice | None, str | None, Any, ForegroundChoice | None, str | None] | None
+        ) = None
         self._foreground_draft_title: str | None = None
         self._foreground_workspace_write = False
         self._foreground_collaboration = "default"
         self._foreground_stop = None
         self._foreground_harness = ForegroundHarnessController(self)
+        # The launcher builds this shell off the input loop. A restored native shell defers static catalog
+        # loading until /new. The live probe is a separate task that only starts on demand.
+        self._foreground_catalog: tuple[ForegroundChoice, ...] | None = (
+            self._foreground_harness.static_choices() if fresh_session else None
+        )
         self._plugin_rows: tuple[UiRow, ...] = agent.plugin_rows
         # The plugins' commands are listed first, then the shell's, then the agent's. A name the shell or the agent
         # already has is theirs: a plugin can add a command and can never shadow one of those.
@@ -843,22 +852,9 @@ class ZettCodeApp(
     _effort_anim_step: int | None = None
 
     def _effort_gauge(self) -> EffortFrame | ShimmerFrame | None:
-        """Return the gauge for this paint, or None when the switch is over.
-
-        The clock and the state are read here, in the module that set them: an
-        animation whose start and whose frame come from two import sites is one
-        clock in a running shell and two in a test. Progress is a fraction of
-        elapsed time, not a frame count, so the motion is as smooth as the loop
-        that paints it and a slow terminal drops frames instead of slowing down.
-        A switch to the top of the scale is a different animation, and a longer one:
-        light crossing the whole row from right to left, which needs to know how wide
-        the row is, so it is told where the gauge starts.
-        """
+        """Return the gauge for this paint, or None when the switch is over."""
         animation = self._effort_animation
         if animation is None:
-            return None
-        model = self.model
-        if model is None:
             return None
         app = self.app
         rendering = getattr(app, "_rendering", False)
@@ -868,16 +864,45 @@ class ZettCodeApp(
             if cached is not None and cached[0] == epoch and cached[1] == animation:
                 return cached[2]
         previous, current, started = animation
+        wb = getattr(self, "_workbench", None)
+        active = wb.active_session() if wb is not None else None
+        model_label: str | None = None
+        efforts: tuple[str, ...] = ()
+        if active is not None and not active.is_primary_local and active.runtime_kind == "external":
+            from zettcode.sdk.external_effort import CANONICAL_EFFORTS
+
+            model_label = active.model or active.harness_id or ""
+            efforts = CANONICAL_EFFORTS
+        elif (choice := self._foreground_choice) is not None:
+            from zettcode.sdk.external_effort import CANONICAL_EFFORTS
+
+            model_label = self._foreground_model or choice.model
+            efforts = self._foreground_effort_levels or CANONICAL_EFFORTS
+        else:
+            model = self.model
+            if model is None:
+                return None
+            model_label = model.name
+            efforts = self.client.efforts
+        if not model_label or not efforts:
+            return None
+        if current not in efforts or previous not in efforts:
+            from zettcode.sdk.external_effort import CANONICAL_EFFORTS
+
+            if current in CANONICAL_EFFORTS and previous in CANONICAL_EFFORTS:
+                efforts = CANONICAL_EFFORTS
+            else:
+                return None
         if current in SHIMMER_LEVELS:
-            lead = display_width(model.name) + len(f" {SEPARATOR} ")
-            reach = max(self.app.width, shimmer_width(lead, len(self.client.efforts), current))
+            lead = display_width(model_label) + len(f" {SEPARATOR} ")
+            reach = max(self.app.width, shimmer_width(lead, len(efforts), current))
             progress = (monotonic() - started) / shimmer_seconds(current, reach)
             result: EffortFrame | ShimmerFrame | None = shimmer_frame(
-                current, self.client.efforts, lead=lead, reach=reach, progress=progress
+                current, efforts, lead=lead, reach=reach, progress=progress
             )
         else:
             progress = (monotonic() - started) / EFFORT_SECONDS
-            result = effort_frame(previous, current, self.client.efforts, progress=progress)
+            result = effort_frame(previous, current, efforts, progress=progress)
         if rendering:
             self._effort_gauge_cache = (epoch, animation, result)
         return result
@@ -1027,6 +1052,10 @@ class ZettCodeApp(
         self._start_messaging()
         self._warm_mentions(self.mentions)
         self._run_workbench_startup()
+        if self._model_draft_active():
+            _, all_fresh = cached_foreground_inputs(self.client.workspace)
+            if not all_fresh:
+                self._start_model_discovery()
 
     def _announce_degraded_color(self) -> None:
         """Warn once on startup when the attached terminal degraded below 256 colours."""
@@ -1300,6 +1329,19 @@ class ZettCodeApp(
             if draft is not None and not self.composer.text:
                 self.composer.set_text(draft)
             return
+        if self._foreground_choice is not None:
+            if self.model is None:
+                self.transcript.error(NO_MODEL_CHOSEN_QUESTION if self.client.models else NO_MODEL_QUESTION)
+                self.app.invalidate()
+                return
+            answer = SideAnswer(question)
+            if (primary := self._primary_session_state()) is not None:
+                primary.side_answer = answer
+            if self._visible_is_primary():
+                self.side_answer_panel.set_answer(answer)
+            self._side_task = asyncio.create_task(self._foreground_harness.stream_external_side_answer(answer))
+            self._side_task.add_done_callback(self._side_answer_done)
+            return
         if self.model is None:
             self.transcript.error(NO_MODEL_CHOSEN_QUESTION if self.client.models else NO_MODEL_QUESTION)
             self.app.invalidate()
@@ -1449,6 +1491,12 @@ class ZettCodeApp(
         """Keep legacy plugin asks out of the transcript while retaining their SDK behavior."""
         return self.agent.runtime.sides.pending
 
+    async def ask_external_ephemeral(self, prompt: str, *, timeout: float | None = None) -> str:
+        """Run an isolated ephemeral prompt on the host's native model provider without claiming the main stream."""
+        from zettcode.sdk.external_title import ask_external_side
+
+        return await ask_external_side(self.client, prompt, timeout=timeout)
+
     async def prompt(self, text: str, *, shown: str | None = None, cache: str | None = None) -> bool:
         """Run ``text`` as one turn of this conversation, as if the reader had typed it.
 
@@ -1473,6 +1521,13 @@ class ZettCodeApp(
         if self._updating:
             self.flash("updating ZettCode \u2014 this window takes no input until it is done", level="info")
             return False
+        if self._foreground_choice is not None:
+            display = (shown if shown is not None else text).strip() or text.strip()
+            self._harness_draft = False
+            self._foreground_retry_text = None
+            self._refresh_completions()
+            await self._foreground_harness.run_foreground(text, shown=display, inline_command=True)
+            return True
         if self.client.session.locked:
             self.flash("this session is open in another ZettCode process; it is read-only here", level="error")
             return False
@@ -1685,8 +1740,15 @@ class ZettCodeApp(
         """Probe an external harness's workspace commands and mentions in the background."""
         self._foreground_harness.start_input_discovery(harness_id, workspace=workspace)
 
-    def _record_discovered_input(self, harness_id: str, workspace: Path, discovered: HarnessInputCatalog) -> None:
-        self._foreground_harness.record_discovered_input(harness_id, workspace, discovered)
+    def _record_discovered_input(
+        self,
+        harness_id: str,
+        workspace: Path,
+        discovered: HarnessInputCatalog,
+        *,
+        authoritative: bool = True,
+    ) -> None:
+        self._foreground_harness.record_discovered_input(harness_id, workspace, discovered, authoritative=authoritative)
 
     async def _discover_harness_input(self, harness_id: str, *, workspace: Path | None = None) -> None:
         await self._foreground_harness.discover_harness_input(harness_id, workspace=workspace)
@@ -1781,7 +1843,12 @@ class ZettCodeApp(
         target_transcript = self.transcript
         origin_key = self._workbench.active_session_key if self._workbench is not None else None
         try:
-            result = await self._harness_model(argument) if command.name == "/model" else None
+            if command.name == "/model":
+                result = await self._harness_model(argument)
+            elif command.name == "/effort" and self._foreground_choice is not None:
+                result = await self._harness_effort(argument)
+            else:
+                result = None
             if result is None:
                 result = await command.handler(CommandContext(argument=argument, ui=self, host=self, draft=draft))
             if result.run is not None:
@@ -1824,7 +1891,9 @@ class ZettCodeApp(
         if self._primary_running or not self._visible_is_primary():
             return
         if self._foreground_choice is not None:
-            if self._follow_ups and not self._follow_ups_held:
+            if self._pending:
+                self._task = asyncio.create_task(self._run_command(self._pending.pop(0)))
+            elif self._follow_ups and not self._follow_ups_held:
                 self._start_follow_up()
             else:
                 self._start_next_relayed()
@@ -2440,7 +2509,7 @@ class ZettCodeApp(
                         await self._stop_primary_side_answer()
                     if name == "/new" and self._foreground_catalog is None:
                         # Discover before changing the visible session so cancellation cannot leave it half reset.
-                        self._foreground_catalog = await asyncio.to_thread(foreground_choices)
+                        self._foreground_catalog = await asyncio.to_thread(self._foreground_harness.static_choices)
                     if name == "/effort" and self._foreground_choice is not None:
                         result = await self._harness_effort(argument)
                     elif name == "/export" and self._foreground_choice is not None:

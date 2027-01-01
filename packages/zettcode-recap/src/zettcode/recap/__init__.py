@@ -153,11 +153,23 @@ class RecapPlugin(TuiPlugin):
         if ctx.tui is None:
             # A process with no screen still has the model service; `/recap` is one plain command, and the idle wait
             # stays a terminal feature until the engine gives every front end turn hooks.
-            ctx.commands.register("/recap", "summarise where this session is", self.plain_recap, when_busy="refuse")
+            ctx.commands.register(
+                "/recap",
+                "summarise where this session is",
+                self.plain_recap,
+                when_busy="refuse",
+                external_visible=True,
+            )
             return
         # `/recap` asks the shell's own side question, which takes seconds, so it returns the work to do and the shell
         # shows what it is doing until it is answered; Ctrl-C and Escape stop it.
-        ctx.tui.register_command("recap", "summarise where this session is", self.command, when_busy="queue")
+        ctx.tui.register_command(
+            "recap",
+            "summarise where this session is",
+            self.command,
+            when_busy="queue",
+            external_visible=True,
+        )
         ctx.tui.register_turn_start_handler(self.turn_started)
         ctx.tui.register_turn_end_handler(self.turn_ended)
 
@@ -280,11 +292,27 @@ class RecapPlugin(TuiPlugin):
             RuntimeError: The model service is not ready yet.
             Exception: Whatever the ask raised — a run already going, the session locked, the provider failing.
         """
+        target = host or self._host()
+        ext_snap_fn = getattr(target, "external_context_snapshot", None) if target is not None else None
+        ext_snap = ext_snap_fn() if callable(ext_snap_fn) else None
+        if ext_snap is not None:
+            journal_path = ext_snap[3]
+            if journal_path is None or not journal_path.is_file():
+                return ""
+            ext_prompt = await asyncio.to_thread(_build_external_recap_prompt, journal_path)
+            if not ext_prompt:
+                return ""
+            ask_ephemeral = getattr(target, "ask_external_ephemeral", None)
+            if callable(ask_ephemeral):
+                return str(await ask_ephemeral(ext_prompt, timeout=TIMEOUT_SECONDS))
+            if self._llm is not None:
+                return await self._llm.ask(ext_prompt, cache="off", timeout=TIMEOUT_SECONDS, origin="recap")
+            assert target is not None
+            return await target.client.session.ask(ext_prompt, cache="off", timeout=TIMEOUT_SECONDS, origin="recap")
         if host is not None and getattr(host, "is_remote", False):
             return await host.client.session.ask(PROMPT, cache="read", timeout=TIMEOUT_SECONDS, origin="recap")
         if self._llm is not None:
             return await self._llm.ask(PROMPT, cache="read", timeout=TIMEOUT_SECONDS, origin="recap")
-        target = host or self._host()
         if target is None:
             raise RuntimeError("The shell is not ready yet")
         return await target.client.session.ask(PROMPT, cache="read", timeout=TIMEOUT_SECONDS, origin="recap")
@@ -378,3 +406,35 @@ class RecapPlugin(TuiPlugin):
         """A background failure is the plugin's own business: the shell keeps running, and a later turn may retry."""
         with suppress(asyncio.CancelledError, Exception):
             task.exception()
+
+
+def _build_external_recap_prompt(journal_path: object) -> str:
+    """Extract recent user/assistant exchanges from an external journal JSONL file without importing SDK internals."""
+    import json
+    from pathlib import Path
+
+    path = Path(str(journal_path))
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    exchanges: list[str] = []
+    for line in raw_lines[-80:]:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("turn"), int) or row["turn"] <= 0:
+            continue
+        kind = row.get("kind")
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if kind == "user" and isinstance(text := payload.get("text"), str) and text.strip():
+            exchanges.append(f"User: {' '.join(text.split())[:400]}")
+        elif kind == "assistant" and isinstance(text := payload.get("text"), str) and text.strip():
+            exchanges.append(f"Assistant: {' '.join(text.split())[:400]}")
+    if not exchanges:
+        return ""
+    transcript_excerpt = "\n".join(exchanges[-12:])
+    return f"{PROMPT}\n\nConversation excerpt:\n{transcript_excerpt}"

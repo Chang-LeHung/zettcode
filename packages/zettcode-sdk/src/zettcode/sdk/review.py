@@ -110,6 +110,7 @@ class CodeReview:
             "review the uncommitted changes: /code-review [what to look for]",
             self.review,
             when_busy="prompt",
+            external_visible=True,
         )
 
     def review(self, context: PlainCommandContext) -> TurnCommandResult:

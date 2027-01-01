@@ -41,9 +41,10 @@ from zettcode.harness import (
 from zettcode.messaging.relayed import REPLY_TOOL, Relayed
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
-from .external_effort import confirm_open_effort, discover_effort, open_bound_effort, require_effort
+from .external_effort import confirm_open_effort, discover_effort, open_bound_effort, require_effort, valid_effort_id
 from .external_history import ExternalHistory, HistoryPage, concise_external_title, render_external_markdown
 from .external_turn import interruptible_external_turn, read_external_turn
+from .harness_cache import cached_model_efforts, update_cached_model_efforts
 from .harnesses import ExternalBackend, external_backends, sanitize_commands
 from .types import SessionInfo
 
@@ -389,8 +390,18 @@ def delete_foreground_session(workspace: Path, session_id: str) -> None:
         lifecycle.release()
 
 
-def rename_foreground_session(workspace: Path, session_id: str, title: str) -> None:
-    """Persist a user-visible title on a local interactive external session journal."""
+def rename_foreground_session(
+    workspace: Path,
+    session_id: str,
+    title: str,
+    *,
+    auto: bool = False,
+    only_if_auto: bool = False,
+) -> bool:
+    """Persist a user-visible title on a local interactive external session journal.
+
+    When ``only_if_auto=True``, refuses to overwrite a manual user-assigned title and returns ``False``.
+    """
     workspace = workspace.expanduser().resolve()
     journal = _journal(workspace, session_id)
     cleaned = title.strip()
@@ -411,7 +422,10 @@ def rename_foreground_session(workspace: Path, session_id: str, title: str) -> N
             raise SessionLockedError(f"External session {session_id} already has a writer")
         try:
             ForegroundSession._read_journal(workspace, session_id, journal)
-            journal.set_title(cleaned)
+            if only_if_auto and journal.title() is not None and not journal.is_title_auto():
+                return False
+            journal.set_title(cleaned, auto=auto)
+            return True
         finally:
             lock.release()
     finally:
@@ -476,21 +490,33 @@ class ForegroundSession:
         _check_modes(backend.descriptor.capabilities, workspace_write, collaboration_mode)
         session_id = str(uuid4())
         workspace = workspace.expanduser().resolve()
-        opening = OpenOptions(
-            session_id,
-            workspace,
-            model,
-            vendor_managed_tools=True,
-            effort=effort,
-            workspace_write=workspace_write,
-            collaboration_mode=collaboration_mode,
-            request_approval=_deny_probe_approval if workspace_write else None,
-        )
         handle = None
         if backend.descriptor.capabilities.bound_effort:
-            handle, _ = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+            opening = OpenOptions(
+                session_id,
+                workspace,
+                model,
+                vendor_managed_tools=True,
+                effort=effort,
+                workspace_write=workspace_write,
+                collaboration_mode=collaboration_mode,
+                request_approval=_deny_probe_approval if workspace_write else None,
+            )
+            handle, levels = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+            update_cached_model_efforts(harness, model, levels)
         else:
-            await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+            opening = OpenOptions(
+                session_id,
+                workspace,
+                model,
+                vendor_managed_tools=True,
+                effort=effort,
+                workspace_write=workspace_write,
+                collaboration_mode=collaboration_mode,
+                request_approval=_deny_probe_approval if workspace_write else None,
+            )
+            levels = await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+            update_cached_model_efforts(harness, model, levels)
         return await asyncio.to_thread(
             cls._create,
             workspace,
@@ -705,6 +731,100 @@ class ForegroundSession:
         summary = _journal(self.workspace, self.id).summary(self.id)
         return summary.title if summary is not None else None
 
+    def has_turns(self) -> bool:
+        """Return whether at least one user turn has been recorded in this local journal."""
+        return _journal(self.workspace, self.id).has_turns()
+
+    def is_title_auto(self) -> bool:
+        """Return whether the saved title is an auto-derived Turn-1 provisional title."""
+        return _journal(self.workspace, self.id).is_title_auto()
+
+    async def use_model(
+        self,
+        model: str,
+        *,
+        effort: str | None | _UnsetType = _UNSET,
+    ) -> ForegroundSession:
+        """Switch the active model within this session's bound harness while idle."""
+        backend = external_backends().get(self.harness)
+        if backend is None:
+            raise ConfigurationError(f"Unknown external harness: {self.harness}")
+        capabilities = backend.descriptor.capabilities
+        if not (capabilities.resume and capabilities.select_model):
+            raise ConfigurationError(f"{backend.title} does not support resumable model-bound sessions")
+        cleaned = model.strip()
+        if not cleaned or ":" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ConfigurationError("Select a valid model for the external session")
+        if not isinstance(effort, _UnsetType) and effort is not None:
+            if not (capabilities.select_effort or capabilities.open_effort or capabilities.bound_effort):
+                raise ConfigurationError(f"{backend.title} does not support selecting reasoning effort")
+            if not valid_effort_id(effort):
+                raise ConfigurationError("Invalid reasoning effort ID")
+        from zettcode.daemon.state import Registry
+
+        journal = _journal(self.workspace, self.id)
+        if not journal.path.is_file():
+            raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
+        registry = Registry()
+        record = registry.find(self.id)
+        if record is not None and record.alive:
+            raise SessionLockedError(
+                f"External daemon {self.id} is currently running; stop it before modifying in foreground"
+            )
+        lock = await _acquire_external_writer_async(
+            journal, busy_message=f"External session {self.id} is busy; wait for the current operation to finish"
+        )
+        try:
+            if not journal.path.is_file():
+                raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
+            record = registry.find(self.id)
+            if record is not None and record.alive:
+                raise SessionLockedError(
+                    f"External daemon {self.id} is currently running; stop it before modifying in foreground"
+                )
+            if self.read(self.workspace, self.id) != self:
+                raise ConfigurationError("The requested harness, model or modes do not match the saved session")
+            if isinstance(effort, _UnsetType):
+                journal.set_model(cleaned)
+            else:
+                journal.set_model(cleaned, effort=effort)
+            return self.read(self.workspace, self.id)
+        finally:
+            lock.release()
+
+    async def use_modes(
+        self,
+        *,
+        workspace_write: bool | None = None,
+        collaboration_mode: Literal["default", "plan"] | None = None,
+    ) -> ForegroundSession:
+        """Update foreground sandbox and collaboration modes between turns while idle."""
+        backend = external_backends().get(self.harness)
+        if backend is None:
+            raise ConfigurationError(f"Unknown external harness: {self.harness}")
+        next_write = self.workspace_write if workspace_write is None else workspace_write
+        next_collab = self.collaboration_mode if collaboration_mode is None else collaboration_mode
+        journal = _journal(self.workspace, self.id)
+        if not journal.path.is_file():
+            raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
+        if journal.has_turns():
+            raise ConfigurationError("Foreground modes are fixed for this session.")
+        _check_modes(backend.descriptor.capabilities, next_write, next_collab)
+        lock = await _acquire_external_writer_async(
+            journal, busy_message=f"External session {self.id} is busy; wait for the current operation to finish"
+        )
+        try:
+            if not journal.path.is_file():
+                raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
+            if journal.has_turns():
+                raise ConfigurationError("Foreground modes are fixed for this session.")
+            if self.read(self.workspace, self.id) != self:
+                raise ConfigurationError("The requested harness, model or modes do not match the saved session")
+            journal.set_foreground_modes(workspace_write=next_write, collaboration_mode=next_collab)
+            return self.read(self.workspace, self.id)
+        finally:
+            lock.release()
+
     def can_bind_broker_tools(self, *, allow_unbound: bool = False) -> bool:
         """Whether this binding can host broker tools, independently of the caller's trust decision."""
         backend = external_backends().get(self.harness)
@@ -758,6 +878,7 @@ class ForegroundSession:
             request_approval=_deny_probe_approval if workspace_write else None,
         )
         handle, levels = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+        update_cached_model_efforts(harness, model, levels)
         session = await asyncio.to_thread(
             cls._create,
             workspace,
@@ -785,6 +906,9 @@ class ForegroundSession:
         """Discover an unbound model's choices without opening persistent vendor state."""
         backend = cls._effort_backend(harness)
         _check_modes(backend.descriptor.capabilities, workspace_write, collaboration_mode)
+        cached = cached_model_efforts(harness, model, workspace)
+        if cached is not None:
+            return cached
         opening = OpenOptions(
             str(uuid4()),
             workspace,
@@ -794,7 +918,9 @@ class ForegroundSession:
             collaboration_mode=collaboration_mode,
             request_approval=_deny_probe_approval if workspace_write else None,
         )
-        return await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+        result = await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+        update_cached_model_efforts(harness, model, result)
+        return result
 
     async def efforts(self) -> EffortOptions:
         """Refresh the provider's choices for the exact saved binding, without writing history."""
@@ -806,15 +932,28 @@ class ForegroundSession:
 
     async def _effort_options(self, effort: str | None) -> EffortOptions:
         backend = self._effort_backend(self.harness)
+        from zettcode.daemon.state import Registry
+
         journal = _journal(self.workspace, self.id)
         if not journal.path.is_file():
             raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
+        registry = Registry()
+        record = registry.find(self.id)
+        if record is not None and record.alive:
+            raise SessionLockedError(
+                f"External daemon {self.id} is currently running; stop it before modifying in foreground"
+            )
         lock = await _acquire_external_writer_async(
             journal, busy_message=f"External session {self.id} is busy; wait for the current operation to finish"
         )
         try:
             if not journal.path.is_file():
                 raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
+            record = registry.find(self.id)
+            if record is not None and record.alive:
+                raise SessionLockedError(
+                    f"External daemon {self.id} is currently running; stop it before modifying in foreground"
+                )
             if self.read(self.workspace, self.id) != self:
                 raise ConfigurationError("The requested harness, model or modes do not match the saved session")
             _check_modes(backend.descriptor.capabilities, self.workspace_write, self.collaboration_mode)
@@ -822,6 +961,13 @@ class ForegroundSession:
             if has_turns and not handle:
                 raise ConfigurationError("External session has history but no vendor resume handle")
             bound = backend.descriptor.capabilities.bound_effort
+            cached = cached_model_efforts(self.harness, self.model, self.workspace)
+            if effort is None and cached is not None and cached.options:
+                saved = journal.effort()
+                effective = (
+                    saved if (saved is not None and any(o.id == saved for o in cached.options)) else cached.current
+                )
+                return EffortOptions(cached.options, effective)
             resuming = has_turns or (bound and handle is not None)
             opening = OpenOptions(
                 self.id,
@@ -846,6 +992,7 @@ class ForegroundSession:
                 result = await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
                 if effort is not None:
                     journal.set_effort(effort)
+            update_cached_model_efforts(self.harness, self.model, result)
             return result
         finally:
             lock.release()
@@ -1063,7 +1210,7 @@ class ForegroundSession:
                 )
                 if relayed is None and not has_turns and journal.title() is None:
                     if (auto_title := concise_external_title(prompt.text)) is not None:
-                        journal.set_title(auto_title)
+                        journal.set_title(auto_title, auto=True)
                 raw, unfinished = journal.latest_daemon_usage()
                 previous, previous_model, previous_effort = _foreground_status(raw, unfinished, effort)
                 if relayed is None:
@@ -1128,6 +1275,12 @@ class ForegroundSession:
                     if available:
                         on_commands(available)
                 telemetry = end.telemetry or TurnTelemetry()
+                if telemetry.quota_windows:
+                    from zettcode.daemon.state import Registry
+
+                    from .external_quotas import record_turn_quota_windows
+
+                    record_turn_quota_windows(self.harness, telemetry.quota_windows, store=Registry().root)
                 measured_model = model_id(telemetry.model) or model_id(conversation.confirmed_model)
                 measured_effort = effort_id(telemetry.effort) or effort_id(conversation.confirmed_effort)
                 end = replace(end, telemetry=replace(telemetry, model=measured_model, effort=measured_effort))

@@ -224,12 +224,22 @@ class SessionMixin(ShellState):
             if not cleaned:
                 raise ValueError("Session title must not be empty")
             if self._foreground_session is not None:
-                await asyncio.to_thread(
-                    rename_foreground_session,
-                    self._foreground_session.workspace,
-                    self._foreground_session.id,
-                    cleaned,
-                )
+                cancel_ext_title = getattr(self._foreground_harness, "cancel_external_title_task", None)
+                if callable(cancel_ext_title):
+                    cancel_ext_title(self._foreground_session.id)
+                if self._turn_running:
+                    self._pending_external_renames[self._foreground_session.id] = (
+                        self._foreground_session.workspace,
+                        self._primary_session_key or "",
+                        cleaned,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        rename_foreground_session,
+                        self._foreground_session.workspace,
+                        self._foreground_session.id,
+                        cleaned,
+                    )
             else:
                 self._foreground_draft_title = cleaned
             if self._visible_is_primary():
@@ -399,9 +409,13 @@ class SessionMixin(ShellState):
         self._foreground_usage = ExternalUsage(complete=True)
         self._foreground_tasks = ()
         self._foreground_model = self._foreground_effort = None
+        self._foreground_effort_levels = ()
+        self._staged_foreground_switch = None
         self._foreground_choice = None
         self._foreground_workspace_write = False
         self._foreground_collaboration = "default"
+        if self._visible_is_primary():
+            self._session_title = self.client.session.title
 
     def _reset_foreground_draft(self) -> None:
         """Leave any foreground conversation and make the primary an unbound draft session."""
@@ -491,13 +505,24 @@ class SessionMixin(ShellState):
         history: ForegroundHistory,
         status: tuple[ExternalUsage, str | None, str | None],
     ) -> None:
+        from zettcode.sdk.external_effort import adapt_effort_options, canonical_effort_name
+        from zettcode.sdk.harness_cache import cached_model_efforts
+
         choice = saved_choice(session.harness, session.model)
         self._clear_primary_side_answer()
         self._cancel_foreground_history()
+        if self._foreground_catalog is None:
+            self._foreground_catalog = self._foreground_harness.static_choices()
         self._foreground_session = session
         self._foreground_draft_title = None
         self._foreground_retry_text = None
-        self._foreground_usage, self._foreground_model, self._foreground_effort = status
+        raw_usage, raw_model, raw_effort = status
+        self._foreground_usage = raw_usage
+        self._foreground_model = raw_model
+        self._foreground_effort = canonical_effort_name(raw_effort) if raw_effort else None
+        cached_eff = cached_model_efforts(session.harness, session.model, self.client.workspace)
+        self._foreground_effort_levels = adapt_effort_options(cached_eff).levels if cached_eff is not None else ()
+        self._staged_foreground_switch = None
         self._foreground_tasks = history.tasks
         self._foreground_history = history
         self._foreground_choice = choice

@@ -1410,3 +1410,36 @@ async def test_mode_drift_immediately_after_end_turn_poisons_and_retires_connect
         assert agent.closed
         with pytest.raises(HarnessUnavailable, match="cannot continue"):
             await consume(conversation)
+
+
+@run_async
+async def test_live_reconfigure_switches_model_and_effort_without_losing_connection(fake):
+    context, agents = fake()
+    async with context as conversation:
+        agent = agents[0]
+        conversation._full_access = True
+        assert conversation.confirmed_model == "other"
+        assert conversation.confirmed_effort == "low"
+
+        assert await conversation.set_model("picked") is True
+        assert conversation.confirmed_model == "picked"
+        assert conversation.efforts == EffortOptions(
+            (EffortOption("high", "high"), EffortOption("medium", "medium"), EffortOption("low", "low")),
+            "low",
+        )
+        assert await conversation.set_effort("high") is True
+        assert conversation.confirmed_effort == "high"
+        assert conversation._full_access is True
+        assert not agent.closed
+
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        agent.feed(reply(prompt, {"stopReason": "end_turn"}))
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("picked", "high"), stop_reason="end_turn")
+
+        # Switching back to a model whose efforts exclude "high" succeeds via atomic reconfigure.
+        assert await conversation.reconfigure(model="other", effort="low") is True
+        assert conversation.confirmed_model == "other"
+        assert conversation.confirmed_effort == "low"
+        assert conversation._full_access is True
+        assert len(agents) == 1 and not agent.closed

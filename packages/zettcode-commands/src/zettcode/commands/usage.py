@@ -11,6 +11,12 @@ from zettcode.engine.storage.ledger import GlobalLedgerReader, LedgerReader
 from zettcode.plugin_api.commands import CommandContext, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin, require_tui
 from zettcode.presenters import labels
+from zettcode.sdk.external_quotas import HarnessQuota, read_cached_quotas, refresh_external_quotas
+from zettcode.sdk.external_usage_ledger import (
+    has_external_usage,
+    merge_external_global_usage,
+    merge_external_workspace_usage,
+)
 from zettcode.sdk.translation import global_ledger_from, ledger_from, session_usage_for
 from zettcode.sdk.types import GlobalUsage, WorkspaceUsage
 
@@ -48,24 +54,37 @@ class UsageCommand(TuiPlugin):
                 reader = local_readers[folder] = LedgerReader.at(folder)
             return reader
 
-        async def read_local(folder: Path) -> WorkspaceUsage:
+        def _read_local_sync(folder: Path, workspace: Path) -> WorkspaceUsage:
+            native_usage = ledger_from(local_reader(folder).read())
+            return merge_external_workspace_usage(workspace, native_usage)
+
+        async def read_local(folder: Path, workspace: Path) -> WorkspaceUsage:
             """Read one workspace folder's ledger on the reader it already has, off the event loop."""
-            return ledger_from(await asyncio.to_thread(local_reader(folder).read))
+            return await asyncio.to_thread(_read_local_sync, folder, workspace)
+
+        def _read_global_sync(reader: GlobalLedgerReader) -> GlobalUsage:
+            return merge_external_global_usage(global_ledger_from(reader.read()))
 
         async def load_global() -> GlobalUsage:
             nonlocal fallback_global_reader
             service = ctx.agent.usage_ledger_service()
             if service is not None:
-                return global_ledger_from(await service.global_ledger())
+                native_global = global_ledger_from(await service.global_ledger())
+                if not has_external_usage():
+                    return native_global
+                return await asyncio.to_thread(merge_external_global_usage, native_global)
             if fallback_global_reader is None:
                 fallback_global_reader = GlobalLedgerReader(config.store)
-            return global_ledger_from(await asyncio.to_thread(fallback_global_reader.read))
+            return await asyncio.to_thread(_read_global_sync, fallback_global_reader)
 
         async def load_page_global(host: object) -> GlobalUsage:
             if getattr(host, "is_remote", False):
                 remote = getattr(getattr(host, "client", None), "global_usage", None)
                 if callable(remote):
-                    return await remote()
+                    remote_global = await remote()
+                    if not has_external_usage():
+                        return remote_global
+                    return await asyncio.to_thread(merge_external_global_usage, remote_global)
             return await load_global()
 
         cached_local: dict[Path, WorkspaceUsage] = {}
@@ -91,16 +110,24 @@ class UsageCommand(TuiPlugin):
 
                 async def _read_ws() -> WorkspaceUsage:
                     if local_folder.is_dir():
-                        return await read_local(local_folder)
-                    return await host.client.usage_ledger()
+                        return await read_local(local_folder, Path(active_workspace))
+                    remote_usage = await host.client.usage_ledger()
+                    if not has_external_usage():
+                        return remote_usage
+                    return await asyncio.to_thread(merge_external_workspace_usage, Path(active_workspace), remote_usage)
             else:
                 active_workspace = config.workspace
 
                 async def _read_ws() -> WorkspaceUsage:
                     service = ctx.agent.usage_ledger_service()
                     if service is not None:
-                        return ledger_from(await service.ledger())
-                    return await read_local(find_workspace(config.store, config.workspace))
+                        native_ws = ledger_from(await service.ledger())
+                        if not has_external_usage():
+                            return native_ws
+                        return await asyncio.to_thread(
+                            merge_external_workspace_usage, Path(config.workspace), native_ws
+                        )
+                    return await read_local(find_workspace(config.store, config.workspace), Path(config.workspace))
 
             active_path = Path(active_workspace).expanduser().resolve()
             global_key = (is_remote, str(active_path) if is_remote else str(config.store))
@@ -205,6 +232,11 @@ class UsageCommand(TuiPlugin):
                     return await task
                 return await load_page_global_cached(host, global_key)
 
+            initial_quotas, quotas_fresh = read_cached_quotas(store=config.store)
+
+            async def _load_quotas_for_page() -> tuple[HarnessQuota, ...]:
+                return await refresh_external_quotas(active_path, store=config.store)
+
             page = UsagePage(
                 usage,
                 workspace=labels.compact_path(active_path, limit=None),
@@ -213,6 +245,8 @@ class UsageCommand(TuiPlugin):
                 session_label=session_label,
                 global_ledger=preloaded_global,
                 load_global=_load_global_for_page,
+                quotas=initial_quotas,
+                load_quotas=None if quotas_fresh else _load_quotas_for_page,
                 scope=scope,
                 window=window,
                 tab=tab,

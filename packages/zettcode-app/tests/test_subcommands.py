@@ -323,22 +323,32 @@ async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_a
     choice = app._foreground_choice
 
     harness.write("/model ")
-    assert values(app.completions.items) == ["claude-code:opus"]
-    assert app.completions.current.display == "Claude Opus (fallback alias)"
-    assert app.completions.current.current
-    assert "fixed for this session" in app.completions.current.description
+    assert values(app.completions.items) == ["claude-code:sonnet", "claude-code:opus", "claude-code:haiku"]
+    opus_item = next(item for item in app.completions.items if item.value == "claude-code:opus")
+    assert opus_item.display == "Claude Opus (fallback alias)"
+    assert opus_item.current
+    assert "switch within Claude Code" in opus_item.description
+    app.composer.clear()
+    harness.write("/model claude-code:opus")
     count = len(app.transcript.entries)
     harness.press("enter")
     await asyncio.wait_for(app.task, 2)
     assert app._foreground_choice is choice and app._foreground_session is session
     assert len(app.transcript.entries) == count
-    for rejected in ("opus", "GPT-4o", "claude-code:haiku"):
+    for rejected in ("opus", "GPT-4o"):
         await enter(f"/model {rejected}")
         assert "cannot switch models" in app.transcript.entries[-1].text
     assert app._foreground_choice is choice and app._foreground_session is session
     assert app.agent.active_model.model == "local:latest"
+    # Same-harness switching is now allowed in-place on a bound external session.
+    await enter("/model claude-code:haiku")
+    assert app._foreground_choice.model == "haiku" and app._foreground_session is session
     await enter("/model")
-    assert [item.label for item in _presented_page(app).list.items] == ["1. Claude Opus (fallback alias) (current)"]
+    assert [item.label for item in _presented_page(app).list.items] == [
+        "1. Claude Sonnet (fallback alias)",
+        "2. Claude Opus (fallback alias)",
+        "3. Claude Haiku (fallback alias) (current)",
+    ]
     assert calls == [True]
 
 
@@ -411,7 +421,11 @@ async def test_model_catalog_updates_once_without_changing_bound_sessions(
         assert app.completions.current.display == live[1].label
         app.composer.clear()
     terminal.write("/model ")
-    expected = [app._foreground_choice.argument] if not app._harness_draft else [choice.argument for choice in live]
+    expected = (
+        [app._foreground_choice.argument, *[c.argument for c in live]]
+        if not app._harness_draft and all(c.argument != app._foreground_choice.argument for c in live)
+        else [choice.argument for choice in live]
+    )
     assert [item.value for item in app.completions.items if item.value.startswith("claude-code:")] == expected
     assert calls == [app.client.workspace]
 

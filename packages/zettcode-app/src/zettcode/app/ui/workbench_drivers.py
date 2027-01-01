@@ -74,6 +74,27 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
             return None
         return cleaned
 
+    def _resolve_external_wire_effort(self, session: TuiSessionState, fg: Any = None) -> str | None:
+        """Translate a secondary session's canonical UI effort onto the raw vendor wire ID."""
+        if fg is not None and callable(getattr(fg, "saved_effort", None)):
+            with contextlib.suppress(Exception):
+                saved = fg.saved_effort()
+                if isinstance(saved, str) and saved:
+                    return saved
+        if not session.effort:
+            return None
+        from zettcode.sdk.external_effort import adapt_effort_options, resolve_requested_effort
+        from zettcode.sdk.harness_cache import cached_model_efforts
+
+        cached_eff = cached_model_efforts(session.harness_id or "", session.model or "", session.workspace)
+        if cached_eff is not None and cached_eff.options:
+            with contextlib.suppress(Exception):
+                _, vendor_eff, _ = resolve_requested_effort(session.effort, adapt_effort_options(cached_eff))
+                return vendor_eff
+        if session.harness_id == "codex" and session.effort == "off":
+            return "none"
+        return session.effort
+
     def _build_external_driver(self, session: TuiSessionState, fg=None):
         from ..agent.session_driver import ExternalSessionDriver
 
@@ -87,7 +108,7 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
             session=fg,
             workspace_write=session.workspace_write,
             collaboration_mode=session.collaboration_mode,
-            effort=session.effort,
+            effort=self._resolve_external_wire_effort(session, fg),
             title=self._normalized_draft_title(session.title),
             external_usage=session.external_usage,
             permission=session.permission,
@@ -147,16 +168,27 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
             else:
                 session.driver = self._build_native_driver(session)
 
+        ext_zero_turn = session.runtime_kind == "external" and self._is_secondary_zero_turn_draft(session)
         session.status = "starting"
         session.turn_started_at = self._now()
         session.last_activity_at = session.turn_started_at
         session.activity_estimated = False
-        provisional = session.title in ("New session", UNTITLED_SESSION)
-        should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
+        provisional = session.title in ("New session", UNTITLED_SESSION) and (
+            session.runtime_kind != "external" or ext_zero_turn
+        )
+        should_name = provisional or session.auto_title_pending
         if provisional:
-            session.title = terminal_safe(value.strip().splitlines()[0])[:48]
+            if session.runtime_kind == "external":
+                from zettcode.sdk.external_history import concise_external_title
+
+                derived = concise_external_title(value)
+                session.title = derived or terminal_safe(value.strip().splitlines()[0])[:48]
+                session.auto_title_pending = True
+                session.auto_title_question = value
+            else:
+                session.title = terminal_safe(value.strip().splitlines()[0])[:48]
             self._session_title = session.title
-        if should_name:
+        if should_name and session.runtime_kind == "native":
             self._schedule_secondary_title(session, value)
         self._busy = True
         self._activity = Activity.RUNNING
@@ -209,24 +241,29 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
                 if session.runtime_kind == "external"
                 else self._build_native_driver(session)
             )
+        ext_zero_turn = session.runtime_kind == "external" and self._is_secondary_zero_turn_draft(session)
         session.status = "starting"
         session.turn_started_at = self._now()
         session.last_activity_at = session.turn_started_at
         session.activity_estimated = False
         display = shown or text
-        provisional = session.title in ("New session", UNTITLED_SESSION)
-        should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
+        provisional = session.title in ("New session", UNTITLED_SESSION) and (
+            session.runtime_kind != "external" or ext_zero_turn
+        )
+        should_name = provisional or session.auto_title_pending
         if provisional:
             if session.runtime_kind == "external":
                 from zettcode.sdk.external_history import concise_external_title
 
                 derived = concise_external_title(display)
                 session.title = derived or terminal_safe(display.strip().splitlines()[0])[:48]
+                session.auto_title_pending = True
+                session.auto_title_question = display
             else:
                 session.title = terminal_safe(display.strip().splitlines()[0])[:48]
             if self._workbench is not None and self._workbench.active_session_key == session.key:
                 self._session_title = session.title
-        if should_name:
+        if should_name and session.runtime_kind == "native":
             self._schedule_secondary_title(session, display)
         if self._workbench is not None and self._workbench.active_session_key == session.key:
             self._busy = True
@@ -250,8 +287,24 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
         return True
 
     def _schedule_secondary_title(self, session: TuiSessionState, question: str | None = None) -> None:
-        """Start (or retry) automatic naming for a secondary native session."""
-        if session.runtime_kind != "native" or self._session_is_closing(session):
+        """Start (or retry) automatic naming for a secondary native or external session."""
+        if self._session_is_closing(session):
+            return
+        if session.runtime_kind == "external":
+            if session.session_id is None or not session.auto_title_pending:
+                return
+            if question and not session.auto_title_question:
+                session.auto_title_question = question
+            if not session.auto_title_question or session.auto_title_attempts >= 1:
+                return
+            if session.title_task is not None and not session.title_task.done():
+                return
+            session.auto_title_attempts += 1
+            session.title_task = asyncio.ensure_future(
+                self._workbench_name_secondary_external(session, session.auto_title_question)
+            )
+            return
+        if session.runtime_kind != "native":
             return
         session.auto_title_pending = True
         if question and not session.auto_title_question:
@@ -289,6 +342,41 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
             session.title_task = None
         if session.status == "idle" and session.auto_title_pending:
             self._schedule_secondary_title(session)
+
+    async def _workbench_name_secondary_external(self, session: TuiSessionState, question: str) -> None:
+        """Summarize a completed Turn-1 secondary external session via background LLM title call."""
+        from zettcode.sdk.external_session import ForegroundSession
+        from zettcode.sdk.external_title import summarize_external_session_title
+
+        sid = session.session_id
+        if not sid or not session.auto_title_pending:
+            return
+        answer = ""
+        with contextlib.suppress(Exception):
+            fg = await asyncio.to_thread(ForegroundSession.read, session.workspace, sid)
+            page = await asyncio.to_thread(fg.history, limit=20)
+            parts = [
+                str(ev.payload.get("text"))
+                for ev in page.events
+                if ev.turn == 1 and ev.kind == "assistant" and isinstance(ev.payload.get("text"), str)
+            ]
+            answer = "".join(parts)
+        title = await summarize_external_session_title(
+            self.client,
+            workspace=session.workspace,
+            session_id=sid,
+            harness_id=session.harness_id or "",
+            model=session.model,
+            question=question,
+            answer=answer,
+        )
+        if session.session_id != sid or not session.auto_title_pending:
+            return
+        session.auto_title_pending = False
+        if title:
+            if session.driver is not None and hasattr(session.driver, "title"):
+                session.driver.title = title
+            self._on_driver_title(session.key, title, provisional=False)
 
     # -- steering, queues & broker inbox ------------------------------------
 
@@ -668,6 +756,8 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
     def _on_driver_external_usage(
         self, session_key: str, usage: Any, *, model: str | None = None, effort: str | None = None
     ) -> None:
+        from zettcode.sdk.external_effort import canonical_effort_name
+
         workbench = self._workbench
         if workbench is None or (session := workbench.sessions.get(session_key)) is None:
             return
@@ -675,25 +765,28 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
         if model:
             session.model = model
         if effort:
-            session.effort = effort
+            session.effort = canonical_effort_name(effort)
         if session.key == workbench.active_session_key:
             self.app.invalidate()
 
-    def _on_driver_title(self, session_key: str, title: str) -> None:
+    def _on_driver_title(self, session_key: str, title: str, *, provisional: bool = False) -> None:
         workbench = self._workbench
         if workbench is None or (session := workbench.sessions.get(session_key)) is None:
             return
-        if (
-            session.title_task is not None
-            and not session.title_task.done()
-            and session.title_task is not asyncio.current_task()
-        ):
-            session.title_task.cancel()
-            session.title_task = None
+        if provisional and session.session_id and session.session_id in self._pending_external_renames:
+            return
+        if not provisional:
+            if (
+                session.title_task is not None
+                and not session.title_task.done()
+                and session.title_task is not asyncio.current_task()
+            ):
+                session.title_task.cancel()
+                session.title_task = None
+            session.auto_title_pending = False
+            session.auto_title_question = None
+            session.auto_title_attempts = 0
         session.title = title
-        session.auto_title_pending = False
-        session.auto_title_question = None
-        session.auto_title_attempts = 0
         if session.key == workbench.active_session_key:
             self._session_title = title
         self._invalidate_workbench()
@@ -756,6 +849,19 @@ class WorkbenchDriversMixin(WorkbenchStateBase):
             self._activity = Activity.READY
             self.app.scheduler.animate("activity", active=False)
         self._settle_session_queues(session, completed=completed, turn=True)
+        if session.session_id is not None and session.session_id in self._pending_external_renames:
+            from zettcode.plugin_api.commands import Command, CommandContext, CommandResult
+
+            sid_to_flush = session.session_id
+            session.auto_title_pending = False
+            session.auto_title_question = None
+
+            async def _flush_staged_title(_ctx: CommandContext) -> CommandResult:
+                await self._flush_pending_external_rename_async(sid_to_flush)
+                return CommandResult()
+
+            flush_cmd = Command("/title", "flush staged external rename", "app", _flush_staged_title)
+            session.queued_commands.insert(0, (flush_cmd, "", ""))
         if session.session_id is not None and session.auto_title_pending:
             self._schedule_secondary_title(session)
         any_working = any(s.is_working for s in workbench.sessions.values())
