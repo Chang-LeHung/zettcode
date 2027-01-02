@@ -21,6 +21,16 @@ from ..adapter import (
     PendingMedia,
     stream_download_limited,
 )
+from ..net import (
+    RetiredHttpPool,
+    is_transient_transport_error,
+    make_http_client,
+    safe_ws_close,
+    safe_ws_send,
+)
+from ..net import (
+    ws_connect as open_resilient_ws,
+)
 
 DOMAIN_FEISHU = "feishu"
 DOMAIN_LARK = "lark"
@@ -32,9 +42,10 @@ _DOMAIN_BASES: dict[str, str] = {
 _ALLOWED_API_HOSTS = ("open.feishu.cn", "open.larksuite.com")
 _ALLOWED_WS_HOSTS = (".feishu.cn", ".larksuite.com", ".feishu-boe.cn")
 _MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
-_DEFAULT_PING_INTERVAL = 120.0
+_DEFAULT_PING_INTERVAL = 60.0
 _MIN_PING_INTERVAL = 15.0
-_MAX_PING_INTERVAL = 300.0
+_MAX_PING_INTERVAL = 60.0
+_DEFAULT_PONG_TIMEOUT = 15.0
 _MAX_PARTIAL_FRAMES = 64
 _MAX_PARTIAL_CHUNKS = 64
 _PARTIAL_FRAME_TTL = 300.0
@@ -313,7 +324,7 @@ async def verify_feishu_credentials(
     norm_domain = _normalize_domain(domain)
     base = (api_base or feishu_api_base(norm_domain)).rstrip("/")
     owns = client is None
-    http = client or httpx.AsyncClient(timeout=15.0)
+    http = client or make_http_client(read_timeout=15.0)
     try:
         token_resp = await http.post(
             f"{base}/open-apis/auth/v3/tenant_access_token/internal",
@@ -444,6 +455,7 @@ class FeishuAdapter(ChannelAdapter):
         client: Any | None = None,
         ws_connect: Any | None = None,
         api_base: str | None = None,
+        pong_timeout: float = _DEFAULT_PONG_TIMEOUT,
     ) -> None:
         self._app_id = app_id.strip()
         self._app_secret = app_secret.strip()
@@ -453,18 +465,20 @@ class FeishuAdapter(ChannelAdapter):
         self._allowed_api_hosts = self._compute_allowed_api_hosts()
         self._owns_client = client is None
         self._client = client
+        self._retired = RetiredHttpPool()
         self._ws_connect = ws_connect
         self._ws: Any | None = None
         self._ping_task: asyncio.Task[None] | None = None
         self._ping_interval: float = _DEFAULT_PING_INTERVAL
-        self._awaiting_pong: bool = False
-        self._missed_pongs: int = 0
+        self._pong_timeout: float = max(0.05, float(pong_timeout))
+        self._pong_event = asyncio.Event()
         self._service_id: int = 0
         self._queue: deque[Delivery] = deque()
         self._partials: dict[str, tuple[float, int, dict[int, bytes]]] = {}
         self._tenant_token: str = ""
         self._token_expires_at: float = 0.0
         self._token_lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
 
     def _compute_allowed_api_hosts(self) -> tuple[str, ...]:
         host = (urlparse(self._api_base).hostname or "").strip().lower().rstrip(".")
@@ -474,25 +488,56 @@ class FeishuAdapter(ChannelAdapter):
 
     def _http(self) -> Any:
         if self._client is None:
-            import httpx
-
-            self._client = httpx.AsyncClient(timeout=20.0)
+            self._client = make_http_client(read_timeout=20.0)
+            self._owns_client = True
         return self._client
+
+    async def _retire_http(self) -> None:
+        if self._owns_client and self._client is not None:
+            client, self._client = self._client, None
+            await self._retired.retire(client)
+        else:
+            await self._retired.drain(force=False)
+
+    async def _reset_http(self, *, force: bool = False) -> None:
+        if force:
+            if self._owns_client and self._client is not None:
+                client, self._client = self._client, None
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+            await self._retired.drain(force=True)
+        else:
+            await self._retire_http()
+
+    async def connect(self) -> None:
+        if self._ws is None:
+            await self._open_socket()
+
+    async def reset(self) -> bool:
+        await self._close_socket()
+        await self._reset_http()
+        return True
 
     async def _get_tenant_token(self, *, force_refresh: bool = False) -> str:
         async with self._token_lock:
             now = time.monotonic()
             if not force_refresh and self._tenant_token and now < self._token_expires_at:
                 return self._tenant_token
-            try:
-                resp = await self._http().post(
-                    f"{self._api_base}/open-apis/auth/v3/tenant_access_token/internal",
-                    json={"app_id": self._app_id, "app_secret": self._app_secret},
-                )
-            except Exception as error:  # noqa: BLE001
-                raise FeishuError(
-                    f"Feishu auth request failed: {_redact_secret(str(error), self._app_secret)}"
-                ) from error
+            resp: Any = None
+            for attempt in range(2):
+                try:
+                    resp = await self._http().post(
+                        f"{self._api_base}/open-apis/auth/v3/tenant_access_token/internal",
+                        json={"app_id": self._app_id, "app_secret": self._app_secret},
+                    )
+                    break
+                except Exception as error:  # noqa: BLE001
+                    if attempt == 0 and is_transient_transport_error(error):
+                        await self._retire_http()
+                        continue
+                    raise FeishuError(
+                        f"Feishu auth request failed: {_redact_secret(str(error), self._app_secret)}"
+                    ) from error
             try:
                 body = resp.json()
             except ValueError as error:
@@ -522,16 +567,22 @@ class FeishuAdapter(ChannelAdapter):
 
     async def _open_socket(self) -> Any:
         await self._ensure_bot_open_id()
-        try:
-            resp = await self._http().post(
-                f"{self._api_base}/callback/ws/endpoint",
-                headers={"locale": "zh"},
-                json={"AppID": self._app_id, "AppSecret": self._app_secret},
-            )
-        except Exception as error:  # noqa: BLE001
-            raise FeishuError(
-                f"Feishu ws/endpoint request failed: {_redact_secret(str(error), self._app_secret)}"
-            ) from error
+        resp: Any = None
+        for attempt in range(2):
+            try:
+                resp = await self._http().post(
+                    f"{self._api_base}/callback/ws/endpoint",
+                    headers={"locale": "zh"},
+                    json={"AppID": self._app_id, "AppSecret": self._app_secret},
+                )
+                break
+            except Exception as error:  # noqa: BLE001
+                if attempt == 0 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    continue
+                raise FeishuError(
+                    f"Feishu ws/endpoint request failed: {_redact_secret(str(error), self._app_secret)}"
+                ) from error
         try:
             body = resp.json()
         except ValueError as error:
@@ -554,14 +605,9 @@ class FeishuAdapter(ChannelAdapter):
         if self._ws_connect is not None:
             ws = await self._ws_connect(url)
         else:
-            import websockets
-
-            from zettcode.engine.tls import ws_ssl_kwargs
-
-            ws = await websockets.connect(url, ping_interval=None, max_size=8 * 1024 * 1024, **ws_ssl_kwargs(url))
+            ws = await open_resilient_ws(url, ping_interval=20.0, ping_timeout=20.0, open_timeout=15.0)
         self._ws = ws
-        self._awaiting_pong = False
-        self._missed_pongs = 0
+        self._pong_event.clear()
         self._start_ping_loop(ws)
         return ws
 
@@ -569,31 +615,36 @@ class FeishuAdapter(ChannelAdapter):
         if self._ping_task is not None and not self._ping_task.done():
             self._ping_task.cancel()
 
+        async def _send_ping_once() -> bool:
+            self._pong_event.clear()
+            ping_frame = Pbbp2Frame(
+                seq_id=0,
+                log_id=0,
+                service=self._service_id,
+                method=_FRAME_METHOD_CONTROL,
+                headers=[("type", "ping")],
+            )
+            async with self._send_lock:
+                await safe_ws_send(ws, encode_pbbp2_frame(ping_frame))
+            try:
+                await asyncio.wait_for(self._pong_event.wait(), timeout=self._pong_timeout)
+                return True
+            except asyncio.TimeoutError:
+                return False
+
         async def _ping() -> None:
             try:
                 while self._ws is ws:
                     await asyncio.sleep(self._ping_interval)
                     if self._ws is not ws:
                         return
-                    if self._awaiting_pong:
-                        self._missed_pongs += 1
-                        if self._missed_pongs >= 2:
-                            await ws.close()
-                            return
-                    self._awaiting_pong = True
-                    ping_frame = Pbbp2Frame(
-                        seq_id=0,
-                        log_id=0,
-                        service=self._service_id,
-                        method=_FRAME_METHOD_CONTROL,
-                        headers=[("type", "ping")],
-                    )
-                    await ws.send(encode_pbbp2_frame(ping_frame))
+                    if not await _send_ping_once() and not await _send_ping_once():
+                        await safe_ws_close(ws)
+                        return
             except asyncio.CancelledError:
                 return
             except Exception:  # noqa: BLE001 - receive loop observes close and reconnects
-                with contextlib.suppress(Exception):
-                    await ws.close()
+                await safe_ws_close(ws)
 
         self._ping_task = asyncio.create_task(_ping(), name="feishu-ws-ping")
 
@@ -604,9 +655,8 @@ class FeishuAdapter(ChannelAdapter):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await ping_task
         ws, self._ws = self._ws, None
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await ws.close()
+        self._partials.clear()
+        await safe_ws_close(ws)
 
     def _reassemble_payload(self, frame: Pbbp2Frame) -> bytes | None:
         raw_sum = frame.header("sum", "1")
@@ -751,6 +801,9 @@ class FeishuAdapter(ChannelAdapter):
                 ws = await self._open_socket()
             try:
                 raw = await ws.recv()
+            except asyncio.CancelledError:
+                await self._close_socket()
+                raise
             except Exception as error:  # noqa: BLE001
                 await self._close_socket()
                 raise FeishuError(f"Feishu WebSocket closed: {error}") from error
@@ -763,8 +816,7 @@ class FeishuAdapter(ChannelAdapter):
 
             if frame.method == _FRAME_METHOD_CONTROL:
                 if frame.header("type") == "pong":
-                    self._awaiting_pong = False
-                    self._missed_pongs = 0
+                    self._pong_event.set()
                     if frame.payload:
                         with contextlib.suppress(ValueError, UnicodeDecodeError):
                             cfg = json.loads(frame.payload.decode("utf-8"))
@@ -782,6 +834,9 @@ class FeishuAdapter(ChannelAdapter):
             delivery: Delivery | None = None
             if assembled is not None and frame.header("type") == "event":
                 delivery = self._parse_event(assembled)
+            if delivery is not None:
+                # Queue BEFORE sending ACK so a reconnect cancellation right after ACK never loses it.
+                self._queue.append(delivery)
 
             # Always ACK within the 3-second budget so Feishu never redelivers the event.
             elapsed_ms = str(int((time.monotonic() - started) * 1000))
@@ -796,15 +851,22 @@ class FeishuAdapter(ChannelAdapter):
                 payload=b'{"code":200}',
                 log_id_new=frame.log_id_new,
             )
-            with contextlib.suppress(Exception):
-                await ws.send(encode_pbbp2_frame(ack_frame))
-
-            if delivery is not None:
-                self._queue.append(delivery)
+            try:
+                async with self._send_lock:
+                    await safe_ws_send(ws, encode_pbbp2_frame(ack_frame))
+            except asyncio.CancelledError:
+                await self._close_socket()
+                raise
+            except Exception as error:  # noqa: BLE001
+                await self._close_socket()
+                raise FeishuError(f"Feishu WebSocket ACK failed: {error}") from error
 
     async def _post_api(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        for attempt in range(2):
-            token = await self._get_tenant_token(force_refresh=(attempt == 1))
+        force_refresh = False
+        refreshed = False
+        for attempt in range(3):
+            token = await self._get_tenant_token(force_refresh=force_refresh)
+            force_refresh = False
             try:
                 resp = await self._http().post(
                     f"{self._api_base}{path}",
@@ -812,14 +874,23 @@ class FeishuAdapter(ChannelAdapter):
                     json=payload,
                 )
             except Exception as error:  # noqa: BLE001
+                if attempt < 2 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
                 raise FeishuError(
                     f"Feishu {path} request failed: {_redact_secret(str(error), self._app_secret)}"
                 ) from error
+            if (resp.status_code == 429 or resp.status_code >= 500) and attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
             try:
                 body = resp.json()
             except ValueError as error:
                 raise FeishuError(f"Feishu {path} returned non-JSON HTTP {resp.status_code}") from error
-            if isinstance(body, dict) and body.get("code") in _TOKEN_EXPIRED_CODES and attempt == 0:
+            if isinstance(body, dict) and body.get("code") in _TOKEN_EXPIRED_CODES and not refreshed and attempt < 2:
+                refreshed = True
+                force_refresh = True
                 continue
             if not isinstance(body, dict):
                 raise FeishuError(f"Feishu {path} returned unexpected response")
@@ -874,10 +945,7 @@ class FeishuAdapter(ChannelAdapter):
 
     async def aclose(self) -> None:
         await self._close_socket()
-        if self._owns_client and self._client is not None:
-            client, self._client = self._client, None
-            with contextlib.suppress(Exception):
-                await client.aclose()
+        await self._reset_http(force=True)
 
 
 __all__ = [

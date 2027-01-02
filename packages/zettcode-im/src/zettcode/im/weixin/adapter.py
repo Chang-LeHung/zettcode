@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from dataclasses import dataclass
 from typing import Any
 
 from ..adapter import PLATFORM_WEIXIN, ChannelAdapter, Delivery, IncomingMessage, MediaAttachment
+from ..net import is_transient_transport_error, make_http_client
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,15 +26,21 @@ class WeChatQrSession:
 
     def __init__(self, client: Any | None = None) -> None:
         self._client = client
+        self._owns_client = client is None
+        self._auth_http: Any | None = None
         self._handshake: Any = None
         self.qr_content: str = ""
         self.qr_url: str = ""
 
     def _ensure_client(self) -> Any:
         if self._client is None:
+            from agim.wechat.auth import WeChatAuthClient  # type: ignore[import-untyped]
             from agim.wechat.client import WeChatClient  # type: ignore[import-untyped]
 
-            self._client = WeChatClient()
+            self._auth_http = make_http_client(read_timeout=40.0, connect_timeout=10.0, follow_redirects=True)
+            auth = WeChatAuthClient(client=self._auth_http)
+            self._client = WeChatClient(auth=auth)
+            self._owns_client = True
         return self._client
 
     async def start(self) -> tuple[str, str]:
@@ -69,8 +78,13 @@ class WeChatQrSession:
 
     async def aclose(self) -> None:
         client, self._client = self._client, None
+        auth_http, self._auth_http = self._auth_http, None
         if client is not None:
-            await client.aclose()
+            with contextlib.suppress(Exception):
+                await client.aclose()
+        if auth_http is not None:
+            with contextlib.suppress(Exception):
+                await auth_http.aclose()
 
 
 def extract_wechat_token(credentials: dict[str, Any]) -> str:
@@ -110,16 +124,72 @@ class WeChatAdapter(ChannelAdapter):
             raise ValueError("WeChat bot_token is required")
         self._token = token.strip()
         self._client = client
+        self._owns_client = client is None
+        self._http_client: Any | None = None
+        # Dedicated outbound send client so send retries never close the active receive() long-poll.
+        self._send_client: Any | None = None
+        self._send_http_client: Any | None = None
+        self._send_needs_reset = False
+        self._send_lock = asyncio.Lock()
 
-    def _ensure_client(self) -> Any:
+    def _ensure_poll_client(self) -> Any:
         if self._client is None:
             from agim.wechat.client import WeChatClient
 
-            self._client = WeChatClient(token=self._token)
+            self._http_client = make_http_client(read_timeout=70.0, connect_timeout=10.0)
+            self._client = WeChatClient(token=self._token, client=self._http_client)
+            self._owns_client = True
         return self._client
 
+    def _ensure_send_client(self) -> Any:
+        if not self._owns_client:
+            return self._ensure_poll_client()
+        if self._send_client is None:
+            from agim.wechat.client import WeChatClient
+
+            self._send_http_client = make_http_client(read_timeout=25.0, connect_timeout=10.0)
+            self._send_client = WeChatClient(token=self._token, client=self._send_http_client)
+        return self._send_client
+
+    async def _reset_poll_client(self) -> None:
+        if not self._owns_client:
+            return
+        client, self._client = self._client, None
+        http_client, self._http_client = self._http_client, None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.aclose()
+        if http_client is not None:
+            with contextlib.suppress(Exception):
+                await http_client.aclose()
+
+    async def _reset_send_client(self) -> None:
+        if not self._owns_client:
+            return
+        client, self._send_client = self._send_client, None
+        http_client, self._send_http_client = self._send_http_client, None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.aclose()
+        if http_client is not None:
+            with contextlib.suppress(Exception):
+                await http_client.aclose()
+
+    async def reset(self) -> bool:
+        """Recycle the owned poll client and refresh the send client without aborting an in-flight send."""
+        if not self._owns_client:
+            return True
+        await self._reset_poll_client()
+        if self._send_lock.locked():
+            self._send_needs_reset = True
+        else:
+            async with self._send_lock:
+                self._send_needs_reset = False
+                await self._reset_send_client()
+        return True
+
     async def receive(self, cursor: str | None) -> Delivery:
-        client = self._ensure_client()
+        client = self._ensure_poll_client()
         result = await client.receive(cursor or None)
         raw = result.message
         media_items: list[MediaAttachment] = []
@@ -150,13 +220,31 @@ class WeChatAdapter(ChannelAdapter):
         return Delivery(message=msg, cursor=str(getattr(result, "cursor", "") or ""))
 
     async def send(self, chat_id: str, text: str, *, reply_token: str | None = None) -> None:
-        client = self._ensure_client()
-        await client.send(chat_id, text, context_token=reply_token)
+        async with self._send_lock:
+            if self._send_needs_reset:
+                self._send_needs_reset = False
+                await self._reset_send_client()
+            for attempt in range(2):
+                client = self._ensure_send_client()
+                try:
+                    await client.send(chat_id, text, context_token=reply_token)
+                    return
+                except Exception as error:  # noqa: BLE001
+                    if attempt == 0 and self._owns_client and is_transient_transport_error(error):
+                        await self._reset_send_client()
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
 
     async def aclose(self) -> None:
-        client, self._client = self._client, None
-        if client is not None:
-            await client.aclose()
+        if self._owns_client:
+            await self._reset_poll_client()
+            await self._reset_send_client()
+        else:
+            client, self._client = self._client, None
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    await client.aclose()
 
 
 __all__ = [
