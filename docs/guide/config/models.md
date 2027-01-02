@@ -6,7 +6,7 @@ ZettCode connects to any OpenAI-compatible endpoint (Chat Completions or Respons
 
 Run `/model` to open the model picker, or `/model <name>` to switch directly by display name or model ID:
 
-![The /model picker: DeepSeek Pro marked as current, then Claude Sonnet 4.5, GPT-5 and a local Qwen3 Coder, each row naming where it came from and the API it speaks](/screens/models.svg)
+![The /model picker: four configured native models (DeepSeek Pro marked as current, Claude Sonnet 4.5, GPT-5, local Qwen3 Coder) alongside built-in external harnesses (Claude Code, Codex, AGY)](/screens/models.svg)
 
 - Selecting a model applies to **later** requests without interrupting an active turn or starting a new session.
 - Each row shows its source (`file` or `plugin <host>`) and wire protocol. Installing `zettcode[models]` registers official models automatically when matching vendor keys are set in the environment (see [Plugins](/guide/extend/plugins)). A row marked `needs $VAR` requires exporting that variable and restarting.

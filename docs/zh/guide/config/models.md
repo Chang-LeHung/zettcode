@@ -6,7 +6,7 @@ ZettCode 默认通过 **OpenAI 兼容接口**（Chat Completions 或 Responses A
 
 运行 `/model` 打开模型选择器，或直接输入 `/model <名称>` 按显示名称或模型 ID 切换：
 
-![/model 选择器：DeepSeek Pro 标记为当前模型，下方列出 Claude Sonnet 4.5、GPT-5 和本地 Qwen3 Coder，每行标明来源与协议](/screens/models.svg)
+![/model 选择器：列出已配置的原生模型（DeepSeek Pro 标记为当前模型，以及 Claude Sonnet 4.5、GPT-5 和本地 Qwen3 Coder）与内置外部引擎（Claude Code、Codex、AGY）](/screens/models.svg)
 
 - 切换仅对**后续**请求生效，不会打断正在运行的轮次，也不会开启新会话。
 - 每行前缀标明来源（`file` 或 `plugin <host>`）与协议。安装 `zettcode[models]` 后，只要环境中设置了对应厂商密钥即可自动注册官方模型（见[插件](/zh/guide/extend/plugins)）。显示 `needs $VAR` 的行需要先导出该环境变量再重启。

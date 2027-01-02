@@ -67,7 +67,9 @@ from zettcode.jit_harness_tui.page import HarnessPage, HarnessTarget, TableRow, 
 from zettcode.monitor.panel import ROWS as MONITOR_ROWS
 from zettcode.monitor.panel import MonitorPage
 from zettcode.pets import bundled_pets
+from zettcode.plugin_api.model_page import ForegroundChoice
 from zettcode.plugin_api.pets import PetCatalog
+from zettcode.sdk.external_quotas import HarnessQuota, QuotaGroup, QuotaWindow
 from zettcode.sdk.types import (
     ContextReport,
     ContextShare,
@@ -345,18 +347,69 @@ def usage_canvas(tab: str) -> Canvas:
     )
 
 
+#: Deterministic epoch clock for the illustrative account quota reset countdowns on the README usage screen.
+QUOTA_NOW = 1_800_000_000.0
+
+
+def sample_readme_quotas() -> tuple[HarnessQuota, ...]:
+    """Return illustrative 5-hour and weekly account quotas for the README ``/usage`` screen."""
+    return (
+        HarnessQuota(
+            harness="claude-code",
+            title="Claude Code",
+            plan="Max",
+            groups=(
+                QuotaGroup(
+                    name="Claude Code",
+                    five_hour=QuotaWindow(key="five_hour", label="5h", used_percent=34.0, resets_at=QUOTA_NOW + 6_960),
+                    weekly=QuotaWindow(key="weekly", label="7d", used_percent=58.0, resets_at=QUOTA_NOW + 208_800),
+                ),
+            ),
+        ),
+        HarnessQuota(
+            harness="codex",
+            title="Codex",
+            plan="Plus",
+            groups=(
+                QuotaGroup(
+                    name="Codex",
+                    five_hour=QuotaWindow(key="five_hour", label="5h", used_percent=22.0, resets_at=QUOTA_NOW + 12_480),
+                    weekly=QuotaWindow(key="weekly", label="7d", used_percent=41.0, resets_at=QUOTA_NOW + 345_600),
+                ),
+            ),
+        ),
+        HarnessQuota(
+            harness="agy",
+            title="AGY",
+            groups=(
+                QuotaGroup(
+                    name="AGY",
+                    five_hour=QuotaWindow(key="five_hour", label="5h", used_percent=18.0, resets_at=QUOTA_NOW + 15_300),
+                    weekly=QuotaWindow(key="weekly", label="7d", used_percent=29.0, resets_at=QUOTA_NOW + 432_000),
+                ),
+            ),
+        ),
+    )
+
+
 def readme_usage_canvas() -> Canvas:
     """Paint the README's ``/usage`` picture: the Models tab on the last 30 days of this repository's own ledger.
 
     The range badge, the tab counts, and every figure come from :mod:`usage_snapshot`; this is a real snapshot of
-    ``~/zettcode``, hardcoded so the docs generator stays offline.
+    ``~/zettcode``, hardcoded so the docs generator stays offline, alongside illustrative 5h/weekly account quotas.
     """
     return full_screen(
         lambda: UsagePage(
-            snapshot_usage(), workspace=USAGE_WORKSPACE, window=USAGE_WINDOW, today=USAGE_TODAY, tab="Models"
+            snapshot_usage(),
+            workspace=USAGE_WORKSPACE,
+            window=USAGE_WINDOW,
+            today=USAGE_TODAY,
+            tab="Models",
+            quotas=sample_readme_quotas(),
+            now_epoch=QUOTA_NOW,
         ),
         110,
-        29,
+        35,
     )
 
 
@@ -430,13 +483,28 @@ def sample_models() -> tuple[ModelInfo, ...]:
     )
 
 
+def sample_external_models() -> tuple[ForegroundChoice, ...]:
+    """Return built-in external harness choices shown alongside native models in ``/model``."""
+    return (
+        ForegroundChoice(harness="claude-code", title="Claude Code", model="claude-opus-4-6", label="Claude Opus 4.6"),
+        ForegroundChoice(harness="codex", title="Codex", model="gpt-5.4", label="GPT-5.4"),
+        ForegroundChoice(harness="agy", title="AGY", model="gemini-3.5-pro", label="Gemini 3.5 Pro"),
+    )
+
+
 def models_canvas() -> Canvas:
-    """Paint ``/model`` over the conversation, with every entry the sample file holds."""
+    """Paint ``/model`` over the conversation, with configured native models and built-in external harnesses."""
     models = sample_models()
+    external = sample_external_models()
     return full_screen(
-        lambda: ModelPage(SampleModels(models), on_select=lambda entry: None, on_cancel=lambda: None),
+        lambda: ModelPage(
+            SampleModels(models),
+            external=external,
+            on_select=lambda entry: None,
+            on_cancel=lambda: None,
+        ),
         100,
-        len(models) + 6,
+        len(models) + len(external) + 6,
     )
 
 
@@ -926,7 +994,8 @@ SCREENS: tuple[tuple[str, Callable[[], Canvas], str], ...] = (
     (
         "models",
         models_canvas,
-        "ZettCode's /model picker: four connections from one configuration file, the current one marked",
+        "ZettCode's /model picker: four configured native models alongside built-in external harnesses "
+        "(Claude Code, Codex, AGY), the current one marked",
     ),
     (
         "harness",

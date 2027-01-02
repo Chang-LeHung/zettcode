@@ -14,9 +14,9 @@
 ZettCode 是一个能自己编写工具、也能和其他智能体协作的终端编码智能体。**JIT harness** 把重复步骤做成可复用的工具，减少模型来回调用的次数，也不必把中间输出都塞进上下文。**智能体团队（agent teams）**把交互会话和[后台智能体](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/daemons)（daemon）组织起来：可以把任务交给一个后台智能体，也可以在[群聊](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/messaging)里协调多个。即使关掉终端，后台智能体也能继续运行。
 
 <p align="center">
-  <img src="docs/public/terminal.svg" width="1100" alt="ZettCode 左侧展示 Bots 与工作区侧边栏、右侧展示 Bot Tasks 任务面板，并在顶部循环播放 ultra 推理档位动画的会话" />
+  <img src="docs/public/terminal.svg" width="1100" alt="ZettCode 左侧展示 Needs you 收件箱、Bots 与多引擎工作区侧边栏，右侧展示带已连 IM 通道的 Bot Tasks 任务面板，并在顶部循环播放 ultra 推理档位动画的会话" />
 </p>
-<p align="center"><sub>示例对话由 ZettCode 的终端组件渲染，左侧展示 Bots 与工作区侧边栏，右侧展示 Bot Tasks 工作树任务面板，顶部循环播放 ultra 推理档位动画，企鹅也会动起来。</sub></p>
+<p align="center"><sub>示例对话由 ZettCode 的终端组件渲染，左侧展示 Needs you、Bots 与多引擎工作区（Codex、Claude Code、AGY），右侧展示带已连接 IM 通道的 Bot Tasks 任务面板，顶部循环播放 ultra 推理档位动画，企鹅也会动起来。</sub></p>
 
 ## 快速开始
 
@@ -64,7 +64,7 @@ context_window = 200000
 - 手动改完文件后重启 ZettCode。启动时默认选第一个条目；会话中输入 `/model` 就能切换，不必开新会话。
 
 <p align="center">
-  <img src="docs/public/screens/models.svg" width="1000" alt="ZettCode 的模型选择面板列出已配置的模型" />
+  <img src="docs/public/screens/models.svg" width="1000" alt="ZettCode 的模型选择面板列出已配置的原生模型与内置外部引擎（Claude Code、Codex、AGY）" />
 </p>
 
 ### 3. 发起任务并检查结果
@@ -124,9 +124,9 @@ jit = false
 在 ZettCode 里运行 `/usage`，可以查看当前工作区所有已保存会话的 token 用量汇总。**Models** 用环形图展示各模型占比，并列出缓存命中率和解码速度；**Sessions** 对比每个会话的消耗；**Calendar** 用热力图显示每天的活跃程度。按 **Tab** 切换视图，按 `t` 切换时间范围，按 `Esc` 关闭。
 
 <p align="center">
-  <img src="docs/public/screens/usage.svg" width="1000" alt="ZettCode 的 /usage 页面 Models 视图：7 个模型共 4.71B token，带占比图和模型明细表" />
+  <img src="docs/public/screens/usage.svg" width="1000" alt="ZettCode 的 /usage 页面 Models 视图：5 小时与每周账号额度、7 个模型共 4.71B token、占比图与模型明细表" />
 </p>
-<p align="center"><sub><code>/usage</code> 的 Models 视图，数据来自本仓库最近 30 天的真实用量快照（2026-12-20 捕获）。</sub></p>
+<p align="center"><sub><code>/usage</code> 的 Models 视图，展示 5 小时/每周账号额度与本仓库最近 30 天的真实用量快照（2026-12-20 捕获）。</sub></p>
 
 各项数字的统计口径见[上下文与用量指南](https://chang-lehung.github.io/zettcode/zh/guide/config/context-and-usage#token-usage)。
 

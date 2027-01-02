@@ -9,7 +9,7 @@ zettcode gateway                 # run in foreground until Ctrl-C
 zettcode gateway start           # detach and print URL
 zettcode gateway stop            # stop running gateway
 zettcode gateway restart         # restart with existing flags unless overridden
-zettcode restart all             # restart broker and gateway in order (also: start, stop, broker, gateway)
+zettcode restart all             # restart broker, gateway, and active/configured IM hub in order (also: start, stop, broker, gateway, hub)
 ```
 
 Default address: `127.0.0.1:8765` (override with `--host` and `--port`). `start` logs to `~/.zettcode/gateway/gateway.log` (or `--directory`) and returns once the server responds.

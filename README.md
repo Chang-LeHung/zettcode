@@ -18,9 +18,9 @@ context. **Agent teams** combine your interactive session with [background agent
 [group chat](https://chang-lehung.github.io/zettcode/guide/multi-agent/messaging) to coordinate several.
 
 <p align="center">
-  <img src="docs/public/terminal.svg" width="1100" alt="A ZettCode session with the Bots and workspaces sidebar on the left, the Bot Tasks panel on the right, and the ultra effort animation in the header, showing file reads, an edit, and a passing test" />
+  <img src="docs/public/terminal.svg" width="1100" alt="A ZettCode session with the Needs you inbox, Bots, and multi-harness workspaces sidebar on the left, the Bot Tasks panel with linked IM channels on the right, and the ultra effort animation in the header" />
 </p>
-<p align="center"><sub>Example conversation rendered with ZettCode’s terminal widgets, showing Bots & workspaces on the left, the Bot Tasks worktree panel on the right, the ultra effort animation looping in the header, and the penguin animating.</sub></p>
+<p align="center"><sub>Example conversation rendered with ZettCode’s terminal widgets, showing Needs you, Bots &amp; multi-harness workspaces (Codex, Claude Code, AGY) on the left, the Bot Tasks panel with connected IM channels on the right, the ultra effort animation looping in the header, and the penguin animating.</sub></p>
 
 ## Quick start
 
@@ -80,7 +80,7 @@ context_window = 200000
   starting a new conversation.
 
 <p align="center">
-  <img src="docs/public/screens/models.svg" width="1000" alt="The ZettCode model picker showing several configured models" />
+  <img src="docs/public/screens/models.svg" width="1000" alt="The ZettCode model picker showing configured native models alongside built-in external harnesses (Claude Code, Codex, AGY)" />
 </p>
 
 ### 3. Run a task and review the result
@@ -156,9 +156,9 @@ each conversation; **Calendar** shades a heatmap of active days. Press **Tab** t
 range, and `Esc` to close.
 
 <p align="center">
-  <img src="docs/public/screens/usage.svg" width="1000" alt="ZettCode's /usage page on the Models tab: 4.71B tokens across 7 models, with a share chart and a per-model table" />
+  <img src="docs/public/screens/usage.svg" width="1000" alt="ZettCode's /usage page on the Models tab: 5h and weekly account quotas, 4.71B tokens across 7 models, a share chart, and a per-model table" />
 </p>
-<p align="center"><sub>The <code>/usage</code> page on the Models tab, rendered from a 30-day snapshot of this repository’s own usage ledger (captured 2026-12-20).</sub></p>
+<p align="center"><sub>The <code>/usage</code> page on the Models tab, showing 5h/weekly account quotas alongside a 30-day snapshot of this repository’s own usage ledger (captured 2026-12-20).</sub></p>
 
 See the [context and usage guide](https://chang-lehung.github.io/zettcode/guide/config/context-and-usage#token-usage) for every figure and how it is counted.
 
