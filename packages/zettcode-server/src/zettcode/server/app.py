@@ -1168,13 +1168,19 @@ def create_app(
         from zettcode.sdk.session import store_root_for
 
         is_local = workspace.expanduser().resolve() == runner.settings.workspace.expanduser().resolve()
-        if is_local:
-            persistence = getattr(
-                getattr(getattr(runner.maybe_client, "_agent", None), "runtime", None), "persistence", None
-            )
-            store_root = getattr(persistence, "root", None)
-            if isinstance(store_root, Path):
-                return store_root
+        if is_local and runner.maybe_client is not None:
+            with suppress(Exception):
+                store_root = getattr(runner.maybe_client, "_store_root", None)
+                if isinstance(store_root, Path):
+                    return store_root
+                persistence = getattr(
+                    getattr(getattr(runner.maybe_client, "_agent", None), "runtime", None),
+                    "persistence",
+                    None,
+                )
+                root = getattr(persistence, "root", None)
+                if isinstance(root, Path):
+                    return root
         with suppress(Exception):
             return store_root_for(workspace, config_path=runner.settings.config_path if is_local else None)
         return None

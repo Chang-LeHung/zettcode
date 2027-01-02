@@ -324,11 +324,16 @@ class Daemon:
         broker_client = getattr(link, "client", None)
         if broker_client is None:
             return True, ""
-        if (
-            getattr(broker_client, "_supervisor", None) is None
-            and not broker_client.connected
-            and getattr(broker_client, "_pusher", None) is None
-        ):
+        started = (
+            bool(broker_client.started)
+            if hasattr(broker_client, "started")
+            else bool(
+                getattr(broker_client, "_supervisor", None) is not None
+                or broker_client.connected
+                or getattr(broker_client, "_pusher", None) is not None
+            )
+        )
+        if not started:
             return True, ""
         deadline = time.monotonic() + max(0.0, timeout)
         while not self.stopping.is_set():
@@ -351,8 +356,12 @@ class Daemon:
                 return True, ""
             if broker_client.conflict:
                 return False, f"the session broker refused registration: {broker_client.conflict}"
-            finder = getattr(broker_client, "_finder", None)
-            if finder is not None and getattr(finder, "incompatible", False):
+            incompatible = (
+                bool(broker_client.incompatible)
+                if hasattr(broker_client, "incompatible")
+                else bool(getattr(getattr(broker_client, "_finder", None), "incompatible", False))
+            )
+            if incompatible:
                 return False, broker_client.last_error or "the session broker speaks an incompatible protocol"
             sleep_for = min(0.05, max(0.0, deadline - time.monotonic()))
             if sleep_for <= 0:

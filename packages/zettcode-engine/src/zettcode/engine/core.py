@@ -1439,23 +1439,25 @@ class ZettCodeEngine:
         if self._imports is not None:
             # Whether or not a build is waiting, the imports have no reader left.
             self._imports.stop()
-        if self._starting is not None:
-            await asyncio.gather(self._starting, return_exceptions=True)
         counter, self._counter = self._counter, None
         if counter is not None:
-            # A counter load still running is this shell leaving before it
-            # answered: cancelling the wait leaves the load on its daemon thread,
-            # which this process does not wait for either.
             counter.cancel()
-            await asyncio.gather(counter, return_exceptions=True)
         tidying, self._tidying = self._tidying, None
         if tidying is not None:
             tidying.cancel()
-            await asyncio.gather(tidying, return_exceptions=True)
-        for model in self._models.values():
-            await model.aclose()
-        # What a plugin holds beyond a turn — a connection, a watcher of its own — is let go now: the build is done,
-        # so nothing is still starting with it, and the store is still open, so one that reads it can finish.
+        pending_bg = [t for t in (self._starting, counter, tidying) if t is not None]
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
+        # Close model transports concurrently first (so plugins still see closed providers cleanly),
+        # then close plugins before flushing persistence and releasing locks.
+        model_tasks = [model.aclose() for model in self._models.values()]
+        if model_tasks:
+            results = await asyncio.gather(*model_tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    if not isinstance(result, Exception):
+                        raise result
+                    logging.getLogger("zettcode.engine").warning("model close failed: %s", result)
         await self.plugins.aclose()
         await self.persistence.close()
         self.session_locks.release()

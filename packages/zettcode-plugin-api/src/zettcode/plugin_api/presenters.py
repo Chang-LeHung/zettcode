@@ -143,6 +143,16 @@ class Presenter(Generic[E], ABC):
     #: with the composer edge-to-edge).
     full_width: ClassVar[bool] = False
     priority: ClassVar[int] = 0
+    #: Whether :meth:`handle` decides purely from ``(type(entry), entry.kind, entry.presentation_tool)``.
+    #: When every presenter in a registry sets this to ``True``, :meth:`Presenters.for_entry` caches
+    #: resolved presenters in O(1) instead of walking the full chain on every entry.
+    pure_dispatch: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Reset ``pure_dispatch`` on subclasses that override ``handle`` without opting back in."""
+        super().__init_subclass__(**kwargs)
+        if "handle" in cls.__dict__ and "pure_dispatch" not in cls.__dict__:
+            cls.pure_dispatch = False
 
     def tool_rendering_alias(self, name: str) -> ToolRenderingAlias | None:
         """Opt a tool into another rendering family; unrecognized names must return ``None``.
@@ -360,6 +370,31 @@ class Presenters:
         self._chain: tuple[Presenter[Any], ...] = tuple(presenter for _, presenter in ordered)
         self._tool_display = tool_display
         self._alias_cache: dict[str, ToolRenderingAlias | None] = {}
+        self._pure_dispatch = bool(self._chain) and all(presenter.pure_dispatch for presenter in self._chain)
+        self._dispatch_cache: dict[tuple[type[Entry], object, str | None], Presenter[Any]] = {}
+        self._entry_point: NextPresenter = self._build_entry_point(self._chain)
+
+    @staticmethod
+    def _build_entry_point(chain: tuple[Presenter[Any], ...]) -> NextPresenter:
+        """Pre-build static continuation closures so ``for_entry`` allocates zero closures per call."""
+
+        def miss(current: Entry) -> Presenter[Any]:
+            raise ValueError(f"No presenter for a {current.kind.value} row")
+
+        step: NextPresenter = miss
+        for presenter in reversed(chain):
+            handle = presenter.handle
+            nxt = step
+
+            def call(
+                current: Entry,
+                _handle: Callable[[Entry, NextPresenter], Presenter[Any]] = handle,
+                _nxt: NextPresenter = nxt,
+            ) -> Presenter[Any]:
+                return _handle(current, _nxt)
+
+            step = call
+        return step
 
     @property
     def tool_display(self) -> ToolDisplayMode:
@@ -417,16 +452,19 @@ class Presenters:
         The registry only starts the chain: each presenter's :meth:`Presenter.handle` decides whether it claims
         the entry and hands it to the next when it does not.
         """
-        chain = self._chain
-        if not chain:
+        if not self._chain:
             raise ValueError(f"No presenter for a {entry.kind.value} row")
-
-        def ask(current: Entry, index: int) -> Presenter[Any]:
-            if index == len(chain):
-                raise ValueError(f"No presenter for a {current.kind.value} row")
-            return chain[index].handle(current, lambda entry: ask(entry, index + 1))
-
-        return ask(self._rendering_entry(entry), 0)
+        shown = self._rendering_entry(entry)
+        if self._pure_dispatch:
+            key = (type(shown), shown.kind, shown.presentation_tool if isinstance(shown, ToolEntry) else None)
+            cached = self._dispatch_cache.get(key)
+            if cached is not None:
+                return cached
+            resolved = self._entry_point(shown)
+            if len(self._dispatch_cache) < 256:
+                self._dispatch_cache[key] = resolved
+            return resolved
+        return self._entry_point(shown)
 
     def lines(self, entry: Entry, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Return the rows an entry paints, rendered now and not cached."""

@@ -568,3 +568,88 @@ def test_blended_colours_are_cached_and_keep_their_missing_colour_behaviour():
     assert blend.cache_info().misses == misses and blend.cache_info().hits >= 1
     assert blend(None, "#ffffff", 0.5) is None  # type: ignore[arg-type]
     assert blend("bad", "#ffffff", 0.5) == "bad"
+
+
+def test_style_underline_and_osc8_hyperlink_sanitization():
+    from io import StringIO
+
+    from zettcode.tui.render import DifferentialRenderer, encode_style
+
+    linked = Style(foreground="#83c092", underline=True, link="https://example.com/\x1b[31mpath")
+    assert ";4;" in encode_style(linked) or encode_style(linked).endswith(";4m")
+    canvas = Canvas(12, 1, _use_rust=False)
+    canvas.draw_text(0, 0, "docs", linked)
+    out = StringIO()
+    DifferentialRenderer(out, image_protocol="none").render(canvas)
+    written = out.getvalue()
+    assert "\x1b]8;;https://example.com/[31mpath\x1b\\" in written
+    assert "\x1b]8;;\x1b\\" in written
+    assert "\x1b[31m" not in written
+
+
+def test_highlight_distinguishes_json_keys_and_python_decorators():
+    from zettcode.tui.render import DEFAULT_CODE_THEME, highlight
+
+    json_spans = highlight('{"name": "value"}', "json", DEFAULT_CODE_THEME)
+    key_span = next(span for span in json_spans if '"name"' in span.text)
+    val_span = next(span for span in json_spans if '"value"' in span.text)
+    assert key_span.style.foreground == DEFAULT_CODE_THEME.function
+    assert val_span.style.foreground == DEFAULT_CODE_THEME.string
+
+    # JSONC keys work and string values followed by colons do not trigger false positives.
+    jsonc_spans = highlight('{"host": "a:b"}', "jsonc", DEFAULT_CODE_THEME)
+    assert next(s for s in jsonc_spans if '"host"' in s.text).style.foreground == DEFAULT_CODE_THEME.function
+    assert next(s for s in jsonc_spans if '"a:b"' in s.text).style.foreground == DEFAULT_CODE_THEME.string
+
+    py_spans = highlight("@dataclass", "python", DEFAULT_CODE_THEME)
+    dec_span = next(span for span in py_spans if "dataclass" in span.text)
+    assert dec_span.style.foreground == DEFAULT_CODE_THEME.builtin
+
+    # Matrix multiplication ``a @ b`` must not highlight ``b`` as a decorator.
+    matmul_spans = highlight("c = a @ b", "python", DEFAULT_CODE_THEME)
+    b_span = next(span for span in matmul_spans if "b" in span.text)
+    assert b_span.style.foreground != DEFAULT_CODE_THEME.builtin
+
+    # YAML URL values must not be miscoloured as keys, while flow-mapping keys are highlighted.
+    yaml_spans = highlight("url: https://example.com", "yaml", DEFAULT_CODE_THEME)
+    url_key = next(span for span in yaml_spans if "url" in span.text)
+    https_val = next(span for span in yaml_spans if "https" in span.text)
+    assert url_key.style.foreground == DEFAULT_CODE_THEME.function
+    assert https_val.style.foreground != DEFAULT_CODE_THEME.function
+
+    yaml_flow = highlight("cfg: {a: 1, b: 2}", "yaml", DEFAULT_CODE_THEME)
+    assert next(s for s in yaml_flow if s.text == "cfg").style.foreground == DEFAULT_CODE_THEME.function
+    assert next(s for s in yaml_flow if s.text == "a").style.foreground == DEFAULT_CODE_THEME.function
+    assert next(s for s in yaml_flow if s.text == "b").style.foreground == DEFAULT_CODE_THEME.function
+
+    yaml_prose = highlight("msg: hello, world: x", "yaml", DEFAULT_CODE_THEME)
+    assert next(s for s in yaml_prose if "world" in s.text).style.foreground != DEFAULT_CODE_THEME.function
+
+    # TOML/INI keys vs values.
+    toml_spans = highlight("a = b = c", "toml", DEFAULT_CODE_THEME)
+    assert next(s for s in toml_spans if "a" in s.text).style.foreground == DEFAULT_CODE_THEME.function
+    assert next(s for s in toml_spans if "b" in s.text).style.foreground != DEFAULT_CODE_THEME.function
+
+
+def test_repaint_rect_emits_and_closes_osc8_links():
+    from io import StringIO
+
+    from zettcode.tui.render import DifferentialRenderer
+
+    linked = Style(foreground="#83c092", link="https://example.com/\x07ok")
+    canvas = Canvas(10, 2, _use_rust=False)
+    canvas.draw_text(0, 0, "link", linked)
+    renderer = DifferentialRenderer(StringIO(), image_protocol="none")
+    seq = renderer._repaint_rect(canvas, 0, 0, 10, 1)
+    assert "\x1b]8;;https://example.com/ok\x1b\\" in seq
+    assert "\x1b]8;;\x1b\\" in seq
+    assert "\x07" not in seq
+
+
+def test_canvas_draw_shadow_darkens_right_and_bottom_edges():
+    canvas = Canvas(10, 5, _use_rust=False)
+    canvas.fill(0, 0, 10, 5, Style(foreground="#cccccc", background="#404040"), "a")
+    canvas.draw_shadow(1, 1, 4, 2, page_bg="#404040", amount=0.5)
+    assert canvas.cell_at(5, 2).style.background == "#202020"
+    assert canvas.cell_at(2, 3).style.background == "#202020"
+    assert canvas.cell_at(1, 1).style.background == "#404040"

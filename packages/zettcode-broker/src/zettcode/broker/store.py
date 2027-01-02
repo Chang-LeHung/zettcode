@@ -246,6 +246,7 @@ class Store:
                 to_harness if kind == KIND_SESSION and to_harness != HARNESS_ZETTCODE else None,
             ),
         )
+        row_id = cursor.lastrowid
         self._added += 1
         if kind == KIND_SESSION and self._pairs is not None:
             pair = self._pairs.setdefault(tuple(sorted((sender[0], to[0]))), [0, now])  # type: ignore[arg-type]
@@ -261,7 +262,29 @@ class Store:
                 self._db.execute(
                     "DELETE FROM messages WHERE id <= (SELECT MAX(id) - (MAX(id) - MIN(id)) / 4 FROM messages)"
                 )
-        return self._one(cursor.lastrowid)
+        wire_to: dict[str, Any] = (
+            {"kind": KIND_GROUP, "name": to[0]}
+            if kind == KIND_GROUP
+            else {"kind": KIND_SESSION, "session_id": to[0], "handle": to[1], "title": to[2]}
+        )
+        wire_sender: dict[str, Any] = {"session_id": sender[0], "handle": sender[1], "title": sender[2]}
+        if from_harness != HARNESS_ZETTCODE and from_harness:
+            wire_sender["harness"] = from_harness
+        if kind == KIND_SESSION and to_harness and to_harness != HARNESS_ZETTCODE:
+            wire_to["harness"] = to_harness
+        return {
+            "id": row_id,
+            "ts": now,
+            "from": wire_sender,
+            "to": wire_to,
+            "recipients": list(recipients),
+            "text": text,
+            "via": via,
+            "hops": hops,
+            "mode": mode,
+            "status": status,
+            "disposition": disposition,
+        }
 
     def _size(self) -> int:
         """Return the bytes of the file that hold something: pages in use, not the pages deleted rows left free."""

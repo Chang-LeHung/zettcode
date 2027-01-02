@@ -131,20 +131,39 @@ def _context_bar_spans(
     ]
     fill_style = Style(foreground=fill_fg, bold=hot)
     track_style = Style(foreground=theme.border)
+    run_chars: list[str] = []
+    run_style: Style | None = None
     for cell in range(_CTX_BAR_WIDTH):
         if mark is not None and cell == mark:
+            if run_chars and run_style is not None:
+                spans.append(Span("".join(run_chars), run_style))
+                run_chars = []
+                run_style = None
             spans.append(
                 Span(
                     "\u2503" if passed else "\u2502",
                     Style(foreground=theme.error if passed else theme.warning, bold=passed),
                 )
             )
-        elif cell < full_cells:
-            spans.append(Span("\u2588", fill_style))
+            continue
+        if cell < full_cells:
+            ch = "\u2588"
+            st = fill_style
         elif cell == full_cells and partial_eighths > 0:
-            spans.append(Span(_CTX_BLOCKS[partial_eighths], fill_style))
+            ch = _CTX_BLOCKS[partial_eighths]
+            st = fill_style
         else:
-            spans.append(Span("\u2591", track_style))
+            ch = "\u2591"
+            st = track_style
+        if run_style is st:
+            run_chars.append(ch)
+        else:
+            if run_chars and run_style is not None:
+                spans.append(Span("".join(run_chars), run_style))
+            run_chars = [ch]
+            run_style = st
+    if run_chars and run_style is not None:
+        spans.append(Span("".join(run_chars), run_style))
 
     # Keep the numeric token count alongside the bar, showing ``used/window`` when the window is known.
     count_start = text.find("(")
@@ -992,10 +1011,13 @@ class BarsMixin(ShellState):
 
     def _render_epoch(self) -> int | None:
         """Return the current render-pass number, or ``None`` outside a paint."""
-        app = getattr(self, "app", None)
-        if app is None or getattr(app, "rendering", False) is not True:
+        try:
+            app = self.app
+            if app is None or app.rendering is not True:
+                return None
+            epoch = app.render_epoch
+        except AttributeError:
             return None
-        epoch = getattr(app, "render_epoch", None)
         return epoch if isinstance(epoch, int) else None
 
     def _model_now(self) -> ModelInfo | None:
@@ -1321,7 +1343,11 @@ class BarsMixin(ShellState):
                 permission=self.client.permission,
                 self_compact=self.client.self_compaction,
                 usage=self._usage,
-                tasks=self._foreground_tasks if choice is not None else plan_rows(self.client.session.tasks()),
+                tasks=(
+                    self._foreground_tasks
+                    if choice is not None
+                    else (plan_rows(raw_tasks) if (raw_tasks := self.client.session.tasks()) else ())
+                ),
                 frame=self.transcript.frame,
                 external_usage=(
                     (external.context, external.window, external.cache.rate if external.cache is not None else None)

@@ -79,3 +79,13 @@ class ScreenStack:
         if len(self._screens) == 1:
             return None
         return self._screens.pop()
+
+    def remove(self, screen: Screen) -> bool:
+        """Remove a non-base screen anywhere in the stack, returning whether it was present."""
+        if screen is self._screens[0]:
+            return False
+        try:
+            self._screens.remove(screen)
+        except ValueError:
+            return False
+        return True

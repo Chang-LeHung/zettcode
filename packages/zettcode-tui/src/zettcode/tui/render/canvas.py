@@ -62,6 +62,8 @@ def _style_id(style: Style) -> int:
                 bool(style.dim),
                 bool(style.strike),
                 bool(style.reverse),
+                bool(style.underline),
+                style.link,
             )
         )
         _STYLE_TO_ID[style] = sid
@@ -75,7 +77,7 @@ def _style_from_id(sid: int) -> Style:
     style = _ID_TO_STYLE.get(sid)
     if style is not None:
         return style
-    fg, bg, bold, italic, dim, strike, reverse = _rust_core.get_style(sid)
+    fg, bg, bold, italic, dim, strike, reverse, underline, link = _rust_core.get_style(sid)
     style = Style(
         foreground=fg,
         background=bg,
@@ -84,6 +86,8 @@ def _style_from_id(sid: int) -> Style:
         dim=dim,
         strike=strike,
         reverse=reverse,
+        underline=underline,
+        link=link,
     )
     object.__setattr__(style, "_rust_id", sid)
     _ID_TO_STYLE[sid] = style
@@ -605,6 +609,37 @@ class Canvas:
         rows = min(row_count, self.height - dy, source.height - sy)
         if rows <= 0:
             return
+        # Fast path: full-width non-self Python blit copies whole rows in C when no
+        # source row starts with a stray continuation cell that ``blit_row`` would strip.
+        if (
+            source is not self
+            and self._rust is None
+            and source._rust is None
+            and type(self).blit_row is _CANVAS_BLIT_ROW
+            and x == 0
+            and source_x == 0
+            and self.width == source.width
+            and (width is None or width >= self.width)
+            and self._cells is not None
+            and source._cells is not None
+            and (self.width == 0 or not any(source._cells[sy + o][0].continuation for o in range(rows)))
+        ):
+            dst_cells = self._cells
+            src_cells = source._cells
+            dst_uniform = self._row_uniform
+            src_uniform = source._row_uniform
+            dst_clean = self._row_clean_from
+            src_clean = source._row_clean_from
+            w = self.width
+            for offset in range(rows):
+                dst_y = dy + offset
+                src_y = sy + offset
+                dst_cells[dst_y] = list(src_cells[src_y])
+                if dst_uniform is not None:
+                    dst_uniform[dst_y] = src_uniform[src_y] if src_uniform is not None else False
+                if dst_clean is not None:
+                    dst_clean[dst_y] = src_clean[src_y] if src_clean is not None else w
+            return
         if source is self and dy > sy:
             for offset in range(rows - 1, -1, -1):
                 self.blit_row(source, x, dy + offset, source_x, sy + offset, width)
@@ -1005,6 +1040,14 @@ class Canvas:
             return
         if self._rust is not None:
             self._cells = None
+            if x1 - x0 == 1:
+                raw = self._rust.get_cell_raw(x0, y)
+                if raw is not None:
+                    glyph, sid, cont = raw
+                    if not cont:
+                        new_style = transform(_style_from_id(sid))
+                        self._rust.set_cell_raw(x0, y, glyph, _style_id(new_style), False)
+                return
             raw_row = self._rust.get_row_raw(y)
             for column in range(x0, x1):
                 glyph, sid, cont = raw_row[column]
@@ -1024,3 +1067,55 @@ class Canvas:
             self._row_uniform[y] = False
         if self._row_clean_from is not None and x1 > self._row_clean_from[y]:
             self._row_clean_from[y] = x1
+
+    def draw_shadow(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        *,
+        backdrop: str = "#000000",
+        page_bg: str = "#1a1d24",
+        amount: float = 0.35,
+    ) -> None:
+        """Softly darken a 1-cell right and bottom drop shadow around ``(x, y, width, height)``."""
+        if width <= 0 or height <= 0:
+            return
+        from .color import blend
+
+        cache: dict[Style, Style] = {}
+
+        def darken(style: Style) -> Style:
+            cached = cache.get(style)
+            if cached is not None:
+                return cached
+            bg = blend(style.background or page_bg, backdrop, amount)
+            fg = blend(style.foreground, backdrop, amount) if style.foreground is not None else None
+            # Deliberately omit ``link`` so drop-shadow cells never remain clickable hyperlinks.
+            shaded = Style(
+                foreground=fg,
+                background=bg,
+                bold=False,
+                italic=style.italic,
+                dim=True,
+                strike=style.strike,
+                reverse=style.reverse,
+                underline=style.underline,
+            )
+            cache[style] = shaded
+            return shaded
+
+        # Right 1-column shadow starting one row down.
+        right_x = x + width
+        if 0 <= right_x < self.width:
+            for row_y in range(y + 1, y + height + 1):
+                self.restyle(right_x, row_y, 1, darken)
+        # Bottom 1-row shadow shifted one column right.
+        bottom_y = y + height
+        if 0 <= bottom_y < self.height and width > 1:
+            self.restyle(x + 1, bottom_y, width - 1, darken)
+
+
+#: Original ``Canvas.blit_row`` method, compared by identity so monkeypatched tests still run ``blit_row``.
+_CANVAS_BLIT_ROW = Canvas.blit_row

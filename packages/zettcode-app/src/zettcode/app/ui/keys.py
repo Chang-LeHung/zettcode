@@ -66,6 +66,7 @@ class KeysMixin(ShellState):
     _sidebar_shortcut_hints_cache: (
         tuple[tuple[object, ...], tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]] | None
     ) = None
+    _status_shortcuts_cache: tuple[tuple[object, ...], tuple[str, ...]] | None = None
 
     def _install_keymap(self) -> None:
         """Register the global commands and their key bindings."""
@@ -241,13 +242,19 @@ class KeysMixin(ShellState):
             self.transcript.has_foldable_tools,
             sidebar_visible,
             summary,
-            tuple(sorted(self._keybinds.items())),
-            tuple(sorted(self._unbound_keybinds)),
+            frozenset(self._keybinds.items()),
+            frozenset(self._unbound_keybinds),
         )
 
     def _status_shortcuts(self) -> tuple[str, ...]:
         """Only advertise keys whose described action is available."""
-        return tuple(hint.text() for hint in self._shortcut_hints())
+        key = self._shortcut_state_key()
+        cached = self._status_shortcuts_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        result = tuple(hint.text() for hint in self._shortcut_hints())
+        self._status_shortcuts_cache = (key, result)
+        return result
 
     def _sidebar_shortcut_hints(self) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
         """Split the current shortcuts into the sidebar footer's fixed row and its enriched flow row."""

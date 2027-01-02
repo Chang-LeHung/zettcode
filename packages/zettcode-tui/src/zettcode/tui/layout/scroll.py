@@ -12,6 +12,7 @@ from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
 from ..render import Canvas, CanvasImage, Cell, ImagePlacement, Style, TextLine, detect_graphics_protocol
+from ..render.style import BLANK_CELL
 from ..render.text import slice_columns
 
 #: Rows one wheel event scrolls. One event is one row however fast they come, which is how Codex does it:
@@ -49,6 +50,11 @@ class LineSource(ABC):
     @abstractmethod
     def line(self, index: int, width: int) -> TextLine:
         """Return one line; only indexes that are actually visible are requested."""
+
+    def cache_key(self, width: int) -> object | None:
+        """Return an optional immutable version key for whole-viewport caching, or ``None``."""
+        del width
+        return None
 
 
 class StaticLines(LineSource):
@@ -137,6 +143,8 @@ class ScrollView(Widget):
         self.cache_rows = cache_rows
         self._row_cache: dict[tuple[int, int, str | None], tuple[TextLine, list[Cell]]] = {}
         self._inv_row_cache: dict[tuple[int, int, str | None], tuple[TextLine, list[Cell]]] = {}
+        self._viewport_cache: tuple[tuple[object, ...], Canvas, tuple[CanvasImage, ...]] | None = None
+        self._last_vp_key: tuple[object, ...] | None = None
 
     def set_source(self, source: LineSource) -> None:
         """Swap the backing ``LineSource`` and clear selection and row caches."""
@@ -144,6 +152,8 @@ class ScrollView(Widget):
         self.clear_selection()
         self._row_cache.clear()
         self._inv_row_cache.clear()
+        self._viewport_cache = None
+        self._last_vp_key = None
         self.invalidate()
 
     @property
@@ -187,10 +197,156 @@ class ScrollView(Widget):
             self._inv_row_cache.clear()
         elif use_cache and len(self._inv_row_cache) > 1024:
             self._inv_row_cache.clear()
-        # Track native image placements per occurrence (keyed by placement id + screen origin y)
-        # so identical images shown twice on screen each receive their own placement.
-        image_tracks: dict[tuple[int, int], tuple[ImagePlacement, int, int, set[int]]] = {}
         line_width = self.line_width
+        rect_x = self.rect.x
+        rect_y = self.rect.y
+        rect_w = self.rect.width
+        row_uniform = canvas._row_uniform
+        clean_from = canvas._row_clean_from
+        cells = canvas._cells
+        x1_clamped = min(canvas.width, rect_x + rect_w)
+        span_w = x1_clamped - rect_x
+        x_in_bounds = 0 <= rect_x < canvas.width and span_w > 0
+        canvas_h = canvas.height
+        top = self.top
+        visible_rows = min(self.rect.height, max(0, count - top))
+        rect_h = self.rect.height
+        # Whole-viewport retained snapshot cache: when the backing LineSource provides a versioned
+        # cache_key and nothing in the visible viewport changed (e.g. typing in the composer or
+        # animating an unrelated widget), blit the cached viewport in one operation instead of
+        # re-fetching and re-painting every visible row.
+        source_key = self.source.cache_key(line_width) if use_cache and rect_h > 0 and rect_x % 4 == 0 else None
+        if source_key is not None and cells is not None and x_in_bounds and 0 <= rect_y and rect_y + rect_h <= canvas_h:
+            first_cell = cells[rect_y][rect_x]
+            dest_bg: str | None = first_cell.style.background
+            uniform_vp = (
+                first_cell is BLANK_CELL
+                or (
+                    first_cell.character == " "
+                    and first_cell.style.foreground is None
+                    and not (
+                        first_cell.style.bold
+                        or first_cell.style.italic
+                        or first_cell.style.dim
+                        or first_cell.style.strike
+                        or first_cell.style.reverse
+                        or first_cell.style.underline
+                        or first_cell.style.link is not None
+                    )
+                )
+            ) and all(
+                cells[y][rect_x] is first_cell
+                and (
+                    (row_uniform is not None and row_uniform[y]) or (clean_from is not None and rect_x >= clean_from[y])
+                )
+                for y in range(rect_y, rect_y + rect_h)
+            )
+            if uniform_vp:
+                vp_key: tuple[object, ...] = (
+                    rect_x,
+                    rect_y,
+                    span_w,
+                    rect_h,
+                    line_width,
+                    top,
+                    count,
+                    selection,
+                    dest_bg,
+                    source_key,
+                    detect_graphics_protocol(),
+                )
+                cached_vp = self._viewport_cache
+                if cached_vp is not None and cached_vp[0] == vp_key:
+                    canvas.blit_rect(cached_vp[1], rect_x, rect_y)
+                    for img in cached_vp[2]:
+                        canvas.add_image(img)
+                    return
+                # During rapid streaming ``vp_key`` changes every frame: paint directly into
+                # ``canvas`` with zero offscreen allocation overhead, and snapshot only once a
+                # key repeats across consecutive frames (typing/idle/animating).
+                if self._last_vp_key != vp_key:
+                    self._last_vp_key = vp_key
+                    self._render_rows_into(
+                        canvas,
+                        count=count,
+                        top=top,
+                        visible_rows=visible_rows,
+                        selection=selection,
+                        line_width=line_width,
+                        use_cache=use_cache,
+                    )
+                    return
+                # Paint into a cached offscreen viewport canvas on the second consecutive matching frame.
+                vp_canvas = (
+                    cached_vp[1]
+                    if cached_vp is not None
+                    and cached_vp[1].width == span_w
+                    and cached_vp[1].height == rect_h
+                    and not cached_vp[1].uses_rust
+                    else Canvas(span_w, rect_h, _use_rust=False)
+                )
+                if dest_bg is not None:
+                    vp_canvas.clear(Style(background=dest_bg))
+                else:
+                    vp_canvas.clear()
+                orig_rect = self.rect
+                self.rect = Rect(0, 0, span_w, rect_h)
+                try:
+                    self._render_rows_into(
+                        vp_canvas,
+                        count=count,
+                        top=top,
+                        visible_rows=visible_rows,
+                        selection=selection,
+                        line_width=line_width,
+                        use_cache=use_cache,
+                    )
+                finally:
+                    self.rect = orig_rect
+                shifted_images = tuple(
+                    CanvasImage(
+                        image_id=img.image_id,
+                        png_bytes=img.png_bytes,
+                        x=img.x + rect_x,
+                        y=img.y + rect_y,
+                        cols=img.cols,
+                        rows=img.rows,
+                        px_width=img.px_width,
+                        px_height=img.px_height,
+                        src_row_start=img.src_row_start,
+                        src_row_count=img.src_row_count,
+                        total_rows=img.total_rows,
+                    )
+                    for img in vp_canvas.images
+                )
+                self._viewport_cache = (vp_key, vp_canvas, shifted_images)
+                canvas.blit_rect(vp_canvas, rect_x, rect_y)
+                for img in shifted_images:
+                    canvas.add_image(img)
+                return
+        self._render_rows_into(
+            canvas,
+            count=count,
+            top=top,
+            visible_rows=visible_rows,
+            selection=selection,
+            line_width=line_width,
+            use_cache=use_cache,
+        )
+
+    def _render_rows_into(
+        self,
+        canvas: Canvas,
+        *,
+        count: int,
+        top: int,
+        visible_rows: int,
+        selection: Selection | None,
+        line_width: int,
+        use_cache: bool,
+    ) -> None:
+        """Render visible rows into ``canvas`` using ``self.rect`` geometry."""
+        image_tracks: dict[tuple[int, int], tuple[ImagePlacement, int, int, set[int]]] = {}
         rect_x = self.rect.x
         rect_y = self.rect.y
         rect_w = self.rect.width
@@ -210,8 +366,6 @@ class ScrollView(Widget):
         inv_row_cache = self._inv_row_cache
         row_cache_get = row_cache.get
         inv_row_cache_get = inv_row_cache.get
-        top = self.top
-        visible_rows = min(self.rect.height, max(0, count - top))
         for row in range(visible_rows):
             index = top + row
             line = source_line(index, line_width)
@@ -222,13 +376,24 @@ class ScrollView(Widget):
                 target_row = cells[y]
                 first_cell = target_row[rect_x]
                 uniform_bg = (
-                    first_cell.character == " "
-                    and first_cell.style == Style(background=first_cell.style.background)
-                    and (
-                        (row_uniform is not None and row_uniform[y])
-                        or (clean_from is not None and rect_x >= clean_from[y])
-                        or all(cell is first_cell for cell in target_row[rect_x:x1_clamped])
+                    first_cell is BLANK_CELL
+                    or (
+                        first_cell.character == " "
+                        and first_cell.style.foreground is None
+                        and not (
+                            first_cell.style.bold
+                            or first_cell.style.italic
+                            or first_cell.style.dim
+                            or first_cell.style.strike
+                            or first_cell.style.reverse
+                            or first_cell.style.underline
+                            or first_cell.style.link is not None
+                        )
                     )
+                ) and (
+                    (row_uniform is not None and row_uniform[y])
+                    or (clean_from is not None and rect_x >= clean_from[y])
+                    or all(cell is first_cell for cell in target_row[rect_x:x1_clamped])
                 )
                 if uniform_bg:
                     key = (id(line), span_w, first_cell.style.background)
@@ -479,7 +644,7 @@ class ScrollView(Widget):
         if event.action is MouseAction.SCROLL_DOWN and inside:
             self._wheel(1)
             return True
-        if event.action is MouseAction.DOWN and inside:
+        if event.action is MouseAction.DOWN and event.button == 0 and inside:
             point = self._point(event.x, event.y)
             now = self.clock()
             same_target = (

@@ -28,8 +28,10 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import datetime, timezone
 from functools import cache
 from typing import Annotated, Any, Literal, TypeAlias, cast, overload
@@ -337,9 +339,45 @@ class HeadLine(BaseModel):
 
 
 Line: TypeAlias = Annotated[SessionLine | MessageLine | CompactionLine | HeadLine, Field(discriminator="kind")]
-# `TypeAdapter` takes a `TypeForm`, which mypy does not recognise in an `Annotated` union alias; the declared type
-# on the left is what callers get.
-LINES: TypeAdapter[SessionLine | MessageLine | CompactionLine | HeadLine] = TypeAdapter(cast(Any, Line))
+_LineUnion: TypeAlias = SessionLine | MessageLine | CompactionLine | HeadLine
+
+
+class _LazyLinesAdapter:
+    """Defer compiling Pydantic's ``TypeAdapter(Line)`` schema until the first session record is parsed."""
+
+    __slots__ = ("_adapter", "_lock")
+
+    def __init__(self) -> None:
+        self._adapter: TypeAdapter[_LineUnion] | None = None
+        self._lock = threading.Lock()
+
+    def _get(self) -> TypeAdapter[_LineUnion]:
+        adapter = self._adapter
+        if adapter is None:
+            with self._lock:
+                adapter = self._adapter
+                if adapter is None:
+                    adapter = TypeAdapter(cast(Any, Line))
+                    self._adapter = adapter
+        return adapter
+
+    def validate_json(self, data: str | bytes | bytearray, **kwargs: Any) -> _LineUnion:
+        return self._get().validate_json(data, **kwargs)
+
+    def validate_python(self, obj: Any, **kwargs: Any) -> _LineUnion:
+        return self._get().validate_python(obj, **kwargs)
+
+    def dump_json(self, instance: _LineUnion, **kwargs: Any) -> bytes:
+        return self._get().dump_json(instance, **kwargs)
+
+    def dump_python(self, instance: _LineUnion, **kwargs: Any) -> Any:
+        return self._get().dump_python(instance, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._get(), name)
+
+
+LINES: TypeAdapter[_LineUnion] = cast(TypeAdapter[_LineUnion], _LazyLinesAdapter())
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +396,7 @@ class Session:
     messages: tuple[MessageLine, ...]
     compactions: tuple[CompactionLine, ...]
     head_id: str | None
+    _branch_cache: tuple[MessageLine, ...] | None = dataclass_field(default=None, init=False, repr=False, compare=False)
 
     @property
     def session_id(self) -> str:
@@ -394,6 +433,9 @@ class Session:
         A fork leaves the abandoned branch in the file; this walk is what keeps
         the fork out of the active context.
         """
+        cached = self._branch_cache
+        if cached is not None:
+            return cached
         by_id = {line.id: line for line in self.messages}
         branch: list[MessageLine] = []
         visited: set[str] = set()
@@ -408,7 +450,9 @@ class Session:
             branch.append(line)
             current = line.parent
         branch.reverse()
-        return tuple(branch)
+        result = tuple(branch)
+        object.__setattr__(self, "_branch_cache", result)
+        return result
 
     def checkpoint_for(self, branch: tuple[MessageLine, ...] | None = None) -> CompactionLine | None:
         """Return the newest checkpoint whose boundary the branch still contains."""

@@ -17,7 +17,7 @@ from zettcode.prompt import MentionPart, PromptPart, plain_text_part
 from zettcode.tui import Canvas, KeyEvent, Point, Span, Style, TextArea
 from zettcode.tui.core.events import AnyEvent
 from zettcode.tui.core.host import Host
-from zettcode.tui.render import display_width
+from zettcode.tui.render import blend, display_width
 
 from ..clipboard import image_from_paste
 
@@ -414,10 +414,22 @@ class Composer(TextArea):
         text = self.text
         if not self.pastes and not self.images and "@" not in text and not text.lstrip().startswith("/"):
             return (Span(line, body),)
-        paste_chip = Style(foreground=self.theme.warning, background=body.background, bold=True)
-        image_chip = Style(foreground=self.theme.tools.image, background=body.background, bold=True)
+        chip_base_bg = body.background
+        paste_chip = Style(
+            foreground=self.theme.warning,
+            background=blend(chip_base_bg, self.theme.warning, 0.16) if chip_base_bg is not None else None,
+            bold=True,
+        )
+        image_chip = Style(
+            foreground=self.theme.tools.image,
+            background=blend(chip_base_bg, self.theme.tools.image, 0.16) if chip_base_bg is not None else None,
+            bold=True,
+        )
         styles = {
-            "mention": Style(foreground=self.theme.accent_bright, background=body.background),
+            "mention": Style(
+                foreground=self.theme.accent_bright,
+                background=blend(chip_base_bg, self.theme.accent_bright, 0.12) if chip_base_bg is not None else None,
+            ),
             "command": Style(foreground=self.theme.accent, background=body.background, bold=True),
         }
         ranges = [

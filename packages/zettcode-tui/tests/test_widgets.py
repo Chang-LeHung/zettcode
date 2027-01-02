@@ -397,7 +397,7 @@ def test_completion_popup_bands_the_selection_and_scrolls():
     # No frame: the menu is a list, and the selection is a band across the row
     # rather than a border drawn around the text.
     # The band pads the row to the full width, so compare the visible text.
-    assert row_text(canvas, 0).rstrip() == " /cmd0  about 0"
+    assert row_text(canvas, 0).rstrip() == "\u258e/cmd0  about 0"
     assert popup.preferred_size().height == 3
     assert {cell.style.background for cell in canvas.cells[0]} == {DARK.selection}
     assert canvas.cells[1][1].style.background == DARK.surface
@@ -975,3 +975,98 @@ def test_overlay_scrim_dims_both_halves_of_half_block_pixel_sprites():
     edge = canvas.cell_at(1, 0).style
     assert edge.foreground is not None and edge.foreground != "#5098e8"
     assert edge.dim is True
+
+
+def test_focus_next_skips_non_interactive_toast_layer():
+    from zettcode.tui.layout import Slot, VBox
+
+    first = TextArea(prompt="> ")
+    second = TextArea(prompt="> ")
+    app = TuiApp(VBox([Slot(first), Slot(second)]), width=40, height=10)
+    app.mount()
+    assert app.focused_widget() is first
+    app.push_screen(Screen(Toast("Saved"), name="toast", modal=False, interactive=False))
+    app.focus_next(1)
+    assert app.focused_widget() is second
+    # Popping the non-interactive toast must not yank focus back to ``first``.
+    app.pop_screen()
+    assert app.focused_widget() is second
+
+    # Pushing a non-interactive screen that happens to contain a focusable widget must not steal focus.
+    app.push_screen(Screen(TextArea(prompt="> "), name="passive", modal=False, interactive=False))
+    assert app.focused_widget() is second
+    app.pop_screen()
+    assert app.focused_widget() is second
+
+    # Removing a modal buried under a non-interactive toast restores focus to the base layer.
+    modal_input = TextArea(prompt="> ")
+    modal_screen = Screen(modal_input, name="modal", modal=True, interactive=True)
+    app.push_screen(modal_screen)
+    assert app.focused_widget() is modal_input
+    app.push_screen(Screen(Toast("Notice"), name="toast", modal=False, interactive=False))
+    assert app.remove_screen(modal_screen)
+    assert app.focused_widget() is second
+
+
+def test_textarea_click_places_cursor_and_completion_click_selects():
+    area = TextArea(prompt="> ")
+    area.set_text("hello world")
+    area.layout(Rect(0, 0, 30, 3))
+    app = TuiApp(area, width=30, height=3)
+    app.mount()
+    app.dispatch(MouseEvent(x=5, y=0, action=MouseAction.DOWN, button=0))
+    assert area.position == 3
+
+    # Surface padding bottom row clamps to the last visible row rather than jumping offscreen.
+    surfaced = TextArea(prompt="> ", surface=True)
+    surfaced.set_text("line0\nline1\nline2\nline3")
+    surfaced.position = len("line0")
+    surfaced.layout(Rect(0, 0, 30, 3))
+    app_surf = TuiApp(surfaced, width=30, height=3)
+    app_surf.mount()
+    app_surf.dispatch(MouseEvent(x=2, y=2, action=MouseAction.DOWN, button=0))
+    assert surfaced.position <= len("line0")
+
+    picked: list[str] = []
+    popup = CompletionPopup(
+        [CompletionItem("/help"), CompletionItem("/model")],
+        on_select=lambda item: picked.append(item.value),
+    )
+    popup.layout(Rect(0, 0, 20, 4))
+    app2 = TuiApp(popup, width=20, height=4)
+    app2.mount()
+    assert app2.dispatch(MouseEvent(x=2, y=1, action=MouseAction.DOWN, button=0))
+    assert picked == ["/model"]
+
+
+def test_list_page_fuzzy_filter_and_click_activation():
+    from zettcode.tui.widgets.list_page import ListPage
+
+    picked: list[object] = []
+    page = ListPage(
+        [
+            ListItem("hdr", "zett header", "", disabled=True),
+            ListItem("ws1", "alpha workspace", "first"),
+            ListItem("ws2", "zettcode repo", "second"),
+        ],
+        title="Switch",
+        on_select=lambda item: picked.append(item.value),
+        filterable=True,
+        activate_on_click=True,
+    )
+    from zettcode.tui.core.events import TextEvent
+
+    harness = Harness(page, width=40, height=10)
+    # Control characters are stripped and disabled top matches are skipped when selecting.
+    harness.dispatch(TextEvent(text="z\x00e"))
+    assert page._filter_query == "ze"
+    assert page.list.items[page.list.selected].value == "ws2"
+    # Filtering to only disabled items clears selection to -1 instead of highlighting a disabled row.
+    harness.dispatch(TextEvent(text="tt header"))
+    assert [item.value for item in page.list.items] == ["hdr"]
+    assert page.list.selected == -1
+    harness.press("ctrl_u")
+    harness.dispatch(TextEvent(text="zcr"))
+    assert [item.value for item in page.list.items] == ["ws2"]
+    harness.click(page.list.rect.x + 2, page.list.rect.y)
+    assert picked == ["ws2"]

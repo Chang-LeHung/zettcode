@@ -31,6 +31,9 @@ _header_left_cache: tuple[tuple[object, ...], Row] | None = None
 #: Last header-right row keyed by the row class, builder, model name, effort, and no-model label it shows.
 _header_right_cache: tuple[tuple[object, ...], Row] | None = None
 
+#: Last status-left row keyed by its displayed activity/model inputs so steady frames skip rebuilding it.
+_status_left_cache: tuple[tuple[object, ...], Row] | None = None
+
 #: The status-right row and the row class, label builders, and platform modifier its shortcut text was built with.
 _status_right_cache: tuple[tuple[object, ...], Row] | None = None
 
@@ -52,6 +55,26 @@ def _header_right_cache_key(context: ShellContext) -> tuple[object, ...]:
     """Return every displayed input of :meth:`ShellRows.render_header_right`, leaving out animation frames."""
     model = context.model
     return (model.name, model.effort, model.efforts)
+
+
+def _status_left_cache_key(context: ShellContext) -> tuple[object, ...]:
+    """Return every displayed input of :meth:`ShellRows.render_status_left` and its status-row styling."""
+    activity = context.activity
+    model = context.model.config
+    return (
+        activity.busy,
+        activity_glyph(activity.frame) if activity.busy else STATUS,
+        activity.note,
+        activity.status,
+        activity.permission,
+        activity.self_compact,
+        activity.usage,
+        activity.external_usage,
+        activity.external_mode,
+        activity.external_tokens,
+        activity.external_speed,
+        model.context_window if model is not None else None,
+    )
 
 
 class ShellRows(TuiPlugin):
@@ -129,6 +152,24 @@ class ShellRows(TuiPlugin):
 
     def render_status_left(self, context: ShellContext) -> Row:
         """Show the activity glyph, status word, mode, and token use; the session is in the header."""
+        global _status_left_cache
+        key = (
+            _status_left_cache_key(context),
+            labels.Row,
+            labels.StatusRow,
+            labels.status_left,
+            usage_parts,
+            context_share,
+            context_size,
+            compact_tokens,
+            activity_glyph,
+            STATUS,
+            ARROW_UP,
+            ARROW_DOWN,
+        )
+        cached = _status_left_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         activity = context.activity
         icon = activity_glyph(activity.frame) if activity.busy else STATUS
         label = activity.note or ("" if activity.status == Activity.RUNNING else activity.status)
@@ -145,7 +186,7 @@ class ShellRows(TuiPlugin):
                 token_parts = " ".join(pieces)
             speed = activity.external_speed
             speed_part = "" if speed is None else (f"{speed:.0f} tok/s" if speed >= 10 else f"{speed:.1f} tok/s")
-            return labels.status_left(
+            row = labels.status_left(
                 label,
                 icon=icon,
                 permission=activity.external_mode or "ask",
@@ -154,9 +195,11 @@ class ShellRows(TuiPlugin):
                 speed=speed_part,
                 ctx=f"ctx {size}" if size else "",
             )
+            _status_left_cache = (key, row)
+            return row
         counters = usage_parts(activity.usage)
         model = context.model.config
-        return labels.status_left(
+        row = labels.status_left(
             label,
             icon=icon,
             permission=activity.permission,
@@ -166,6 +209,8 @@ class ShellRows(TuiPlugin):
             ctx=context_share(activity.usage, model.context_window) if model is not None else "",
             **counters,
         )
+        _status_left_cache = (key, row)
+        return row
 
     def render_status_right(self, context: ShellContext) -> Row:
         """Provide the keys slot and its initial shortcut."""

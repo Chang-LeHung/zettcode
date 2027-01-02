@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from typing import TypeAlias
 
 RawCell: TypeAlias = tuple[str, int, bool]
-StyleTuple: TypeAlias = tuple[str | None, str | None, bool, bool, bool, bool, bool]
+StyleTuple: TypeAlias = tuple[str | None, str | None, bool, bool, bool, bool, bool, bool, str | None]
 HalfBlockSpan: TypeAlias = tuple[str, str, str | None]
 HalfBlockRow: TypeAlias = list[HalfBlockSpan]
 NativeImagePayload: TypeAlias = tuple[int, int, int, int, int, int, bytes]
@@ -103,6 +103,8 @@ def register_style(
     dim: bool,
     strike: bool,
     reverse: bool,
+    underline: bool = False,
+    link: str | None = None,
 ) -> int: ...
 def get_style(style_id: int) -> StyleTuple: ...
 def register_wcwidth(func: Callable[[str], int]) -> None: ...

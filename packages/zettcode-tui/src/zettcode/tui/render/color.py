@@ -170,6 +170,8 @@ def encode_style(style: Style, depth: ColorDepth = ColorDepth.TRUECOLOR) -> str:
         codes.append("2")  # SGR 2: faint
     if style.italic:
         codes.append("3")  # SGR 3: italic
+    if style.underline:
+        codes.append("4")  # SGR 4: underline
     if style.strike:
         codes.append("9")  # SGR 9: crossed out
     if style.reverse:

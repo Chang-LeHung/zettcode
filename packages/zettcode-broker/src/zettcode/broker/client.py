@@ -413,6 +413,21 @@ class BrokerClient:
         self._session = info
         self._schedule_push()
 
+    @property
+    def started(self) -> bool:
+        """Return whether the background connection supervisor or registration pusher is active."""
+        return self._supervisor is not None or self._connected or self._pusher is not None
+
+    @property
+    def closing(self) -> bool:
+        """Return whether this client has begun shutting down."""
+        return self._closing
+
+    @property
+    def incompatible(self) -> bool:
+        """Return whether the broker finder reported an incompatible protocol version."""
+        return bool(getattr(self._finder, "incompatible", False))
+
     async def start(self) -> None:
         """Begin connecting in the background; returns at once."""
         if self._supervisor is None and not self._closing:

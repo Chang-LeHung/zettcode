@@ -387,12 +387,46 @@ class TextArea(Widget):
         """Show the cursor only while this editor actually has focus."""
         return self._cursor_screen if self.focused else None
 
+    def _position_for_point(self, x: int, y: int) -> int:
+        """Map a screen cell ``(x, y)`` inside this editor to the nearest character offset."""
+        inner_width = max(1, self.rect.width)
+        top = 1 if self.surface and self.rect.height >= 3 else 0
+        inner_height = max(1, self.rect.height - (2 if top else 0))
+        lines, (cursor_row, _cursor_column) = self._layout_cached(inner_width)
+        if not lines:
+            return 0
+        first_visible = max(0, cursor_row - inner_height + 1)
+        local_row = min(inner_height - 1, max(0, y - (self.rect.y + top)))
+        target_row = min(len(lines) - 1, first_visible + local_row)
+        row_starts = self._row_starts(lines)
+        row_text = lines[target_row]
+        lead = self.prompt_width if target_row == 0 else 0
+        target_col = max(0, x - (self.rect.x + lead))
+        used = 0
+        offset = 0
+        for index, ch in enumerate(row_text):
+            ch_w = 1 if (not self.expand_tabs and ch == "\t") else display_width(ch)
+            if used + ch_w > target_col:
+                offset = index
+                break
+            used += ch_w
+            offset = index + 1
+        return min(len(self.text), row_starts[target_row] + offset)
+
     def handle(self, event, host: Host) -> bool:
         """Route a key, paste, or click to the matching editing operation."""
         if isinstance(event, MouseEvent) and self.rect.contains(event.x, event.y):
-            if event.action is MouseAction.DOWN:
+            if event.action is MouseAction.DOWN and event.button == 0:
                 host.focus(self)
+                if self.text:
+                    self._completion_state = None
+                    self.position = self._position_for_point(event.x, event.y)
                 return True
+            if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+                moved = self._move_vertical(-1 if event.action is MouseAction.SCROLL_UP else 1)
+                if moved:
+                    self._completion_state = None
+                return moved
             return False
         if host.focused_widget() is not self:
             return False

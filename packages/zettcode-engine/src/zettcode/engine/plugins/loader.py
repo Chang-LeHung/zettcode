@@ -90,9 +90,13 @@ def installed_entry_points(*, terminal: bool = False) -> tuple[EntryPoint, ...]:
     cached = _ENTRY_POINTS_CACHE.get(key)
     if cached is not None and cached[0] is entry_points:
         return cached[1]
-    found = list(entry_points(group=PLUGIN_ENTRY_POINT_GROUP))
     if terminal:
-        found.extend(entry_points(group=TERMINAL_ENTRY_POINT_GROUP))
+        # Single-pass scan over installed distributions instead of scanning sys.path twice.
+        all_eps = entry_points()
+        found = list(all_eps.select(group=PLUGIN_ENTRY_POINT_GROUP))
+        found.extend(all_eps.select(group=TERMINAL_ENTRY_POINT_GROUP))
+    else:
+        found = list(entry_points(group=PLUGIN_ENTRY_POINT_GROUP))
     result = tuple(sorted(found, key=lambda point: (point.name, _distribution(point) or "")))
     if len(_ENTRY_POINTS_CACHE) >= 8:
         _ENTRY_POINTS_CACHE.clear()

@@ -362,6 +362,8 @@ class ConfirmDialog(Widget):
 
         # Fill opaque elevated card surface so underlying screens never bleed through.
         canvas.fill(x, y, w, h, Style(background=theme.surface))
+        if w < canvas.width or h < canvas.height:
+            canvas.draw_shadow(x, y, w, h, page_bg=theme.page_bg, amount=0.35 if theme.is_dark else 0.16)
 
         # Top rounded border & side rails & bottom rounded border.
         horiz = "─" * inner_w

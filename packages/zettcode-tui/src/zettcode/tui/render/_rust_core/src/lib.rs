@@ -25,6 +25,7 @@ const FLAG_DIM: u8 = 1 << 1;
 const FLAG_ITALIC: u8 = 1 << 2;
 const FLAG_STRIKE: u8 = 1 << 3;
 const FLAG_REVERSE: u8 = 1 << 4;
+const FLAG_UNDERLINE: u8 = 1 << 5;
 
 const DEPTH_MONO: u32 = 1;
 const DEPTH_ANSI16: u32 = 16;
@@ -177,6 +178,9 @@ fn encode_sgr(
     if (flags & FLAG_ITALIC) != 0 {
         out.push_str(";3");
     }
+    if (flags & FLAG_UNDERLINE) != 0 {
+        out.push_str(";4");
+    }
     if (flags & FLAG_STRIKE) != 0 {
         out.push_str(";9");
     }
@@ -195,15 +199,23 @@ fn encode_sgr(
     out
 }
 
+fn sanitize_osc8_url(url: &str) -> String {
+    url.chars()
+        .filter(|&c| (' '..='~').contains(&c) || (c as u32) >= 0xA0)
+        .collect()
+}
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct StyleKey {
     fg: Option<String>,
     bg: Option<String>,
     flags: u8,
+    link: Option<String>,
 }
 
 struct StyleEntry {
     key: StyleKey,
+    safe_link: Option<String>,
     sgr_truecolor: String,
     sgr_ansi256: String,
     sgr_ansi16: String,
@@ -215,8 +227,14 @@ impl StyleEntry {
         let fg_rgb = key.fg.as_deref().and_then(parse_hex);
         let bg_rgb = key.bg.as_deref().and_then(parse_hex);
         let flags = key.flags;
+        let safe_link = key
+            .link
+            .as_deref()
+            .map(sanitize_osc8_url)
+            .filter(|s| !s.is_empty());
         Self {
             key,
+            safe_link,
             sgr_truecolor: encode_sgr(fg_rgb, bg_rgb, flags, DEPTH_TRUECOLOR),
             sgr_ansi256: encode_sgr(fg_rgb, bg_rgb, flags, DEPTH_ANSI256),
             sgr_ansi16: encode_sgr(fg_rgb, bg_rgb, flags, DEPTH_ANSI16),
@@ -249,6 +267,7 @@ impl StyleTable {
             fg: None,
             bg: None,
             flags: 0,
+            link: None,
         };
         let mut index = HashMap::new();
         index.insert(default_key.clone(), 0);
@@ -285,6 +304,7 @@ impl StyleTable {
                 fg: base_key.fg.clone(),
                 bg: existing_bg,
                 flags: base_key.flags,
+                link: base_key.link.clone(),
             };
             self.intern(new_key)
         };
@@ -301,6 +321,7 @@ impl StyleTable {
             fg: cur.fg.clone(),
             bg: cur.bg.clone(),
             flags: cur.flags ^ FLAG_REVERSE,
+            link: cur.link.clone(),
         };
         let resolved = self.intern(new_key);
         self.invert.insert(style_id, resolved);
@@ -320,6 +341,7 @@ impl StyleTable {
                 fg: None,
                 bg: Some(background),
                 flags: 0,
+                link: None,
             }),
         };
         self.blank.insert(style_id, resolved);
@@ -596,6 +618,8 @@ fn fill_glyph_width(py: Python<'_>, character: &str) -> usize {
 }
 
 #[pyfunction]
+#[pyo3(signature = (foreground, background, bold, italic, dim, strike, reverse, underline=false, link=None))]
+#[allow(clippy::too_many_arguments)]
 fn register_style(
     foreground: Option<String>,
     background: Option<String>,
@@ -604,6 +628,8 @@ fn register_style(
     dim: bool,
     strike: bool,
     reverse: bool,
+    underline: bool,
+    link: Option<String>,
 ) -> u32 {
     let mut flags = 0u8;
     if bold {
@@ -621,10 +647,14 @@ fn register_style(
     if reverse {
         flags |= FLAG_REVERSE;
     }
+    if underline {
+        flags |= FLAG_UNDERLINE;
+    }
     let key = StyleKey {
         fg: foreground,
         bg: background,
         flags,
+        link,
     };
     {
         let tbl = styles().read().unwrap();
@@ -1680,14 +1710,28 @@ fn render_diff(current: &RustCanvas, previous: Option<&RustCanvas>, depth: u32) 
         }
         let _ = write!(out, "\x1b[{};{}H", y + 1, start + 1);
         let mut active_style: Option<u32> = None;
+        let mut active_link: Option<&str> = None;
         for &cell in &row[start..=end] {
             if cell_is_cont(cell) {
                 continue;
             }
             let sid = cell_style_id(cell);
+            let entry = &stbl.entries[sid as usize];
             if active_style != Some(sid) {
-                out.push_str(stbl.entries[sid as usize].sgr(depth));
+                out.push_str(entry.sgr(depth));
                 active_style = Some(sid);
+            }
+            let cell_link = entry.safe_link.as_deref();
+            if cell_link != active_link {
+                match cell_link {
+                    Some(url) => {
+                        let _ = write!(out, "\x1b]8;;{url}\x1b\\");
+                    }
+                    None => {
+                        out.push_str("\x1b]8;;\x1b\\");
+                    }
+                }
+                active_link = cell_link;
             }
             let glyph = &gtbl.glyphs[cell_glyph_id(cell) as usize];
             if glyph.is_empty() {
@@ -1695,6 +1739,9 @@ fn render_diff(current: &RustCanvas, previous: Option<&RustCanvas>, depth: u32) 
             } else {
                 out.push_str(glyph);
             }
+        }
+        if active_link.is_some() {
+            out.push_str("\x1b]8;;\x1b\\");
         }
         out.push_str("\x1b[0m");
     }
@@ -1764,7 +1811,20 @@ fn rect_overlaps_diff(
 }
 
 #[pyfunction]
-fn get_style(style_id: u32) -> (Option<String>, Option<String>, bool, bool, bool, bool, bool) {
+#[allow(clippy::type_complexity)]
+fn get_style(
+    style_id: u32,
+) -> (
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    Option<String>,
+) {
     let tbl = styles().read().unwrap();
     let key = &tbl.entries[style_id as usize].key;
     (
@@ -1775,6 +1835,8 @@ fn get_style(style_id: u32) -> (Option<String>, Option<String>, bool, bool, bool
         (key.flags & FLAG_DIM) != 0,
         (key.flags & FLAG_STRIKE) != 0,
         (key.flags & FLAG_REVERSE) != 0,
+        (key.flags & FLAG_UNDERLINE) != 0,
+        key.link.clone(),
     )
 }
 
@@ -1817,6 +1879,8 @@ mod tests {
             false,
             false,
             false,
+            false,
+            None,
         );
         let mut src = RustCanvas::new(6, 3);
         src.clear(sid);
@@ -1829,6 +1893,32 @@ mod tests {
 
         let mut wrong = RustCanvas::new(5, 3);
         assert!(wrong.copy_from(&src).is_err());
+    }
+
+    #[test]
+    fn underline_and_osc8_link_render_diff() {
+        let sid = register_style(
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            Some("https://example.com\x1b]0;bad\x07".to_string()),
+        );
+        let (_, _, _, _, _, _, _, underline, link) = get_style(sid);
+        assert!(underline);
+        assert_eq!(link.as_deref(), Some("https://example.com\x1b]0;bad\x07"));
+        let mut canvas = RustCanvas::new(2, 1);
+        canvas.cells[0] = pack_cell(ascii_glyph_id(b'a'), sid, false);
+        canvas.cells[1] = pack_cell(ascii_glyph_id(b'b'), 0, false);
+        let (out, painted) = render_diff(&canvas, None, DEPTH_TRUECOLOR);
+        assert!(painted);
+        assert!(out.contains("\x1b[0;4m"));
+        assert!(out.contains("\x1b]8;;https://example.com]0;bad\x1b\\a\x1b[0m\x1b]8;;\x1b\\b"));
+        assert!(!out.contains('\x07'));
     }
 
     #[test]

@@ -8,7 +8,7 @@ from functools import lru_cache
 
 from wcwidth import wcwidth
 
-from .style import Span, Style
+from .style import DEFAULT_STYLE, Span, Style
 
 ELLIPSIS = "…"
 _WORD_SPLIT = re.compile(r" +|[^ ]+")
@@ -271,12 +271,14 @@ def expand_span_tabs(spans: Sequence[Span], *, tab_size: int = 4, start_column: 
         tab_size: Cells between tab stops.
         start_column: Column the first span begins at.
     """
+    if not any("\t" in span.text for span in spans):
+        return spans if isinstance(spans, tuple) else tuple(spans)
     expanded: list[Span] = []
     column = start_column
     for span in spans:
         if "\t" not in span.text:
             expanded.append(span)
-            column += display_width(span.text)
+            column += span.width
             continue
         parts: list[str] = []
         for character in span.text:
@@ -306,40 +308,82 @@ def wrap_spans(spans: Sequence[Span], width: int) -> list[tuple[Span, ...]]:
     rows: list[tuple[Span, ...]] = []
     row: list[Span] = []
     chunk_parts: list[str] = []
-    chunk_style: Style = Style()
+    chunk_style: Style = DEFAULT_STYLE
     used = 0
     for span in spans:
         text = span.text
         if not text:
             continue
+        style = span.style
         span_width = span.width
         if used + span_width <= width:
             # The whole fragment fits on this row, so no character of it can wrap:
             # it joins the run in progress when the style is the same and starts a
             # new one when it is not, exactly as placing it character by character
             # would, without visiting each character to say so.
-            if chunk_parts and chunk_style != span.style:
+            if chunk_parts and chunk_style is not style and chunk_style != style:
                 row.append(Span("".join(chunk_parts), chunk_style))
                 chunk_parts.clear()
-            chunk_style = span.style
+            chunk_style = style
             chunk_parts.append(text)
             used += span_width
             continue
-        for character in text:
-            char_width = character_width(character)
+        if text.isascii() and text.isprintable():
+            # Printable ASCII is one column per character, so slice whole rows at C speed.
+            pos = 0
+            length = len(text)
+            if chunk_parts and chunk_style is not style and chunk_style != style:
+                row.append(Span("".join(chunk_parts), chunk_style))
+                chunk_parts.clear()
+            chunk_style = style
+            while pos < length:
+                rem = width - used
+                if rem <= 0:
+                    if chunk_parts:
+                        row.append(Span("".join(chunk_parts), chunk_style))
+                        chunk_parts.clear()
+                    rows.append(tuple(row))
+                    row = []
+                    used = 0
+                    rem = width
+                take = min(rem, length - pos)
+                piece = text[pos : pos + take]
+                pos += take
+                used += take
+                if pos < length:
+                    if chunk_parts:
+                        chunk_parts.append(piece)
+                        row.append(Span("".join(chunk_parts), chunk_style))
+                        chunk_parts.clear()
+                    else:
+                        row.append(Span(piece, style))
+                    rows.append(tuple(row))
+                    row = []
+                    used = 0
+                else:
+                    chunk_parts.append(piece)
+            continue
+        if chunk_parts and chunk_style is not style and chunk_style != style:
+            row.append(Span("".join(chunk_parts), chunk_style))
+            chunk_parts.clear()
+        chunk_style = style
+        seg_start = 0
+        measure = character_width
+        for index, character in enumerate(text):
+            char_width = measure(character)
             if used and used + char_width > width:
+                if index > seg_start:
+                    chunk_parts.append(text[seg_start:index])
                 if chunk_parts:
                     row.append(Span("".join(chunk_parts), chunk_style))
                     chunk_parts.clear()
                 rows.append(tuple(row))
                 row = []
                 used = 0
-            if chunk_parts and chunk_style != span.style:
-                row.append(Span("".join(chunk_parts), chunk_style))
-                chunk_parts.clear()
-            chunk_style = span.style
-            chunk_parts.append(character)
+                seg_start = index
             used += char_width
+        if seg_start < len(text):
+            chunk_parts.append(text[seg_start:])
     if chunk_parts:
         row.append(Span("".join(chunk_parts), chunk_style))
     rows.append(tuple(row))

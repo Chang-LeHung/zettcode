@@ -573,7 +573,8 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
                 items.append(ListItem(session.key, f"{ws_label} · {tag}{session.title}", session.status))
         items.append(ListItem("__add__", "+ Add workspace directory", "Register a new folder in the sidebar"))
 
-        def _choose(value: object) -> None:
+        def _choose(selected: object) -> None:
+            value = selected.value if isinstance(selected, ListItem) else selected
             self.close_page()
             if value == "__add__":
                 self._workbench_prompt_add_workspace()
@@ -585,9 +586,11 @@ class WorkbenchSidebarMixin(WorkbenchStateBase):
         page = ListPage(
             items,
             title="Switch workspace or session",
-            footer=f"enter/click select {SEPARATOR} {step_hint} {SEPARATOR} esc back",
+            footer=f"type filter {SEPARATOR} enter/click select {SEPARATOR} {step_hint} {SEPARATOR} esc back",
             on_select=_choose,
             on_cancel=self.close_page,
+            filterable=True,
+            activate_on_click=True,
         )
         self.app.push_screen(Screen(bottom_panel(page, rows=16), name=PAGE_SCREEN, modal=True))
 

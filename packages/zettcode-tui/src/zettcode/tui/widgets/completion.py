@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from ..core.events import MouseAction, MouseEvent
 from ..core.geometry import Constraints, Size
+from ..core.host import Host
 from ..core.widget import Widget
 from ..render import Canvas, Style, blend, truncate
 from ..render.text import display_width
@@ -79,6 +81,7 @@ class CompletionPopup(Widget):
         *,
         selected: int = 0,
         max_height: int = 8,
+        on_select: Callable[[CompletionItem], None] | None = None,
     ) -> None:
         """Build the popup with an optional initial selection.
 
@@ -87,14 +90,42 @@ class CompletionPopup(Widget):
             selected: Index highlighted first, clamped into range.
             max_height: Most candidate rows to show; the popup is exactly that
                 tall, with no frame around it.
+            on_select: Optional callback fired when a candidate row is clicked.
         """
         super().__init__()
         self.max_height = max(1, max_height)
+        self.on_select = on_select
         self.items: tuple[CompletionItem, ...] = ()
         self.selected = 0
         self.top = 0
         self.footer: str = ""
         self.set_items(items, selected=selected)
+
+    def handle(self, event, host: Host) -> bool:
+        """Allow mouse click to accept a completion candidate and wheel to scroll."""
+        if not self.items or not isinstance(event, MouseEvent) or not self.rect.contains(event.x, event.y):
+            return False
+        if event.action is MouseAction.SCROLL_UP:
+            self.move(-1)
+            host.invalidate()
+            return True
+        if event.action is MouseAction.SCROLL_DOWN:
+            self.move(1)
+            host.invalidate()
+            return True
+        if event.action is MouseAction.DOWN and event.button == 0:
+            self._scroll_into_view()
+            show_footer = bool(self.footer) and self.rect.height > 1
+            list_rows = self.rect.height - (1 if show_footer else 0)
+            row = event.y - self.rect.y
+            index = self.top + row
+            if 0 <= row < list_rows and 0 <= index < len(self.items):
+                self.selected = index
+                if self.on_select is not None:
+                    self.on_select(self.items[index])
+                host.invalidate()
+                return True
+        return False
 
     def set_items(self, items: Sequence[CompletionItem], *, selected: int | None = None) -> None:
         """Replace the candidates, clamping the selection into range.
@@ -266,13 +297,30 @@ class CompletionPopup(Widget):
                 room = 0
                 show_right = bool(right_parts) and right_column >= 4
                 name_limit = max(0, right_column - 1) if show_right else width
-            canvas.draw_text(
-                self.rect.x,
-                self.rect.y + row,
-                truncate(f" {item.display}", name_limit),
-                base,
-                max_width=name_limit,
-            )
+            if selected and name_limit >= 1:
+                canvas.draw_text(
+                    self.rect.x,
+                    self.rect.y + row,
+                    "\u258e",
+                    Style(foreground=theme.accent_bright, background=theme.selection),
+                    max_width=1,
+                )
+                if name_limit > 1:
+                    canvas.draw_text(
+                        self.rect.x + 1,
+                        self.rect.y + row,
+                        truncate(item.display, name_limit - 1),
+                        base,
+                        max_width=name_limit - 1,
+                    )
+            else:
+                canvas.draw_text(
+                    self.rect.x,
+                    self.rect.y + row,
+                    truncate(f" {item.display}", name_limit),
+                    base,
+                    max_width=name_limit,
+                )
             if show_desc:
                 canvas.draw_text(
                     self.rect.x + description_column,

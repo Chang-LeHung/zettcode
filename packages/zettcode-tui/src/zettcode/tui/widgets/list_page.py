@@ -6,13 +6,30 @@ from collections.abc import Callable, Sequence
 
 from zettcode.tui import SEPARATOR
 
-from ..core.events import KeyEvent
+from ..core.events import KeyEvent, TextEvent
 from ..core.geometry import Rect
 from ..core.host import Host
 from ..core.widget import Widget
 from ..render import Canvas, Style, display_width, truncate
 from .chrome import draw_hint_line, draw_rule
 from .list import ListItem, ListView, Parts, draw_parts
+
+
+def _fuzzy_match(query: str, text: str) -> int | None:
+    """Return a match rank (lower is better) when every query char appears in ``text`` in order."""
+    needle = query.lower()
+    hay = text.lower()
+    if needle in hay:
+        return hay.index(needle)
+    pos = 0
+    gaps = 0
+    for ch in needle:
+        found = hay.find(ch, pos)
+        if found < 0:
+            return None
+        gaps += found - pos
+        pos = found + 1
+    return 1000 + gaps
 
 
 class ListPage(Widget):
@@ -71,6 +88,8 @@ class ListPage(Widget):
         selected: int = 0,
         visible_rows: int | None = None,
         top_rule: bool = True,
+        filterable: bool = False,
+        activate_on_click: bool = False,
     ) -> None:
         """Build the page and its list, highlighting ``selected`` without notifying."""
         super().__init__()
@@ -81,9 +100,38 @@ class ListPage(Widget):
         self.on_cancel = on_cancel
         self.visible_rows = None if visible_rows is None else max(1, visible_rows)
         self.top_rule = top_rule
-        self.list = ListView(items, on_select=on_select, wrap=True, band=True)
+        self.filterable = filterable
+        self._all_items: tuple[ListItem, ...] = tuple(items)
+        self._filter_query = ""
+        self.list = ListView(
+            items,
+            on_select=on_select,
+            wrap=True,
+            band=True,
+            activate_on_click=activate_on_click,
+        )
         if items:
             self.list.select(selected, notify=False)
+
+    def _apply_filter(self) -> None:
+        """Filter ``_all_items`` by fuzzy subsequence match on label and description."""
+        query = self._filter_query.strip()
+        if not query:
+            filtered: Sequence[ListItem] = self._all_items
+        else:
+            ranked: list[tuple[int, int, ListItem]] = []
+            for idx, item in enumerate(self._all_items):
+                score = _fuzzy_match(query, f"{item.label} {item.description}")
+                if score is not None:
+                    ranked.append((score, idx, item))
+            ranked.sort(key=lambda entry: (entry[0], entry[1]))
+            filtered = [item for _, _, item in ranked]
+        self.list.set_items(filtered)
+        first_enabled = next((idx for idx, item in enumerate(filtered) if not item.disabled), None)
+        if first_enabled is not None:
+            self.list.select(first_enabled, notify=False)
+        else:
+            self.list.selected = -1
 
     @property
     def children(self) -> tuple[Widget, ...]:
@@ -92,13 +140,13 @@ class ListPage(Widget):
 
     def _compact_chrome(self, height: int) -> bool:
         """Tighten vertical padding on very short rectangles so rows remain visible."""
-        over = 1 if self.subtitle is not None else 0
+        over = (1 if self.subtitle is not None else 0) + (1 if self.filterable else 0)
         return height < 6 + over
 
     def layout(self, rect: Rect) -> None:
         """Inset the list under the title, capped to the visible rows."""
         super().layout(rect)
-        over = 1 if self.subtitle is not None else 0
+        over = (1 if self.subtitle is not None else 0) + (1 if self.filterable else 0)
         if self._compact_chrome(rect.height):
             list_y = rect.y + 1 + over
             room = max(0, rect.height - 2 - over)
@@ -149,6 +197,26 @@ class ListPage(Widget):
                     sub_style,
                     max_width=room,
                 )
+        if self.filterable:
+            search_y = title_y + 1 + (1 if self.subtitle is not None else 0)
+            if search_y < self.rect.bottom - 1:
+                canvas.fill(self.rect.x + 2, search_y, room, 1, Style(background=theme.surface), " ")
+                if self._filter_query:
+                    canvas.draw_text(
+                        self.rect.x + 2,
+                        search_y,
+                        truncate(f" \u203a {self._filter_query}", room),
+                        Style(foreground=theme.text, background=theme.surface),
+                        max_width=room,
+                    )
+                else:
+                    canvas.draw_text(
+                        self.rect.x + 2,
+                        search_y,
+                        truncate(" \u203a Type to filter...", room),
+                        Style(foreground=theme.muted, background=theme.surface),
+                        max_width=room,
+                    )
         self.list.render(canvas)
         if self.rect.height >= 2:
             self._draw_footer(canvas, self.rect.x + 2, self.rect.bottom - 1, room, hint)
@@ -163,8 +231,33 @@ class ListPage(Widget):
         draw_hint_line(canvas, self.theme, x, y, room, self.footer, background=self.theme.surface_alt)
 
     def capture_event(self, event, host: Host) -> bool:
-        """Close on Escape before the focused list can see the key."""
-        if isinstance(event, KeyEvent) and event.key == "escape" and self.on_cancel is not None:
-            self.on_cancel()
-            return True
+        """Handle live fuzzy filtering (when enabled) and Escape dismissal."""
+        if isinstance(event, KeyEvent) and event.key == "escape":
+            if self.filterable and self._filter_query:
+                self._filter_query = ""
+                self._apply_filter()
+                host.invalidate()
+                return True
+            if self.on_cancel is not None:
+                self.on_cancel()
+                return True
+        if self.filterable:
+            if isinstance(event, TextEvent) and event.text:
+                clean = "".join(ch for ch in event.text if ch.isprintable())
+                if not clean:
+                    return False
+                self._filter_query += clean
+                self._apply_filter()
+                host.invalidate()
+                return True
+            if isinstance(event, KeyEvent) and event.key == "backspace" and self._filter_query:
+                self._filter_query = self._filter_query[:-1]
+                self._apply_filter()
+                host.invalidate()
+                return True
+            if isinstance(event, KeyEvent) and event.key == "ctrl_u" and self._filter_query:
+                self._filter_query = ""
+                self._apply_filter()
+                host.invalidate()
+                return True
         return False
