@@ -376,12 +376,15 @@ def _add_hub(commands: Subcommands) -> None:
 
 
 def _add_services(commands: Subcommands) -> None:
-    """Add ``start``, ``stop`` and ``restart``: the broker, the gateway, the IM hub, or ``all`` (broker + gateway)."""
+    """Add ``start``, ``stop`` and ``restart``: the broker, the gateway, the IM hub, or ``all``."""
     for word in SERVICE_COMMANDS:
         commands.add_parser(
             word,
             help=f"{word} the broker, gateway, IM hub, or all: {word} [broker|gateway|hub|all]",
-            description=f"{word.capitalize()} the session broker, the web gateway, the IM hub, or broker + gateway (all).",
+            description=(
+                f"{word.capitalize()} the session broker, the web gateway, the IM hub, "
+                "or all active background services (all)."
+            ),
         )
 
 

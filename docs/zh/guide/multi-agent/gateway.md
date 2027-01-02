@@ -9,7 +9,7 @@ zettcode gateway                 # 前台运行，Ctrl-C 退出
 zettcode gateway start           # 后台启动并打印地址
 zettcode gateway stop            # 停止运行中的网关
 zettcode gateway restart         # 沿用原参数重启（传入新参数可覆盖）
-zettcode restart all             # 按顺序重启 broker 与网关（亦支持 start、stop、broker、gateway）
+zettcode restart all             # 按顺序重启 broker、网关以及已运行或已配置的 IM hub（亦支持 start、stop、broker、gateway、hub）
 ```
 
 默认监听 `127.0.0.1:8765`（用 `--host` 和 `--port` 修改）。`start` 将日志写入 `~/.zettcode/gateway/gateway.log`（或 `--directory`），待服务响应后返回。

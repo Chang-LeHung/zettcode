@@ -27,6 +27,7 @@ from zettcode.app.agent.conversation.shimmer import shimmer_seconds, shimmer_wid
 from zettcode.app.agent.workbench import BotEntry, TuiSessionState, WorkbenchState
 from zettcode.app.plugins.loader import load_terminal_plugins, terminal_plugins
 from zettcode.app.ui.app import ZettCodeApp
+from zettcode.app.ui.widgets.needs_you_panel import NeedsYouSummary
 from zettcode.app.ui.widgets.pet import FRAME_SECONDS
 from zettcode.app.ui.widgets.right_sidebar import RightSidebarContainer
 from zettcode.app.ui.widgets.workspace_sidebar import SidebarDivider
@@ -34,7 +35,14 @@ from zettcode.bots.panel import BotTasksPanel
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.core import ZettCodeEngine
 from zettcode.engine.plugins.loader import screen_entry_points
-from zettcode.im.bindings import BindingsStore
+from zettcode.im.adapter import PLATFORM_FEISHU, PLATFORM_TELEGRAM
+from zettcode.im.bindings import (
+    BindingRuntimeStatus,
+    BindingsStore,
+    ChannelBinding,
+    HubStatusSnapshot,
+    make_binding_id,
+)
 from zettcode.plugin_api.pets import WORKING
 from zettcode.plugin_api.right_panel import RightPanelContext
 from zettcode.plugin_api.rows import Row
@@ -120,6 +128,7 @@ class _PreviewBotCoordinator:
                     title="Add /users pagination",
                     prompt="Implement limit/offset pagination and tests.",
                     status="running",
+                    note="Writing cursor-pagination tests on bot/release/page.",
                     branch="bot/release/page",
                     worktree_path=api,
                     daemon_session_id="daemon-release-1",
@@ -180,7 +189,54 @@ class _PreviewBotCoordinator:
         return lambda: None
 
 
-def seed_sidebar(app: ZettCodeApp) -> None:
+def _seed_preview_im_store(root: Path) -> BindingsStore:
+    """Populate a deterministic offline IM store so the Bot panel shows live connected channels."""
+    store = BindingsStore(root)
+    fs_bid = make_binding_id("release-bot", PLATFORM_FEISHU)
+    tg_bid = make_binding_id("release-bot", PLATFORM_TELEGRAM)
+    store.upsert(
+        ChannelBinding(
+            binding_id=fs_bid,
+            bot_id="release-bot",
+            platform=PLATFORM_FEISHU,
+            enabled=True,
+            account_name="Release Bot (Feishu)",
+        )
+    )
+    store.upsert(
+        ChannelBinding(
+            binding_id=tg_bid,
+            bot_id="release-bot",
+            platform=PLATFORM_TELEGRAM,
+            enabled=True,
+            account_name="@release_bot",
+        )
+    )
+    store.write_status(
+        HubStatusSnapshot(
+            pid=4242,
+            broker_connected=True,
+            updated_at=PREVIEW_CLOCK,
+            bindings={
+                fs_bid: BindingRuntimeStatus(
+                    binding_id=fs_bid,
+                    state="connected",
+                    account_name="Release Bot (Feishu)",
+                    updated_at=PREVIEW_CLOCK,
+                ),
+                tg_bid: BindingRuntimeStatus(
+                    binding_id=tg_bid,
+                    state="connected",
+                    account_name="@release_bot",
+                    updated_at=PREVIEW_CLOCK,
+                ),
+            },
+        )
+    )
+    return store
+
+
+def seed_sidebar(app: ZettCodeApp, *, im_root: Path | None = None) -> None:
     """Open both the workspace/Bots sidebar and the right Bot Tasks panel with illustrative offline data.
 
     The workbench and Bot coordinator are built in memory instead of read from disk, and their clocks are
@@ -257,16 +313,20 @@ def seed_sidebar(app: ZettCodeApp) -> None:
             last_activity_at=now - 25 * 60,
         ),
         TuiSessionState(
-            key="native:web",
+            key="ext:claude-code:auth",
             workspace=web,
-            session_id="web",
-            title="Fix the navbar layout",
+            runtime_kind="external",
+            harness_id="claude-code",
+            session_id="auth",
+            title="Audit auth middleware",
             status="idle",
             last_activity_at=now - 2 * 86400,
         ),
         TuiSessionState(
-            key="native:docs",
+            key="ext:agy:docs",
             workspace=docs,
+            runtime_kind="external",
+            harness_id="agy",
             session_id="docs",
             title="Rewrite the getting-started guide",
             status="idle",
@@ -278,13 +338,22 @@ def seed_sidebar(app: ZettCodeApp) -> None:
     app._workbench = workbench
     app._primary_session_key = None
     app._session_title = "Pagination for /users"
+    # Show the live Needs you indicator (1 pending approval) alongside the workbench tree.
+    app._needs_you_badge_count = lambda: 1  # type: ignore[method-assign]
+    app._needs_you_summary = lambda: NeedsYouSummary(  # type: ignore[method-assign]
+        total=1,
+        approvals=1,
+        history_count=4,
+    )
     sidebar = app._ensure_sidebar()
     app._sidebar_visible = True
     # Mount the real BotTasksPanel on the right sidebar using the deterministic offline coordinator.
     preview_coord = _PreviewBotCoordinator(api, web)
+    resolved_im_root = im_root if im_root is not None else app.agent.runtime.config.workspace / "im"
+    im_store = _seed_preview_im_store(resolved_im_root)
     panel = BotTasksPanel(
         coordinator_provider=lambda: preview_coord,  # type: ignore[arg-type]
-        bindings_store=BindingsStore(api / ".preview-im"),
+        bindings_store=im_store,
     )
     app._right_panel_width = RIGHT_SIDEBAR_WIDTH
     app._right_panel_prefs_loaded = True
@@ -298,7 +367,8 @@ def seed_sidebar(app: ZettCodeApp) -> None:
         notify=lambda _msg: None,
         request_refresh=lambda: None,
     )
-    body = panel.build(bot_ctx)
+    with patch("zettcode.im.hub.hub_running", lambda _store=None: True):
+        body = panel.build(bot_ctx)
     container = RightSidebarContainer(
         title=panel.title or "Bot Tasks",
         body=body,
@@ -355,7 +425,7 @@ def preview_app(
 ) -> Iterator[tuple[ZettCodeApp, list[float]]]:
     """Yield an offline shell after the scripted conversation, and the clock its effort show reads.
 
-    With ``hero=True`` the shell is the 120-column README/homepage illustration: the workspace sidebar is open
+    With ``hero=True`` the shell is the 156-column README/homepage illustration: the workspace sidebar is open
     and the ``ultra`` effort show is playing. With ``hero=False`` it is the resting 100-column conversation
     other pictures overlay (the approval prompt), with no sidebar and no effort animation.
 
@@ -424,8 +494,8 @@ def preview_app(
             app._usage = Usage(
                 input_tokens=48_200,
                 output_tokens=1_860,
-                cache_read_tokens=41_500,
-                cache_write_tokens=1_200,
+                cache_read_tokens=48_152,
+                cache_write_tokens=48,
                 reasoning_tokens=640,
                 seconds=14.8,
                 requests=4,
@@ -439,7 +509,7 @@ def preview_app(
                 app._session_title = "Pagination for /users"
             app.app.mount()
             if hero:
-                seed_sidebar(app)
+                seed_sidebar(app, im_root=workspace / "im")
                 app._effort_animation = ("high", "ultra", PREVIEW_CLOCK)
             if dress is not None:
                 dress(app)

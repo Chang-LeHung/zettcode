@@ -525,7 +525,12 @@ class BarsMixin(ShellState):
         spans: list[Span] = []
         blank_run = 0
         plain = Style()
+        # Keep a 2-column breathing gutter before the right-side header badges so sparks never abut them.
+        active_width = gap_width - 2 if gap_width > 2 else gap_width
         for offset in range(gap_width):
+            if offset >= active_width:
+                blank_run += 1
+                continue
             column = start + offset
             distance = total_width - 1 - column
             glow, core = frame.light(distance)
