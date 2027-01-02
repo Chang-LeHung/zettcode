@@ -20,7 +20,7 @@ from zettcode.tui.render import (
     wrap_columns,
     wrap_spans,
 )
-from zettcode.tui.widgets.chrome import draw_rule, tail_text
+from zettcode.tui.widgets.chrome import tail_text
 
 
 class ApprovalChoice(StrEnum):
@@ -337,7 +337,8 @@ class ApprovalPage(Widget):
         room = max(0, self.rect.width - 4)
         work_dir_rows = self._work_dir_rows(room)
         compact, _show_question, _show_meta, cmd_offset, budget, shown_dir = self._layout_plan(len(work_dir_rows))
-        rows = self._command_rows(room, budget=budget)
+        cmd_room = (room - 2) if (not compact and room > 2) else room
+        rows = self._command_rows(cmd_room, budget=budget)
         top = self.rect.y + cmd_offset + len(rows) + (0 if compact else 1) + shown_dir
         index = event.y - top
         if not 0 <= index < len(self.options):
@@ -405,13 +406,28 @@ class ApprovalPage(Widget):
                 canvas.draw_text(x, header_y, meta, hint, max_width=room)
                 header_y += 1
         else:
-            draw_rule(canvas, theme, self.rect.x, self.rect.y, self.rect.width, background=theme.surface_alt)
+            accent_rule = Style(foreground=blend(theme.border, theme.warning, 0.55), background=theme.surface_alt)
+            canvas.draw_text(
+                self.rect.x,
+                self.rect.y,
+                "\u2501" * self.rect.width,
+                accent_rule,
+                max_width=self.rect.width,
+            )
             canvas.draw_text(x, self.rect.y + 1, question, heading, max_width=room)
             canvas.draw_text(x, self.rect.y + 3, meta, hint, max_width=room)
         cmd_y = self.rect.y + cmd_offset
-        rows = self._command_rows(room, budget=budget)
+        cmd_room = (room - 2) if (not compact and room > 2) else room
+        rows = self._command_rows(cmd_room, budget=budget)
+        cmd_bg = theme.surface_code
+        rail_style = Style(foreground=theme.tools.shell, background=cmd_bg)
         for offset, spans in enumerate(rows):
-            canvas.draw_spans(x, cmd_y + offset, spans, max_width=room)
+            if not compact and room > 2:
+                canvas.fill(x, cmd_y + offset, room, 1, Style(background=cmd_bg), " ")
+                canvas.draw_text(x, cmd_y + offset, "\u258e", rail_style, max_width=1)
+                canvas.draw_spans(x + 2, cmd_y + offset, spans, max_width=cmd_room)
+            else:
+                canvas.draw_spans(x, cmd_y + offset, spans, max_width=room)
         top = cmd_y + len(rows) + (0 if compact else 1)
         if shown_dir < len(work_dir_rows):
             dir_lines = [f"in {tail_text(self.work_dir or '', max(1, room - 3))}"] if shown_dir else []

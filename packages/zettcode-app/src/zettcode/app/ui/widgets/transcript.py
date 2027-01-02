@@ -227,6 +227,23 @@ class TranscriptSource(LineSource):
             self._sync(width)
         return self._count
 
+    def cache_key(self, width: int) -> object | None:
+        """Return an immutable snapshot key so ``ScrollView`` can blit unchanged viewports."""
+        if not (self._sync_locked and width == self._width):
+            self._sync(width)
+        return (
+            self._width,
+            self._version,
+            self._theme,
+            self._icons,
+            self._presenters,
+            self._image_epoch,
+            self._unresolved_count,
+            self._count,
+            self._expanded_groups_snapshot,
+            self._last_hint_slot,
+        )
+
     def line(self, index: int, width: int) -> TextLine:
         """Return one rendered line, resolving its owning entry block on demand if needed."""
         if not (self._sync_locked and width == self._width):

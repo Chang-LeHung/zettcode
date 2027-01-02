@@ -176,6 +176,21 @@ class Theme:
         return self.background or self.surface
 
     @property
+    def surface_sidebar(self) -> str:
+        """Return a subtle recessed surface for sidebars distinct from the main canvas."""
+        return blend(self.page_bg, self.surface, 0.45 if self.is_dark else 0.65)
+
+    @property
+    def surface_code(self) -> str:
+        """Return an elevated surface for code/command blocks and inline code pills."""
+        return blend(self.page_bg, self.surface, 0.65) if self.is_dark else self.surface
+
+    @property
+    def accent_soft(self) -> str:
+        """Return a subtle tinted badge fill derived from ``surface_alt`` and ``accent``."""
+        return blend(self.surface_alt, self.accent, 0.14)
+
+    @property
     def hairline(self) -> str:
         """Return a calm low-contrast divider derived from ``page_bg`` and ``border``.
 

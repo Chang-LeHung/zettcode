@@ -269,12 +269,13 @@ def test_golden_completion_popup():
     )
 
     assert render_block(popup, width=44, height=4, theme=DARK) == (
-        " /new     start a fresh session\n"
+        "\u258e/new     start a fresh session\n"
         " /resume  resume a session: /resume [id]\n"
         "\n"
         "\n"
         "-- styles --\n"
-        "0:0-10 b,fg#f2f5f3,bg#4a5f52\n"
+        "0:0-1 fg#83c092,bg#4a5f52\n"
+        "0:1-10 b,fg#f2f5f3,bg#4a5f52\n"
         "0:10-31 fg#c8cfca,bg#4a5f52\n"
         "0:31-44 b,fg#f2f5f3,bg#4a5f52\n"
         "1:0-8 fg#f2f5f3,bg#2d353b\n"

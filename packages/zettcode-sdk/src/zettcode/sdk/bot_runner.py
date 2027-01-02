@@ -85,12 +85,35 @@ def _supports_exact_send(client: Any) -> bool:
     return "exact" in params or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
+def _broker_closing(broker_client: Any) -> bool:
+    """Return whether ``broker_client`` is closing, supporting both public property and test doubles."""
+    return bool(getattr(broker_client, "closing", getattr(broker_client, "_closing", False)))
+
+
+def _broker_incompatible(broker_client: Any) -> bool:
+    """Return whether ``broker_client`` detected an incompatible broker protocol."""
+    if hasattr(broker_client, "incompatible"):
+        return bool(broker_client.incompatible)
+    finder = getattr(broker_client, "_finder", None)
+    return bool(finder is not None and getattr(finder, "incompatible", False))
+
+
+def _broker_started(broker_client: Any) -> bool:
+    """Return whether ``broker_client`` has started connecting or registering."""
+    if hasattr(broker_client, "started"):
+        return bool(broker_client.started)
+    return bool(
+        getattr(broker_client, "_supervisor", None) is not None
+        or getattr(broker_client, "connected", False)
+        or getattr(broker_client, "_pusher", None) is not None
+    )
+
+
 def _can_retry_offline(broker_client: Any | None) -> bool:
     """Return whether ``broker_client`` may recover from a transient pre-delivery ``offline`` error."""
-    if broker_client is None or getattr(broker_client, "_closing", False) or getattr(broker_client, "conflict", None):
+    if broker_client is None or _broker_closing(broker_client) or getattr(broker_client, "conflict", None):
         return False
-    finder = getattr(broker_client, "_finder", None)
-    return not (finder is not None and getattr(finder, "incompatible", False))
+    return not _broker_incompatible(broker_client)
 
 
 def _is_pre_delivery_retryable(error: SendError, broker_client: Any | None = None) -> bool:
@@ -717,18 +740,13 @@ class BotCoordinator:
         broker_client = _broker_client_of(client)
         if broker_client is None:
             return
-        closing = bool(getattr(broker_client, "_closing", False))
-        if (
-            getattr(broker_client, "_supervisor", None) is None
-            and not broker_client.connected
-            and getattr(broker_client, "_pusher", None) is None
-            and not closing
-        ):
+        closing = _broker_closing(broker_client)
+        if not _broker_started(broker_client) and not closing:
             return
         if not closing:
             deadline = time.monotonic() + max(0.0, self._bot_broker_ready_timeout)
             while True:
-                if getattr(broker_client, "_closing", False):
+                if _broker_closing(broker_client):
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -743,8 +761,7 @@ class BotCoordinator:
                     return
                 if broker_client.conflict:
                     break
-                finder = getattr(broker_client, "_finder", None)
-                if finder is not None and getattr(finder, "incompatible", False):
+                if _broker_incompatible(broker_client):
                     break
                 sleep_for = min(0.05, max(0.0, deadline - time.monotonic()))
                 if sleep_for <= 0:
@@ -755,7 +772,7 @@ class BotCoordinator:
             or broker_client.last_error
             or (
                 "session broker client is closed"
-                if getattr(broker_client, "_closing", False)
+                if _broker_closing(broker_client)
                 else "session broker is not connected"
             )
         )

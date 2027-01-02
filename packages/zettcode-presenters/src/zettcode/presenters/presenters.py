@@ -173,6 +173,8 @@ def _hook(index: int, count: int, more: bool) -> str:
 class WelcomePresenter(Presenter[TextEntry]):
     """Draw a compact welcome with a brand glyph, tagline, and short command hints."""
 
+    pure_dispatch = True
+
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the welcome banner, and nothing else."""
         return self if entry.kind is EntryKind.WELCOME else next(entry)
@@ -225,6 +227,8 @@ class NoticePresenter(Presenter[TextEntry]):
     failure is what the palette's error colour is for.
     """
 
+    pure_dispatch = True
+
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim a notice, and nothing else."""
         return self if entry.kind is EntryKind.NOTICE else next(entry)
@@ -244,6 +248,8 @@ class NoticePresenter(Presenter[TextEntry]):
 
 class AnnouncementPresenter(Presenter[TextEntry]):
     """Center an announcement — a model or effort change — between rules."""
+
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim an announcement, and nothing else."""
@@ -311,6 +317,7 @@ class UserPresenter(Presenter[TextEntry]):
 
     gutter = True
     full_width = True
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the reader's message, and nothing else."""
@@ -385,6 +392,7 @@ class RelayPresenter(Presenter[RelayEntry]):
 
     gutter = True
     full_width = True
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim a message between sessions, and nothing else."""
@@ -455,6 +463,7 @@ class WaitPresenter(Presenter[WaitEntry]):
     """
 
     gutter = True
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the wait row, and nothing else."""
@@ -541,6 +550,7 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
     """Draw reasoning in the "model" hue, with a live rolling stream while thinking and clean hiding in compact mode."""
 
     gutter = True
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim a reasoning row, and nothing else."""
@@ -667,6 +677,7 @@ class ToolPresenter(Presenter[T]):
     """
 
     gutter = True
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim any tool row that no more specific presenter took first."""
@@ -1058,6 +1069,7 @@ class NamedToolPresenter(ToolPresenter[T]):
 
     names: ClassVar[frozenset[str]] = frozenset()
     requires: ClassVar[type[ToolEntry] | None] = None
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim a tool row by the tool's own name; any other row goes on.
@@ -1419,6 +1431,7 @@ class WebSearchPresenter(NamedToolPresenter[ToolEntry]):
     """
 
     names = frozenset({"web_search"})
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim ``web_search`` and provider-suffixed variants (e.g. ``web_search_preview``)."""
@@ -1504,6 +1517,8 @@ class ChangesPresenter(Presenter[ChangesEntry]):
     The same colours as the tool rows above it, so a count means the same thing in both places.
     """
 
+    pure_dispatch = True
+
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the changed-files summary, and nothing else."""
         return self if entry.kind is EntryKind.CHANGES else next(entry)
@@ -1548,6 +1563,8 @@ class MarkdownPresenter(Presenter[MarkdownEntry]):
     look-keyed cache: the source is the cache.
     """
 
+    pure_dispatch = True
+
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim a Markdown row that a more specific answer or message presenter did not take first."""
         return self if isinstance(entry, MarkdownEntry) else next(entry)
@@ -1574,6 +1591,8 @@ class MarkdownPresenter(Presenter[MarkdownEntry]):
 class AnswerPresenter(MarkdownPresenter):
     """Present the model's reply as it streams in."""
 
+    pure_dispatch = True
+
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the model's reply, and nothing else."""
         return self if entry.kind is EntryKind.ANSWER else next(entry)
@@ -1581,6 +1600,8 @@ class AnswerPresenter(MarkdownPresenter):
 
 class MessagePresenter(MarkdownPresenter):
     """Present Markdown that is not a reply, such as a command's output."""
+
+    pure_dispatch = True
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim Markdown that is not a reply, and nothing else."""

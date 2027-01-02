@@ -293,6 +293,7 @@ class Table(Widget):
         self.scroll_offset = 0
         self._last_body_total = 0
         self._last_body_visible = 0
+        self._parts_cache: tuple[tuple[object, ...], tuple[tuple[TextLine, ...], tuple[TextLine, ...]]] | None = None
 
     @property
     def body_height(self) -> int:
@@ -308,6 +309,27 @@ class Table(Widget):
         if not self.columns or width <= 0:
             return [], []
         theme = self.theme
+        cacheable = (
+            isinstance(self.columns, tuple)
+            and isinstance(self.rows, tuple)
+            and all(isinstance(row, tuple) for row in self.rows)
+        )
+        cache_key: tuple[object, ...] | None = (
+            (
+                width,
+                theme,
+                self.header,
+                self.expand,
+                self.row_rules,
+                self.columns,
+                self.rows,
+            )
+            if cacheable
+            else None
+        )
+        cached = self._parts_cache
+        if cache_key is not None and cached is not None and cached[0] == cache_key:
+            return list(cached[1][0]), list(cached[1][1])
         widths, gap, dropped = self.column_widths(width)
         count = len(widths)
         overflow = dropped > 0 and width >= 4
@@ -338,6 +360,8 @@ class Table(Widget):
             body_lines.extend(_table_row(cells, widths, alignments, gap, theme, overflow=overflow))
             if self.row_rules:
                 body_lines.append(_table_rule(widths, gap, theme, overflow=overflow))
+        if cache_key is not None:
+            self._parts_cache = (cache_key, (tuple(header_lines), tuple(body_lines)))
         return header_lines, body_lines
 
     def rendered_lines(self, width: int) -> list[TextLine]:

@@ -211,6 +211,48 @@ def test_ask_user_page_wraps_long_options_completely_with_full_width_selection_b
     assert {cell.style.background for cell in canvas.cells[first_choice_y]} == {DARK.selection}
 
 
+def test_ask_user_page_clicking_option_syncs_state_and_submits_or_toggles():
+    answers: list[str] = []
+    single = AskUserPage(
+        QuestionAsked(
+            session_id="s1",
+            call_id="c1",
+            question="Pick one?",
+            options=("Alpha", "Beta"),
+            allow_multiple=False,
+        ),
+        on_answer=answers.append,
+        on_cancel=lambda: None,
+    )
+    drive = Harness(single, width=60, height=12)
+    drive.render()
+    # Even if user was typing, clicking option 2 clears typing, syncs input, and submits "Beta".
+    single._set_typing(True)
+    drive.click(4, single._choices.rect.y + 1)
+    assert single._typing is False
+    assert answers == ["Beta"]
+
+    multi_answers: list[str] = []
+    multi = AskUserPage(
+        QuestionAsked(
+            session_id="s1",
+            call_id="c2",
+            question="Pick many?",
+            options=("One", "Two"),
+            allow_multiple=True,
+        ),
+        on_answer=multi_answers.append,
+        on_cancel=lambda: None,
+    )
+    drive2 = Harness(multi, width=60, height=14)
+    drive2.render()
+    multi._set_typing(True)
+    drive2.click(4, multi._choices.rect.y + 1)
+    assert multi._typing is False
+    assert multi.chosen == ["Two"]
+    assert multi_answers == []
+
+
 def test_live_question_page_scales_up_on_tall_terminals_and_shows_scroll_badge():
     long_prompt = "\n".join(f"Prompt line {i:02d}: context details for review" for i in range(16))
     options = tuple(f"Option {i:02d} description" for i in range(10))

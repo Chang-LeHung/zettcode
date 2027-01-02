@@ -460,17 +460,21 @@ class TuiApp(Host):
             screen: Layer to stack; when it holds no focusable widget the layer
                 below keeps the keyboard focus.
         """
-        self.screens.top.remembered_focus = self.focus_manager.focused
+        if screen.interactive:
+            routable = self._routable()
+            if routable:
+                routable[0].remembered_focus = self.focus_manager.focused
         self.screens.push(screen)
         self._tickable = None
         if self._mounted:
             screen.widget.app = self
             screen.widget.mount()
-        candidates = self.focus_manager.focusables(screen.widget)
-        if candidates:
-            # A screen without focusable widgets (a toast, a hint) must not steal
-            # focus from whatever the user was already typing into.
-            self.focus_manager.focus(candidates[0])
+        if screen.interactive:
+            candidates = self.focus_manager.focusables(screen.widget)
+            if candidates:
+                # A screen without focusable widgets (a toast, a hint) must not steal
+                # focus from whatever the user was already typing into.
+                self.focus_manager.focus(candidates[0])
         self.request_layout()
         return screen
 
@@ -482,19 +486,46 @@ class TuiApp(Host):
         self._tickable = None
         if self._mounted:
             screen.widget.unmount()
-        restored = self.screens.top
-        self.focus_manager.focus(restored.remembered_focus or self.focus_manager.first(restored.widget))
+        focused = self.focus_manager.focused
+        if screen.interactive or (focused is not None and _holds(screen.widget, focused)):
+            routable = self._routable()
+            if routable:
+                restored = routable[0]
+                self.focus_manager.focus(restored.remembered_focus or self.focus_manager.first(restored.widget))
         self.request_layout()
         return screen
 
+    def remove_screen(self, screen: Screen) -> bool:
+        """Remove a specific non-base screen (e.g. an expired toast buried under a modal)."""
+        routable_before = self._routable()
+        was_active = bool(routable_before) and routable_before[0] is screen
+        if not self.screens.remove(screen):
+            return False
+        self._tickable = None
+        if self._mounted:
+            screen.widget.unmount()
+        focused = self.focus_manager.focused
+        if was_active or (focused is not None and _holds(screen.widget, focused)):
+            routable = self._routable()
+            if routable:
+                restored = routable[0]
+                self.focus_manager.focus(restored.remembered_focus or self.focus_manager.first(restored.widget))
+        self.request_layout()
+        return True
+
     def focus_next(self, direction: int = 1) -> Widget | None:
-        """Move focus to the next or previous Tab stop in the active scope.
+        """Move focus to the next or previous Tab stop in the active interactive scope.
 
         Args:
             direction: Positive moves forward, negative moves backward; the
-                scope is the top screen, so a modal layer traps Tab.
+                scope is the topmost interactive screen, so a paint-only toast
+                never blocks Tab traversal while a modal layer still traps it.
         """
-        widget = self.focus_manager.move(self.screens.top.widget, direction)
+        routable = self._routable()
+        if not routable:
+            return None
+        scope = routable[0].widget
+        widget = self.focus_manager.move(scope, direction)
         self.invalidate()
         return widget
 

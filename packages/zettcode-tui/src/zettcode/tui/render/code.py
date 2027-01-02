@@ -57,7 +57,7 @@ class CodeTheme:
     text: str = "#f2f5f3"
     keyword: str = "#e58fa8"
     string: str = "#9bddad"
-    comment: str = "#6d7a70"
+    comment: str = "#839085"
     number: str = "#d8b46a"
     function: str = "#7fb7d8"
     builtin: str = "#b8a6e0"
@@ -740,6 +740,82 @@ def _highlight_markup(line: str, language: str, theme: CodeTheme) -> list[Span]:
     return _merge(spans)
 
 
+def _next_nonspace(matches: list[re.Match[str]], index: int) -> str:
+    """Return the next non-whitespace token text after ``index``, or ``""``."""
+    for pos in range(index + 1, len(matches)):
+        nxt = matches[pos]
+        if nxt.lastgroup != "space":
+            return nxt.group()
+    return ""
+
+
+def _prev_nonspace_index(matches: list[re.Match[str]], index: int) -> int | None:
+    """Return the index of the previous non-whitespace token before ``index``, or ``None``."""
+    for pos in range(index - 1, -1, -1):
+        if matches[pos].lastgroup != "space":
+            return pos
+    return None
+
+
+def _is_python_decorator_name(matches: list[re.Match[str]], index: int) -> bool:
+    """Return whether ``matches[index]`` is the leading name of a Python ``@decorator`` line."""
+    prev_idx = _prev_nonspace_index(matches, index)
+    if prev_idx is None or matches[prev_idx].group() != "@":
+        return False
+    return _prev_nonspace_index(matches, prev_idx) is None
+
+
+def _is_yaml_key(matches: list[re.Match[str]], index: int) -> bool:
+    """Return whether ``matches[index]`` is a YAML mapping key rather than part of a value."""
+    if not _next_nonspace(matches, index).startswith(":"):
+        return False
+    prev_idx = _prev_nonspace_index(matches, index)
+    if prev_idx is None:
+        return True
+    prev_tok = matches[prev_idx].group()
+    if prev_tok == "{":
+        return True
+    if prev_tok == ",":
+        # Only treat `, key:` as a flow-mapping key when nested inside an open `{...}`.
+        depth = 0
+        for pos in range(prev_idx - 1, -1, -1):
+            tok = matches[pos].group()
+            if tok == "}":
+                depth += 1
+            elif tok == "{":
+                if depth == 0:
+                    return True
+                depth -= 1
+        return False
+    for pos in range(index - 1, -1, -1):
+        prev = matches[pos]
+        if prev.lastgroup == "space":
+            continue
+        if prev.group() != "-":
+            return False
+    return True
+
+
+def _is_toml_or_ini_key(matches: list[re.Match[str]], index: int, language: str) -> bool:
+    """Return whether ``matches[index]`` is a TOML/INI key on the LHS of an assignment."""
+    nxt = _next_nonspace(matches, index)[:1]
+    if language == "toml":
+        if nxt != "=":
+            return False
+    elif nxt not in ("=", ":"):
+        return False
+    for pos in range(index - 1, -1, -1):
+        prev = matches[pos]
+        if prev.lastgroup == "space":
+            continue
+        tok = prev.group()
+        if language == "toml" and tok in ("{", ","):
+            return True
+        if "=" in tok or (language == "ini" and ":" in tok):
+            return False
+    return True
+
+
 def _highlight_code(line: str, language: str, theme: CodeTheme) -> list[Span]:
     """Apply a scanner to a non-markup segment."""
     spec = _get_spec(language)
@@ -750,8 +826,19 @@ def _highlight_code(line: str, language: str, theme: CodeTheme) -> list[Span]:
         kind = match.lastgroup or "other"
         kind = _ALIASES.get(kind, kind)
         text = match.group()
-        if kind == "name":
-            kind = _classify_name(text, matches, index, spec)
+        if kind == "string" and language in ("json", "jsonc") and _next_nonspace(matches, index).startswith(":"):
+            prev_idx = _prev_nonspace_index(matches, index)
+            if prev_idx is None or matches[prev_idx].group() in ("{", ","):
+                kind = "function"
+        elif kind == "name":
+            if language == "python" and _is_python_decorator_name(matches, index):
+                kind = "builtin"
+            elif language == "yaml" and _is_yaml_key(matches, index):
+                kind = "function"
+            elif language in ("toml", "ini") and _is_toml_or_ini_key(matches, index, language):
+                kind = "function"
+            else:
+                kind = _classify_name(text, matches, index, spec)
         elif kind == "other":
             kind = "punctuator" if text.strip() else "text"
         spans.append(Span(text, theme.style_for(kind)))

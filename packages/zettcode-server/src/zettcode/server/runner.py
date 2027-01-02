@@ -421,10 +421,14 @@ class Runner:
         had a remembered grant keeps having one (the value is what the disk says), so the startup policy is not
         applied over it.
         """
+        overrides = self._session_settings.get(session_id)
+        reconcile = getattr(client, "_reconcile_session_settings", None)
+        if callable(reconcile):
+            reconcile(session_id, overrides)
+            return
+        # Test doubles (FakeClient / SimpleNamespace) without the SDK helper reconcile directly.
         runtime = getattr(getattr(client, "_agent", None), "runtime", None)
         delete_attr = getattr(runtime, "delete_session_attr", None)
-        # Always refresh mode/bot_id caches from disk on lock acquisition, even when no per-session
-        # permission/effort overrides exist, because another owner may have updated the session mode.
         if callable(delete_attr):
             for key in ("mode", "bot_id"):
                 delete_attr(session_id, "core", key)
@@ -432,29 +436,21 @@ class Runner:
         if callable(adopt_mode) and getattr(runtime, "session_id", session_id) == session_id:
             with suppress(Exception):
                 adopt_mode()
-        overrides = self._session_settings.get(session_id)
         if not overrides:
             return
-        # The runtime keeps what it read for a session until told otherwise, and taking another session's lock does
-        # not tell it; the file may have changed since, so read it again.
         if callable(delete_attr):
             for key in ("permission", "effort"):
                 delete_attr(session_id, "core", key)
         for adopt in ("_adopt_permission", "adopt_effort"):
-            # The level now in force may be the cache's; put the file's in force.
             hook = getattr(runtime, adopt, None)
             if callable(hook) and getattr(runtime, "session_id", session_id) == session_id:
                 with suppress(Exception):
                     hook()
         if "permission" in overrides:
-            # What the file holds, read apart from the effective level: with a startup policy the client's level is
-            # that policy, which says nothing of the file.
             choice = getattr(runtime, "permission_choice", None)
             if callable(choice):
                 stored = choice(session_id)
                 if stored is None:
-                    # Nothing is written for the workspace default, so a remembered choice that equals it is still
-                    # the reader's; any other remembered level was changed elsewhere to the default.
                     default = getattr(runtime, "default_permission", None)
                     if str(getattr(default, "value", default)) != str(overrides["permission"]):
                         overrides.pop("permission", None)
@@ -476,7 +472,7 @@ class Runner:
         """Adopt the file's model list into a slot that was busy when it last changed."""
         if slot.catalog_stale and not slot.busy and not getattr(slot.client, "busy", False):
             slot.catalog_stale = False
-            refresh = getattr(slot.client, "_refresh_models", None)
+            refresh = getattr(slot.client, "refresh_models", None) or getattr(slot.client, "_refresh_models", None)
             if callable(refresh):
                 with suppress(Exception):
                     refresh()
@@ -493,7 +489,7 @@ class Runner:
                 # Adopting a new threshold now would change the turn in flight; it is read when the slot is next used.
                 slot.catalog_stale = True
                 continue
-            refresh = getattr(client, "_refresh_models", None)
+            refresh = getattr(client, "refresh_models", None) or getattr(client, "_refresh_models", None)
             if callable(refresh):
                 try:
                     refresh()

@@ -133,6 +133,7 @@ class ListView(Widget):
         on_highlight: Callable[[ListItem], None] | None = None,
         wrap: bool = True,
         band: bool = False,
+        activate_on_click: bool = False,
     ) -> None:
         """Configure the rows, the callbacks, and whether the selection wraps.
 
@@ -143,6 +144,7 @@ class ListView(Widget):
                 makes it safe to use for previewing the highlighted row.
             wrap: Wrap from the last row to the first and back.
             band: Fill the entire highlighted row, not just the label.
+            activate_on_click: Commit the clicked row immediately on primary click.
         """
         super().__init__()
         self._items = tuple(items)
@@ -150,6 +152,7 @@ class ListView(Widget):
         self.on_highlight = on_highlight
         self.wrap = wrap
         self.band = band
+        self.activate_on_click = activate_on_click
         self.selected = 0 if self._items else -1
         self.top = 0
         self._metrics_cache: tuple[tuple[ListItem, ...], int, int, bool] | None = None
@@ -522,8 +525,11 @@ class ListView(Widget):
         """Select the clicked row, scroll with the wheel, or move with the arrow and page keys."""
         if isinstance(event, MouseEvent) and self.rect.contains(event.x, event.y):
             if event.action is MouseAction.DOWN and event.button == 0:
-                self.select(self.top + event.y - self.rect.y)
+                target = self.top + event.y - self.rect.y
+                self.select(target)
                 host.focus(self)
+                if self.activate_on_click and 0 <= target < len(self._items) and not self._items[target].disabled:
+                    self.activate()
                 return True
             if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
                 self.scroll_by(-3 if event.action is MouseAction.SCROLL_UP else 3)

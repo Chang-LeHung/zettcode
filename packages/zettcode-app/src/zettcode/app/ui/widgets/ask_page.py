@@ -131,11 +131,13 @@ class _ChoicesView(Widget):
             rows.append((spans, bg))
         return rows
 
-    def _window_rows(self, width: int, view: int) -> list[tuple[tuple[Span, ...], str | None]]:
-        """Return the wrapped visual rows for the visible option slice inside ``view`` rows."""
+    def _window_rows_with_options(
+        self, width: int, view: int
+    ) -> tuple[list[tuple[tuple[Span, ...], str | None]], list[int | None]]:
+        """Return ``(visual_rows, row_option_indices)`` for the visible slice inside ``view`` rows."""
         total = len(self.page.question.options)
         if total == 0 or width <= 0 or view <= 0:
-            return []
+            return [], []
         theme = self.theme
         # Start from the option slice, then trim if wrapped rows exceed the available visual budget.
         start, stop = self.page._window(view)
@@ -161,13 +163,22 @@ class _ChoicesView(Widget):
         body_rows = sum(len(rendered_by_opt[idx]) for idx in range(start, stop))
         show_announcements = body_rows + announces <= view
         rows: list[tuple[tuple[Span, ...], str | None]] = []
+        row_options: list[int | None] = []
         if start > 0 and show_announcements:
             rows.append(((Span(f"  {ELLIPSIS} {start} above", Style(foreground=theme.muted)),), None))
+            row_options.append(None)
         for idx in range(start, stop):
-            rows.extend(rendered_by_opt[idx])
+            opt_rows = rendered_by_opt[idx]
+            rows.extend(opt_rows)
+            row_options.extend([idx] * len(opt_rows))
         if stop < total and show_announcements:
             rows.append(((Span(f"  {ELLIPSIS} {total - stop} below", Style(foreground=theme.muted)),), None))
-        return rows[:view]
+            row_options.append(None)
+        return rows[:view], row_options[:view]
+
+    def _window_rows(self, width: int, view: int) -> list[tuple[tuple[Span, ...], str | None]]:
+        """Return the wrapped visual rows for the visible option slice inside ``view`` rows."""
+        return self._window_rows_with_options(width, view)[0]
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the wrapped height of the visible option window at the offered width."""
@@ -205,6 +216,23 @@ class _ChoicesView(Widget):
             if bg is not None:
                 canvas.fill(self.rect.x, y, self.rect.width, 1, Style(background=bg))
             canvas.draw_spans(self.rect.x, y, spans, max_width=self.rect.width)
+
+    def handle(self, event: AnyEvent, host: Host) -> bool:
+        """Allow clicking an option row to highlight/select or toggle it immediately."""
+        if not isinstance(event, MouseEvent) or not self.rect.contains(event.x, event.y):
+            return False
+        if event.action is MouseAction.DOWN and event.button == 0:
+            _, row_options = self._window_rows_with_options(self.rect.width, self.rect.height)
+            row = event.y - self.rect.y
+            if 0 <= row < len(row_options):
+                opt_index = row_options[row]
+                if opt_index is not None:
+                    self.page._set_typing(False)
+                    self.page.selected = opt_index
+                    if not self.page._act(host):
+                        host.request_layout()
+                    return True
+        return False
 
 
 class AskUserPage(VBox):

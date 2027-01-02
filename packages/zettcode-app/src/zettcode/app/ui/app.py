@@ -410,7 +410,19 @@ class ZettCodeApp(
         #: The row between the conversation and the composer: blank until something
         #: the reader just did needs saying, then a centred line that expires.
         self.flash_line = RichText(self._flash_line, align="center", wrap=False)
-        self.completions = CompletionPopup(max_height=6)
+
+        def _accept_completion_click(item: object) -> None:
+            value = getattr(item, "value", "")
+            if isinstance(value, str) and value:
+                self.app.focus(self.composer)
+                if getattr(item, "final", False):
+                    self.composer.replace_token(value)
+                    self.composer.submit()
+                else:
+                    self.composer.replace_token(value, suffix=" ")
+                self.app.request_layout()
+
+        self.completions = CompletionPopup(max_height=6, on_select=_accept_completion_click)
         self.steering = SteeringQueue()
         self.follow_ups = FollowUpQueue()
         self.header = StatusBar(self._header_left, self._header_right, gap_fill=self._header_gap)
@@ -524,6 +536,7 @@ class ZettCodeApp(
         self._static_side_cache = {}
         self._shortcut_hints_cache = None
         self._sidebar_shortcut_hints_cache = None
+        self._status_shortcuts_cache = None
         #: The release check or upgrade in flight. Set here, not only where one is
         #: started: the shutdown drops it whatever the configuration, and a shell
         #: that never started one — because the update check is off, or because it
@@ -1170,6 +1183,13 @@ class ZettCodeApp(
             # hold on to.
             measure.cancel()
 
+        warm, self._warm = self._warm, None
+        if warm is not None:
+            # Cancel warm-up immediately so import/client startup does not run while other
+            # shutdown tasks unwind.
+            warm = asyncio.ensure_future(warm)
+            warm.cancel()
+
         try:
             # Run independent background shutdowns concurrently instead of serially.
             independent: list[Any] = [
@@ -1182,6 +1202,8 @@ class ZettCodeApp(
                 independent.append(history)
             if measure is not None:
                 independent.append(measure)
+            if warm is not None:
+                independent.append(warm)
             await asyncio.gather(*independent, return_exceptions=True)
 
             # Close broker after operator inbox had its brief window to send any approval reply,
@@ -1194,17 +1216,6 @@ class ZettCodeApp(
             )
             if side is not None:
                 await asyncio.gather(side, return_exceptions=True)
-            warm, self._warm = self._warm, None
-            if warm is not None:
-                # A warm-up still in flight is not worth waiting for: it is a launch
-                # that ends before its first turn, and the imports it is running
-                # belong to that turn. Cancelling reaches the runtime's own shutdown,
-                # which asks the import thread to give up at its next module.
-                warm = asyncio.ensure_future(warm)
-                warm.cancel()
-                # A start that failed is the first turn's error to report, not a
-                # reason to keep the process alive or to raise on the way out.
-                await asyncio.gather(warm, return_exceptions=True)
         finally:
             self.collector.close()
 

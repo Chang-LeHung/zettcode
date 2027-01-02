@@ -59,6 +59,15 @@ def _encode_kitty_upload(image_id: int, png_bytes: bytes) -> str:
     return "".join(parts)
 
 
+#: OSC 8 hyperlink open/close delimiters (terminated with ST ``ESC \``).
+_OSC8_CLOSE = "\x1b]8;;\x1b\\"
+
+
+def _safe_osc8_url(url: str) -> str:
+    """Strip terminal control characters from an OSC 8 target URL so untrusted text cannot escape."""
+    return "".join(ch for ch in url if " " <= ch <= "~" or ord(ch) >= 0xA0)
+
+
 def _cached_encode_style(style: Style, depth: ColorDepth) -> str:
     """Return the cached SGR sequence for ``(style, depth)``."""
     by_style = _SGR_BY_DEPTH.get(depth)
@@ -208,6 +217,7 @@ class DifferentialRenderer:
             # CUP carries a 1-based row and column; the canvas is 0-based.
             append(f"\x1b[{y + 1};{start + 1}H")
             active_style: Style | None = None
+            active_link: str | None = None
             last_cell: Cell | None = None
             last_char = " "
             for cell in row[start : end + 1]:
@@ -218,6 +228,19 @@ class DifferentialRenderer:
                     continue  # The wide glyph's leading cell painted this column.
                 cell_style = cell.style
                 if cell_style is not active_style and cell_style != active_style:
+                    cell_link = cell_style.link
+                    if cell_link != active_link:
+                        if active_link is not None:
+                            append(_OSC8_CLOSE)
+                        if cell_link:
+                            safe_url = _safe_osc8_url(cell_link)
+                            if safe_url:
+                                append(f"\x1b]8;;{safe_url}\x1b\\")
+                                active_link = cell_link
+                            else:
+                                active_link = None
+                        else:
+                            active_link = None
                     sgr = sgr_get(cell_style)
                     if sgr is None:
                         sgr = _cached_encode_style(cell_style, depth)
@@ -227,6 +250,8 @@ class DifferentialRenderer:
                 last_cell = cell
                 last_char = ch
                 append(ch)
+            if active_link is not None:
+                append(_OSC8_CLOSE)
             # SGR 0 resets colour and attributes before the next CUP, so a run
             # cannot bleed past the row it belongs to.
             append("\x1b[0m")
@@ -273,13 +298,23 @@ class DifferentialRenderer:
                 end += 1
             out.write(f"\x1b[{ry + 1};{start + 1}H")
             active_style: Style | None = None
+            active_link: str | None = None
             for cell in row[start : end + 1]:
                 if cell.continuation:
                     continue
                 if cell.style is not active_style and cell.style != active_style:
                     out.write(_cached_encode_style(cell.style, depth))
                     active_style = cell.style
+                raw_link = cell.style.link
+                cell_link = _safe_osc8_url(raw_link) if raw_link is not None else None
+                if cell_link == "":
+                    cell_link = None
+                if cell_link != active_link:
+                    out.write(f"\x1b]8;;{cell_link}\x1b\\" if cell_link is not None else _OSC8_CLOSE)
+                    active_link = cell_link
                 out.write(cell.character or " ")
+            if active_link is not None:
+                out.write(_OSC8_CLOSE)
             out.write("\x1b[0m")
         return out.getvalue()
 

@@ -837,3 +837,24 @@ def test_web_search_presenter_animates_spinner_while_running_and_stops_when_sett
         entry.status = EntryStatus.FAILED
         failed = block_for(entry, 60, DARK, SPINNER_STEP_FRAMES * 5).line(1, 60).text
         assert failed.startswith(f"{FAILED} Searched the web")
+
+
+def test_presenter_subclass_overriding_handle_disables_pure_dispatch_by_default():
+    from zettcode.plugin_api.entries import Entry, EntryKind, TextEntry
+    from zettcode.plugin_api.presenters import NextPresenter
+    from zettcode.presenters.presenters import DEFAULT_PRESENTERS, NoticePresenter
+
+    class TextDependentNotice(NoticePresenter):
+        def handle(self, entry: Entry, next: NextPresenter) -> Presenter:
+            if isinstance(entry, TextEntry) and entry.kind is EntryKind.NOTICE and "special" in entry.text:
+                return self
+            return next(entry)
+
+    assert DEFAULT_PRESENTERS._pure_dispatch is True
+    assert TextDependentNotice.pure_dispatch is False
+    custom = DEFAULT_PRESENTERS.replacing(TextDependentNotice())
+    assert custom._pure_dispatch is False
+    special = TextEntry(id=1, kind=EntryKind.NOTICE, text="special alert")
+    plain = TextEntry(id=2, kind=EntryKind.NOTICE, text="ordinary alert")
+    assert isinstance(custom.for_entry(special), TextDependentNotice)
+    assert type(custom.for_entry(plain)) is NoticePresenter

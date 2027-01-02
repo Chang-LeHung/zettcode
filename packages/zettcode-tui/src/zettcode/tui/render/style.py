@@ -11,7 +11,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, avoids an import cycle
 
 
 _STYLE_CACHE_LIMIT = 8192
-_STYLE_CACHE: dict[tuple[str | None, str | None, bool, bool, bool, bool, bool], Style] = {}
+_STYLE_CACHE: dict[tuple[str | None, str | None, bool, bool, bool, bool, bool, bool, str | None], Style] = {}
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -27,6 +27,8 @@ class Style:
         strike: Emit the crossed-out attribute, used for text a writer removed.
         reverse: Swap foreground and background; a text selection is painted
             this way so it works over any colour underneath.
+        underline: Emit SGR 4 underline (used for hyperlinks, active tabs, and emphasis).
+        link: Optional OSC 8 hyperlink target URL rendered by terminals that support it.
     """
 
     foreground: str | None = None
@@ -36,6 +38,8 @@ class Style:
     dim: bool = False
     strike: bool = False
     reverse: bool = False
+    underline: bool = False
+    link: str | None = None
     _hash_cache: int | None = field(default=None, init=False, repr=False, compare=False)
     _rust_id: int | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -48,9 +52,21 @@ class Style:
         dim: bool = False,
         strike: bool = False,
         reverse: bool = False,
+        underline: bool = False,
+        link: str | None = None,
     ) -> Style:
-        """Return the shared instance for these seven style fields, bounded by ``_STYLE_CACHE_LIMIT``."""
-        fields = (foreground, background, bool(bold), bool(italic), bool(dim), bool(strike), bool(reverse))
+        """Return the shared instance for these style fields, bounded by ``_STYLE_CACHE_LIMIT``."""
+        fields = (
+            foreground,
+            background,
+            bool(bold),
+            bool(italic),
+            bool(dim),
+            bool(strike),
+            bool(reverse),
+            bool(underline),
+            link,
+        )
         if cls is Style:
             cached = _STYLE_CACHE.get(fields)
             if cached is not None:
@@ -65,6 +81,8 @@ class Style:
         object.__setattr__(style, "dim", fields[4])
         object.__setattr__(style, "strike", fields[5])
         object.__setattr__(style, "reverse", fields[6])
+        object.__setattr__(style, "underline", fields[7])
+        object.__setattr__(style, "link", fields[8])
         object.__setattr__(style, "_hash_cache", hash(fields))
         object.__setattr__(style, "_rust_id", None)
         if cls is Style:
@@ -80,14 +98,28 @@ class Style:
         dim: bool = False,
         strike: bool = False,
         reverse: bool = False,
+        underline: bool = False,
+        link: str | None = None,
     ) -> None:
         """The fields are set in ``__new__``; the explicit signature serves ``dataclasses.replace`` and type checkers."""
 
-    def __reduce__(self) -> tuple[type[Style], tuple[str | None, str | None, bool, bool, bool, bool, bool]]:
+    def __reduce__(
+        self,
+    ) -> tuple[type[Style], tuple[str | None, str | None, bool, bool, bool, bool, bool, bool, str | None]]:
         """Rebuild through the constructor, so copying or unpickling reuses the interned instance."""
         return (
             type(self),
-            (self.foreground, self.background, self.bold, self.italic, self.dim, self.strike, self.reverse),
+            (
+                self.foreground,
+                self.background,
+                self.bold,
+                self.italic,
+                self.dim,
+                self.strike,
+                self.reverse,
+                self.underline,
+                self.link,
+            ),
         )
 
     def __eq__(self, other: object) -> bool:
@@ -107,13 +139,25 @@ class Style:
             and self.dim == other.dim
             and self.strike == other.strike
             and self.reverse == other.reverse
+            and self.underline == other.underline
+            and self.link == other.link
         )
 
     def __hash__(self) -> int:
         cached = self._hash_cache
         if cached is None:
             cached = hash(
-                (self.foreground, self.background, self.bold, self.italic, self.dim, self.strike, self.reverse)
+                (
+                    self.foreground,
+                    self.background,
+                    self.bold,
+                    self.italic,
+                    self.dim,
+                    self.strike,
+                    self.reverse,
+                    self.underline,
+                    self.link,
+                )
             )
             object.__setattr__(self, "_hash_cache", cached)
         return cached

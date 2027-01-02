@@ -53,20 +53,22 @@ class CommandCompleter(Completer):
         """
         # The token is the run of non-space characters under the cursor, so an
         # ``@`` resource is still offered when it sits inside a sentence.
-        start = position
+        pos = min(max(position, 0), len(text))
+        start = pos
         while start > 0 and not text[start - 1].isspace():
             start -= 1
-        token = text[start:position]
+        token = text[start:pos]
         if self._surface is not None:
-            surface = self._surface()
             if token.startswith("@"):
-                return surface.mention_items(token[1:])
+                return self._surface().mention_items(token[1:])
             if token.startswith("/") and not any(character.isspace() for character in token):
-                return surface.slash_items(token)
+                return self._surface().slash_items(token)
+            if not text.startswith("/"):
+                return ()
             match = COMMAND_PREFIX.fullmatch(text[:start])
             if match is None or any(character.isspace() for character in token):
                 return ()
-            return surface.subcommand_items(match.group(1), token)
+            return self._surface().subcommand_items(match.group(1), token)
         if token.startswith("@"):
             if self.mentions is None or (self.offer_mentions is not None and not self.offer_mentions()):
                 return ()

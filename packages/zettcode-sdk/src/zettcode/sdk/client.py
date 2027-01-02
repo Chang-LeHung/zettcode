@@ -1555,6 +1555,52 @@ class Client:
 
         return tuple((model_info(model, active=is_active(model)), entry) for model, entry in found)
 
+    @property
+    def _store_root(self) -> Path:
+        """Return the root directory where this client's session store persists conversations."""
+        self._check_open()
+        return self._agent.runtime.persistence.root
+
+    def _reconcile_session_settings(
+        self,
+        session_id: str,
+        overrides: dict[str, str] | None = None,
+    ) -> None:
+        """Refresh cached session metadata from disk and reconcile server-remembered overrides."""
+        if self._closed:
+            return
+        runtime = self._agent.runtime
+        for key in ("mode", "bot_id"):
+            runtime.delete_session_attr(session_id, "core", key)
+        if runtime.session_id == session_id:
+            with contextlib.suppress(Exception):
+                runtime._adopt_mode()
+        if not overrides:
+            return
+        for key in ("permission", "effort"):
+            runtime.delete_session_attr(session_id, "core", key)
+        if runtime.session_id == session_id:
+            with contextlib.suppress(Exception):
+                runtime._adopt_permission()
+            with contextlib.suppress(Exception):
+                runtime.adopt_effort()
+        if "permission" in overrides:
+            stored = runtime.permission_choice(session_id)
+            if stored is None:
+                default = runtime.default_permission
+                if str(getattr(default, "value", default)) != str(overrides["permission"]):
+                    overrides.pop("permission", None)
+            else:
+                overrides["permission"] = str(stored)
+        if "effort" in overrides:
+            stored_effort = runtime.effort_choice(session_id)
+            if stored_effort is None:
+                default_effort = runtime.default_effort
+                if str(getattr(default_effort, "value", default_effort)) != str(overrides["effort"]):
+                    overrides.pop("effort", None)
+            else:
+                overrides["effort"] = str(stored_effort)
+
     def _refresh_models(self) -> tuple[ModelInfo, ...]:
         """Adopt the model list the configuration file currently holds, without writing it.
 

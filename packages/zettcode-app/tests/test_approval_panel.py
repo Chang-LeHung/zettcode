@@ -394,3 +394,19 @@ def test_the_native_prompt_spells_its_rows_out_when_there_is_room():
     rows = _prompt_rows(72)
     assert "3. Yes, and stop asking; run commands sandboxed (s)" in rows
     assert "4. Yes, and stop asking; full access, no sandbox (a)" in rows
+
+
+def test_approval_page_non_compact_command_card_wraps_inside_rail_without_clipping():
+    from zettcode.app.ui.widgets.approval_page import ApprovalChoice
+
+    # Width=40 => room=36, non-compact card leaves cmd_room=34 after ``▎ `` rail.
+    cmd = "echo " + "a" * 29 + "XY"  # 36 chars total -> must wrap so 'XY' is never clipped.
+    answers: list[ApprovalChoice] = []
+    page = ApprovalPage(cmd, on_choice=answers.append, permission="ask")
+    drive = Harness(page, width=40, height=24)
+    text = drive.text()
+    assert "XY" in text
+    # Clicking the first option row still hits option 0 cleanly when command wrapped to 2 lines.
+    opt_y = next(idx for idx, line in enumerate(text.splitlines()) if "1. " in line)
+    drive.click(4, opt_y)
+    assert answers == [ApprovalChoice.RUN]

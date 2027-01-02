@@ -158,6 +158,15 @@ class Toast(Widget):
             Style(background=bg),
             " ",
         )
+        if self.rect.width < canvas.width or self.rect.height < canvas.height:
+            canvas.draw_shadow(
+                self.rect.x,
+                self.rect.y,
+                self.rect.width,
+                self.rect.height,
+                page_bg=theme.page_bg,
+                amount=0.30 if theme.is_dark else 0.14,
+            )
         color = {
             "info": theme.accent,
             "success": theme.accent_bright,

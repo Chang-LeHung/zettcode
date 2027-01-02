@@ -10,7 +10,7 @@ from difflib import unified_diff as _unified_diff
 
 from ..core.geometry import Constraints, Size
 from ..core.widget import Widget
-from ..render import Canvas, Style, blend, contrast
+from ..render import Canvas, Span, Style, blend, contrast
 from ..render.text import display_width
 
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -219,6 +219,32 @@ class DiffView(Widget):
         """
         super().__init__()
         self.lines = tuple(lines)
+        self._cached_lines_ref: tuple[DiffLine, ...] | None = None
+        self._cached_num_width = 4
+        self._cached_gutter = 0
+
+    def _sync_gutter_metrics(self) -> tuple[int, int]:
+        """Compute and cache ``(gutter, number_width)`` once per ``self.lines`` tuple."""
+        lines = self.lines
+        if lines is self._cached_lines_ref:
+            return self._cached_gutter, self._cached_num_width
+        has_num = False
+        largest = 0
+        for line in lines:
+            if line.old_number is not None:
+                has_num = True
+                if line.old_number > largest:
+                    largest = line.old_number
+            if line.new_number is not None:
+                has_num = True
+                if line.new_number > largest:
+                    largest = line.new_number
+        num_w = max(4, len(str(largest)))
+        gutter = (num_w * 2 + 3) if has_num else 0
+        self._cached_lines_ref = lines
+        self._cached_num_width = num_w
+        self._cached_gutter = gutter
+        return gutter, num_w
 
     @classmethod
     def from_text(cls, text: str) -> DiffView:
@@ -239,18 +265,12 @@ class DiffView(Widget):
     @property
     def _number_width(self) -> int:
         """Digits reserved for each line-number column, growing beyond 4 when files exceed 9,999 lines."""
-        largest = max(
-            (n for line in self.lines for n in (line.old_number, line.new_number) if n is not None),
-            default=0,
-        )
-        return max(4, len(str(largest)))
+        return self._sync_gutter_metrics()[1]
 
     @property
     def gutter(self) -> int:
         """Reserve line numbers only when the diff actually carries them."""
-        if any(line.old_number is not None or line.new_number is not None for line in self.lines):
-            return self._number_width * 2 + 3
-        return 0
+        return self._sync_gutter_metrics()[0]
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the widest row plus the gutter and the sign column."""
@@ -276,53 +296,43 @@ class DiffView(Widget):
             "add": replace(styles["add"], background=theme.addition_emphasis_fill),
             "remove": replace(styles["remove"], background=theme.deletion_emphasis_fill),
         }
-        gutter = self.gutter
-        num_w = self._number_width if gutter else 0
-        limit = self.rect.x + self.rect.width
+        gutter, num_w = self._sync_gutter_metrics()
+        width = self.rect.width
+        signs = {"add": "+", "remove": "-", "context": " "}
+        sep_styles: dict[str | None, Style] = {}
+        muted_styles: dict[str | None, Style] = {}
+        bg_styles: dict[str | None, Style] = {}
+        for kind_style in styles.values():
+            bg = kind_style.background
+            if bg not in muted_styles:
+                muted_styles[bg] = Style(foreground=theme.muted, background=bg)
+                bg_styles[bg] = Style(background=bg)
+                sep_fg = (
+                    theme.hairline
+                    if bg is None or contrast(theme.hairline, bg) >= 1.35
+                    else blend(bg, theme.muted, 0.55)
+                )
+                sep_styles[bg] = Style(foreground=sep_fg, background=bg)
         for row, line in enumerate(self.lines[: self.rect.height]):
             y = self.rect.y + row
-            x = self.rect.x
             style = styles.get(line.kind, styles["context"])
-            if style.background is not None:
-                canvas.fill(self.rect.x, y, self.rect.width, 1, Style(background=style.background), " ")
+            bg = style.background
+            if bg is not None:
+                canvas.fill(self.rect.x, y, width, 1, bg_styles[bg], " ")
+            row_spans: list[Span] = []
             if gutter:
                 old = "" if line.old_number is None else str(line.old_number)
                 new = "" if line.new_number is None else str(line.new_number)
                 nums = f"{old:>{num_w}} {new:>{num_w}}"
-                avail = max(0, limit - x)
-                used = canvas.draw_text(
-                    x,
-                    y,
-                    nums,
-                    Style(foreground=theme.muted, background=style.background),
-                    max_width=min(gutter, avail),
-                )
-                x += used
-                if gutter - used >= 2 and x < limit:
-                    sep_fg = (
-                        theme.hairline
-                        if style.background is None or contrast(theme.hairline, style.background) >= 1.35
-                        else blend(style.background, theme.muted, 0.55)
-                    )
-                    x += canvas.draw_text(
-                        x,
-                        y,
-                        "\u2502",
-                        Style(foreground=sep_fg, background=style.background),
-                        max_width=1,
-                    )
-                    if x < limit:
-                        x += canvas.draw_text(x, y, " ", Style(background=style.background), max_width=1)
-                elif gutter - used == 1 and x < limit:
-                    x += canvas.draw_text(x, y, " ", Style(background=style.background), max_width=1)
-            sign = {"add": "+", "remove": "-", "context": " "}.get(line.kind, " ")
-            x += canvas.draw_text(x, y, sign, style, max_width=max(0, limit - x))
+                row_spans.append(Span(nums, muted_styles[bg]))
+                row_spans.append(Span("\u2502", sep_styles[bg]))
+                row_spans.append(Span(" ", bg_styles[bg]))
+            row_spans.append(Span(signs.get(line.kind, " "), style))
             segments = line.segments or (DiffSegment(line.text),)
+            emph_style = marked.get(line.kind, style)
             for segment in segments:
-                if x >= limit:
-                    break
-                segment_style = marked.get(line.kind, style) if segment.emphasis else style
-                x += canvas.draw_text(x, y, segment.text, segment_style, max_width=limit - x)
+                row_spans.append(Span(segment.text, emph_style if segment.emphasis else style))
+            canvas.draw_spans(self.rect.x, y, tuple(row_spans), max_width=width)
 
 
 def _merge(segments: list[DiffSegment]) -> tuple[DiffSegment, ...]:
