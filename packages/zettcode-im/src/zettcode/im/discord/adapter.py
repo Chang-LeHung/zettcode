@@ -19,6 +19,16 @@ from ..adapter import (
     PendingMedia,
     stream_download_limited,
 )
+from ..net import (
+    RetiredHttpPool,
+    is_transient_transport_error,
+    make_http_client,
+    safe_ws_close,
+    safe_ws_send,
+)
+from ..net import (
+    ws_connect as open_resilient_ws,
+)
 
 _API_BASE = "https://discord.com/api/v10"
 # GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
@@ -69,7 +79,7 @@ async def verify_discord_token(token: str, *, client: Any | None = None, api_bas
     import httpx
 
     owns = client is None
-    http = client or httpx.AsyncClient(timeout=15.0)
+    http = client or make_http_client(read_timeout=15.0)
     try:
         resp = await http.get(
             f"{api_base.rstrip('/')}/users/@me",
@@ -123,6 +133,7 @@ class DiscordAdapter(ChannelAdapter):
         self._api_base = api_base.rstrip("/")
         self._http_client = http_client
         self._owns_http = http_client is None
+        self._retired = RetiredHttpPool()
         self._ws_connect = ws_connect
         self._ws: Any = None
         self._heartbeat_task: asyncio.Task[None] | None = None
@@ -135,10 +146,38 @@ class DiscordAdapter(ChannelAdapter):
 
     def _http(self) -> Any:
         if self._http_client is None:
-            import httpx
-
-            self._http_client = httpx.AsyncClient(timeout=20.0)
+            self._http_client = make_http_client(read_timeout=20.0)
+            self._owns_http = True
         return self._http_client
+
+    async def _retire_http(self) -> None:
+        if self._owns_http and self._http_client is not None:
+            client, self._http_client = self._http_client, None
+            await self._retired.retire(client)
+        else:
+            await self._retired.drain(force=False)
+
+    async def _reset_http(self, *, force: bool = False) -> None:
+        if force:
+            if self._owns_http and self._http_client is not None:
+                client, self._http_client = self._http_client, None
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+            await self._retired.drain(force=True)
+        else:
+            await self._retire_http()
+
+    async def connect(self) -> None:
+        self._closed = False
+        if self._ws is None:
+            await self._connect()
+
+    async def reset(self) -> bool:
+        # Preserve resumable session_id / resume_url / seq across transient network drops while
+        # recycling the socket and HTTP connection pool.
+        await self._drop_socket(clear_session=False)
+        await self._reset_http()
+        return True
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bot {self._token}"}
@@ -147,7 +186,16 @@ class DiscordAdapter(ChannelAdapter):
         if self._resume_url:
             base = self._resume_url.rstrip("/")
             return f"{base}/?v=10&encoding=json", True
-        resp = await self._http().get(f"{self._api_base}/gateway/bot", headers=self._headers())
+        resp: Any = None
+        for attempt in range(2):
+            try:
+                resp = await self._http().get(f"{self._api_base}/gateway/bot", headers=self._headers())
+                break
+            except Exception as error:  # noqa: BLE001
+                if attempt == 0 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    continue
+                raise DiscordError(f"Discord /gateway/bot request failed: {error}") from error
         if resp.status_code == 401:
             raise DiscordError("Discord rejected the Bot Token (401 Unauthorized)")
         if resp.status_code != 200:
@@ -167,11 +215,7 @@ class DiscordAdapter(ChannelAdapter):
             if self._ws_connect is not None:
                 ws = await self._ws_connect(url)
             else:
-                import websockets
-
-                from zettcode.engine.tls import ws_ssl_kwargs
-
-                ws = await websockets.connect(url, max_size=8 * 1024 * 1024, **ws_ssl_kwargs(url))
+                ws = await open_resilient_ws(url, ping_interval=20.0, ping_timeout=20.0, open_timeout=15.0)
         except BaseException:
             if used_resume:
                 self._session_id = ""
@@ -181,23 +225,28 @@ class DiscordAdapter(ChannelAdapter):
         self._ws = ws
         self._heartbeat_acked = True
         try:
-            hello_raw = await ws.recv()
+            try:
+                hello_raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
+            except asyncio.TimeoutError as error:
+                raise DiscordError("Timed out waiting for Discord Gateway Hello (op 10)") from error
             hello = json.loads(hello_raw)
             if not isinstance(hello, dict) or hello.get("op") != 10:
                 raise DiscordError("Discord Gateway did not greet with Hello (op 10)")
             interval_ms = int((hello.get("d") or {}).get("heartbeat_interval", 41250))
             self._start_heartbeat(ws, max(1.0, interval_ms / 1000.0))
             if self._session_id and self._seq is not None:
-                await ws.send(
+                await safe_ws_send(
+                    ws,
                     json.dumps(
                         {
                             "op": 6,
                             "d": {"token": self._token, "session_id": self._session_id, "seq": self._seq},
                         }
-                    )
+                    ),
                 )
             else:
-                await ws.send(
+                await safe_ws_send(
+                    ws,
                     json.dumps(
                         {
                             "op": 2,
@@ -207,7 +256,7 @@ class DiscordAdapter(ChannelAdapter):
                                 "properties": {"os": "linux", "browser": "zettcode", "device": "zettcode"},
                             },
                         }
-                    )
+                    ),
                 )
         except BaseException:
             await self._drop_socket(clear_session=used_resume)
@@ -221,17 +270,17 @@ class DiscordAdapter(ChannelAdapter):
         async def _beat() -> None:
             while not self._closed and self._ws is ws:
                 await asyncio.sleep(interval)
+                if self._closed or self._ws is not ws:
+                    return
                 if not self._heartbeat_acked:
                     # Zombie half-open socket: force close so `receive()` reconnects cleanly.
-                    with contextlib.suppress(Exception):
-                        await ws.close()
+                    await safe_ws_close(ws)
                     return
                 self._heartbeat_acked = False
                 try:
-                    await ws.send(json.dumps({"op": 1, "d": self._seq}))
+                    await safe_ws_send(ws, json.dumps({"op": 1, "d": self._seq}))
                 except Exception:  # noqa: BLE001
-                    with contextlib.suppress(Exception):
-                        await ws.close()
+                    await safe_ws_close(ws)
                     return
 
         self._heartbeat_task = asyncio.create_task(_beat())
@@ -243,9 +292,7 @@ class DiscordAdapter(ChannelAdapter):
                 await self._heartbeat_task
             self._heartbeat_task = None
         ws, self._ws = self._ws, None
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await ws.close()
+        await safe_ws_close(ws)
         if clear_session:
             self._session_id = ""
             self._resume_url = ""
@@ -290,7 +337,7 @@ class DiscordAdapter(ChannelAdapter):
                 continue
             if op == 1:
                 try:
-                    await ws.send(json.dumps({"op": 1, "d": self._seq}))
+                    await safe_ws_send(ws, json.dumps({"op": 1, "d": self._seq}))
                 except asyncio.CancelledError:
                     await self._drop_socket(clear_session=False)
                     raise
@@ -428,17 +475,27 @@ class DiscordAdapter(ChannelAdapter):
         if reply_token:
             body["message_reference"] = {"message_id": reply_token, "fail_if_not_exists": False}
         url = f"{self._api_base}/channels/{chat_id}/messages"
-        for attempt in range(2):
-            resp = await self._http().post(url, headers=self._headers(), json=body)
+        for attempt in range(3):
+            try:
+                resp = await self._http().post(url, headers=self._headers(), json=body)
+            except Exception as error:  # noqa: BLE001
+                if attempt < 2 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                raise DiscordError(f"Discord send message request failed: {error}") from error
             if resp.status_code in (200, 201):
                 return
-            if resp.status_code == 429 and attempt == 0:
+            if resp.status_code == 429 and attempt < 2:
                 delay = 1.0
                 with contextlib.suppress(ValueError, TypeError):
                     payload = resp.json()
                     if isinstance(payload, dict) and isinstance(payload.get("retry_after"), (int, float)):
                         delay = max(0.2, min(10.0, float(payload["retry_after"])))
                 await asyncio.sleep(delay)
+                continue
+            if resp.status_code >= 500 and attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
                 continue
             raise DiscordError(f"Discord send message failed (HTTP {resp.status_code}): {resp.text[:200]}")
 
@@ -452,9 +509,7 @@ class DiscordAdapter(ChannelAdapter):
     async def aclose(self) -> None:
         self._closed = True
         await self._drop_socket(clear_session=False)
-        if self._owns_http and self._http_client is not None:
-            client, self._http_client = self._http_client, None
-            await client.aclose()
+        await self._reset_http(force=True)
 
 
 __all__ = [

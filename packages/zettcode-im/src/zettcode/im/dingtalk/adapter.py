@@ -22,6 +22,16 @@ from ..adapter import (
     _host_allowed,
     stream_download_limited,
 )
+from ..net import (
+    RetiredHttpPool,
+    is_transient_transport_error,
+    make_http_client,
+    safe_ws_close,
+    safe_ws_send,
+)
+from ..net import (
+    ws_connect as open_resilient_ws,
+)
 
 DINGTALK_API_BASE = "https://api.dingtalk.com"
 _BOT_CALLBACK_TOPIC = "/v1.0/im/bot/messages/get"
@@ -32,6 +42,7 @@ _MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
 _TOKEN_SAFETY_MARGIN = 60.0
 _WEBHOOK_SAFETY_MARGIN = 5.0
 _MAX_CACHED_CHATS = 256
+_DEFAULT_RECV_TIMEOUT = 180.0
 _LEADING_AT_RE = re.compile(r"^\s*@[^\s\u2005]+[\s\u2005]+")
 
 
@@ -156,12 +167,7 @@ async def verify_dingtalk_credentials(
         raise DingTalkError("Client Secret (AppSecret) is empty")
 
     owns_client = client is None
-    if client is None:
-        import httpx
-
-        http: Any = httpx.AsyncClient(timeout=15.0)
-    else:
-        http = client
+    http: Any = make_http_client(read_timeout=15.0) if client is None else client
     try:
         await _fetch_access_token(http, cid, csec, api_base=api_base)
         return DingTalkBotInfo(client_id=cid)
@@ -188,6 +194,7 @@ class DingTalkAdapter(ChannelAdapter):
         api_base: str = DINGTALK_API_BASE,
         chat_senders: dict[str, str] | None = None,
         chat_kinds: dict[str, bool] | None = None,
+        recv_timeout: float = _DEFAULT_RECV_TIMEOUT,
     ) -> None:
         cid = client_id.strip()
         csec = client_secret.strip()
@@ -198,7 +205,9 @@ class DingTalkAdapter(ChannelAdapter):
         self._api_base = api_base.rstrip("/")
         self._client = client
         self._owns_client = client is None
+        self._retired = RetiredHttpPool()
         self._ws_connect = ws_connect
+        self._recv_timeout = float(recv_timeout)
         self._ws: Any = None
         self._active_ticket: str = ""
         self._send_lock = asyncio.Lock()
@@ -224,26 +233,59 @@ class DingTalkAdapter(ChannelAdapter):
 
     def _http(self) -> Any:
         if self._client is None:
-            import httpx
-
-            self._client = httpx.AsyncClient(timeout=20.0)
+            self._client = make_http_client(read_timeout=20.0)
             self._owns_client = True
         return self._client
+
+    async def _retire_http(self) -> None:
+        """Swap out the current HTTP client without aborting concurrent in-flight requests."""
+        if self._owns_client and self._client is not None:
+            client, self._client = self._client, None
+            await self._retired.retire(client)
+        else:
+            await self._retired.drain(force=False)
+
+    async def _reset_http(self, *, force: bool = False) -> None:
+        if force:
+            if self._owns_client and self._client is not None:
+                client, self._client = self._client, None
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+            await self._retired.drain(force=True)
+        else:
+            await self._retire_http()
+
+    async def connect(self) -> None:
+        if self._ws is None:
+            await self._open_socket()
+
+    async def reset(self) -> bool:
+        await self._close_socket()
+        await self._reset_http()
+        return True
 
     async def _access_token(self, *, force_refresh: bool = False) -> str:
         async with self._token_lock:
             now = time.monotonic()
             if not force_refresh and self._access_token_value and now < self._access_token_expires_at:
                 return self._access_token_value
-            token, expires_at = await _fetch_access_token(
-                self._http(),
-                self._client_id,
-                self._client_secret,
-                api_base=self._api_base,
-            )
-            self._access_token_value = token
-            self._access_token_expires_at = expires_at
-            return token
+            for attempt in range(2):
+                try:
+                    token, expires_at = await _fetch_access_token(
+                        self._http(),
+                        self._client_id,
+                        self._client_secret,
+                        api_base=self._api_base,
+                    )
+                    self._access_token_value = token
+                    self._access_token_expires_at = expires_at
+                    return token
+                except DingTalkError as error:
+                    if attempt == 0 and is_transient_transport_error(error):
+                        await self._retire_http()
+                        continue
+                    raise
+            raise DingTalkError("DingTalk token request failed")
 
     def _remember_chat(
         self,
@@ -273,12 +315,18 @@ class DingTalkAdapter(ChannelAdapter):
             "subscriptions": [{"type": "CALLBACK", "topic": _BOT_CALLBACK_TOPIC}],
             "ua": "zettcode-im/1.0",
         }
-        try:
-            resp = await self._http().post(open_url, json=payload)
-        except Exception as error:  # noqa: BLE001
-            raise DingTalkError(
-                f"DingTalk gateway handshake failed: {_redact_secret(str(error), self._client_secret)}"
-            ) from error
+        resp: Any = None
+        for attempt in range(2):
+            try:
+                resp = await self._http().post(open_url, json=payload)
+                break
+            except Exception as error:  # noqa: BLE001
+                if attempt == 0 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    continue
+                raise DingTalkError(
+                    f"DingTalk gateway handshake failed: {_redact_secret(str(error), self._client_secret)}"
+                ) from error
         try:
             data = resp.json()
         except ValueError as error:
@@ -300,14 +348,7 @@ class DingTalkAdapter(ChannelAdapter):
             if self._ws_connect is not None:
                 ws = await self._ws_connect(ws_url)
             else:
-                import websockets
-
-                from zettcode.engine.tls import ws_ssl_kwargs
-
-                ws = await asyncio.wait_for(
-                    websockets.connect(ws_url, ping_interval=None, max_size=8 * 1024 * 1024, **ws_ssl_kwargs(ws_url)),
-                    timeout=15.0,
-                )
+                ws = await open_resilient_ws(ws_url, ping_interval=20.0, ping_timeout=20.0, open_timeout=15.0)
         except Exception as error:  # noqa: BLE001
             raise DingTalkError(
                 f"DingTalk Stream WebSocket connect failed: {_redact_secret(str(error), self._client_secret, ticket)}"
@@ -320,9 +361,7 @@ class DingTalkAdapter(ChannelAdapter):
     async def _close_socket(self) -> None:
         self._active_ticket = ""
         ws, self._ws = self._ws, None
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await ws.close()
+        await safe_ws_close(ws)
 
     async def _send_ack(self, ws: Any, message_id: str, data_field: str) -> None:
         if not message_id:
@@ -337,7 +376,7 @@ class DingTalkAdapter(ChannelAdapter):
             "data": data_field,
         }
         async with self._send_lock:
-            await ws.send(json.dumps(ack, ensure_ascii=False))
+            await safe_ws_send(ws, json.dumps(ack, ensure_ascii=False))
 
     def _parse_callback(self, payload: dict[str, Any]) -> Delivery | None:
         event_id = str(payload.get("msgId") or "").strip()
@@ -438,7 +477,18 @@ class DingTalkAdapter(ChannelAdapter):
             if ws is None:
                 ws = await self._open_socket()
             try:
-                raw = await ws.recv()
+                if self._recv_timeout > 0:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=self._recv_timeout)
+                else:
+                    raw = await ws.recv()
+            except asyncio.CancelledError:
+                await self._close_socket()
+                raise
+            except asyncio.TimeoutError as error:
+                await self._close_socket()
+                raise DingTalkError(
+                    f"DingTalk WebSocket idle timeout after {int(self._recv_timeout)}s; reconnecting"
+                ) from error
             except Exception as error:  # noqa: BLE001
                 ticket = self._active_ticket
                 await self._close_socket()
@@ -461,7 +511,17 @@ class DingTalkAdapter(ChannelAdapter):
                 if topic == "ping":
                     raw_data = frame.get("data")
                     data_str = raw_data if isinstance(raw_data, str) else json.dumps(raw_data or {})
-                    await self._send_ack(ws, message_id, data_str)
+                    try:
+                        await self._send_ack(ws, message_id, data_str)
+                    except asyncio.CancelledError:
+                        await self._close_socket()
+                        raise
+                    except Exception as error:  # noqa: BLE001
+                        ticket = self._active_ticket
+                        await self._close_socket()
+                        raise DingTalkError(
+                            f"DingTalk ping ACK failed: {_redact_secret(str(error), self._client_secret, ticket)}"
+                        ) from error
                     continue
                 if topic == "disconnect":
                     await self._close_socket()
@@ -469,19 +529,29 @@ class DingTalkAdapter(ChannelAdapter):
                 continue
 
             if frame_type == "CALLBACK" and topic == _BOT_CALLBACK_TOPIC:
-                await self._send_ack(ws, message_id, json.dumps({"response": None}))
                 raw_payload = frame.get("data")
                 payload: object = raw_payload
                 if isinstance(raw_payload, str):
                     try:
                         payload = json.loads(raw_payload)
                     except ValueError:
-                        continue
-                if not isinstance(payload, dict):
-                    continue
-                delivery = self._parse_callback(payload)
-                if delivery is not None:
-                    self._queue.append(delivery)
+                        payload = None
+                if isinstance(payload, dict):
+                    delivery = self._parse_callback(payload)
+                    if delivery is not None:
+                        # Queue BEFORE sending ACK so a reconnect cancellation right after ACK never loses it.
+                        self._queue.append(delivery)
+                try:
+                    await self._send_ack(ws, message_id, json.dumps({"response": None}))
+                except asyncio.CancelledError:
+                    await self._close_socket()
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    ticket = self._active_ticket
+                    await self._close_socket()
+                    raise DingTalkError(
+                        f"DingTalk callback ACK failed: {_redact_secret(str(error), self._client_secret, ticket)}"
+                    ) from error
 
     def _active_webhook(self, chat_id: str, reply_token: str | None) -> str | None:
         now = time.time()
@@ -511,7 +581,9 @@ class DingTalkAdapter(ChannelAdapter):
         }
         try:
             resp = await self._http().post(webhook, json=body)
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            if is_transient_transport_error(error):
+                await self._retire_http()
             return False
         if resp.status_code != 200:
             return False
@@ -549,16 +621,28 @@ class DingTalkAdapter(ChannelAdapter):
                 "msgParam": msg_param,
             }
 
-        for attempt in range(2):
-            token = await self._access_token(force_refresh=attempt > 0)
+        force_refresh = False
+        refreshed = False
+        for attempt in range(3):
+            token = await self._access_token(force_refresh=force_refresh)
+            force_refresh = False
             headers = {"x-acs-dingtalk-access-token": token}
             try:
                 resp = await self._http().post(url, headers=headers, json=payload)
             except Exception as error:  # noqa: BLE001
+                if attempt < 2 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
                 raise DingTalkError(
                     f"DingTalk send failed: {_redact_secret(str(error), self._client_secret)}"
                 ) from error
-            if resp.status_code == 401 and attempt == 0:
+            if resp.status_code == 401 and not refreshed and attempt < 2:
+                refreshed = True
+                force_refresh = True
+                continue
+            if (resp.status_code == 429 or resp.status_code >= 500) and attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
                 continue
             if resp.status_code >= 400:
                 try:
@@ -566,7 +650,9 @@ class DingTalkAdapter(ChannelAdapter):
                 except ValueError:
                     err_data = {}
                 code = str(err_data.get("code") or "") if isinstance(err_data, dict) else ""
-                if attempt == 0 and "InvalidAuthentication" in code:
+                if not refreshed and attempt < 2 and "InvalidAuthentication" in code:
+                    refreshed = True
+                    force_refresh = True
                     continue
                 msg = (
                     str(err_data.get("message") or code or f"HTTP {resp.status_code}")
@@ -632,10 +718,7 @@ class DingTalkAdapter(ChannelAdapter):
 
     async def aclose(self) -> None:
         await self._close_socket()
-        if self._owns_client and self._client is not None:
-            client, self._client = self._client, None
-            with contextlib.suppress(Exception):
-                await client.aclose()
+        await self._reset_http(force=True)
 
 
 __all__ = [

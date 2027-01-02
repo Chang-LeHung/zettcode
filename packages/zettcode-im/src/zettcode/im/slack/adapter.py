@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from collections import deque
@@ -18,6 +19,16 @@ from ..adapter import (
     MediaAttachment,
     PendingMedia,
     stream_download_limited,
+)
+from ..net import (
+    RetiredHttpPool,
+    is_transient_transport_error,
+    make_http_client,
+    safe_ws_close,
+    safe_ws_send,
+)
+from ..net import (
+    ws_connect as open_resilient_ws,
 )
 
 _API_BASE = "https://slack.com/api"
@@ -104,7 +115,7 @@ async def verify_slack_tokens(
     import httpx
 
     owns = client is None
-    http = client or httpx.AsyncClient(timeout=15.0)
+    http = client or make_http_client(read_timeout=15.0)
     base = api_base.rstrip("/")
     try:
         auth_resp = await http.post(f"{base}/auth.test", headers={"Authorization": f"Bearer {bot_tok}"})
@@ -167,6 +178,7 @@ class SlackAdapter(ChannelAdapter):
         self._api_base = api_base.rstrip("/")
         self._http_client = http_client
         self._owns_http = http_client is None
+        self._retired = RetiredHttpPool()
         self._ws_connect = ws_connect
         self._ws: Any = None
         self._pending: deque[Delivery] = deque()
@@ -174,17 +186,50 @@ class SlackAdapter(ChannelAdapter):
 
     def _http(self) -> Any:
         if self._http_client is None:
-            import httpx
-
-            self._http_client = httpx.AsyncClient(timeout=20.0)
+            self._http_client = make_http_client(read_timeout=20.0)
+            self._owns_http = True
         return self._http_client
 
+    async def _retire_http(self) -> None:
+        if self._owns_http and self._http_client is not None:
+            client, self._http_client = self._http_client, None
+            await self._retired.retire(client)
+        else:
+            await self._retired.drain(force=False)
+
+    async def _reset_http(self, *, force: bool = False) -> None:
+        if force:
+            if self._owns_http and self._http_client is not None:
+                client, self._http_client = self._http_client, None
+                with contextlib.suppress(Exception):
+                    await client.aclose()
+            await self._retired.drain(force=True)
+        else:
+            await self._retire_http()
+
+    async def connect(self) -> None:
+        self._closed = False
+        await self._ensure_socket()
+
+    async def reset(self) -> bool:
+        await self._drop_socket()
+        await self._reset_http()
+        return True
+
     async def _open_socket(self) -> Any:
-        http = self._http()
         if not self._bot_user_id:
-            auth_resp = await http.post(
-                f"{self._api_base}/auth.test", headers={"Authorization": f"Bearer {self._bot_token}"}
-            )
+            auth_resp: Any = None
+            for attempt in range(2):
+                try:
+                    auth_resp = await self._http().post(
+                        f"{self._api_base}/auth.test", headers={"Authorization": f"Bearer {self._bot_token}"}
+                    )
+                    break
+                except Exception as error:  # noqa: BLE001
+                    if attempt == 0 and is_transient_transport_error(error):
+                        await self._retire_http()
+                        continue
+                    raise SlackError(f"Slack auth.test request failed: {error}") from error
             try:
                 auth = auth_resp.json()
             except ValueError as error:
@@ -193,9 +238,18 @@ class SlackAdapter(ChannelAdapter):
                 err = auth.get("error") if isinstance(auth, dict) else f"HTTP {auth_resp.status_code}"
                 raise SlackError(f"Slack auth.test failed: {err}")
             self._bot_user_id = str(auth["user_id"])
-        resp = await http.post(
-            f"{self._api_base}/apps.connections.open", headers={"Authorization": f"Bearer {self._app_token}"}
-        )
+        resp: Any = None
+        for attempt in range(2):
+            try:
+                resp = await self._http().post(
+                    f"{self._api_base}/apps.connections.open", headers={"Authorization": f"Bearer {self._app_token}"}
+                )
+                break
+            except Exception as error:  # noqa: BLE001
+                if attempt == 0 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    continue
+                raise SlackError(f"Slack apps.connections.open request failed: {error}") from error
         try:
             body = resp.json()
         except ValueError as error:
@@ -206,11 +260,7 @@ class SlackAdapter(ChannelAdapter):
         url = body["url"]
         if self._ws_connect is not None:
             return await self._ws_connect(url)
-        import websockets
-
-        from zettcode.engine.tls import ws_ssl_kwargs
-
-        return await websockets.connect(url, ping_interval=20, ping_timeout=20, **ws_ssl_kwargs(url))
+        return await open_resilient_ws(url, ping_interval=20.0, ping_timeout=20.0, open_timeout=15.0)
 
     async def _ensure_socket(self) -> Any:
         if self._ws is None:
@@ -219,11 +269,7 @@ class SlackAdapter(ChannelAdapter):
 
     async def _drop_socket(self) -> None:
         ws, self._ws = self._ws, None
-        if ws is not None:
-            try:
-                await ws.close()
-            except Exception:  # noqa: BLE001
-                pass
+        await safe_ws_close(ws)
 
     async def receive(self, cursor: str | None) -> Delivery:
         del cursor
@@ -245,31 +291,32 @@ class SlackAdapter(ChannelAdapter):
                 continue
             if not isinstance(frame, dict):
                 continue
+            frame_type = frame.get("type")
+            delivery: Delivery | None = None
+            if frame_type == "events_api":
+                payload = frame.get("payload")
+                if isinstance(payload, dict):
+                    event = payload.get("event")
+                    if isinstance(event, dict):
+                        delivery = self._parse_event(event, event_id=str(payload.get("event_id", "")))
+            if delivery is not None:
+                # Queue BEFORE sending ACK so a reconnect cancellation right after ACK never loses it.
+                self._pending.append(delivery)
             envelope_id = frame.get("envelope_id")
             if isinstance(envelope_id, str) and envelope_id:
                 try:
-                    await ws.send(json.dumps({"envelope_id": envelope_id}))
+                    await safe_ws_send(ws, json.dumps({"envelope_id": envelope_id}))
                 except asyncio.CancelledError:
                     await self._drop_socket()
                     raise
                 except Exception as error:
                     await self._drop_socket()
                     raise SlackError(f"Slack Socket Mode ACK failed: {error}") from error
-            frame_type = frame.get("type")
             if frame_type == "disconnect":
                 await self._drop_socket()
                 continue
-            if frame_type != "events_api":
-                continue
-            payload = frame.get("payload")
-            if not isinstance(payload, dict):
-                continue
-            event = payload.get("event")
-            if not isinstance(event, dict):
-                continue
-            delivery = self._parse_event(event, event_id=str(payload.get("event_id", "")))
-            if delivery is not None:
-                return delivery
+            if self._pending:
+                return self._pending.popleft()
         raise SlackError("Slack adapter closed")
 
     def _parse_event(self, event: dict[str, Any], *, event_id: str) -> Delivery | None:
@@ -375,25 +422,43 @@ class SlackAdapter(ChannelAdapter):
         body: dict[str, Any] = {"channel": chat_id, "text": text}
         if self._reply_in_thread and reply_token:
             body["thread_ts"] = reply_token
-        resp = await self._http().post(
-            f"{self._api_base}/chat.postMessage",
-            headers={"Authorization": f"Bearer {self._bot_token}"},
-            json=body,
-        )
-        try:
-            data = resp.json()
-        except ValueError as error:
-            raise SlackError(f"Slack chat.postMessage returned non-JSON HTTP {resp.status_code}") from error
-        if not isinstance(data, dict) or not data.get("ok"):
-            err = data.get("error") if isinstance(data, dict) else f"HTTP {resp.status_code}"
-            raise SlackError(f"Slack chat.postMessage failed: {err}")
+        for attempt in range(3):
+            try:
+                resp = await self._http().post(
+                    f"{self._api_base}/chat.postMessage",
+                    headers={"Authorization": f"Bearer {self._bot_token}"},
+                    json=body,
+                )
+            except Exception as error:  # noqa: BLE001
+                if attempt < 2 and is_transient_transport_error(error):
+                    await self._retire_http()
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                raise SlackError(f"Slack chat.postMessage request failed: {error}") from error
+            if resp.status_code == 429 and attempt < 2:
+                retry_hdr = getattr(resp, "headers", {}).get("retry-after") if hasattr(resp, "headers") else None
+                delay = 1.0
+                if isinstance(retry_hdr, str):
+                    with contextlib.suppress(ValueError):
+                        delay = max(0.2, min(10.0, float(retry_hdr)))
+                await asyncio.sleep(delay)
+                continue
+            if resp.status_code >= 500 and attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
+            try:
+                data = resp.json()
+            except ValueError as error:
+                raise SlackError(f"Slack chat.postMessage returned non-JSON HTTP {resp.status_code}") from error
+            if not isinstance(data, dict) or not data.get("ok"):
+                err = data.get("error") if isinstance(data, dict) else f"HTTP {resp.status_code}"
+                raise SlackError(f"Slack chat.postMessage failed: {err}")
+            return
 
     async def aclose(self) -> None:
         self._closed = True
         await self._drop_socket()
-        if self._owns_http and self._http_client is not None:
-            client, self._http_client = self._http_client, None
-            await client.aclose()
+        await self._reset_http(force=True)
 
 
 __all__ = [

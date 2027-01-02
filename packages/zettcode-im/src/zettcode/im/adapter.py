@@ -146,6 +146,23 @@ class ChannelAdapter(ABC):
     #: ``False`` for persistent WebSocket adapters (Slack, Discord) that manage their own heartbeats.
     uses_long_poll: bool = True
 
+    async def connect(self) -> None:
+        """Establish and authenticate the underlying transport before marking the binding connected.
+
+        Default implementation is a no-op for adapters that connect lazily inside :meth:`receive`.
+        """
+        return None
+
+    async def reset(self) -> bool:
+        """Tear down dead sockets and owned HTTP pools so the next attempt reconnects cleanly.
+
+        Returns ``True`` if this adapter instance can be reused on the next :meth:`connect` /
+        :meth:`receive` cycle (e.g. preserving Discord resume state or cached chat metadata), or
+        ``False`` if the caller should discard this instance and build a fresh one.
+        """
+        await self.aclose()
+        return False
+
     @abstractmethod
     async def receive(self, cursor: str | None) -> Delivery:
         """Wait for and return the next normalized inbound message."""

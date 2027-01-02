@@ -66,6 +66,7 @@ from .bindings import (
 from .dingtalk.adapter import DingTalkAdapter
 from .discord.adapter import DiscordAdapter
 from .feishu.adapter import DOMAIN_FEISHU, FeishuAdapter
+from .net import backoff_delay, is_transient_transport_error, network_fingerprint
 from .slack.adapter import SlackAdapter
 from .telegram.adapter import TelegramAdapter
 from .wecom.adapter import WeComAdapter
@@ -78,8 +79,12 @@ logger = logging.getLogger(__name__)
 
 #: Seconds between checking ``bindings.json`` for hot-reloaded configuration changes.
 SYNC_INTERVAL = 1.5
-#: Seconds to wait before retrying a failed channel receive loop.
-RETRY_BACKOFF = (2.0, 5.0, 10.0, 20.0, 30.0)
+#: Seconds to wait before retrying a failed channel connect/receive loop (with jitter).
+RETRY_BACKOFF = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0)
+#: Seconds a connection must stay up without error before its retry backoff resets to zero.
+STABLE_UPTIME_SECONDS = 20.0
+#: Recreate the adapter from scratch after this many consecutive failures (resetting in place before that).
+RECREATE_AFTER_FAILURES = 3
 #: Seconds between best-effort typing indicator pulses while a Bot turn is in flight.
 TYPING_INTERVAL = 4.0
 #: Default turn timeout waiting for a Bot's ``send_back`` reply over the broker.
@@ -90,6 +95,28 @@ POLL_TIMEOUT = 120.0
 PAIRING_REPLY_COOLDOWN = 60.0
 #: Maximum buffered inbound messages per channel before applying backpressure.
 MAX_INBOUND_QUEUE = 128
+#: Maximum seconds to wait when enqueuing an inbound message before shedding to protect heartbeats.
+INBOUND_ENQUEUE_TIMEOUT = 2.0
+#: Maximum seconds outbound replies wait for a momentarily reconnecting adapter.
+SEND_WAIT_READY_TIMEOUT = 15.0
+#: Retry backoff delays (seconds) between transient outbound send attempts per chunk.
+SEND_RETRY_DELAYS = (0.8, 2.0)
+#: Seconds to wait for the local broker to reconnect before treating a send as offline.
+BROKER_RECONNECT_WAIT = 3.0
+#: Wall-clock vs monotonic-clock drift threshold indicating laptop sleep/wake.
+SLEEP_JUMP_SECONDS = 15.0
+#: Debounce window (seconds) before reacting to a network/proxy fingerprint change.
+NETWORK_DEBOUNCE_SECONDS = 2.0
+#: Periodic status heartbeat interval (seconds) so ``status.json`` stays fresh while idle.
+STATUS_HEARTBEAT_SECONDS = 30.0
+
+
+class _ReconnectRequested(Exception):
+    """Internal control-flow signal interrupting a receive/connect call for an immediate reconnect."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class BotOfflineError(RuntimeError):
@@ -120,16 +147,20 @@ class HubBrokerLink:
         timeout: float = DEFAULT_TURN_TIMEOUT,
         broker_dir: Path | None = None,
         client_factory: Callable[..., Any] | None = None,
+        reconnect_wait: float = BROKER_RECONNECT_WAIT,
     ) -> None:
         self.session_id = session_id
         self.handle = handle
         self.timeout = timeout
         self._broker_dir = broker_dir
         self._client_factory = client_factory
+        self._reconnect_wait = max(0.0, float(reconnect_wait))
         self._client: Any = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._waiters: dict[str, _Waiter] = {}
         self._notified_choices: set[tuple[str, str]] = set()
+        self._had_disconnect = False
+        self._reconnected_at: float = 0.0
         self.on_status_change: Callable[[], None] | None = None
         self.on_proactive: Callable[[str, str], tuple[bool, str]] | None = None
 
@@ -196,6 +227,46 @@ class HubBrokerLink:
             self._locks[session_id] = lock
         return lock
 
+    async def wait_session_online(self, session_id: str, timeout: float | None = None) -> bool:
+        """Return whether ``session_id`` is online, waiting briefly if the broker is reconnecting or just reconnected."""
+        if not session_id:
+            return False
+        if self.session_online(session_id):
+            return True
+        wait = self._reconnect_wait if timeout is None else max(0.0, float(timeout))
+        if wait <= 0 or self._client is None:
+            return False
+        now = time.monotonic()
+        if self.connected and self._had_disconnect:
+            self._had_disconnect = False
+            self._reconnected_at = now
+        recently_reconnected = self._reconnected_at > 0 and (now - self._reconnected_at) < wait
+        if self.connected and not recently_reconnected:
+            return False
+        deadline = now + wait
+        if not self.connected:
+            self._had_disconnect = True
+            if not await self.wait_connected(wait):
+                return False
+            self._reconnected_at = time.monotonic()
+        # After a reconnect, wait up to the deadline for the target Bot to reappear even if other peers join first.
+        while not self.session_online(session_id):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.connected:
+                break
+            await asyncio.sleep(min(0.05, remaining))
+        return self.session_online(session_id)
+
+    async def _ensure_broker_connected(self) -> Any:
+        client = self._client
+        if client is None:
+            raise BotOfflineError("session broker is not connected")
+        if not self.connected and self._reconnect_wait > 0:
+            await self.wait_connected(self._reconnect_wait)
+        if not self.connected:
+            raise BotOfflineError("session broker is not connected")
+        return client
+
     async def send_to_session(
         self,
         session_id: str,
@@ -209,9 +280,7 @@ class HubBrokerLink:
         Defaults to ``mode="steer"`` so external IM messages interrupt/steer a busy Bot instead of
         waiting behind a queued followup, and leaves replying up to the Bot's ``send_message`` tool.
         """
-        client = self._client
-        if client is None or not self.connected:
-            raise BotOfflineError("session broker is not connected")
+        client = await self._ensure_broker_connected()
         if not self.session_online(session_id):
             raise BotOfflineError("bot session is not registered on the broker")
         try:
@@ -242,9 +311,7 @@ class HubBrokerLink:
         on_choice: Callable[[str], None] | None = None,
     ) -> str:
         """Send ``text`` to an already-online Bot session via the broker and wait for ``send_back``."""
-        client = self._client
-        if client is None or not self.connected:
-            raise BotOfflineError("session broker is not connected")
+        client = await self._ensure_broker_connected()
         if not self.session_online(session_id):
             raise BotOfflineError("bot session is not registered on the broker")
         lock = self._lock_for(session_id)
@@ -306,6 +373,11 @@ class HubBrokerLink:
         return Receipt(accepted=False, reason="im-hub is not waiting for a reply from this session")
 
     def _roster_changed(self, roster: tuple[Any, ...]) -> None:
+        if not self.connected:
+            self._had_disconnect = True
+        elif self._had_disconnect:
+            self._had_disconnect = False
+            self._reconnected_at = time.monotonic()
         live = {getattr(peer, "session_id", "") for peer in roster}
         for sid, waiter in list(self._waiters.items()):
             if sid not in live and not waiter.future.done():
@@ -316,9 +388,13 @@ class HubBrokerLink:
 
     def _problem(self, message: str | None) -> None:
         if message is not None:
+            self._had_disconnect = True
             for waiter in list(self._waiters.values()):
                 if not waiter.future.done():
                     waiter.future.set_exception(HubDeliveryError(f"broker connection lost: {message}"))
+        elif self._had_disconnect:
+            self._had_disconnect = False
+            self._reconnected_at = time.monotonic()
         if self.on_status_change is not None:
             with contextlib.suppress(Exception):
                 self.on_status_change()
@@ -520,6 +596,12 @@ class _ChannelRunner:
         adapter_factory: Callable[[ChannelBinding], ChannelAdapter],
         on_status: Callable[[BindingRuntimeStatus], None],
         default_send_back: Callable[[], bool] | None = None,
+        retry_backoff: Sequence[float] = RETRY_BACKOFF,
+        stable_uptime: float = STABLE_UPTIME_SECONDS,
+        poll_timeout: float = POLL_TIMEOUT,
+        send_wait_ready: float = SEND_WAIT_READY_TIMEOUT,
+        send_retry_delays: Sequence[float] = SEND_RETRY_DELAYS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.binding_id = binding.binding_id
         self.fingerprint = _adapter_fingerprint(binding)
@@ -530,28 +612,63 @@ class _ChannelRunner:
         self._adapter_factory = adapter_factory
         self._on_status = on_status
         self._default_send_back = default_send_back or (lambda: False)
+        self._retry_backoff = tuple(retry_backoff) or RETRY_BACKOFF
+        self._stable_uptime = max(0.0, float(stable_uptime))
+        self._poll_timeout = max(0.05, float(poll_timeout))
+        self._send_wait_ready = max(0.0, float(send_wait_ready))
+        self._send_retry_delays = tuple(send_retry_delays)
+        self._clock = clock
         self._adapter: ChannelAdapter | None = None
         self._queue: asyncio.Queue[tuple[IncomingMessage, str]] = asyncio.Queue(maxsize=MAX_INBOUND_QUEUE)
         self._stopped = asyncio.Event()
-        self._tasks: list[asyncio.Task[None]] = []
+        self._ready = asyncio.Event()
+        self._reconnect_now = asyncio.Event()
+        self._reconnect_reason: str = ""
+        self._recv_task: asyncio.Task[None] | None = None
+        self._ans_task: asyncio.Task[None] | None = None
         self._notify_tasks: set[asyncio.Task[object]] = set()
         self._last_message_at: float = 0.0
         self._pair_notified_at: dict[str, float] = {}
 
     def start(self) -> None:
-        self._tasks = [
-            asyncio.create_task(self._receive_loop(), name=f"im-recv-{self.binding_id}"),
-            asyncio.create_task(self._answer_loop(), name=f"im-ans-{self.binding_id}"),
-        ]
+        self._recv_task = asyncio.create_task(self._receive_loop(), name=f"im-recv-{self.binding_id}")
+        self._ans_task = asyncio.create_task(self._answer_loop(), name=f"im-ans-{self.binding_id}")
+
+    def ensure_healthy(self) -> None:
+        """Restart the receive or answer loop if either died unexpectedly while the runner is active."""
+        if self._stopped.is_set():
+            return
+        if self._recv_task is None or self._recv_task.done():
+            if self._recv_task is not None and not self._recv_task.cancelled():
+                exc = self._recv_task.exception()
+                self._log(f"receive loop exited unexpectedly ({exc!r}); restarting")
+            self._recv_task = asyncio.create_task(self._receive_loop(), name=f"im-recv-{self.binding_id}")
+        if self._ans_task is None or self._ans_task.done():
+            if self._ans_task is not None and not self._ans_task.cancelled():
+                exc = self._ans_task.exception()
+                self._log(f"answer loop exited unexpectedly ({exc!r}); restarting")
+            self._ans_task = asyncio.create_task(self._answer_loop(), name=f"im-ans-{self.binding_id}")
+
+    def request_reconnect(self, reason: str) -> None:
+        """Interrupt any sleeping backoff or potentially stale socket and reconnect cleanly."""
+        if self._stopped.is_set():
+            return
+        self._reconnect_reason = reason
+        self._reconnect_now.set()
 
     async def stop(self) -> None:
         self._stopped.set()
-        for task in (*self._tasks, *list(self._notify_tasks)):
+        self._ready.clear()
+        self._reconnect_now.set()
+        core = [t for t in (self._recv_task, self._ans_task) if t is not None]
+        self._recv_task = None
+        self._ans_task = None
+        tasks = (*core, *list(self._notify_tasks))
+        for task in tasks:
             task.cancel()
-        for task in (*self._tasks, *list(self._notify_tasks)):
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
-        self._tasks.clear()
         self._notify_tasks.clear()
         adapter, self._adapter = self._adapter, None
         if adapter is not None:
@@ -575,54 +692,208 @@ class _ChannelRunner:
         self._store.append_log(self.binding_id, line)
         logger.info("[%s] %s", self.binding_id, line)
 
+    async def _await_interruptible(self, awaitable: Any, *, timeout: float | None = None) -> Any:
+        """Run ``awaitable`` while waking immediately on stop or an explicit reconnect request."""
+        op_task: asyncio.Task[Any] = asyncio.create_task(awaitable)
+        stop_task = asyncio.create_task(self._stopped.wait())
+        wake_task = asyncio.create_task(self._reconnect_now.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {op_task, stop_task, wake_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            if stop_task in done or self._stopped.is_set():
+                if op_task in done and not op_task.cancelled():
+                    with contextlib.suppress(Exception):
+                        op_task.exception()
+                raise asyncio.CancelledError
+            if op_task in done:
+                return op_task.result()
+            if wake_task in done:
+                reason = self._reconnect_reason or "reconnect requested"
+                self._reconnect_now.clear()
+                self._reconnect_reason = ""
+                raise _ReconnectRequested(reason)
+            raise asyncio.TimeoutError
+        except asyncio.CancelledError:
+            for task in (op_task, stop_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            for task in (op_task, stop_task, wake_task):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            raise
+
+    async def _wait_retry(self, seconds: float) -> bool:
+        """Sleep up to ``seconds`` between reconnect attempts; returns ``True`` if woken early for reconnect."""
+        if seconds <= 0 or self._stopped.is_set():
+            return False
+        stop_task = asyncio.create_task(self._stopped.wait())
+        wake_task = asyncio.create_task(self._reconnect_now.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            if wake_task in done and not self._stopped.is_set():
+                self._reconnect_now.clear()
+                self._reconnect_reason = ""
+                return True
+            return False
+        except asyncio.CancelledError:
+            for task in (stop_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            for task in (stop_task, wake_task):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            raise
+
+    async def _recycle_adapter(
+        self, adapter: ChannelAdapter | None, *, force_recreate: bool = False
+    ) -> ChannelAdapter | None:
+        """Reset or discard ``adapter``; returns the adapter if reusable, else ``None``."""
+        if adapter is None:
+            self._adapter = None
+            return None
+        if force_recreate:
+            self._adapter = None
+            with contextlib.suppress(Exception):
+                await adapter.aclose()
+            return None
+        reusable = False
+        with contextlib.suppress(Exception):
+            reusable = bool(await adapter.reset())
+        if reusable:
+            return adapter
+        self._adapter = None
+        return None
+
     async def _receive_loop(self) -> None:
         failures = 0
         # Advance an in-memory cursor inside the receive loop so cursor-driven long polls (WeChat) never
         # spin on the same message while a Bot turn is in flight; disk persistence still happens in `_done()`.
         poll_cursor = self._binding.cursor
-        while not self._stopped.is_set():
-            self._emit_status("connecting")
-            try:
-                adapter = self._adapter_factory(self._binding)
-                self._adapter = adapter
-            except Exception as error:  # noqa: BLE001
-                msg = str(error) or type(error).__name__
-                self._log(f"setup error: {msg}")
-                self._emit_status("error", msg)
-                await asyncio.sleep(RETRY_BACKOFF[min(failures, len(RETRY_BACKOFF) - 1)])
-                failures += 1
-                continue
-            self._log(f"connected ({self._binding.platform})")
-            self._emit_status("connected")
-            failures = 0
-            try:
-                while not self._stopped.is_set():
-                    if adapter.uses_long_poll:
+        adapter: ChannelAdapter | None = None
+        try:
+            while not self._stopped.is_set():
+                self._reconnect_now.clear()
+                self._reconnect_reason = ""
+                self._ready.clear()
+                self._emit_status("connecting")
+                if adapter is None:
+                    try:
+                        adapter = self._adapter_factory(self._binding)
+                        self._adapter = adapter
+                    except Exception as error:  # noqa: BLE001
+                        msg = str(error) or type(error).__name__
+                        self._log(f"setup error: {msg}")
+                        self._emit_status("error", msg)
+                        wait = backoff_delay(failures, self._retry_backoff)
+                        failures += 1
+                        if await self._wait_retry(wait):
+                            failures = 0
+                        continue
+                try:
+                    await self._await_interruptible(adapter.connect())
+                except _ReconnectRequested as req:
+                    self._log(f"reconnecting ({req.reason})")
+                    adapter = await self._recycle_adapter(adapter)
+                    failures = 0
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    msg = str(error) or type(error).__name__
+                    self._log(f"connect error: {msg}")
+                    self._emit_status("error", msg)
+                    failures += 1
+                    adapter = await self._recycle_adapter(adapter, force_recreate=failures >= RECREATE_AFTER_FAILURES)
+                    wait = backoff_delay(failures - 1, self._retry_backoff)
+                    if await self._wait_retry(wait):
+                        failures = 0
+                    continue
+
+                connected_at = self._clock()
+                received_any = False
+                self._log(f"connected ({self._binding.platform})")
+                self._emit_status("connected")
+                self._ready.set()
+                try:
+                    while not self._stopped.is_set():
+                        timeout = self._poll_timeout if adapter.uses_long_poll else None
                         try:
-                            delivery = await asyncio.wait_for(
+                            delivery = await self._await_interruptible(
                                 adapter.receive(poll_cursor or None),
-                                timeout=POLL_TIMEOUT,
+                                timeout=timeout,
                             )
                         except asyncio.TimeoutError:
+                            logger.debug(
+                                "[%s] long-poll cycle reached %.1fs; recycling transport",
+                                self.binding_id,
+                                self._poll_timeout,
+                            )
+                            next_adapter = await self._recycle_adapter(adapter)
+                            if next_adapter is None:
+                                adapter = None
+                                break
+                            adapter = next_adapter
                             continue
-                    else:
-                        delivery = await adapter.receive(poll_cursor or None)
-                    if delivery.cursor:
-                        poll_cursor = delivery.cursor
-                    self._emit_status("connected")
-                    await self._queue.put((delivery.message, delivery.cursor))
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                msg = str(error) or type(error).__name__
-                self._log(f"receive error: {msg}")
-                self._emit_status("error", msg)
+                        received_any = True
+                        failures = 0
+                        if delivery.cursor:
+                            poll_cursor = delivery.cursor
+                        self._emit_status("connected")
+                        try:
+                            await asyncio.wait_for(
+                                self._queue.put((delivery.message, delivery.cursor)),
+                                timeout=INBOUND_ENQUEUE_TIMEOUT,
+                            )
+                        except asyncio.TimeoutError:
+                            self._log(
+                                f"inbound queue full; dropped {delivery.message.event_id} to protect channel heartbeat"
+                            )
+                except _ReconnectRequested as req:
+                    self._ready.clear()
+                    self._log(f"reconnecting ({req.reason})")
+                    adapter = await self._recycle_adapter(adapter)
+                    failures = 0
+                    continue
+                except asyncio.CancelledError:
+                    self._ready.clear()
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    self._ready.clear()
+                    uptime = self._clock() - connected_at
+                    if received_any or uptime >= self._stable_uptime:
+                        failures = 0
+                    msg = str(error) or type(error).__name__
+                    self._log(f"receive error: {msg}")
+                    self._emit_status("error", msg)
+                    failures += 1
+                    adapter = await self._recycle_adapter(adapter, force_recreate=failures >= RECREATE_AFTER_FAILURES)
+                    wait = backoff_delay(failures - 1, self._retry_backoff)
+                    if await self._wait_retry(wait):
+                        failures = 0
+        finally:
+            self._ready.clear()
+            if adapter is not None:
+                if self._adapter is adapter:
+                    self._adapter = None
                 with contextlib.suppress(Exception):
                     await adapter.aclose()
-                self._adapter = None
-                wait = RETRY_BACKOFF[min(failures, len(RETRY_BACKOFF) - 1)]
-                failures += 1
-                await asyncio.sleep(wait)
 
     async def _answer_loop(self) -> None:
         while not self._stopped.is_set():
@@ -748,7 +1019,7 @@ class _ChannelRunner:
             target_label = bot.name if bot is not None else binding.bot_id
             target_desc = f"Bot '{target_label}'"
 
-        if not target_session_id or not self._link.session_online(target_session_id):
+        if not target_session_id or not await self._link.wait_session_online(target_session_id):
             self._log(f"{binding.bot_id} is offline; replied with offline notice")
             await self._say(message, _offline_reply_for_binding(binding, bot))
             self._done(identity, cursor, message)
@@ -803,37 +1074,109 @@ class _ChannelRunner:
 
         reply_text = answer.strip() or "The Bot finished without sending a text reply."
         delivered = await self._say(message, reply_text)
-        if not delivered and not self._stopped.is_set():
-            await asyncio.sleep(1.5)
-            delivered = await self._say(message, reply_text)
         if delivered:
             self._log(f"replied to {message.event_id} ({len(reply_text)} chars)")
         else:
-            self._log(f"could not deliver reply to {message.event_id} after 2 attempts")
+            self._log(f"could not deliver reply to {message.event_id} after retries")
         # Always advance cursor/seen after the Bot has executed the turn so we never re-run side effects.
         self._done(identity, cursor, message)
 
     async def _pulse_typing(self, message: IncomingMessage) -> None:
         while not self._stopped.is_set():
-            adapter = self._adapter
+            adapter = self._adapter if self._ready.is_set() else None
             if adapter is not None:
                 with contextlib.suppress(Exception):
                     await adapter.send_typing(message.chat_id, reply_token=message.reply_token)
             await asyncio.sleep(TYPING_INTERVAL)
 
-    async def _say(self, message: IncomingMessage, text: str) -> bool:
-        adapter = self._adapter
-        if adapter is None:
+    async def _wait_for_adapter(self, timeout: float) -> ChannelAdapter | None:
+        if self._stopped.is_set():
+            return None
+        if self._ready.is_set() and self._adapter is not None:
+            return self._adapter
+        if timeout <= 0:
+            return None
+        ready_task = asyncio.create_task(self._ready.wait())
+        stop_task = asyncio.create_task(self._stopped.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {ready_task, stop_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            if stop_task in done or self._stopped.is_set():
+                return None
+            if ready_task in done and self._ready.is_set() and self._adapter is not None:
+                return self._adapter
+            return None
+        except asyncio.CancelledError:
+            for task in (ready_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            for task in (ready_task, stop_task):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            raise
+
+    async def _sleep_stoppable(self, seconds: float) -> bool:
+        """Sleep ``seconds`` unless stopped; returns ``False`` if stopped."""
+        if seconds <= 0:
+            return not self._stopped.is_set()
+        try:
+            await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
             return False
-        context = message.reply_token or self._binding.chats.get(message.chat_id)
+        except asyncio.TimeoutError:
+            return not self._stopped.is_set()
+
+    async def _send_text(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        reply_token: str | None,
+        label: str,
+    ) -> bool:
+        adapter = await self._wait_for_adapter(self._send_wait_ready)
+        if adapter is None:
+            self._log(f"{label} dropped for {chat_id}: channel adapter is not connected")
+            return False
         chunk_limit = getattr(adapter, "max_chunk", 3000)
-        for piece in split_text(text, chunk_limit):
-            try:
-                await adapter.send(message.chat_id, piece, reply_token=context)
-            except Exception as error:  # noqa: BLE001
-                self._log(f"send failed to {message.chat_id}: {error}")
+        max_attempts = 1 + len(self._send_retry_delays)
+        for chunk_idx, piece in enumerate(split_text(text, chunk_limit)):
+            sent = False
+            for attempt in range(max_attempts):
+                if chunk_idx == 0 and attempt == 0 and self._ready.is_set() and self._adapter is adapter:
+                    current: ChannelAdapter | None = adapter
+                else:
+                    current = await self._wait_for_adapter(self._send_wait_ready)
+                if current is None:
+                    self._log(f"{label} failed to {chat_id}: channel adapter disconnected")
+                    return False
+                try:
+                    await current.send(chat_id, piece, reply_token=reply_token)
+                    sent = True
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    self._log(f"{label} failed to {chat_id} (attempt {attempt + 1}/{max_attempts}): {error}")
+                    retryable = is_transient_transport_error(error) or not self._ready.is_set()
+                    if not retryable or attempt >= len(self._send_retry_delays):
+                        return False
+                    if not await self._sleep_stoppable(self._send_retry_delays[attempt]):
+                        return False
+            if not sent:
                 return False
         return True
+
+    async def _say(self, message: IncomingMessage, text: str) -> bool:
+        context = message.reply_token or self._binding.chats.get(message.chat_id)
+        return await self._send_text(message.chat_id, text, reply_token=context, label="send")
 
     def _done(self, identity: str, cursor: str, message: IncomingMessage, *, authorized: bool = True) -> None:
         updated = self._store.update_runtime(
@@ -859,31 +1202,14 @@ class _ChannelRunner:
 
     async def push(self, chat_id: str, text: str) -> bool:
         """Send an unsolicited proactive Bot message to ``chat_id``."""
-        adapter = self._adapter
-        if adapter is None:
-            self._log(f"proactive push dropped for {chat_id}: channel adapter is not connected")
-            return False
         fresh = self._store.get(self.binding_id) or self._binding
         # Personal WeChat needs its saved context_token; DingTalk can reuse a fresh sessionWebhook
         # (and automatically falls back to OpenAPI if expired). Other platforms push without reply_token.
         reply_token = fresh.chats.get(chat_id) if fresh.platform in (PLATFORM_WEIXIN, PLATFORM_DINGTALK) else None
-        chunk_limit = getattr(adapter, "max_chunk", 3000)
-        pieces = split_text(text, chunk_limit)
-        for piece in pieces:
-            sent = False
-            for attempt in range(2):
-                try:
-                    await adapter.send(chat_id, piece, reply_token=reply_token or None)
-                    sent = True
-                    break
-                except Exception as error:  # noqa: BLE001
-                    self._log(f"proactive send failed to {chat_id} (attempt {attempt + 1}): {error}")
-                    if attempt == 0 and not self._stopped.is_set():
-                        await asyncio.sleep(1.0)
-            if not sent:
-                return False
-        self._log(f"proactive push delivered to {chat_id} ({len(text)} chars)")
-        return True
+        delivered = await self._send_text(chat_id, text, reply_token=reply_token or None, label="proactive send")
+        if delivered:
+            self._log(f"proactive push delivered to {chat_id} ({len(text)} chars)")
+        return delivered
 
 
 class ImHub:
@@ -901,13 +1227,33 @@ class ImHub:
         bot_lookup: Callable[[str], BotRecord | None] | None = None,
         link: HubBrokerLink | None = None,
         config_file: Path | None = None,
+        network_probe: Callable[[], Any] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        sleep_jump_seconds: float = SLEEP_JUMP_SECONDS,
+        network_debounce_seconds: float = NETWORK_DEBOUNCE_SECONDS,
+        retry_backoff: Sequence[float] = RETRY_BACKOFF,
+        stable_uptime: float = STABLE_UPTIME_SECONDS,
+        poll_timeout: float = POLL_TIMEOUT,
+        send_wait_ready: float = SEND_WAIT_READY_TIMEOUT,
+        send_retry_delays: Sequence[float] = SEND_RETRY_DELAYS,
     ) -> None:
         self.store = store or BindingsStore()
         self._bots_path = bots_path
         self._config_file = config_file
         self._adapter_factory = adapter_factory
-        self._sync_interval = max(0.1, sync_interval)
+        self._sync_interval = max(0.05, sync_interval)
         self._bot_lookup = bot_lookup or self._default_bot_lookup
+        self._network_probe = network_probe or network_fingerprint
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self._sleep_jump_seconds = max(1.0, float(sleep_jump_seconds))
+        self._network_debounce_seconds = max(0.0, float(network_debounce_seconds))
+        self._retry_backoff = tuple(retry_backoff) or RETRY_BACKOFF
+        self._stable_uptime = max(0.0, float(stable_uptime))
+        self._poll_timeout = max(0.05, float(poll_timeout))
+        self._send_wait_ready = max(0.0, float(send_wait_ready))
+        self._send_retry_delays = tuple(send_retry_delays)
         self.link = link or HubBrokerLink(
             session_id=_hub_broker_id(self.store.root),
             handle="im-hub",
@@ -921,6 +1267,13 @@ class ImHub:
         self._session_bots: dict[str, BotRecord] = {}
         self._stopped = asyncio.Event()
         self._last_fp: tuple[tuple[int, int, int], tuple[int, int, int]] = ((-1, -1, -1), (-1, -1, -1))
+        self._last_mono: float = self._clock()
+        self._last_wall: float = self._wall_clock()
+        self._last_net_fp: Any = None
+        self._pending_net_fp: Any = None
+        self._pending_net_since: float = 0.0
+        self._last_broker_connected: bool | None = None
+        self._last_status_flush: float = 0.0
 
     def _bots_fingerprint(self) -> tuple[int, int, int]:
         from zettcode.paths import DEFAULT_BOTS_FILE
@@ -1033,16 +1386,92 @@ class ImHub:
             return False, "im-hub event loop is not running"
         return True, f"queued proactive message to {chosen_binding.platform}:{target_chat}"
 
+    def _probe_network(self) -> Any:
+        try:
+            return self._network_probe()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _check_environment(self, *, wait_overshoot: float = 0.0) -> str | None:
+        """Detect system sleep/wake jumps or network/proxy configuration changes."""
+        mono_now = self._clock()
+        wall_now = self._wall_clock()
+        mono_delta = mono_now - self._last_mono
+        wall_delta = wall_now - self._last_wall
+        self._last_mono = mono_now
+        self._last_wall = wall_now
+
+        current_fp = self._probe_network()
+        if abs(wall_delta - mono_delta) >= self._sleep_jump_seconds or wait_overshoot >= self._sleep_jump_seconds:
+            self._last_net_fp = current_fp
+            self._pending_net_fp = None
+            return "system sleep/wake detected"
+
+        if current_fp is None:
+            return None
+        if self._last_net_fp is None:
+            self._last_net_fp = current_fp
+            return None
+        if current_fp == self._last_net_fp:
+            self._pending_net_fp = None
+            return None
+        if current_fp != self._pending_net_fp:
+            self._pending_net_fp = current_fp
+            self._pending_net_since = mono_now
+        if mono_now - self._pending_net_since < self._network_debounce_seconds:
+            return None
+
+        prev_fp = self._last_net_fp
+        self._last_net_fp = current_fp
+        self._pending_net_fp = None
+        if isinstance(prev_fp, tuple) and isinstance(current_fp, tuple) and len(prev_fp) == 2 and len(current_fp) == 2:
+            prev_proxies, prev_ip = prev_fp
+            cur_proxies, cur_ip = current_fp
+            if prev_proxies != cur_proxies and prev_ip != cur_ip:
+                return "network route and proxy changed"
+            if prev_proxies != cur_proxies:
+                return "network proxy changed"
+            if not prev_ip and cur_ip:
+                return "network connectivity restored"
+            if prev_ip and not cur_ip:
+                return "network connectivity lost"
+            return "network route changed"
+        return "network configuration changed"
+
     async def run(self) -> None:
         await self.link.start()
         await self.link.wait_connected(timeout=3.0)
+        self._last_mono = self._clock()
+        self._last_wall = self._wall_clock()
+        self._last_net_fp = self._probe_network()
+        self._last_broker_connected = self.link.connected
         self._flush_status()
-        await self.sync_now()
+        wait_overshoot = 0.0
         try:
             while not self._stopped.is_set():
-                await self.sync_now()
+                try:
+                    await self.sync_now()
+                except Exception as error:  # noqa: BLE001 - transient store/IO error must not kill hub daemon
+                    logger.exception("im-hub sync_now failed: %s", error)
+                reason = self._check_environment(wait_overshoot=wait_overshoot)
+                if reason is not None:
+                    logger.info("im-hub environment change: %s", reason)
+                    for runner in list(self._runners.values()):
+                        runner.request_reconnect(reason)
+                for runner in list(self._runners.values()):
+                    runner.ensure_healthy()
+                broker_up = self.link.connected
+                now_mono = self._clock()
+                if (
+                    broker_up != self._last_broker_connected
+                    or now_mono - self._last_status_flush >= STATUS_HEARTBEAT_SECONDS
+                ):
+                    self._last_broker_connected = broker_up
+                    self._flush_status()
+                wait_started = self._clock()
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self._stopped.wait(), timeout=self._sync_interval)
+                wait_overshoot = max(0.0, (self._clock() - wait_started) - self._sync_interval)
         finally:
             await self._stop_all()
 
@@ -1054,10 +1483,11 @@ class ImHub:
         fp = (self.store.fingerprint(), self._bots_fingerprint())
         if fp == self._last_fp:
             return
+        bindings = self.store.list_all()
         self._last_fp = fp
         desired: dict[str, ChannelBinding] = {}
         session_bots: dict[str, BotRecord] = {}
-        for binding in self.store.list_all():
+        for binding in bindings:
             if not binding.enabled:
                 continue
             if binding.target_kind == TARGET_SESSION:
@@ -1095,6 +1525,12 @@ class ImHub:
                     adapter_factory=self._adapter_factory,
                     on_status=self._update_binding_status,
                     default_send_back=lambda: default_im_send_back(self._config_file),
+                    retry_backoff=self._retry_backoff,
+                    stable_uptime=self._stable_uptime,
+                    poll_timeout=self._poll_timeout,
+                    send_wait_ready=self._send_wait_ready,
+                    send_retry_delays=self._send_retry_delays,
+                    clock=self._clock,
                 )
                 self._runners[bid] = runner
                 runner.start()
@@ -1113,6 +1549,7 @@ class ImHub:
         self._flush_status()
 
     def _flush_status(self, *, alive: bool = True) -> None:
+        self._last_status_flush = self._clock()
         snapshot = HubStatusSnapshot(
             pid=os.getpid() if alive else None,
             broker_connected=self.link.connected if alive else False,

@@ -22,9 +22,18 @@ from ..adapter import (
     PendingMedia,
     stream_download_limited,
 )
+from ..net import (
+    make_http_client,
+    safe_ws_close,
+    safe_ws_send,
+)
+from ..net import (
+    ws_connect as open_resilient_ws,
+)
 
 WECOM_WS_URL = "wss://openws.work.weixin.qq.com"
 _HEARTBEAT_INTERVAL = 30.0
+_DEFAULT_PONG_TIMEOUT = 15.0
 _ACK_TIMEOUT = 15.0
 _MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
 _WECOM_MEDIA_HOSTS = (".qpic.cn", ".qq.com", ".weixin.qq.com", ".work.weixin.qq.com")
@@ -34,6 +43,10 @@ _LEADING_AT_RE = re.compile(r"^\s*@[^\s\u2005]+[\s\u2005]+")
 
 class WeComError(RuntimeError):
     """Raised when WeCom AI Bot WebSocket authentication or messaging fails."""
+
+
+class _WeComAckError(WeComError):
+    """Server-returned non-zero ``errcode`` in response to a WebSocket command."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,18 +137,12 @@ async def verify_wecom_credentials(
         if ws_connect is not None:
             ws = await ws_connect(ws_url)
         else:
-            import websockets
-
-            from zettcode.engine.tls import ws_ssl_kwargs
-
-            ws = await asyncio.wait_for(
-                websockets.connect(ws_url, ping_interval=None, max_size=8 * 1024 * 1024, **ws_ssl_kwargs(ws_url)),
-                timeout=12.0,
-            )
+            ws = await open_resilient_ws(ws_url, ping_interval=None, open_timeout=12.0, close_timeout=5.0)
         if ws is None:
             raise WeComError("Could not open WeCom WebSocket connection")
         req_id = _new_req_id("aibot_verify")
-        await ws.send(
+        await safe_ws_send(
+            ws,
             json.dumps(
                 {
                     "cmd": "aibot_subscribe",
@@ -143,7 +150,7 @@ async def verify_wecom_credentials(
                     "body": {"bot_id": bid, "secret": sec},
                 },
                 ensure_ascii=False,
-            )
+            ),
         )
         deadline = time.monotonic() + 12.0
         while True:
@@ -172,9 +179,7 @@ async def verify_wecom_credentials(
             f"Could not connect to WeCom long-connection gateway: {_redact_secret(str(error), sec)}"
         ) from error
     finally:
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await ws.close()
+        await safe_ws_close(ws)
 
 
 class WeComAdapter(ChannelAdapter):
@@ -193,18 +198,21 @@ class WeComAdapter(ChannelAdapter):
         ws_connect: Any | None = None,
         ws_url: str = WECOM_WS_URL,
         heartbeat_interval: float = _HEARTBEAT_INTERVAL,
+        pong_timeout: float = _DEFAULT_PONG_TIMEOUT,
     ) -> None:
         self._bot_id = bot_id.strip()
         self._secret = secret.strip()
         self._ws_url = ws_url
-        self._heartbeat_interval = max(5.0, float(heartbeat_interval))
+        self._heartbeat_interval = max(1.0, float(heartbeat_interval))
+        self._pong_timeout = max(0.05, float(pong_timeout))
         self._owns_client = client is None
         self._client = client
         self._ws_connect = ws_connect
         self._ws: Any | None = None
         self._hb_task: asyncio.Task[None] | None = None
-        self._missed_pongs: int = 0
+        self._pong_event = asyncio.Event()
         self._pending_ping_id: str | None = None
+        self._close_gen: int = 0
         self._queue: deque[Delivery] = deque()
         self._consumed_req_ids: deque[str] = deque(maxlen=_MAX_TRACKED_REQ_IDS)
         self._pending_acks: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -214,35 +222,39 @@ class WeComAdapter(ChannelAdapter):
 
     def _http(self) -> Any:
         if self._client is None:
-            import httpx
-
-            self._client = httpx.AsyncClient(timeout=20.0)
+            self._client = make_http_client(read_timeout=20.0)
+            self._owns_client = True
         return self._client
+
+    async def _reset_http(self) -> None:
+        if self._owns_client and self._client is not None:
+            client, self._client = self._client, None
+            with contextlib.suppress(Exception):
+                await client.aclose()
+
+    async def connect(self) -> None:
+        if self._ws is None:
+            await self._open_socket()
+
+    async def reset(self) -> bool:
+        await self._close_socket()
+        await self._reset_http()
+        return True
 
     async def _open_socket(self) -> Any:
         async with self._connect_lock:
             if self._ws is not None:
                 return self._ws
+            open_gen = self._close_gen
             ws: Any = None
             try:
                 if self._ws_connect is not None:
                     ws = await self._ws_connect(self._ws_url)
                 else:
-                    import websockets
-
-                    from zettcode.engine.tls import ws_ssl_kwargs
-
-                    ws = await asyncio.wait_for(
-                        websockets.connect(
-                            self._ws_url,
-                            ping_interval=None,
-                            max_size=8 * 1024 * 1024,
-                            **ws_ssl_kwargs(self._ws_url),
-                        ),
-                        timeout=15.0,
-                    )
+                    ws = await open_resilient_ws(self._ws_url, ping_interval=None, open_timeout=15.0, close_timeout=5.0)
                 req_id = _new_req_id("aibot_sub")
-                await ws.send(
+                await safe_ws_send(
+                    ws,
                     json.dumps(
                         {
                             "cmd": "aibot_subscribe",
@@ -250,7 +262,7 @@ class WeComAdapter(ChannelAdapter):
                             "body": {"bot_id": self._bot_id, "secret": self._secret},
                         },
                         ensure_ascii=False,
-                    )
+                    ),
                 )
                 deadline = time.monotonic() + _ACK_TIMEOUT
                 while True:
@@ -275,26 +287,26 @@ class WeComAdapter(ChannelAdapter):
                     if delivery is not None:
                         self._queue.append(delivery)
             except WeComError:
-                if ws is not None:
-                    with contextlib.suppress(Exception):
-                        await ws.close()
+                await safe_ws_close(ws)
                 raise
             except asyncio.CancelledError:
-                if ws is not None:
-                    with contextlib.suppress(Exception):
-                        await ws.close()
+                await safe_ws_close(ws)
                 raise
             except Exception as error:  # noqa: BLE001
-                if ws is not None:
-                    with contextlib.suppress(Exception):
-                        await ws.close()
+                await safe_ws_close(ws)
                 raise WeComError(
                     f"WeCom WebSocket connect failed: {_redact_secret(str(error), self._secret)}"
                 ) from error
 
+            if self._close_gen != open_gen:
+                await safe_ws_close(ws)
+                raise WeComError("WeCom WebSocket was closed during handshake") from ConnectionResetError(
+                    "socket closed during handshake"
+                )
+
             self._ws = ws
-            self._missed_pongs = 0
             self._pending_ping_id = None
+            self._pong_event.clear()
             self._start_heartbeat(ws)
             return ws
 
@@ -302,29 +314,36 @@ class WeComAdapter(ChannelAdapter):
         if self._hb_task is not None and not self._hb_task.done():
             self._hb_task.cancel()
 
+        async def _send_ping_once() -> bool:
+            ping_id = _new_req_id("ping")
+            self._pending_ping_id = ping_id
+            self._pong_event.clear()
+            async with self._send_lock:
+                await safe_ws_send(ws, json.dumps({"cmd": "ping", "headers": {"req_id": ping_id}}))
+            try:
+                await asyncio.wait_for(self._pong_event.wait(), timeout=self._pong_timeout)
+                return True
+            except asyncio.TimeoutError:
+                return False
+
         async def _beat() -> None:
             try:
                 while self._ws is ws:
                     await asyncio.sleep(self._heartbeat_interval)
                     if self._ws is not ws:
                         return
-                    if self._pending_ping_id is not None:
-                        self._missed_pongs += 1
-                        if self._missed_pongs >= 2:
-                            await ws.close()
-                            return
-                    ping_id = _new_req_id("ping")
-                    self._pending_ping_id = ping_id
-                    await ws.send(json.dumps({"cmd": "ping", "headers": {"req_id": ping_id}}))
+                    if not await _send_ping_once() and not await _send_ping_once():
+                        await safe_ws_close(ws)
+                        return
             except asyncio.CancelledError:
                 return
             except Exception:  # noqa: BLE001
-                with contextlib.suppress(Exception):
-                    await ws.close()
+                await safe_ws_close(ws)
 
         self._hb_task = asyncio.create_task(_beat(), name="wecom-ws-heartbeat")
 
     async def _close_socket(self) -> None:
+        self._close_gen += 1
         hb, self._hb_task = self._hb_task, None
         if hb is not None and not hb.done():
             hb.cancel()
@@ -333,11 +352,11 @@ class WeComAdapter(ChannelAdapter):
         ws, self._ws = self._ws, None
         for fut in list(self._pending_acks.values()):
             if not fut.done():
-                fut.set_exception(WeComError("WeCom WebSocket disconnected"))
+                err = WeComError("WeCom WebSocket disconnected")
+                err.__cause__ = ConnectionResetError("WeCom WebSocket disconnected")
+                fut.set_exception(err)
         self._pending_acks.clear()
-        if ws is not None:
-            with contextlib.suppress(Exception):
-                await ws.close()
+        await safe_ws_close(ws)
 
     def _parse_callback(self, frame: dict[str, Any]) -> Delivery | None:
         cmd = str(frame.get("cmd") or "")
@@ -445,6 +464,9 @@ class WeComAdapter(ChannelAdapter):
                     ws = await self._open_socket()
                 try:
                     raw = await ws.recv()
+                except asyncio.CancelledError:
+                    await self._close_socket()
+                    raise
                 except Exception as error:  # noqa: BLE001
                     await self._close_socket()
                     raise WeComError(f"WeCom WebSocket closed: {_redact_secret(str(error), self._secret)}") from error
@@ -462,7 +484,7 @@ class WeComAdapter(ChannelAdapter):
                 if not cmd:
                     if req_id and req_id == self._pending_ping_id:
                         self._pending_ping_id = None
-                        self._missed_pongs = 0
+                        self._pong_event.set()
                     if req_id and req_id in self._pending_acks:
                         fut = self._pending_acks.pop(req_id)
                         if not fut.done():
@@ -480,6 +502,7 @@ class WeComAdapter(ChannelAdapter):
         headers = _as_dict(payload.get("headers"))
         req_id = str(headers.get("req_id") or "")
         ack_future: asyncio.Future[dict[str, Any]] | None = None
+        send_error: Exception | None = None
         async with self._send_lock:
             ws = self._ws
             if ws is None:
@@ -488,15 +511,25 @@ class WeComAdapter(ChannelAdapter):
                 ack_future = asyncio.get_running_loop().create_future()
                 self._pending_acks[req_id] = ack_future
             try:
-                await ws.send(json.dumps(payload, ensure_ascii=False))
-            except Exception:
+                await safe_ws_send(ws, json.dumps(payload, ensure_ascii=False))
+            except asyncio.CancelledError:
                 if req_id:
                     self._pending_acks.pop(req_id, None)
                 raise
+            except Exception as error:  # noqa: BLE001
+                if req_id:
+                    self._pending_acks.pop(req_id, None)
+                send_error = error
+        if send_error is not None:
+            await self._close_socket()
+            raise WeComError(
+                f"WeCom {payload.get('cmd')} send failed: {_redact_secret(str(send_error), self._secret)}"
+            ) from send_error
         if ack_future is not None:
             try:
                 ack = await asyncio.wait_for(ack_future, timeout=_ACK_TIMEOUT)
             except asyncio.TimeoutError as error:
+                await self._close_socket()
                 raise WeComError(f"Timed out waiting for WeCom ACK for {payload.get('cmd')}") from error
             finally:
                 if req_id:
@@ -504,7 +537,7 @@ class WeComAdapter(ChannelAdapter):
             errcode = ack.get("errcode")
             if errcode not in (None, 0):
                 errmsg = str(ack.get("errmsg") or f"errcode {errcode}")
-                raise WeComError(f"WeCom {payload.get('cmd')} failed: {errmsg}")
+                raise _WeComAckError(f"WeCom {payload.get('cmd')} failed: {errmsg}")
 
     async def send(self, chat_id: str, text: str, *, reply_token: str | None = None) -> None:
         if reply_token and reply_token not in self._consumed_req_ids:
@@ -521,10 +554,15 @@ class WeComAdapter(ChannelAdapter):
                     },
                 },
             }
-            await self._send_ws_frame(frame)
-            # Mark req_id consumed only AFTER the frame succeeds so a transient failure can retry.
-            self._consumed_req_ids.append(reply_token)
-            return
+            try:
+                await self._send_ws_frame(frame)
+            except _WeComAckError:
+                # Server explicitly rejected the callback req_id (e.g. expired after long turn/reconnect):
+                # mark consumed and fall back to direct `aibot_send_msg` like Feishu/DingTalk.
+                self._consumed_req_ids.append(reply_token)
+            else:
+                self._consumed_req_ids.append(reply_token)
+                return
 
         frame = {
             "cmd": "aibot_send_msg",
@@ -567,10 +605,7 @@ class WeComAdapter(ChannelAdapter):
 
     async def aclose(self) -> None:
         await self._close_socket()
-        if self._owns_client and self._client is not None:
-            client, self._client = self._client, None
-            with contextlib.suppress(Exception):
-                await client.aclose()
+        await self._reset_http()
 
 
 __all__ = [

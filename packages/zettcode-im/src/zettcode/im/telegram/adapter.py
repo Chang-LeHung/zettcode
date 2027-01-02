@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import mimetypes
 import re
 from collections import deque
@@ -18,6 +20,7 @@ from ..adapter import (
     PendingMedia,
     stream_download_limited,
 )
+from ..net import RetiredHttpPool, is_transient_transport_error, make_http_client
 
 _API_ORIGIN = "https://api.telegram.org"
 _POLL_TIMEOUT = 30
@@ -57,10 +60,9 @@ async def verify_telegram_token(
     cleaned = token.strip()
     if not cleaned or ":" not in cleaned:
         raise TelegramError("Invalid Telegram bot token format (expected '<id>:<secret>' from @BotFather)")
-    import httpx
 
     owns = client is None
-    http = client or httpx.AsyncClient(timeout=15.0)
+    http = client or make_http_client(read_timeout=15.0)
     try:
         response = await http.get(f"{api_origin.rstrip('/')}/bot{cleaned}/getMe")
         try:
@@ -78,7 +80,11 @@ async def verify_telegram_token(
             username=str(result.get("username", "") or ""),
             first_name=str(result.get("first_name", "") or ""),
         )
-    except httpx.HTTPError as error:
+    except TelegramError:
+        raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:  # noqa: BLE001
         raise TelegramError(f"Could not reach Telegram API: {_redact_token(str(error))}") from error
     finally:
         if owns:
@@ -112,15 +118,56 @@ class TelegramAdapter(ChannelAdapter):
         self._poll_timeout = max(1, int(poll_timeout))
         self._client = client
         self._owns_client = client is None
+        # Separate outbound API client from the long-poll client so send() retries never close getUpdates.
+        self._api_client: Any | None = None
+        self._retired = RetiredHttpPool()
         self._offset: int | None = None
         self._pending: deque[Delivery] = deque()
 
-    def _http(self) -> Any:
+    def _poll_http(self) -> Any:
         if self._client is None:
-            import httpx
-
-            self._client = httpx.AsyncClient(timeout=float(self._poll_timeout) + 15.0)
+            self._client = make_http_client(read_timeout=float(self._poll_timeout) + 15.0, connect_timeout=10.0)
+            self._owns_client = True
         return self._client
+
+    def _api_http(self) -> Any:
+        if not self._owns_client:
+            return self._poll_http()
+        if self._api_client is None:
+            self._api_client = make_http_client(read_timeout=20.0, connect_timeout=10.0)
+        return self._api_client
+
+    async def _retire_api_http(self) -> None:
+        if self._owns_client and self._api_client is not None:
+            client, self._api_client = self._api_client, None
+            await self._retired.retire(client)
+        else:
+            await self._retired.drain(force=False)
+
+    async def _reset_poll_http(self) -> None:
+        if self._owns_client and self._client is not None:
+            client, self._client = self._client, None
+            with contextlib.suppress(Exception):
+                await client.aclose()
+
+    async def _reset_all_http(self) -> None:
+        await self._reset_poll_http()
+        if self._owns_client and self._api_client is not None:
+            client, self._api_client = self._api_client, None
+            with contextlib.suppress(Exception):
+                await client.aclose()
+        await self._retired.drain(force=True)
+
+    async def connect(self) -> None:
+        info = await verify_telegram_token(self._token, client=self._api_http(), api_origin=self._api_origin)
+        self._bot_id = info.bot_id
+        self._bot_username = info.username
+
+    async def reset(self) -> bool:
+        await self._reset_poll_http()
+        # Retire the API client gracefully (never aborting an in-flight send/fetch_media on idle poll recycle).
+        await self._retire_api_http()
+        return True
 
     def _url(self, method: str) -> str:
         return f"{self._api_origin}/bot{self._token}/{method}"
@@ -128,7 +175,7 @@ class TelegramAdapter(ChannelAdapter):
     async def _ensure_identity(self) -> None:
         if self._bot_username and self._bot_id:
             return
-        info = await verify_telegram_token(self._token, client=self._http(), api_origin=self._api_origin)
+        info = await verify_telegram_token(self._token, client=self._api_http(), api_origin=self._api_origin)
         self._bot_id = info.bot_id
         self._bot_username = info.username
 
@@ -138,7 +185,6 @@ class TelegramAdapter(ChannelAdapter):
         if self._offset is None and cursor and cursor.isdigit():
             self._offset = int(cursor)
         await self._ensure_identity()
-        http = self._http()
         while True:
             payload: dict[str, Any] = {
                 "timeout": self._poll_timeout,
@@ -147,7 +193,9 @@ class TelegramAdapter(ChannelAdapter):
             if self._offset is not None:
                 payload["offset"] = self._offset
             try:
-                response = await http.post(self._url("getUpdates"), json=payload)
+                response = await self._poll_http().post(self._url("getUpdates"), json=payload)
+            except asyncio.CancelledError:
+                raise
             except Exception as error:
                 raise TelegramError(f"Telegram getUpdates transport error: {_redact_token(str(error))}") from error
             if response.status_code == 409:
@@ -288,8 +336,13 @@ class TelegramAdapter(ChannelAdapter):
         return media, pending, rejected
 
     async def fetch_media(self, item: PendingMedia) -> MediaAttachment | None:
-        http = self._http()
-        meta_resp = await http.post(self._url("getFile"), json={"file_id": item.ref})
+        http = self._api_http()
+        try:
+            meta_resp = await http.post(self._url("getFile"), json={"file_id": item.ref})
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - never leak bot token in media download error
+            return None
         try:
             meta = meta_resp.json()
         except ValueError:
@@ -313,34 +366,48 @@ class TelegramAdapter(ChannelAdapter):
         return MediaAttachment(kind="image", media_type=media_type, data=data, filename=item.filename or raw_path)
 
     async def send(self, chat_id: str, text: str, *, reply_token: str | None = None) -> None:
-        http = self._http()
         body: dict[str, Any] = {"chat_id": chat_id, "text": text}
         if reply_token and reply_token.isdigit():
             body["reply_to_message_id"] = int(reply_token)
             body["allow_sending_without_reply"] = True
-        try:
-            response = await http.post(self._url("sendMessage"), json=body)
-        except Exception as error:
-            raise TelegramError(f"Telegram sendMessage transport error: {_redact_token(str(error))}") from error
-        try:
-            data = response.json()
-        except ValueError as error:
-            raise TelegramError(f"Telegram sendMessage returned non-JSON HTTP {response.status_code}") from error
-        if not isinstance(data, dict) or not data.get("ok"):
-            desc = data.get("description") if isinstance(data, dict) else f"HTTP {response.status_code}"
-            raise TelegramError(f"Telegram sendMessage failed: {_redact_token(str(desc))}")
+        for attempt in range(3):
+            try:
+                response = await self._api_http().post(self._url("sendMessage"), json=body)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if attempt < 2 and is_transient_transport_error(error):
+                    await self._retire_api_http()
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                raise TelegramError(f"Telegram sendMessage transport error: {_redact_token(str(error))}") from error
+            if response.status_code >= 500 and attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
+            try:
+                data = response.json()
+            except ValueError as error:
+                raise TelegramError(f"Telegram sendMessage returned non-JSON HTTP {response.status_code}") from error
+            if response.status_code == 429 and attempt < 2:
+                params = data.get("parameters") if isinstance(data, dict) else None
+                retry_after = params.get("retry_after") if isinstance(params, dict) else None
+                delay = max(0.2, min(10.0, float(retry_after))) if isinstance(retry_after, (int, float)) else 1.0
+                await asyncio.sleep(delay)
+                continue
+            if not isinstance(data, dict) or not data.get("ok"):
+                desc = data.get("description") if isinstance(data, dict) else f"HTTP {response.status_code}"
+                raise TelegramError(f"Telegram sendMessage failed: {_redact_token(str(desc))}")
+            return
 
     async def send_typing(self, chat_id: str, *, reply_token: str | None = None) -> None:
         del reply_token
         try:
-            await self._http().post(self._url("sendChatAction"), json={"chat_id": chat_id, "action": "typing"})
+            await self._api_http().post(self._url("sendChatAction"), json={"chat_id": chat_id, "action": "typing"})
         except Exception:  # noqa: BLE001 - typing indicator is best-effort
             pass
 
     async def aclose(self) -> None:
-        if self._owns_client and self._client is not None:
-            client, self._client = self._client, None
-            await client.aclose()
+        await self._reset_all_http()
 
 
 __all__ = ["TelegramAdapter", "TelegramBotInfo", "TelegramError", "verify_telegram_token"]
